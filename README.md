@@ -377,6 +377,181 @@ can see when you start repeating a small, high-quality source.
 
 You cannot use other data or create new data (§8).
 
+#### Audit cached data
+
+`scripts.data_audit` reads local raw and built data. It does not fetch or rebuild files.
+After building the pilot sources and training the fixed tokenizer (§5.2), for example:
+
+```bash
+python -m scripts.data_audit pretrain --config configs/data/audit_pilot.json --sources audit_finemath
+python -m scripts.data_audit sft --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp
+python -m scripts.data_audit built --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp --output audit-built.json
+```
+
+Use `--base-dir` to override `$NANOCHAT_BASE_DIR` (default: `~/.cache/nanochat`) and
+`--scratch-dir` for disk-backed indexes. `--sample-size` limits the displayed examples,
+not the scan. Reports go to stdout unless you set `--output`. A hard failure exits with
+status 1; read the coverage fields even if the command exits successfully.
+
+- `pretrain` scans cached raw shards before filtering, caps and decontamination. It estimates
+  token counts from a sample.
+- `sft` checks approved cached rows and looks for exact formatter matches for built conversations
+  where possible. A match identifies a possible source, and the audit never executes reference code.
+- `built` checks manifests, output hashes and train–validation overlap. The contamination
+  check covers the released suite and the exact matcher, so hidden and paraphrased overlap remain
+  unknown. For a short loader replay, pass the training recipe's `--pretrain-mixture` inline
+  or as a JSON file. Without it, the replay uses equal weights. Token metrics use the cached
+  official tokenizer when available.
+
+`--scan-workers` defaults to at most four usable CPUs for `pretrain` and `sft`, and eight for `built`, honoring
+CPU affinity where supported. Use `--scan-workers 1` for a serial scan. The worker paths differ by stage:
+
+- `pretrain` caps its pool at the number of distinct selected physical shards. Four workers were 2.08× faster
+  than serial (11.15 s vs. 23.24 s) on a 178,914-row, eight-shard raw slice.
+- `sft` parallelizes raw conversation checks and tokenization, not the built scan. Four workers were 2.09×
+  faster than serial (10.585 s vs. 22.141 s) on 60,000 raw SmolTalk/TinyGSM rows plus 21,000 built rows.
+- `built` parallelizes only the released-suite contamination check. Workers load the index from one
+  temporary file; serial mode creates no index file. On a 65,536-row built FineWeb slice, the CLI ran
+  in 8.752 s with eight workers and 8.711 s with sixteen, including startup. Both reports matched the
+  earlier serial report byte for byte. This result does not establish an optimal worker count.
+
+These timings include startup and apply to the listed slices. Smaller scans can be faster with fewer workers.
+
+#### Focused math and Python corpus
+
+[`configs/data/focused.json`](configs/data/focused.json) uses the four curriculum FineWeb shards
+unchanged. The FineMath partitions use all 64 approved shards and the CodeParrot
+partitions use all 10; the legacy alias names do not describe these shard
+counts. The context-fit lanes route complete worked equations and function
+logic. The complementary lanes are not certified by those checks.
+GSM8K's worked subset checks linked calculator traces. None of these selections
+rewrite the surviving records.
+
+TinyGSM uses two disjoint aliases from the same approved first shard. A checked
+reference must agree with an answer derived independently from the prompt.
+Supported cases include exact quantities, events, relationships, geometry,
+rates, conversions, and cash flows. If independent claims conflict or the
+answer is underdetermined, the selector abstains. Both aliases exclude proven
+contradictions and use the same guarded election; the complement is not certified.
+The fixed tokenizer, released evaluation and fixed RL sets are unchanged.
+
+**Fresh data cache.** From the root of the tagged checkout, activate the project
+environment and set `NANOCHAT_BASE_DIR` to an empty directory on a disk that can
+hold the raw shards, final outputs and the stock builder's temporary spill.
+This data preparation requires network access. Set `HF_TOKEN` if needed for rate
+limits. The default cache is `~/.cache/nanochat` when `NANOCHAT_BASE_DIR` is
+unset. Choose a worker count that suits your machine (`DATA_WORKERS`, default
+`4`). Run in this order, stopping on any failed command:
+
+```bash
+set -e
+DATA_WORKERS=${DATA_WORKERS:-4}
+python -B -m scripts.prepare_data --config configs/data/focused.json --only fineweb --num-workers "$DATA_WORKERS"
+python -B -m scripts.tok_train
+python -B -m catalog_pt_code_election --release-lock configs/data/focused.lock.json --num-workers "$DATA_WORKERS"
+REST=$(python -B -c 'import json; c=json.load(open("configs/data/focused.json")); print(",".join([a for a in c["pretrain"] if a != "fineweb"] + list(c["sft"])))')
+python -B -m scripts.prepare_data --config configs/data/focused.json --only "$REST" --num-workers "$DATA_WORKERS"
+# If the experiment uses RL, prepare only the fixed course problems:
+# python -B -m scripts.prepare_data --rl --num-workers "$DATA_WORKERS"
+python -B -m scripts.data_audit recipe --config configs/data/focused.json \
+  --release-lock configs/data/focused.lock.json \
+  --pretrain-mixture configs/mixtures/focused.json --verify-exposure
+```
+
+The election command uses the stock CodeParrot download path, verifies the
+locked URL order, raw bytes and fixed tokenizer, then writes only selection
+metadata. It replaces the sidecar only if the generated bytes match the lock.
+The recipe exposure check rejects a missing or different sidecar.
+It must run before the CodeParrot partitions are built. To reuse
+verified raw cache files, link `raw` and `task_data` into a new cache and run the
+same order; passage through the stock builder still requires the catalog
+listings. To regenerate only the sidecar from already verified CodeParrot and
+tokenizer files without downloads, add `--offline` to the election command.
+The election also excludes an exact CodeParrot original when Python rejects its
+indentation and a narrowly routed valid mate independently matches its
+non-margin lines and significant tokens. Four broad-training originals meet
+this rule in the approved input; their valid mates are unchanged.
+
+The lock binds the checkout, released-suite bytes, and approved raw inputs.
+The stock listing check confirmed the approved order for all three pretraining
+catalogs. The approved full FineMath/CodeParrot bytes were assembled and checked
+against their pins, and the CodeParrot sidecar was separately reproduced
+offline. We did not run the entire fresh-cache sequence end to end. If any
+listing, byte hash or fingerprint differs, stop; do not update the lock or
+substitute a different shard to make a run pass.
+
+`recipe --verify-exposure` checks the tokenizer and token-byte map without
+deserializing them. It also checks both mixture recipes and the built
+declarations. For a separate byte-level audit of built pretraining and SFT
+payloads and released-suite matches, run:
+
+```bash
+python -m scripts.data_audit built --config configs/data/focused.json \
+  --release-lock configs/data/focused.lock.json \
+  --pretrain-mixture configs/mixtures/focused.json --output focused-built-audit.json
+```
+
+`built --release-lock` verifies built artifacts and the pinned tokenizer files.
+Append `--sources` to check a subset. A historical lock without a byte-map pin cannot
+verify `token_bytes.pt`. Both checks fail on a mismatch and leave the cache and pins alone.
+The commands above cover the data stage; the submission runner must also build the checkpoint.
+
+To run the predicate regression tests separately:
+
+```bash
+PYTHONPATH=.:tests python -m unittest test_data_selection test_tinygsm_stratified \
+  test_tinygsm_cohort test_tinygsm_cohort_v23 test_tinygsm_source_proofs test_tinygsm_full test_data_recipe
+```
+
+For pretraining, pass `--mixture configs/mixtures/focused.json`, without the
+overlapping parent aliases. The weights target fetched tokens, not model
+inputs. The default weights were selected for a horizon of 1,321,205,760
+packed next-token targets. A shorter run reaches different parts of the
+catalog, so assess exposure at the actual training budget.
+Physical loader replay checked the default horizon and a separately weighted
+838,860,800-target comparison. The four CodeParrot removals preserved the
+broad-code text order reached at both horizons. These are data checks, not
+model scores.
+
+Read the SFT expression from the lock and pass it as `--mixture "$SFT_MIXTURE"`:
+
+```bash
+SFT_MIXTURE=$(python -c 'import json; print(json.load(open("configs/data/focused.lock.json"))["sft_mixture"]["spec"])')
+```
+
+The default SFT mixture has 21,792 nominal training occurrences and 1,392 internal
+validation records. It uses 8,409 worked and 1,373 broad GSM8K occurrences,
+8,516 affirmative and 3,046 complementary TinyGSM originals, two passes through
+49 checked MBPP originals, one pass through 335 residual MBPP originals, and
+15 supplemental originals. The selectors keep the original text.
+
+The two TinyGSM training files contain 662,950 eligible originals. Setting both
+weights to `1` uses the full pool without rebuilding. The separate V7
+all-affirmative arm with a complement prefix took 168 updates and 5,505,024
+padded positions; that cost was measured for V7, not extrapolated to V9.
+
+At the same 127 updates and 4,161,536 padded positions as V6, the V9 stock
+replay delivered 5,618 newly checkable TinyGSM originals versus 68 for V6 under
+the same checks. Complete original coverage rose from 17,545 to 19,008 and
+supervised positions from 2,597,214 to 2,626,593. The replay reached 492 rather
+than 494 checked GSM8K and 49 rather than 53 checked MBPP. It reached no
+known-wrong TinyGSM or MBPP positions under these checks. Ambiguous MBPP
+references remain eligible in the residual; unproved cases are not labeled
+correct or wrong. These are fixed-layout data-loader measurements, not model
+results or FLOPs.
+
+Use the official suite for evaluation. Of the 1,392 internal SFT validation
+records, 436 match the fixed RL training pool exactly or after whitespace
+normalization; 440 share exact assistant conditioning. These are training-pool
+matches, not observed rollouts. Internal validation is not independent after RL.
+
+The optional `focused_magicoder_python_complement_v4` alias is inactive by
+default. Its 37,665 training and 500 validation rows are disjoint from the
+three active Magicoder originals. It excludes one additional demonstrably
+defective original compared with the prior complement. Append
+`focused_magicoder_python_complement_v4:1` to use its full training split;
+do not add the superseded alias.
+
 ### 5.2 Tokenizer (fixed)
 
 Every team uses the same tokenizer: the baseline's BPE tokenizer with 32,768 tokens, trained on 2B characters of the

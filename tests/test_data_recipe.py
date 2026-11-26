@@ -1,0 +1,130 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import catalog_pt_code_election as election
+import catalog_pt_full_capacity as capacity
+from nanochat.datapipe import NGRAM, NGRAM_SHORT, PIPELINE_VERSION
+from scripts.data_audit.built import _release_pins
+from scripts.data_audit.recipe import _exposure, _input_files, _pretrain_inputs
+
+
+class TestRecipeRawPrefixes(unittest.TestCase):
+    stem = 'https://huggingface.co/api/datasets/HuggingFaceTB/finemath/parquet/finemath-4plus/train/'
+    base = Path('/an-unused-cache')
+    narrow = ('pretrain', 'finemath_broad_test'), {'registry': 'finemath', 'num_shards': 2}
+    wide = ('pretrain', 'finemath_worked_test'), {'registry': 'finemath', 'num_shards': 4}
+
+    def pins(self, count=4):
+        return {'pretrain': {'finemath': [
+            {'url': f'{self.stem}{i}.parquet', 'sha256': f'{i:064x}'} for i in range(count)
+        ]}, 'sft': {}}
+
+    def test_mixed_caps_pin_one_ordered_registry_prefix(self):
+        for selected in (dict([self.narrow, self.wide]), dict([self.wide, self.narrow])):
+            with self.subTest(selected=selected):
+                observed = _input_files(self.base, selected, self.pins())
+                self.assertEqual([p.name for p in observed], [f'{i:05}.parquet' for i in range(4)])
+                self.assertEqual(list(observed.values()), [
+                    {'catalog_url': f'{self.stem}{i}.parquet', 'sha256': f'{i:064x}'} for i in range(4)
+                ])
+
+    def test_rejects_incomplete_and_surplus_registry_pins(self):
+        for count in (3, 5):
+            with self.subTest(count=count):
+                with self.assertRaisesRegex(ValueError, 'largest configured num_shards'):
+                    _input_files(self.base, dict([self.narrow, self.wide]), self.pins(count))
+
+    def test_validates_new_suffix_urls_and_sha(self):
+        selected = dict([self.narrow, self.wide])
+        for field, value in [('url', f'{self.stem}1.parquet'), ('sha256', 'missing')]:
+            with self.subTest(field=field):
+                pins = self.pins()
+                pins['pretrain']['finemath'][-1][field] = value
+                with self.assertRaises(ValueError):
+                    _input_files(self.base, selected, pins)
+
+    def test_manifest_uses_its_exact_ordered_prefix(self):
+        pins = self.pins()['pretrain']['finemath']
+        alias = self.narrow[0][1]
+        spec = self.narrow[1]
+        _pretrain_inputs(alias, spec, {'inputs': pins[:2]}, pins)
+        for inputs in (pins[1:3], pins[:2][::-1], pins):
+            with self.subTest(inputs=inputs):
+                with self.assertRaisesRegex(ValueError, 'input URL order'):
+                    _pretrain_inputs(alias, spec, {'inputs': inputs}, pins)
+
+    def test_exposure_rejects_a_same_size_mutation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tokenizer = base / 'tokenizer'
+            tokenizer.mkdir()
+            (tokenizer / 'tokenizer.pkl').write_bytes(b'expected-tokenizer')
+            (tokenizer / 'token_bytes.pt').write_bytes(b'xbc')
+            tokenizer_pin = hashlib.sha256(b'expected-tokenizer').hexdigest()
+            byte_pin = hashlib.sha256(b'abc').hexdigest()
+            with self.assertRaisesRegex(ValueError, 'token bytes SHA-256 mismatch'):
+                _exposure(SimpleNamespace(base_dir=base), {}, {}, tokenizer_pin, byte_pin, {}, [], [])
+
+    def test_codeparrot_election_pin_across_producer_recipe_and_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            alias = 'codeparrot_fixture'
+            spec = {'registry': 'codeparrot', 'num_shards': 0}
+            digest = lambda payload: hashlib.sha256(payload).hexdigest()
+            computed = {'normalized_variant_groups': 0, 'cross_route_equivalent': [],
+                        'invalid_indentation_mates': []}
+            tokenizer = base / 'tokenizer'
+            tokenizer.mkdir()
+            (tokenizer / 'tokenizer.pkl').write_bytes(b'tokenizer')
+            (tokenizer / 'token_bytes.pt').write_bytes(b'bytes')
+            lock = {'raw_inputs': {'pretrain': {'codeparrot': []}}, 'tokenizer_sha256': digest(b'tokenizer'),
+                    'token_bytes_sha256': digest(b'bytes'),
+                    'sft_mixture': {'spec': 'fixture', 'train_occurrences': 1, 'validation_rows': 1}}
+            good = {'raw_inputs': [], 'tokenizer_sha256': lock['tokenizer_sha256'], **computed}
+            payload = (json.dumps(good, indent=2) + '\n').encode('utf-8')
+            lock['codeparrot_election_sha256'] = digest(payload)
+            release_pins = {'tokenizer_sha256': lock['tokenizer_sha256'], 'sources': {},
+                            'codeparrot_election_sha256': digest(payload)}
+            self.assertEqual(_release_pins(release_pins, {}), (lock['tokenizer_sha256'], None, {}))
+            with self.assertRaisesRegex(ValueError, 'codeparrot_election_sha256'):
+                _release_pins({**release_pins, 'codeparrot_election_sha256': 'not-a-pin'}, {})
+            lock_path = base / 'lock.json'
+            lock_path.write_text(json.dumps(lock))
+            sidecar = base / election.FILENAME
+            manifests = base / 'data' / alias
+            manifests.mkdir(parents=True)
+            (manifests / 'manifest.json').write_text(json.dumps({
+                'name': alias, 'kind': 'pretrain', 'spec': spec, 'fingerprint': 'fixture',
+                'pipeline_version': PIPELINE_VERSION, 'inputs': [], 'outputs': [],
+                'decontamination': {'suites': [], 'ngram': NGRAM, 'ngram_short': NGRAM_SHORT},
+            }))
+
+            def exposure():
+                return _exposure(SimpleNamespace(base_dir=base, pretrain_mixture='unused'),
+                                 {('pretrain', alias): spec}, lock, lock['tokenizer_sha256'],
+                                 lock['token_bytes_sha256'], {('pretrain', alias): 'fixture'}, [], [])
+
+            with self.assertRaisesRegex(ValueError, 'missing locked CodeParrot election'):
+                exposure()
+            with patch.object(election, 'get_base_dir', return_value=tmp), patch.object(election, 'elect', return_value=computed):
+                self.assertEqual(election.build(lock_path, acquire=False), good)
+            with (patch('nanochat.dataset.load_mixture', return_value=[(alias, 1)]),
+                  patch('tasks.registry.build_sft_mixture', return_value=([None], [None], None))):
+                self.assertEqual(exposure()['codeparrot_election_sha256'], digest(payload))
+            with (patch.object(election, 'get_base_dir', return_value=tmp),
+                  patch.object(election, 'elect', return_value={**computed, 'normalized_variant_groups': 1})):
+                with self.assertRaisesRegex(ValueError, 'Generated CodeParrot election SHA-256'):
+                    election.build(lock_path, acquire=False)
+            self.assertEqual(sidecar.read_bytes(), payload)
+            self.assertFalse(sidecar.with_suffix('.tmp').exists())
+            del good['invalid_indentation_mates']
+            sidecar.write_text(json.dumps(good))
+            with self.assertRaisesRegex(ValueError, 'CodeParrot election SHA-256 mismatch'):
+                exposure()
+            with self.assertRaisesRegex(KeyError, 'invalid_indentation_mates'):
+                capacity._nonrepresentative_code_copies(base)
