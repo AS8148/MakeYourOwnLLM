@@ -516,15 +516,25 @@ model scores.
 **Optional long-horizon FineWeb breadth.** The matched
 [`four-shard`](configs/mixtures/fineweb_long_horizon_four.json) and
 [`five-shard`](configs/mixtures/fineweb_long_horizon_five.json) mixtures use
-identical weights, replacing only the FineWeb alias. The fifth-shard append
-projection matched the four-shard stock replay through 1,981,808,640 packed
-targets. At 2,642,411,520 targets it added a net 111,924 distinct complete
-Web originals and reduced repeated Web fetches from 204,352 to zero, with
-1,322 fewer complete Web occurrences. It added one bare verified equality
-but no linked derivations or typed Python fixtures. Math and code counts of
-distinct complete originals matched; their identities were not compared.
-This is a breadth option, not a demonstrated model improvement. The fifth
-alias has not been physically built or given a release fingerprint.
+identical weights and differ only in the FineWeb alias. The five-shard
+build preserved all four-shard training documents in order and left
+validation unchanged. It contains 5,220,589 training documents and 2,000
+validation documents, with fingerprint
+`d40d885a4567a1ec490a41bd15c1584831e7e9cd8cfeeaf4aaf6edf8838e6df8`.
+
+The stock loader produced identical tensors for the first 4,194,304 targets.
+A replay using token lengths from the built datasets gave the same exposure
+counts through 1,981,808,640 packed targets. In a separate stock packer check
+around the boundary, the first tensor difference ended at target
+2,519,221,248, when the fifth shard entered the buffer.
+
+At 2,642,411,520 targets, the length replay found 111,924 more distinct
+complete Web documents, zero repeated Web fetches (down from 204,352), and
+1,322 fewer complete Web occurrences. All CodeParrot and worked and context
+FineMath document sets matched; broad FineMath swapped one document. We
+confirmed that one new Web document contained a verified equality and
+reached the inputs in full. This comparison measures document exposure;
+we have not compared model scores for these mixtures.
 
 On a machine with sufficient space for the additional raw shard, stock
 outputs and builder spill, acquire and verify the pinned raw files using the
@@ -562,10 +572,12 @@ python -B -m scripts.prepare_data --config configs/data/fineweb_long_horizon_fiv
 ```
 
 `--force` rebuilds only the optional alias rather than reusing an existing
-same-spec manifest. Use the five-shard mixture only after confirming the
-built manifest lists the five pinned URLs in order. Do not mix both Web
-aliases or rebuild the tokenizer on the optional alias. The core lock,
-default mixture and curriculum four-shard cache are unchanged.
+same-spec manifest. Before using the five-shard mixture, check that its
+manifest has the fingerprint above and lists the five pinned URLs in order.
+The optional alias, the other selected pretraining sources, and the fixed
+tokenizer must be available under the same `NANOCHAT_BASE_DIR`. Do not mix
+both Web aliases or train a new tokenizer. The core lock and default mixture
+are unchanged.
 
 Read the SFT expression from the lock and pass it as `--mixture "$SFT_MIXTURE"`:
 
