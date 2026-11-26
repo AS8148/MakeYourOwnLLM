@@ -580,9 +580,8 @@ validation records. It uses 8,409 worked and 1,373 broad GSM8K occurrences,
 15 supplemental originals. The selectors keep the original text.
 
 The two TinyGSM training files contain 662,950 eligible originals. Setting both
-weights to `1` uses the full pool without rebuilding. The separate V7
-all-affirmative arm with a complement prefix took 168 updates and 5,505,024
-padded positions; that cost was measured for V7, not extrapolated to V9.
+weights to `1` puts every original in the roster without rebuilding. The
+packer and run length determine how many reach the model.
 
 At the same 127 updates and 4,161,536 padded positions as V6, the V9 stock
 replay delivered 5,618 newly checkable TinyGSM originals versus 68 for V6 under
@@ -593,6 +592,21 @@ known-wrong TinyGSM or MBPP positions under these checks. Ambiguous MBPP
 references remain eligible in the residual; unproved cases are not labeled
 correct or wrong. These are fixed-layout data-loader measurements, not model
 results or FLOPs.
+
+With the same one-rank layout (1,024 positions, two rows per microbatch, 16
+microbatches per update), a 177-update replay delivered all 20,729 checked
+TinyGSM originals. It used 5,799,936 padded positions, 39.4% more than the
+127-update default comparison. To reproduce that mix, set the existing SFT
+weights to `1` except `focused_tinygsm_complement_v9:0.0047651042242467939`.
+Another 177-update mix listed all 20,729 checked originals but delivered only
+20,727, so roster counts alone cannot establish coverage.
+
+At 127 updates, an alternative exposed 924 more complementary TinyGSM
+originals but lost one checked worked GSM8K original. At 353 updates, an
+expansion preserved the verified identities seen in the 177-update mix
+and added 3,046 complementary originals. It used almost twice the padded
+positions and repeated substantially more examples. These are options to
+compare on the released evaluation suite once the training budget is set.
 
 Use the official suite for evaluation. Of the 1,392 internal SFT validation
 records, 436 match the fixed RL training pool exactly or after whitespace
