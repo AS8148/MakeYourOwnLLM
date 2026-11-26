@@ -1,0 +1,40 @@
+{
+  "revision": "d444460ff46a21b96ed31d03254d032d8fd2ce7c",
+  "ordered_files": [
+    {
+      "index": 0,
+      "url": "https://huggingface.co/api/datasets/HuggingFaceFW/fineweb/parquet/sample-10BT/train/0.parquet",
+      "path": "sample-10BT/train/0000.parquet",
+      "bytes": 2147292183,
+      "sha256": "6b552ea48424648dc86d00df276f93fdfc55e9ad342ce3e4affc23a3a370792b"
+    },
+    {
+      "index": 1,
+      "url": "https://huggingface.co/api/datasets/HuggingFaceFW/fineweb/parquet/sample-10BT/train/1.parquet",
+      "path": "sample-10BT/train/0001.parquet",
+      "bytes": 2146714409,
+      "sha256": "6e08e6b25ed415c734c2b7e071afd6e62536f418afba0028c77c225218229c08"
+    },
+    {
+      "index": 2,
+      "url": "https://huggingface.co/api/datasets/HuggingFaceFW/fineweb/parquet/sample-10BT/train/2.parquet",
+      "path": "sample-10BT/train/0002.parquet",
+      "bytes": 2148105492,
+      "sha256": "37f389ea51e8db23cab8943c1634bfaa9936f09beff25e06dfe173e5b49566ac"
+    },
+    {
+      "index": 3,
+      "url": "https://huggingface.co/api/datasets/HuggingFaceFW/fineweb/parquet/sample-10BT/train/3.parquet",
+      "path": "sample-10BT/train/0003.parquet",
+      "bytes": 2147060562,
+      "sha256": "fa0fba42d6608dd650f8637cf27ea1362ce80ca8d2506fe1370e6c658455635f"
+    },
+    {
+      "index": 4,
+      "url": "https://huggingface.co/api/datasets/HuggingFaceFW/fineweb/parquet/sample-10BT/train/4.parquet",
+      "path": "sample-10BT/train/0004.parquet",
+      "bytes": 2146566804,
+      "sha256": "c862bb4620c4a8037872b753e4520abdf2ec01a627bd9cab375f946cf7d21208"
+    }
+  ]
+}

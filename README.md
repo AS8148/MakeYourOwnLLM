@@ -513,6 +513,60 @@ Physical loader replay checked the default horizon and a separately weighted
 broad-code text order reached at both horizons. These are data checks, not
 model scores.
 
+**Optional long-horizon FineWeb breadth.** The matched
+[`four-shard`](configs/mixtures/fineweb_long_horizon_four.json) and
+[`five-shard`](configs/mixtures/fineweb_long_horizon_five.json) mixtures use
+identical weights, replacing only the FineWeb alias. The fifth-shard append
+projection matched the four-shard stock replay through 1,981,808,640 packed
+targets. At 2,642,411,520 targets it added a net 111,924 distinct complete
+Web originals and reduced repeated Web fetches from 204,352 to zero, with
+1,322 fewer complete Web occurrences. It added one bare verified equality
+but no linked derivations or typed Python fixtures. Math and code counts of
+distinct complete originals matched; their identities were not compared.
+This is a breadth option, not a demonstrated model improvement. The fifth
+alias has not been physically built or given a release fingerprint.
+
+On a machine with sufficient space for the additional raw shard, stock
+outputs and builder spill, acquire and verify the pinned raw files using the
+stock catalog API, then build only the optional alias. From the repo root:
+
+```bash
+set -e
+python -B - <<'PY'
+import json
+from pathlib import Path
+from nanochat.common import get_base_dir
+from nanochat.datapipe import sha256_file
+from scripts.prepare_data import SOURCES, check_catalog, download, hf_request
+
+alias = "fineweb_long_horizon_five"
+config = json.loads(Path(f"configs/data/{alias}.json").read_text())
+pins = json.loads(Path(f"configs/data/{alias}.raw.json").read_text())["ordered_files"]
+spec = config["pretrain"][alias]
+check_catalog("pretrain", alias, spec)
+source = SOURCES[spec["registry"]]
+endpoint = f"https://huggingface.co/api/datasets/{source['repo']}/parquet/{source['config']}/{source['split']}"
+urls = json.loads(hf_request(endpoint))[:spec["num_shards"]]
+if urls != [pin["url"] for pin in pins] or len(urls) != spec["num_shards"]:
+    raise SystemExit("FineWeb catalog URL order differs from the optional pins")
+cache = Path(get_base_dir()) / "raw" / source["repo"].replace("/", "--") / source["config"] / source["split"]
+for i, pin in enumerate(pins):
+    path = cache / f"{i:05d}.parquet"
+    if not download(pin["url"], str(path)):
+        raise SystemExit(f"Could not acquire the pinned FineWeb shard: {path}")
+    if pin["index"] != i or path.stat().st_size != pin["bytes"] or sha256_file(path) != pin["sha256"]:
+        raise SystemExit(f"FineWeb raw pin mismatch: {path}")
+PY
+python -B -m scripts.prepare_data --config configs/data/fineweb_long_horizon_five.json \
+  --only fineweb_long_horizon_five --force
+```
+
+`--force` rebuilds only the optional alias rather than reusing an existing
+same-spec manifest. Use the five-shard mixture only after confirming the
+built manifest lists the five pinned URLs in order. Do not mix both Web
+aliases or rebuild the tokenizer on the optional alias. The core lock,
+default mixture and curriculum four-shard cache are unchanged.
+
 Read the SFT expression from the lock and pass it as `--mixture "$SFT_MIXTURE"`:
 
 ```bash
