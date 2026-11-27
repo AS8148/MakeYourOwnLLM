@@ -1,7 +1,9 @@
 """Development-only prompt measurements, prelaunch binding, and paired item analysis."""
 
+from bisect import insort
 from collections import Counter
 from datetime import datetime, timezone
+from operator import itemgetter
 import hashlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -252,6 +254,7 @@ def compare_seed(members, arms, rows, seed, slots, base):
     caps_known = all(v is not None for v in lengths.values())
     tight_context = min(lengths.values()) if caps_known else None
     cap = official.OFFICIAL_CONFIG["max_new_tokens"]
+    target_id = itemgetter("id")
     for key, old in left.items():
         new = right[key]
         member = members.get(key)
@@ -278,12 +281,13 @@ def compare_seed(members, arms, rows, seed, slots, base):
         if len(targets) < target_limit or key[1] < targets[-1]["id"]:
             idx = int(difference < 0)
             arm = arms[idx]
-            targets.append(dict(_identity(key), value=value, prompt_tokens=n, checkpoint_id=arm["checkpoint_id"],
-                                checkpoint_sha256=arm["checkpoint_sha256"], launch_sha256=arm["launch_sha256"],
-                                launch=launches[idx],
-                                output_transition=[output_a, output_b], failure_transition=[failure_a, failure_b]))
-            targets.sort(key=lambda row: row["id"])
-            del targets[target_limit:]
+            target_row = dict(_identity(key), value=value, prompt_tokens=n, checkpoint_id=arm["checkpoint_id"],
+                              checkpoint_sha256=arm["checkpoint_sha256"], launch_sha256=arm["launch_sha256"],
+                              launch=launches[idx],
+                              output_transition=[output_a, output_b], failure_transition=[failure_a, failure_b])
+            insort(targets, target_row, key=target_id)
+            if len(targets) > target_limit:
+                targets.pop()
     for cell in cells.values():
         n = cell["n"]
         cell.update(ties=n - cell["wins"] - cell["losses"], delta=(cell["wins"] - cell["losses"]) / n if n else None)

@@ -428,6 +428,53 @@ class RawRepeatReportTests(unittest.TestCase):
             ]}],
         })
 
+    def test_alias_prefixes_share_shards_with_or_without_review_samples(self):
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            config = base / "config.json"
+            config.write_text(json.dumps({"pretrain": {
+                "cached": {"registry": "fineweb"},
+                "prefix": {"registry": "fineweb", "num_shards": 1},
+                "also_cached": {"registry": "fineweb", "num_shards": 0},
+            }}), encoding="utf-8")
+            raw = base / "raw" / "HuggingFaceFW--fineweb" / "sample-10BT" / "train"
+            raw.mkdir(parents=True)
+            text = "Cookie Policy\nPrivacy Policy\n\ufffd\ufffd\ufffd"
+            pq.write_table(pa.table({"text": [text, None], "language_score": [0.9, None]}), raw / "00000.parquet")
+            pq.write_table(pa.table({"text": [text]}), raw / "00001.parquet")
+            args = Namespace(config=config, base_dir=base, scratch_dir=base, sources=None,
+                             sample_size=2, seed=1337, max_seq_len=1024, scan_workers=1)
+            sampled = pretrain.audit(args)
+            args.sample_size = 0
+            unsampled = pretrain.audit(args)
+
+        for report in (sampled, unsampled):
+            self.assertEqual(report["errors"], [])
+            self.assertEqual(list(report["sources"]), ["cached", "prefix", "also_cached"])
+            for alias, indices, rows, status in (
+                ("cached", [0, 1], 3, "partial"),
+                ("prefix", [0], 2, "complete"),
+                ("also_cached", [0, 1], 3, "partial"),
+            ):
+                source = report["sources"][alias]
+                self.assertEqual(source["selected_shard_indices"], indices)
+                self.assertEqual(source["rows_scanned"], rows)
+                self.assertEqual(source["status"], status)
+            self.assertEqual(report["exact_repeats"]["indexed_valid_rows"], 2)
+            self.assertEqual(report["exact_repeats"]["counts"]["cross_shard_groups"], 1)
+
+        shard = sampled["registries"]["fineweb"]["shards"][0]
+        samples = shard["review_samples"]
+        self.assertEqual([sample["locator"]["row"] for sample in samples], [0, 1])
+        self.assertEqual(samples[0]["signals"], [
+            "possible_garbling", "at_least_3_replacement_chars", "multiple_navigation_cues", "language_score_le_0_9",
+        ])
+        self.assertEqual(shard["targeted_samples"]["null_text"], [samples[1]])
+        no_review = unsampled["registries"]["fineweb"]["shards"][0]
+        self.assertEqual(no_review["counts"], shard["counts"])
+        self.assertEqual(no_review["review_samples"], [])
+        self.assertEqual(no_review["targeted_samples"], {})
+
 
 class RecipePinTests(unittest.TestCase):
     def test_shared_registry_uses_longest_ordered_prefix(self):

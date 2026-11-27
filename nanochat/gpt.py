@@ -287,8 +287,10 @@ class Block(nn.Module):
     def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None):
         # Shared projections deliberately keep a separate activation-dtype cast
         # per visit so each gradient accumulates into the FP32 master separately.
-        source_attn = None if source is None else source.attn
-        mlp = self.mlp if source is None else source.mlp
+        if source is None:
+            source_attn, mlp = None, self.mlp
+        else:
+            source_attn, mlp = source.attn, source.mlp
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, source_attn)
         x = x + mlp(norm(x))
         return x
@@ -356,7 +358,7 @@ class GPT(nn.Module):
         self.mid_depth_gate_scale = config.n_embd ** -0.5 if config.mid_depth_read else None
         # The topology is fixed. FP8 swaps nn.Linear implementations, not weights
         # or GEMM shapes, and executes the same forward and two backward matmuls.
-        self._stored_matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+        self._stored_matmul_params = self._count_linear_weights()
         self._repeated_matmul_params = sum(
             self.transformer.h[source].projection_count()
             for i, source in enumerate(self.block_sources) if i != source
@@ -366,7 +368,6 @@ class GPT(nn.Module):
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
         # In the future we can dynamically grow the cache, for now it's fine.
         self.rotary_seq_len = config.sequence_len * 10 # 10X over-compute is enough
-        head_dim = config.n_embd // config.n_head
         cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
@@ -524,8 +525,11 @@ class GPT(nn.Module):
         """Distinct matrix weights, excluding embedding lookups and scalars."""
         # A graph subclass may register additional projections after GPT.__init__.
         if type(self) is not GPT:
-            return sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+            return self._count_linear_weights()
         return self._stored_matmul_params
+
+    def _count_linear_weights(self):
+        return sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
 
     def estimate_decode_flops(self, context_len):
         """
@@ -730,11 +734,14 @@ class GPT(nn.Module):
         backout_layer = n_layer // 2  # cache at halfway point
         x_backout = x
         blocks = self.transformer.h
+        block_sources = self.block_sources
+        value_embeds = self.value_embeds
         read_layer = self.mid_depth_read_layer
         if loop_observations is not None:
             cycle_start = (self._loop_slots.start + self._loop_slots.stop) // 2
             cycle_end = self._loop_slots.stop - 1
-        for i, source in enumerate(self.block_sources):
+        for i, block in enumerate(blocks):
+            source = block_sources[i]
             if skip_second_pass and i != source:
                 if i == backout_layer:
                     x_backout = x  # use the residual entering the bypassed backout slot
@@ -747,8 +754,9 @@ class GPT(nn.Module):
             if i == read_layer:
                 score = self.mid_depth_gate(x_backout - x) * self.mid_depth_gate_scale
                 x = x + (0.2 * torch.tanh(score)) * x_backout
-            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
-            x = blocks[i](x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source])
+            key = str(i)
+            ve = value_embeds[key](idx).to(x.dtype) if key in value_embeds else None
+            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source])
             if loop_observations is not None:
                 visit_output = x.float()
                 loop_observations.visits.append((i, source, _rms(visit_output), _rms(visit_output - visit_input)))

@@ -61,10 +61,11 @@ _SIGNALS = {
 
 def _signals(registry, text, marker):
     flags = []
-    if _GARBLED.search(text):
+    garbled = _GARBLED.search(text)
+    if garbled:
         flags.append("possible_garbling")
     if registry == "fineweb":
-        if text.count("\ufffd") >= 3:
+        if garbled and text.count("\ufffd") >= 3:
             flags.append("at_least_3_replacement_chars")
         cues = {match[1].lower() for match in _NAV.finditer(text)}
         if len(cues) >= 2:
@@ -189,7 +190,8 @@ def _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, er
     pool, targets = [], defaultdict(list)
     rng = random.Random(f"{args.seed}:{registry}:{shard}")
     row = 0
-    limit = min(_TARGET_LIMIT, args.sample_size)
+    sample_size = args.sample_size
+    limit = min(_TARGET_LIMIT, sample_size)
     keys = []
     try:
         with pq.ParquetFile(path) as parquet:
@@ -232,10 +234,10 @@ def _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, er
                             key = bytes.fromhex(doc_key(text))
                             flags = _signals(registry, text, markers[i].as_py() if markers is not None else None)
                     # Algorithm R: each scanned raw row has the same chance of review.
-                    slot = row if row < args.sample_size else rng.randrange(row + 1) if args.sample_size else 0
-                    target_flags = [flag for flag in (*flags, state) if flag != "valid_text" and
-                                    len(targets.get(flag, ())) < limit]
-                    if slot < args.sample_size or target_flags:
+                    slot = rng.randrange(row + 1) if sample_size and row >= sample_size else row
+                    candidates = flags if key is not None else (state,)
+                    target_flags = [flag for flag in candidates if len(targets.get(flag, ())) < limit] if limit else ()
+                    if slot < sample_size or target_flags:
                         locator = {"registry": registry, "shard": shard, "row": row}
                         metadata = {}
                         for name, array in metadata_arrays.items():
@@ -244,7 +246,7 @@ def _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, er
                             except UnicodeDecodeError:
                                 continue
                         sample = _excerpt(locator, text, state, flags, metadata)
-                        if slot < args.sample_size:
+                        if slot < sample_size:
                             # Keep full text only for selected, bounded-size documents. The excerpt is always bounded.
                             entry = (sample, text if key is not None and len(text) <= _TOKEN_CHAR_LIMIT else None, key)
                             if slot == len(pool):
@@ -276,7 +278,7 @@ def _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, er
     report["status"] = "complete" if not scan_error and row == report["rows_expected"] else "partial"
     review, tokens, parser = _finish_sample(registry, pool, tokenizer, args.max_seq_len, clones)
     report.update(rows_scanned=row, counts=dict(counts), review_samples=review, targeted_samples=dict(targets),
-                  sample_coverage={"requested": args.sample_size, "reviewed": len(review)}, sample_tokens=tokens)
+                  sample_coverage={"requested": sample_size, "reviewed": len(review)}, sample_tokens=tokens)
     if parser is not None:
         report["sample_python_parse"] = {"counts": parser, "valid_sample_rows": tokens["eligible_sample_rows"]}
     return report
@@ -432,7 +434,7 @@ def audit(args: argparse.Namespace) -> dict:
         return {"sources": {}, "errors": [f"Expected a pretrain source mapping in build config {args.config}"]}
     config = config.get("pretrain", {})
     errors, selected_sources, raw_dirs = [], {}, {}
-    selections = defaultdict(set)
+    selected_counts, cached_counts = {}, {}
     for name in dict.fromkeys(config if args.sources is None else args.sources):
         if name not in config:
             errors.append(f"No configured pretraining source {name!r}")
@@ -453,16 +455,18 @@ def audit(args: argparse.Namespace) -> dict:
         except (TypeError, ValueError, OverflowError):
             errors.append(f"Invalid num_shards for pretraining source {name!r}")
             continue
-        if requested > 0:
-            indices = list(range(requested))
-        else:
-            cached = [int(path.stem) for path in directory.glob("[0-9][0-9][0-9][0-9][0-9].parquet")]
-            indices = list(range(max(cached, default=-1) + 1))
-            if not indices:
+        count = requested
+        if count <= 0:
+            if registry not in cached_counts:
+                newest = max((int(path.stem) for path in directory.glob("[0-9][0-9][0-9][0-9][0-9].parquet")), default=-1)
+                cached_counts[registry] = newest + 1
+            count = cached_counts[registry]
+            if not count:
                 errors.append(f"No cached raw shards for {name!r} at {directory}")
-        selections[registry].update(indices)
+        # Aliases of a registry all start at shard zero, so the longest prefix covers their union.
+        selected_counts[registry] = max(selected_counts.get(registry, 0), count)
         selected_sources[name] = {
-            "registry": registry, "requested_num_shards": requested, "selected_shard_indices": indices,
+            "registry": registry, "requested_num_shards": requested, "selected_shard_indices": list(range(count)),
             "inventory": "configured_prefix" if requested > 0 else "cached_range_only_remote_inventory_unknown",
             "build_filter_not_applied": spec.get("filter"), "build_max_docs_not_applied": spec.get("max_docs"),
         }
@@ -472,7 +476,7 @@ def audit(args: argparse.Namespace) -> dict:
 
     tokenizer, tokenizer_info = _tokenizer(args.base_dir, errors)
     reports, clones = defaultdict(dict), defaultdict(list)
-    shards = [(registry, shard) for registry, indices in sorted(selections.items()) for shard in sorted(indices)]
+    shards = [(registry, shard) for registry, count in sorted(selected_counts.items()) for shard in range(count)]
     exact = {"indexed_valid_rows": None, "counts": None}
     duplicate_stats = None
     jobs = [(shard_id, (registry, shard), raw_dirs[registry] / f"{shard:05d}.parquet")
@@ -556,7 +560,7 @@ def audit(args: argparse.Namespace) -> dict:
         "token_metrics": f"Uniform review rows only; full text plus BOS, capped at {_TOKEN_CHAR_LIMIT} characters.",
         "sources": selected_sources,
         "registries": {registry: {"raw_dir": str(raw_dirs[registry]), "shards": reports[registry],
-                                  **_summary(list(reports[registry].values()))} for registry in selections},
+                                  **_summary(list(reports[registry].values()))} for registry in selected_counts},
         "review_sampling": f"Uniform reservoir of raw rows per shard; targeted signal examples are first encounters, "
                            f"at most {_TARGET_LIMIT} per signal per shard. Row locators are zero-based.",
         "exact_repeats": {"identity": "Official doc_key: SHA-1 of case-sensitive whitespace-normalized text; "
