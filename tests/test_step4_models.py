@@ -83,12 +83,13 @@ class CandidateModelsTest(unittest.TestCase):
 
     def test_stock_defaults_keys_and_course_counts(self):
         self.assertEqual(GPTConfig().window_pattern, "SSSL")
-        self.assertEqual(build_model_config().window_pattern, "L")
-        self.assertEqual(build_model_config().mlp_type, "relu2")
-        self.assertFalse(build_model_config().shared_depth)
-        self.assertFalse(build_model_config().mid_depth_read)
-        self.assertFalse(build_model_config().full_depth_cycle)
-        self.assertEqual(build_model_config().laplacian_heads, 0)
+        defaults = build_model_config()
+        self.assertEqual(defaults.window_pattern, "L")
+        self.assertEqual(defaults.mlp_type, "relu2")
+        self.assertFalse(defaults.shared_depth)
+        self.assertFalse(defaults.mid_depth_read)
+        self.assertFalse(defaults.full_depth_cycle)
+        self.assertEqual(defaults.laplacian_heads, 0)
         arms = [
             ({}, 286261730, 110100936, 110100936, 773851824),
             ({"depth": 16, "aspect_ratio": 40}, 288358938, 99615224, 99615224, 723520464),
@@ -127,14 +128,22 @@ class CandidateModelsTest(unittest.TestCase):
         self.assertIn("--mid-depth-read", argv)
         self.assertEqual(build_model_config(**vars(parsed)), build_model_config(**spec))
         self.assertEqual(set(vars(parsed)), set(MODEL_ARCHITECTURE_DEFAULTS))
-        plan = {"models": {"toy": spec}, "train": [{"model": "toy", "steps": 2, "batch_size": 3, "seed": 17}]}
+        plan = {"models": {"toy": spec}, "train": [
+            {"model": "toy", "steps": 2, "batch_size": 3, "seed": 17},
+            {"model": "toy", "steps": 1, "batch_size": 3},
+        ]}
         report = cost(plan)
         graph = report["models"]["toy"]
         self.assertEqual(graph.config, build_model_config(**spec))
-        self.assertEqual(report["total"], graph.estimate_flops() * 48)
-        command = training_flags(plan, report)[0][1]
-        self.assertIn(" ".join(argv), command)
-        self.assertIn("--num-iterations 2 --batch-size 3 --seed 17", command)
+        self.assertEqual(report["total"], graph.estimate_flops() * 72)
+        first, continuation = training_flags(plan, report)
+        self.assertEqual(
+            first[1], f"python -m scripts.base_train {' '.join(argv)} --num-iterations 2 --batch-size 3 --seed 17",
+        )
+        self.assertEqual(
+            continuation[1],
+            "python -m scripts.base_train --init-from <tag of the previous stage> --num-iterations 1 --batch-size 3",
+        )
         with self.assertRaisesRegex(ValueError, "divisor"):
             build_model_config(**TINY, n_kv_head=4)
         with self.assertRaisesRegex(ValueError, "12 logical slots"):

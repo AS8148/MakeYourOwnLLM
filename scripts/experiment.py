@@ -42,6 +42,8 @@ CANDIDATES = {
     "C11": {"depth": 12, "aspect_ratio": 64, "laplacian_heads": 3},
 }
 STAGES = rl_accounting.CHECKPOINT_DIRS
+PT_BATCH = 512
+SFT_BATCH = 32
 COMPLEMENT = "focused_tinygsm_complement_v9"
 COVERAGE_WEIGHT = "0.0047651042242467939"
 DISTRIBUTED = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")
@@ -248,49 +250,56 @@ def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data
         evidence = Path(plan["evidence_dir"])
         flags |= dict(consumed_receipts=str(evidence / f"{stage}-consumed"),
                       diagnostics_run_id=plan["run_id"], consumed_max_steps=steps)
+    common = dict(run="dummy", device_type=plan["layout"]["device"], batch_size=batch,
+                  device_batch_size=micro, num_iterations=steps, embedding_lr=0.3,
+                  unembedding_lr=0.008, save_every=-1)
     return {
         "checkpoint_id": f"{stage}:{tag}:{steps}", "parent": parent, "positions": positions,
         "flops": positions * plan["flops_per_position"], "accumulation": accumulation, "data": data,
-        "argv": _command(module, *architecture, world=plan["layout"]["world_size"], run="dummy",
-                         device_type=plan["layout"]["device"], batch_size=batch, device_batch_size=micro,
-                         num_iterations=steps, embedding_lr=0.3, unembedding_lr=0.008, save_every=-1, **flags),
-        "user_config": flags | {"batch_size": batch, "device_batch_size": micro, "num_iterations": steps,
-                                "device_type": plan["layout"]["device"], "save_every": -1, "run": "dummy",
-                                "embedding_lr": 0.3, "unembedding_lr": 0.008},
+        "argv": _command(module, *architecture, world=plan["layout"]["world_size"], **common, **flags),
+        "user_config": flags | common,
     }
 
 
-def _sft(plan, options, lock, parent, *, priced_cap=None, v9_copies=1):
+def _sft_exposure(plan, options, parent_stage, *, priced_cap=None):
     _fields(options, ("tag", "recipe", "device_batch_size", "load_optimizer"),
             ("steps", "cap_flops", "rl_cost", "v9_replay", "complement_train_count", "mixture", "init_lr_frac", "observe"))
-    tag, micro = _tag(options["tag"]), options["device_batch_size"]
-    source, parent_tag, parent_step = _identity(parent)
     require(len(options.keys() & {"steps", "cap_flops", "rl_cost"}) == 1,
             "SFT needs exactly one of steps, cap_flops or a pinned rl_cost")
     require(("rl_cost" in options) == (priced_cap is not None) and ("v9_replay" not in options or priced_cap is not None),
             "rl_cost and v9_replay are only allowed for an RL-priced extra SFT fork")
-    if "steps" not in options:
-        require(source == "sft", "initial SFT must specify its exposure in exact steps")
-        cap = priced_cap if priced_cap is not None else _int(options["cap_flops"], "incremental SFT cap_flops")
-        require(cap <= CAP, "incremental SFT cap exceeds strict course cap")
-        steps, shortfall = divmod(cap, plan["flops_per_position"] * 32 * 1024)
-        _int(steps, "affordable SFT steps")
-    else:
-        steps, shortfall = _int(options["steps"], "SFT steps"), None
+    if "steps" in options:
+        return _int(options["steps"], "SFT steps"), None
+    require(parent_stage == "sft", "initial SFT must specify its exposure in exact steps")
+    cap = priced_cap if priced_cap is not None else _int(options["cap_flops"], "incremental SFT cap_flops")
+    require(cap <= CAP, "incremental SFT cap exceeds strict course cap")
+    per_update = _flops_per_update(plan, SFT_BATCH)
+    steps, shortfall = divmod(cap, per_update)
+    return _int(steps, "affordable SFT steps"), shortfall
+
+
+def _flops_per_update(plan, batch):
+    return plan["flops_per_position"] * plan["model_config"]["sequence_len"] * batch
+
+
+def _sft(plan, options, lock, parent, exposure, *, v9_copies=None):
+    steps, shortfall = exposure
+    tag, micro = _tag(options["tag"]), options["device_batch_size"]
+    source, parent_tag, parent_step = _identity(parent)
     load = options["load_optimizer"]
     require(type(load) is int and load in (0, 1), "load_optimizer must be 0 or 1")
     init_lr_frac = options.get("init_lr_frac", 0.8)
     require(type(init_lr_frac) in (int, float) and 0 < init_lr_frac <= 1, "sft.init_lr_frac must be a finite number in (0, 1]")
-    accumulation = _accumulation(32, micro, plan["layout"]["world_size"], 2)
+    accumulation = _accumulation(SFT_BATCH, micro, plan["layout"]["world_size"], 2)
     mixture, sources = _sft_recipe(options, lock)
-    if priced_cap is not None:
+    if v9_copies is not None:
         require(options["recipe"] == "v9", "RL-priced extra SFT uses the locked V9 recipe")
         mixture = ",".join([mixture] * v9_copies)
     require(source in ("base", "sft") and tag != parent_tag, "SFT needs a distinct output tag and an explicit base/SFT parent")
     flags = dict(source=source, model_tag=parent_tag, model_step=parent_step, output_tag=tag, mixture=mixture,
                  max_seq_len=1024, matrix_lr=0.02, load_optimizer=load, init_lr_frac=float(init_lr_frac), warmup_ratio=0.0,
                  warmdown_ratio=0.5, final_lr_frac=0.0, val_every=-1, eval_every=200, eval_tokens=10 * 524288)
-    stage = _training_stage(plan, "sft", tag=tag, steps=steps, batch=32, micro=micro, accumulation=accumulation,
+    stage = _training_stage(plan, "sft", tag=tag, steps=steps, batch=SFT_BATCH, micro=micro, accumulation=accumulation,
                             flags=flags, data={"sft": sources}, parent=parent, observe=options.get("observe"))
     return stage | {"shortfall_flops": shortfall}
 
@@ -302,20 +311,22 @@ def _train(plan, manifest, lock, architecture, decay):
     require(len(pt.keys() & {"cap_flops", "steps", "from_lineage_cap"}) == 1,
             "PT needs exactly one of cap_flops, steps or from_lineage_cap")
     tag = _tag(pt["tag"])
-    sft = _sft(plan, manifest["sft"], lock, f"base:{tag}:1")
-    per_update = plan["flops_per_position"] * 512 * 1024
+    sft_options = manifest["sft"]
+    exposure = _sft_exposure(plan, sft_options, "base")
+    sft_steps, _ = exposure
+    per_update = _flops_per_update(plan, PT_BATCH)
     if "steps" in pt:
         steps, budget = _int(pt["steps"], "PT steps"), None
     else:
         if "from_lineage_cap" in pt:
             require(pt["from_lineage_cap"] is True, "from_lineage_cap must be true")
-            budget = plan["lineage_cap_flops"] - sft["flops"]
+            budget = plan["lineage_cap_flops"] - sft_steps * _flops_per_update(plan, SFT_BATCH)
         else:
             budget = _int(pt["cap_flops"], "PT cap_flops")
             require(budget <= CAP, "PT cap exceeds strict course cap")
         steps = _int(budget // per_update, "affordable PT steps")
     micro = pt["device_batch_size"]
-    accumulation = _accumulation(512, micro, plan["layout"]["world_size"], 1)
+    accumulation = _accumulation(PT_BATCH, micro, plan["layout"]["world_size"], 1)
     matrix_optimizer = pt.get("matrix_optimizer", "muon")
     require(matrix_optimizer in ("muon", "adamw"), "pt.matrix_optimizer must be muon or adamw")
     if matrix_optimizer == "adamw":
@@ -323,7 +334,6 @@ def _train(plan, manifest, lock, architecture, decay):
         weight_decay = pt.get("matrix_weight_decay")
         require(type(weight_decay) in (int, float) and 0 <= weight_decay <= sys.float_info.max,
                 "AdamW PT requires finite nonnegative pt.matrix_weight_decay")
-        require(sft["user_config"]["load_optimizer"] == 0, "AdamW PT requires fresh SFT optimizer (load_optimizer=0)")
         optimizer_flags = dict(matrix_optimizer="adamw", matrix_weight_decay=float(weight_decay))
     else:
         require("matrix_weight_decay" not in pt, "pt.matrix_weight_decay is only for AdamW PT")
@@ -337,13 +347,16 @@ def _train(plan, manifest, lock, architecture, decay):
     flags = dict(model_tag=tag, seed=plan["seed"], mixture=str(MIXTURE), matrix_lr=lr,
                  scalar_lr=0.5, warmup_steps=40, warmdown_ratio=float(warmdown_ratio), final_lr_frac=0.05,
                  eval_every=250, eval_tokens=20 * 524288, sample_every=-1, **optimizer_flags)
-    base = _training_stage(plan, "base", tag=tag, steps=steps, batch=512, micro=micro, accumulation=accumulation,
+    base = _training_stage(plan, "base", tag=tag, steps=steps, batch=PT_BATCH, micro=micro, accumulation=accumulation,
                            architecture=architecture, flags=flags, data={"pretrain": lock["sources"]["pretrain"]},
                            observe=pt.get("observe"))
+    sft = _sft(plan, sft_options, lock, base["checkpoint_id"], exposure)
+    if matrix_optimizer == "adamw":
+        require(sft["user_config"]["load_optimizer"] == 0, "AdamW PT requires fresh SFT optimizer (load_optimizer=0)")
     # PT cap and total cap are separate independent ceilings, not alternate schedules.
     plan["pt_shortfall_flops"] = budget - base["flops"] if budget is not None else None
     plan["effective_pt_cap_flops"] = budget
-    plan["stages"] = [base, _sft(plan, manifest["sft"], lock, base["checkpoint_id"])]
+    plan["stages"] = [base, sft]
     plan["planned_lineage_flops"] = base["flops"] + sft["flops"]
     require(plan["planned_lineage_flops"] <= plan["lineage_cap_flops"], "planned PT/SFT exceeds strict lineage cap")
 
@@ -364,14 +377,14 @@ def _snapshot_checkpoint(base, identity, *, saved_model_sha=None):
 
 
 def _checkpoint(root, base, slot, revision):
-    _fields(slot, ("result", "checkpoint_id", "checkpoint_sha256", "metadata_sha256"))
-    result_path, _ = _pin(root, slot["result"])
+    _fields(slot, ("result", *CHECKPOINT_BINDING))
+    result_path, result_pin = _pin(root, slot["result"])
     result = decision.read_object(result_path)
     require(result.get("schema_version") == 1 and result.get("scope") == "completed_explicit_experiment_launch"
             and result.get("action") in ("train", "sft", "rl") and result.get("source_revision") == revision
             and result.get("lock_sha256") == SEAL_SHA256 and result.get("cache_dir") == str(base),
             "checkpoint must bind a completed pinned launch in this cache, checkout and lock")
-    pins = {key: slot[key] for key in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")}
+    pins = {key: slot[key] for key in CHECKPOINT_BINDING}
     record = next((r for r in result["checkpoints"] if all(r.get(k) == v for k, v in pins.items())), None)
     require(record is not None, "checkpoint/metadata pins do not match the completed launch")
     model, path = _checkpoint_paths(base, pins["checkpoint_id"])
@@ -392,7 +405,7 @@ def _checkpoint(root, base, slot, revision):
         require(meta["compute_ledger"]["train_flops"] == exact, "stock PT/SFT ledger differs from recorded exact charge")
     return pins | {"lineage_flops": exact, "model_file": str(model), "metadata_file": str(path),
                    "candidate": result["candidate"], "seed": result["seed"], "layout": result["layout"],
-                   "model_config": meta["model_config"], "result_sha256": slot["result"]["sha256"],
+                   "model_config": meta["model_config"], "result_sha256": result_pin,
                    "originating_run_id": _tag(result["run_id"]), "reference_checkpoint_id": result.get("reference_checkpoint_id"),
                    "selection_bound": result.get("selection_bound", False),
                    "optimizer_sha256": record.get("optimizer_sha256"), "matrix_optimizer": meta.get("matrix_optimizer", "muon")}
@@ -444,8 +457,7 @@ def _v9_replay_layout(plan, stage):
             "world_size": plan["layout"]["world_size"], "accumulation": stage["accumulation"]}
 
 
-def _v9_replay_covers(replay, plan, stage, mixture):
-    layout = _v9_replay_layout(plan, stage)
+def _v9_replay_covers(replay, plan, stage, mixture, layout):
     steps = stage["user_config"]["num_iterations"]
     stream, inputs = replay["stream"], replay["inputs"]
     require(replay.get("schema_version") == 1 and replay.get("tool") == "exposure-sft"
@@ -460,15 +472,28 @@ def _v9_replay_covers(replay, plan, stage, mixture):
             and stream["training_comparable_through_batch"] == steps * layout["accumulation"])
 
 
-def _v9_replay(plan, stage, options, root, *, limit, copies):
-    if not options:
-        return {"max_copies": limit}
-    path, pin = _pin(root, options["receipt"])
-    require(_disjoint(path, Path(plan["evidence_dir"])) and _disjoint(path, Path(plan["cache_dir"])),
-            "V9 replay receipt must stay outside the cache and launch evidence directory")
-    require(_v9_replay_covers(decision.read_object(path), plan, stage, stage["user_config"]["mixture"]),
-            "V9 replay does not reach the exact paid endpoint")
-    return {"max_copies": limit, "copies": copies, "receipt": {"path": str(path), "sha256": pin}}
+def _rl_priced_sft(plan, options, lock, root, parent_stage):
+    parent = plan["parent"]
+    identity = parent["checkpoint_id"]
+    require(plan["selection_bound"] and parent_stage == "sft" and parent["layout"] == plan["layout"]
+            and plan["reference_checkpoint_id"] == identity,
+            "RL-priced SFT must capture the matched-layout fork and name its exact no-intervention SFT parent as reference")
+    cost = plan["rl_cost"] = _rl_sft_cost(plan, root, options["rl_cost"])
+    limit = cost["sft_v9_max_copies"]
+    selected = _fields(options["v9_replay"], ("copies", "receipt")) if "v9_replay" in options else None
+    copies = _int(selected["copies"], "selected V9 replay copies") if selected is not None else 1
+    require(copies <= limit, "selected V9 replay exceeds the preregistered copy bound")
+    exposure = _sft_exposure(plan, options, parent_stage, priced_cap=cost["flops"])
+    stage = _sft(plan, options, lock, identity, exposure, v9_copies=copies)
+    replay = plan["v9_replay"] = {"max_copies": limit}
+    if selected is not None:
+        path, pin = _pin(root, selected["receipt"])
+        require(_disjoint(path, Path(plan["evidence_dir"])) and _disjoint(path, Path(plan["cache_dir"])),
+                "V9 replay receipt must stay outside the cache and launch evidence directory")
+        require(_v9_replay_covers(decision.read_object(path), plan, stage, stage["user_config"]["mixture"],
+                                  _v9_replay_layout(plan, stage)), "V9 replay does not reach the exact paid endpoint")
+        replay.update(copies=copies, receipt={"path": str(path), "sha256": pin})
+    return stage
 
 
 def _needs_fa3_window(plan):
@@ -535,7 +560,8 @@ def _rl(plan, options, lock, parent, evidence):
         plan["sft_v9_max_copies"] = _int(options["sft_v9_max_copies"], "preregistered RL sft_v9_max_copies")
     budget = {domain: _int(options[f"{domain}_tokens"], f"{domain}_tokens", 0) for domain in rl_accounting.DOMAINS}
     require(0 < sum(budget.values()) < 2**53, "RL needs a positive combined integer budget below 2**53")
-    require(_identity(parent["checkpoint_id"])[0] == "sft", "fixed RL requires an explicit SFT parent")
+    parent_stage, parent_tag, _ = _identity(parent["checkpoint_id"])
+    require(parent_stage == "sft", "fixed RL requires an explicit SFT parent")
     require(plan["reference_checkpoint_id"] == parent["checkpoint_id"], "RL requires the same-parent no-RL control")
     world = plan["layout"]["world_size"]
     require(rl_accounting.PROBLEMS % world == 0, "RL rank count must divide the stock global problem count")
@@ -544,7 +570,7 @@ def _rl(plan, options, lock, parent, evidence):
     require(isinstance(sources, dict) and sources.keys() == required and all(decision.digest(pin) for pin in sources.values()),
             "RL launch must pin each active official prepared stream")
     tag = _tag(options["tag"])
-    require(tag != _identity(parent["checkpoint_id"])[1], "RL output must have a distinct tag")
+    require(tag != parent_tag, "RL output must have a distinct tag")
     require(parent["lineage_flops"] < plan["lineage_cap_flops"], "no lineage budget remains for RL")
     plan["rl_launch"] = {
         "schema_version": 1, "run_id": plan["run_id"], "source_revision": plan["source_revision"],
@@ -646,19 +672,13 @@ def resolve(manifest, *, root=ROOT, revision=None):
             _rl(plan, manifest["rl"], lock, parent, evidence)
             return plan
         options = manifest["sft"]
+        identity = parent["checkpoint_id"]
+        parent_stage = _identity(identity)[0]
         if "rl_cost" in options:
-            require(plan["selection_bound"] and _identity(parent["checkpoint_id"])[0] == "sft"
-                    and parent["layout"] == plan["layout"] and plan["reference_checkpoint_id"] == parent["checkpoint_id"],
-                    "RL-priced SFT must capture the matched-layout fork and name its exact no-intervention SFT parent as reference")
-            plan["rl_cost"] = _rl_sft_cost(plan, root, options["rl_cost"])
-            limit = plan["rl_cost"]["sft_v9_max_copies"]
-            replay = _fields(options["v9_replay"], ("copies", "receipt")) if "v9_replay" in options else {}
-            copies = _int(replay.get("copies", 1), "selected V9 replay copies")
-            require(copies <= limit, "selected V9 replay exceeds the preregistered copy bound")
-            stage = _sft(plan, options, lock, parent["checkpoint_id"], priced_cap=plan["rl_cost"]["flops"], v9_copies=copies)
-            plan["v9_replay"] = _v9_replay(plan, stage, replay, root, limit=limit, copies=copies)
+            stage = _rl_priced_sft(plan, options, lock, root, parent_stage)
         else:
-            stage = _sft(plan, options, lock, parent["checkpoint_id"])
+            exposure = _sft_exposure(plan, options, parent_stage)
+            stage = _sft(plan, options, lock, identity, exposure)
         require(not stage["user_config"]["load_optimizer"] or parent["matrix_optimizer"] == "muon",
                 "SFT requires a fresh optimizer when starting from AdamW PT")
         require(not stage["user_config"]["load_optimizer"] or parent["layout"] == plan["layout"],
@@ -837,9 +857,8 @@ def _tokenizer(plan, base):
 
 
 def _verify_checkpoint(checkpoint):
-    for name in ("checkpoint", "metadata"):
-        path = Path(checkpoint["model_file" if name == "checkpoint" else "metadata_file"])
-        _digest(path, checkpoint[f"{name}_sha256"])
+    _digest(Path(checkpoint["model_file"]), checkpoint["checkpoint_sha256"])
+    _digest(Path(checkpoint["metadata_file"]), checkpoint["metadata_sha256"])
 
 
 def _optimizer_shards(base, identity, world):
@@ -921,10 +940,10 @@ def _train_action(plan, manifest, root, env, base, evidence, times):
         built = decision.read_object(base / "data" / "sft" / COMPLEMENT / "manifest.json")
         require(built["counts"]["train"] == options["complement_train_count"], "expansion train count differs from the built complement")
     records = []
-    parent = plan.get("parent")
-    if parent is not None:
+    parent_meta = None
+    if (parent := plan.get("parent")) is not None:
         _verify_checkpoint(parent)
-    parent_meta = decision.read_object(Path(parent["metadata_file"])) if parent else None
+        parent_meta = decision.read_object(Path(parent["metadata_file"]))
     for stage in plan["stages"]:
         kind, tag, _ = _identity(stage["checkpoint_id"])
         warm = bool(stage["user_config"].get("load_optimizer"))
@@ -961,7 +980,7 @@ def _evaluate_action(plan, root, env, evidence, actual_layout, times):
     require(receipt["tool"] == "official-eval" and receipt["status"] == "ok" and receipt["source_revision"] == plan["source_revision"]
             and receipt["run_id"] == plan["run_id"] and receipt["panel"] == "development"
             and receipt["panel_sha256"] == plan["development"]["panel_sha256"] and receipt["layout"] == actual_layout
-            and all(receipt[k] == checkpoint[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256"))
+            and all(receipt[k] == checkpoint[k] for k in CHECKPOINT_BINDING)
             and receipt["before"] == receipt["after"]
             and all(receipt["after"][k]["sha256"] == plan[f"{k}_sha256"] for k in ("tokenizer", "token_bytes")),
             "official receipt failed the plan's checkpoint, metadata, layout, panel or tokenizer binding")
@@ -1040,7 +1059,8 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
         require(not base.exists() or (base.is_dir() and not any(base.iterdir())), "fresh preparation requires an empty cache")
     else:
         _tokenizer(plan, base)
-    for stage in plan.get("stages", []):
+    stages = plan.get("stages", ())
+    for stage in stages:
         model, _ = _checkpoint_paths(base, stage["checkpoint_id"])
         require(not model.parent.exists(), f"output checkpoint tag exists: {model.parent}")
     if action == "rl":
@@ -1068,7 +1088,7 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
         for name, argv in plan["commands"].items():
             times[name] = _run(root, env, argv, evidence / f"{name}.log")
         groups = decision.read_object(root / LOCK)["sources"] if action == "prepare" else {}
-        for stage in plan.get("stages", []):
+        for stage in stages:
             for kind, sources in stage["data"].items():
                 groups.setdefault(kind, {}).update(sources)
         hash_start = perf_counter()
@@ -1079,16 +1099,18 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
         result["prepared_rl_source_fingerprints"] = _fixed_rl_manifest_pins(root, base, names)
     if action in ("train", "sft"):
         result["checkpoints"] = _train_action(plan, manifest, root, env, base, evidence, times)
-    if action == "evaluate":
+    elif action == "evaluate":
         result["official_eval"] = _evaluate_action(plan, root, env, evidence, actual_layout, times)
-    if action == "rl":
+    elif action == "rl":
         result["checkpoints"] = [_rl_action(plan, root, env, base, evidence, times)]
         accounting = evidence / "rl-accounting.json"
         result["rl_accounting"] = {"path": str(accounting), "sha256": sha256(accounting)}
     _source_gate(root, plan["source_revision"])
     _tokenizer(plan, base)
-    result.update({k: plan[k] for k in ("candidate", "seed", "layout", "model_config", "reference_checkpoint_id") if k in plan})
-    result.update({k: plan[k] for k in ("selection_bound", "rl_cost", "v9_replay", "sft_v9_max_copies") if k in plan})
+    for key in ("candidate", "seed", "layout", "model_config", "reference_checkpoint_id",
+                "selection_bound", "rl_cost", "v9_replay", "sft_v9_max_copies"):
+        if key in plan:
+            result[key] = plan[key]
     result.update(runtime_layout=actual_layout, phase_elapsed_seconds=times, elapsed_seconds=perf_counter() - started)
     _write(evidence / "result.json", result)
     return result
@@ -1111,27 +1133,30 @@ def _plan_rl_sft_replay(plan, manifest, directory, *, root=ROOT):
     v9 = stage["user_config"]["mixture"]
     steps = stage["user_config"]["num_iterations"]
     layout = _v9_replay_layout(plan, stage)
-    env = _environment(plan) | {"CUDA_VISIBLE_DEVICES": ""}
-    summary = {"run_id": plan["run_id"], "paid_steps": steps, "max_copies": replay["max_copies"], "attempts": []}
+    max_batches = steps * layout["accumulation"] + 1
+    max_copies = replay["max_copies"]
+    env = _environment(plan)
+    env["CUDA_VISIBLE_DEVICES"] = ""
+    attempts = []
     # An emitted receipt alone can be pinned by a later launch. Keep receipts
     # private until the post-capture source and lock checks have passed.
     chosen = None
     with TemporaryDirectory(dir=directory, prefix=".pending-") as staging:
         staging = Path(staging)
-        for copies in range(1, replay["max_copies"] + 1):
+        for copies in range(1, max_copies + 1):
             mixture = ",".join([v9] * copies)
             path = staging / f"v9-x{copies}.json"
             argv = _diagnostic(plan, "exposure-sft", output=path, mixture=mixture, **layout,
-                               num_iterations=steps, horizon=steps, max_batches=steps * layout["accumulation"] + 1)
+                               num_iterations=steps, horizon=steps, max_batches=max_batches)
             elapsed = _run(root, env, argv, path.with_suffix(".log"))
             report = decision.read_object(path)
-            covered = _v9_replay_covers(report, plan, stage, mixture)
+            covered = _v9_replay_covers(report, plan, stage, mixture, layout)
             pin = {"path": str(directory / path.name), "sha256": sha256(path)}
             stream = report["stream"]
-            summary["attempts"].append({"copies": copies, "elapsed_seconds": elapsed, "receipt": pin,
-                                        "inferred_steps": stream["stock_sft_completed_loop_steps_inferred"],
-                                        "training_comparable_batches_per_rank": stream["training_comparable_through_batch"],
-                                        "min_emitted_batches_per_rank": stream["min_batches_per_rank"]})
+            attempts.append({"copies": copies, "elapsed_seconds": elapsed, "receipt": pin,
+                             "inferred_steps": stream["stock_sft_completed_loop_steps_inferred"],
+                             "training_comparable_batches_per_rank": stream["training_comparable_through_batch"],
+                             "min_emitted_batches_per_rank": stream["min_batches_per_rank"]})
             if covered:
                 chosen = {"copies": copies, "receipt": pin}
                 break
@@ -1139,11 +1164,12 @@ def _plan_rl_sft_replay(plan, manifest, directory, *, root=ROOT):
         _recipe(root, plan["lock_sha256"])
         for path in staging.iterdir():
             path.rename(directory / path.name)
+    summary = {"run_id": plan["run_id"], "paid_steps": steps, "max_copies": max_copies, "attempts": attempts}
     if chosen:
         _write(directory / "replay-plan.json", summary | {"status": "ok", "selected_copies": chosen["copies"]})
         return manifest | {"sft": manifest["sft"] | {"v9_replay": chosen}}
     _write(directory / "replay-plan.json", summary | {"status": "infeasible"})
-    raise ValueError(f"RL-priced SFT infeasible: no V9 replay reaches {steps} updates within {replay['max_copies']} copies")
+    raise ValueError(f"RL-priced SFT infeasible: no V9 replay reaches {steps} updates within {max_copies} copies")
 
 
 def main(argv=None):

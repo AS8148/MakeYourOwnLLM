@@ -266,7 +266,7 @@ def _domain_summary(steps, native, mode):
 
 
 def _accounting_credit(args):
-    from .rl_accounting import CREDIT_FIELDS, CREDIT_SCOPE
+    from .rl_accounting import CREDIT_FIELDS, CREDIT_SCOPE, FULL_STREAM_SCOPE, LEDGER_ONLY_SCOPE
 
     if not args.accounting or not args.accounting_sha256:
         raise ValueError("Supply both --accounting and --accounting-sha256")
@@ -277,7 +277,7 @@ def _accounting_credit(args):
             or receipt.get("tool") != "rl-accounting" or receipt.get("run_id") != args.run_id):
         raise ValueError("RL accounting digest, schema or run ID mismatch")
     scope = receipt.get("scope")
-    if (scope, receipt.get("status")) not in {("observed_fixed_rl_full_stream", "ok"), ("stock_checkpoint_ledger_only", "partial")}:
+    if (scope, receipt.get("status")) not in {(FULL_STREAM_SCOPE, "ok"), (LEDGER_ONLY_SCOPE, "partial")}:
         raise ValueError("Expected a verified RL accounting receipt or a partial stock checkpoint receipt")
     steps = receipt.get("steps")
     if type(steps) is not int or steps < 1 or not re.fullmatch(r"rl:[A-Za-z0-9_.-]+:" + str(steps), receipt.get("checkpoint_id", "")):
@@ -295,11 +295,11 @@ def _accounting_credit(args):
                 or receipt.get("domain_tokens") != dict(zip(_DOMAINS, amounts[2:], strict=True))):
             raise ValueError("RL accounting selected ledger does not match its totals or checkpoint")
     credit = receipt.get("trajectory_credit")
-    domains = {d: dict.fromkeys(CREDIT_FIELDS) for d in _DOMAINS}
-    if credit is not None and credit.get("scope") != "not_observed":
+    observed = credit is not None and credit.get("scope") != "not_observed"
+    if observed:
         if ledger is None:
             raise ValueError("Verified RL accounting credit requires the selected ledger row")
-        if (scope != "observed_fixed_rl_full_stream" or credit.get("scope") != CREDIT_SCOPE
+        if (scope != FULL_STREAM_SCOPE or credit.get("scope") != CREDIT_SCOPE
                 or not re.fullmatch(r"[a-f0-9]{64}", receipt.get("manifest_sha256", ""))):
             raise ValueError("RL accounting credit is not bound to a verified rank stream")
         domains = credit["domains"]
@@ -311,9 +311,8 @@ def _accounting_credit(args):
             for row in domains.values()
         ) or sum(row["updates"] for row in domains.values()) != steps:
             raise ValueError("Invalid RL accounting trajectory credit counts")
-        observed = True
     else:
-        observed = False
+        domains = {d: dict.fromkeys(CREDIT_FIELDS) for d in _DOMAINS}
     return {"schema_version": 1, "tool": "rl-probe", "run_id": args.run_id,
             "status": "ok" if observed else "partial", "scope": CREDIT_SCOPE if observed else "derived",
             "source_revision": receipt.get("source_revision"), "checkpoint_id": receipt["checkpoint_id"],

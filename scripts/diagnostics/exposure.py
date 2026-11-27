@@ -572,48 +572,82 @@ def verify_consumed(receipts, expected, checkpoint):
     return dict(summary, claim="supplied rank boundary receipts match all covered emitted tensor/mask digests; not proof of update success or receipt origin")
 
 
-def compare_streams(left, right, *, through_batch=None):
-    for artifact in (left, right):
-        stage = {"exposure-pt": "base", "exposure-sft": "sft"}.get(artifact.get("tool"))
-        if artifact.get("schema_version") != 1 or stage is None or artifact.get("stage") != stage:
-            raise ValueError("expected version-1 exposure artifacts with matching tool and stage")
-        if artifact.get("status") not in {"ok", "partial"}:
-            raise ValueError("cannot compare unobserved or failed exposure artifacts")
-        layout = Layout(**artifact["layout"])
-        ranks = artifact["stream"]["per_rank"]
-        if ranks.keys() != {str(i) for i in range(layout.world_size)}:
-            raise ValueError("exposure artifact rank roster differs from declared layout")
-        for item in ranks.values():
-            digests = item["batch_digests"]
-            if not digests or any(not i.isdecimal() or int(i) < 1 or str(int(i)) != i for i in digests):
+def _stream_spans(artifact):
+    stage = {"exposure-pt": "base", "exposure-sft": "sft"}.get(artifact.get("tool"))
+    if artifact.get("schema_version") != 1 or stage is None or artifact.get("stage") != stage:
+        raise ValueError("expected version-1 exposure artifacts with matching tool and stage")
+    if artifact.get("status") not in {"ok", "partial"}:
+        raise ValueError("cannot compare unobserved or failed exposure artifacts")
+    layout = Layout(**artifact["layout"])
+    ranks = artifact["stream"]["per_rank"]
+    if ranks.keys() != {str(i) for i in range(layout.world_size)}:
+        raise ValueError("exposure artifact rank roster differs from declared layout")
+    spans = {}
+    for rank, item in ranks.items():
+        digests = item["batch_digests"]
+        if not digests:
+            raise ValueError("invalid batch index roster")
+        first, last = math.inf, 0
+        for key in digests:
+            if not key.isdecimal() or (i := int(key)) < 1 or str(i) != key:
                 raise ValueError("invalid batch index roster")
-            indices = sorted(map(int, digests))
-            if indices[-1] - indices[0] + 1 != len(indices):
-                raise ValueError("tensor digest index roster contains a gap")
-            for digest in digests.values():
-                _validate_batch_digest(digest, stage)
+            if i < first:
+                first = i
+            if i > last:
+                last = i
+        if last - first + 1 != len(digests):
+            raise ValueError("tensor digest index roster contains a gap")
+        for digest in digests.values():
+            _validate_batch_digest(digest, stage)
+        spans[rank] = first, last
+    return spans
+
+
+def _bounded_end(first, last, through):
+    if through is None or last <= through:
+        return last
+    return math.floor(through) if first <= through else first - 1
+
+
+def compare_streams(left, right, *, through_batch=None):
+    left_spans = _stream_spans(left)
+    right_spans = left_spans if left is right else _stream_spans(right)
     if left["stage"] != right["stage"] or left["layout"] != right["layout"]:
         return {"result": "incompatible_layout", "first_mismatch": None, "common_batches_per_rank": {}}
     first, overlap, left_only, right_only, excluded = None, {}, {}, {}, {}
-    left_through = left["stream"].get("training_comparable_through_batch")
-    right_through = right["stream"].get("training_comparable_through_batch")
+    left_stream, right_stream = left["stream"], right["stream"]
+    left_through = left_stream.get("training_comparable_through_batch")
+    right_through = right_stream.get("training_comparable_through_batch")
     if through_batch is not None:
         left_through = through_batch if left_through is None else min(through_batch, left_through)
         right_through = through_batch if right_through is None else min(through_batch, right_through)
-    for rank, lrank in left["stream"]["per_rank"].items():
-        a, b = lrank["batch_digests"], right["stream"]["per_rank"][rank]["batch_digests"]
-        all_shared = a.keys() & b.keys()
-        trainable_a = a.keys() if left_through is None else {i for i in a if int(i) <= left_through}
-        trainable_b = b.keys() if right_through is None else {i for i in b if int(i) <= right_through}
-        shared = trainable_a & trainable_b
-        excluded[rank] = len(all_shared - shared)
-        overlap[rank], left_only[rank], right_only[rank] = len(shared), len(trainable_a - trainable_b), len(trainable_b - trainable_a)
-        for i in sorted(shared, key=int):
-            changed = [key for key in ("x", "y", "mask") if a[i][key] != b[i][key]]
-            if changed:
-                item = {"batch": int(i), "rank": int(rank), "fields": changed}
-                if first is None or (item["batch"], item["rank"]) < (first["batch"], first["rank"]):
-                    first = item
+    for rank, (a_start, a_end) in left_spans.items():
+        b_start, b_end = right_spans[rank]
+        # Each rank has a dense index span, so overlap and exclusions need no index sets.
+        start = max(a_start, b_start)
+        all_shared = max(0, min(a_end, b_end) - start + 1)
+        a_end = _bounded_end(a_start, a_end, left_through)
+        b_end = _bounded_end(b_start, b_end, right_through)
+        end = min(a_end, b_end)
+        shared = max(0, end - start + 1)
+        overlap[rank] = shared
+        excluded[rank] = all_shared - shared
+        left_only[rank] = a_end - a_start + 1 - shared
+        right_only[rank] = b_end - b_start + 1 - shared
+        a = left_stream["per_rank"][rank]["batch_digests"]
+        b = right_stream["per_rank"][rank]["batch_digests"]
+        if a is b:
+            continue
+        rank_number = int(rank)
+        if first is not None:
+            end = min(end, first["batch"])
+            if rank_number >= first["rank"] and end == first["batch"]:
+                end -= 1
+        for i in range(start, end + 1):
+            key = str(i)
+            x, y = a[key], b[key]
+            if x != y:
+                first = {"batch": i, "rank": rank_number, "fields": [k for k in ("x", "y", "mask") if x[k] != y[k]]}
                 break
     outcome = ("mismatch" if first else "match" if all(overlap.values()) else
                "diagnostic_only" if any(excluded.values()) and not any(overlap.values()) else "no_overlap")
@@ -621,6 +655,12 @@ def compare_streams(left, right, *, through_batch=None):
             "left_only_batches_per_rank": left_only, "right_only_batches_per_rank": right_only,
             "common_diagnostic_only_batches_excluded_per_rank": excluded,
             "inputs_identical": left.get("inputs_sha256") == right.get("inputs_sha256") and _sha_valid(left.get("inputs_sha256"))}
+
+
+def _complete_prefix(comparison, through_batch, world_size):
+    # Validated positive indices capped at N can share N batches only by covering 1 through N.
+    return through_batch is not None and comparison["common_batches_per_rank"] == {
+        str(rank): through_batch for rank in range(world_size)}
 
 
 def _load_json(path):
@@ -938,10 +978,7 @@ def _run_replay(args):
     elif args.consumed_receipt:
         raise ValueError("--consumed-receipt requires --checkpoint-meta")
     comparison = compare_streams(left, right, through_batch=through_batch)
-    # compare_streams validates positive batch indices and caps both sides.
-    # Exactly N shared indices <= N therefore covers every batch from 1 to N.
-    prefix_complete = (through_batch is not None and comparison["common_batches_per_rank"] == {
-        str(rank): through_batch for rank in range(layout.world_size)})
+    prefix_complete = through_batch is not None and _complete_prefix(comparison, through_batch, layout.world_size)
     if through_batch is not None:
         comparison["checkpoint_bounded_through_batch"] = through_batch
     result = comparison["result"]
@@ -1092,15 +1129,19 @@ def _run_exposure_match(args):
     common_step = min(l["checkpoint"]["step"], r["checkpoint"]["step"]) if l["layout"] == r["layout"] else None
     through_batch = None if common_step is None else common_step * l["layout"]["accumulation"]
     comparison = compare_streams(left, right, through_batch=through_batch)
-    common_complete = (through_batch is not None and len(comparison["common_batches_per_rank"]) == l["layout"]["world_size"]
-                       and all(n == through_batch for n in comparison["common_batches_per_rank"].values()))
+    common_complete = _complete_prefix(comparison, through_batch, l["layout"]["world_size"])
     exact = all(arm["endpoint_scope"] == "matched_to_consumed_receipts" and arm["layout_bound"] for arm in (l, r))
     common = {"completed_step": common_step, "complete": common_complete, "comparison": comparison,
               "scope": ("not_observed" if comparison["result"] in {"incompatible_layout", "no_overlap", "diagnostic_only"}
                         else "matched_to_consumed_receipts" if exact and common_complete else "emitted_tensors")}
     extensions = {}
     for name, artifact, arm in (("left", left, l), ("right", right, r)):
-        prefix_snapshot = None if common_step is None else _endpoint_snapshot(artifact, common_step)
+        if common_step is None:
+            prefix_snapshot = None
+        elif common_step == arm["checkpoint"]["step"]:
+            prefix_snapshot = arm["endpoint"]
+        else:
+            prefix_snapshot = _endpoint_snapshot(artifact, common_step)
         extensions[name] = _endpoint_delta(prefix_snapshot, arm["endpoint"])
     delta = _endpoint_delta(l["endpoint"], r["endpoint"])
     shifts = {}

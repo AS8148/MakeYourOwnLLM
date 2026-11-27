@@ -56,9 +56,9 @@ MODEL_DEFAULTS = {**MODEL_ARCHITECTURE_DEFAULTS, "vocab_size": 32768}
 
 def build_model(spec):
     """A GPT on the meta device, from base_train-style arguments (depth, aspect_ratio, ...)."""
-    s = {**MODEL_DEFAULTS, **spec}
-    assert s["vocab_size"] == MODEL_DEFAULTS["vocab_size"], "The tokenizer is fixed: 32,768 tokens (README §5.2)"
-    config = build_model_config(**s)
+    vocab_size = MODEL_DEFAULTS["vocab_size"]
+    assert spec.get("vocab_size", vocab_size) == vocab_size, "The tokenizer is fixed: 32,768 tokens (README §5.2)"
+    config = build_model_config(**spec)
     with torch.device("meta"):
         return GPT(config)
 
@@ -165,7 +165,7 @@ def training_flags(plan, report):
                           f"{stage.get('math_tokens', 0):.3g} --code-tokens {stage.get('code_tokens', 0):.3g}",
                           f"the fixed RL pipeline; its exact cost is in the ledger (~{rl.COST_PER_TOKEN:g} x training FLOPs per token)"))
         else:
-            spec = {**MODEL_DEFAULTS, **plan["models"][name]}
+            spec = plan["models"][name]
             batch = stage.get("batch_size")
             if batch is None:
                 batch = SFT_BATCH_SIZE if "steps" in stage else default_batch_size(model, spec)
@@ -173,14 +173,14 @@ def training_flags(plan, report):
             steps = max(1, int(flops / per_token // (batch * model.config.sequence_len)))
             note = (f"{steps} steps x {batch} x {model.config.sequence_len} tokens = {steps * batch * model.config.sequence_len:.3g} "
                     f"tokens ({steps * batch * model.config.sequence_len / scaling_params(model):.1f} tokens/param)")
-            if name not in started: # the first pretraining stage creates the model
-                arch = model_architecture_argv(**{k: spec[k] for k in MODEL_ARCHITECTURE_DEFAULTS})
-                lines.append((f"{name} {kind}", f"python -m scripts.base_train {' '.join(arch)} --num-iterations {steps} --batch-size {batch}{seed}", note))
-            else: # later pretraining stages continue from the previous one
-                lines.append((f"{name} {kind}", f"python -m scripts.base_train --init-from <tag of the previous stage> "
-                              f"--num-iterations {steps} --batch-size {batch}{seed}", note))
-        if kind not in ("sft", "rl"):
-            started.add(name)
+            if name in started:
+                init = "--init-from <tag of the previous stage>"
+            else:
+                arch = model_architecture_argv(**{k: spec[k] for k in MODEL_ARCHITECTURE_DEFAULTS if k in spec})
+                init = " ".join(arch)
+                started.add(name)
+            command = f"python -m scripts.base_train {init} --num-iterations {steps} --batch-size {batch}{seed}"
+            lines.append((f"{name} {kind}", command, note))
     for source in plan.get("data", []):
         flops = source["flops"] if "flops" in source else 2 * source["params"] * source["tokens"]
         lines.append((f"data", f'"data_flops": {flops:.3g}', f"declared in the data config entry of: {source.get('source', 'data')} (not in B)"))

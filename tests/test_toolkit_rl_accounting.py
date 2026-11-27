@@ -277,7 +277,9 @@ class FullRLAccountingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "accounting digest"):
             self.credit_probe(receipt, sha="0" * 64)
         del receipt["trajectory_credit"]
-        self.assertEqual(self.credit_probe(receipt)["trajectory_credit"], "not_observed")
+        unobserved = self.credit_probe(receipt)
+        self.assertEqual(unobserved["trajectory_credit"], "not_observed")
+        self.assertEqual(unobserved["domains"], {d: dict.fromkeys(accounting.CREDIT_FIELDS) for d in accounting.DOMAINS})
 
     def test_verified_credit_binds_exact_ledger_and_metadata_in_round_consumer(self):
         # Keep the real capture/reducer path; give math zero centered advantage.
@@ -315,6 +317,11 @@ class FullRLAccountingTest(unittest.TestCase):
             reduce_round(dict(probe, metadata_sha256="0" * 64))
         with self.assertRaisesRegex(ValueError, "D06 fixed RL ledger differs"):
             reduce_round(dict(probe, ledger=dict(probe["ledger"], uid="f" * 32)))
+        unbound = dict(probe)
+        del unbound["checkpoint_id"]
+        record = reduce_round(unbound)
+        self.assertIn("rl_ledger_binding", record["missing_evidence"])
+        self.assertNotIn("math_no_positive_lr_credit_intersection", record["findings"])
         with self.assertRaisesRegex(ValueError, "selected ledger does not match"):
             self.credit_probe(dict(receipt, ledger=dict(receipt["ledger"], math_tokens=0)))
         self.assertNotIn("math_no_positive_lr_credit_intersection",

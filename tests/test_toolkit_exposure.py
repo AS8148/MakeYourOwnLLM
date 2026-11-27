@@ -242,6 +242,37 @@ class ExposureTests(unittest.TestCase):
             self.assertEqual(different["comparison"]["result"], "mismatch")
             self.assertEqual(different["comparison"]["first_mismatch"], {"batch": 2, "rank": 1, "fields": ["y"]})
 
+    def test_comparison_counts_offset_and_diagnostic_ranges_and_breaks_mismatch_ties_by_rank(self):
+        layout = asdict(Layout(4, 1, 2, 1))
+        match = {"x": "a" * 64, "y": "b" * 64, "mask": None}
+        mismatch = dict(match, y="c" * 64)
+
+        def emitted(indices, through, changed=None):
+            return {"schema_version": 1, "tool": "exposure-pt", "stage": "base", "status": "ok",
+                    "layout": layout, "inputs_sha256": "d" * 64,
+                    "stream": {"training_comparable_through_batch": through,
+                               "per_rank": {rank: {"batch_digests": {
+                                   str(i): mismatch if i == changed else match for i in indices
+                               }} for rank in ("1", "0")}}}
+
+        left = emitted((4, 3, 2, 1), 3)
+        right = emitted((6, 5, 4, 3, 2), 5, changed=3)
+        result = compare_streams(left, right, through_batch=3)
+        self.assertEqual(result["first_mismatch"], {"batch": 3, "rank": 0, "fields": ["y"]})
+        self.assertEqual(result["common_batches_per_rank"], {"1": 2, "0": 2})
+        self.assertEqual(result["left_only_batches_per_rank"], {"1": 1, "0": 1})
+        self.assertEqual(result["right_only_batches_per_rank"], {"1": 0, "0": 0})
+        self.assertEqual(result["common_diagnostic_only_batches_excluded_per_rank"], {"1": 1, "0": 1})
+        self.assertEqual(compare_streams(left, right, through_batch=1)["result"], "diagnostic_only")
+        self.assertEqual(compare_streams(left, emitted((5, 6), 6))["result"], "no_overlap")
+        with self.assertRaisesRegex(ValueError, "index roster contains a gap"):
+            compare_streams(left, emitted((2, 3, 5), 3), through_batch=3)
+        with self.assertRaisesRegex(ValueError, "invalid batch index roster"):
+            compare_streams(left, emitted((2, "03"), 3))
+        right["stream"]["per_rank"]["0"]["batch_digests"]["6"] = {}
+        with self.assertRaisesRegex(ValueError, "malformed tensor digest"):
+            compare_streams(left, right, through_batch=3)
+
     def test_immediate_tensor_digest_and_exact_all_rank_consumed_boundary(self):
         layout = Layout(3, 1, 2, 2)
         x = torch.tensor([[0, 1, 2]], dtype=torch.int32)

@@ -184,10 +184,15 @@ class RunnerTests(unittest.TestCase):
         manifest["pt"]["matrix_lr"] = 0.013
         plan = render(manifest)
         base, sft = plan["stages"]
+        self.assertEqual(plan["effective_pt_cap_flops"], 3 * per_update + 11)
+        self.assertEqual(plan["planned_lineage_flops"], manifest["lineage_cap_flops"] - 11)
         self.assertEqual(plan["pt_shortfall_flops"], 11)
         self.assertEqual((base["accumulation"], sft["accumulation"]), (128, 8))
         self.assertEqual(base["argv"][3:8], ["torch.distributed.run", "--standalone", "--nproc-per-node=2", "--module", "scripts.base_train"])
         self.assertEqual(flag(base["argv"], "num-iterations"), "3")
+        self.assertEqual(sft["parent"], base["checkpoint_id"])
+        self.assertEqual(flag(sft["argv"], "model-step"), "3")
+        self.assertEqual(flag(sft["argv"], "num-iterations"), "127")
         self.assertEqual(flag(base["argv"], "matrix-lr"), "0.013")
         self.assertEqual(base["user_config"]["matrix_lr"], 0.013)
         self.assertEqual(flag(base["argv"], "telemetry"), str(Path(plan["evidence_dir"]) / "base-metrics.jsonl"))
@@ -604,6 +609,19 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(status.call_count, 2)
                 self.assertEqual(run.call_count, 1 if covered else 2)
                 self.assertEqual(list(directory.iterdir()), [])
+
+    def test_rl_cost_replay_does_not_publish_after_recipe_drift(self):
+        follow, result, accounting = self._rl_priced_sft()
+        plan = render(self._pin_rl_cost(follow, result, accounting))
+        directory = self.tmp / "recipe-drift"
+        with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                patch.object(ex, "_recipe", side_effect=[None, ValueError("digest mismatch: recipe input")]), \
+                patch.object(ex, "_run", side_effect=lambda root, env, argv, log:
+                             self._write_v9_replay_fixture(plan, argv, covered=True)) as run:
+            with self.assertRaisesRegex(ValueError, "digest mismatch: recipe input"):
+                ex._plan_rl_sft_replay(plan, follow, directory)
+            run.assert_called_once()
+        self.assertEqual(list(directory.iterdir()), [])
 
     def test_rl_cost_replay_stops_at_first_feasible_copy_or_reports_infeasible(self):
         follow, result, accounting = self._rl_priced_sft()

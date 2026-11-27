@@ -10,6 +10,26 @@ from scripts.diagnostics import decision, strata
 
 
 class MultiStrataLaunchTests(unittest.TestCase):
+    def test_strata_keeps_the_lowest_ids_for_each_bounded_replay_direction(self):
+        subset = "math/arithmetic"
+        keys = [(subset, i) for i in ("z", "y", "c", "b", "a", "x")]
+        members = dict.fromkeys(keys, ("low", 1, 8, False))
+        reference = {key: {"correct": n % 2 == 0, "over_allowance": False,
+                           "family": "math", "extracted": None} for n, key in enumerate(keys)}
+        candidate = {key: dict(row, correct=not row["correct"]) for key, row in reference.items()}
+        arms = [{"checkpoint_id": f"base:{role}:1", "checkpoint_sha256": pin * 64,
+                 "launch_sha256": pin * 64, "model_context_tokens": 1024, "layout": {"world_size": 1}}
+                for role, pin in (("reference", "a"), ("candidate", "b"))]
+        slots = [{"launch": {"receipt": role}} for role in ("reference", "candidate")]
+        with patch("scripts.diagnostics.diagnosis._MAX_TARGETS", 2):
+            report, _ = strata.compare_seed(members, arms, (reference, candidate), 42, slots, Path())
+        low = report["cells"]["low"]
+        self.assertEqual((low["n"], low["wins"], low["losses"]), (6, 3, 3))
+        for field, ids, arm in (("regression_targets", ["a", "c"], arms[1]),
+                                ("reference_regression_targets", ["b", "x"], arms[0])):
+            self.assertEqual([row["id"] for row in low[field]], ids)
+            self.assertEqual({row["checkpoint_id"] for row in low[field]}, {arm["checkpoint_id"]})
+
     def test_three_official_launches_supply_all_three_pinned_pairwise_contrasts(self):
         with TemporaryDirectory() as directory:
             self._exercise_ladder(Path(directory))

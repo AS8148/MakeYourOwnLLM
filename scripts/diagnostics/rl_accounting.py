@@ -48,6 +48,8 @@ PROBLEMS, SAMPLES, TRAIN_ROWS, MAX_NEW = 16, 16, 32, 256
 CAP = 3 * 10**18
 MAX_RECORD = 16 * 1024
 FORMAT = "fixed-chat-rl-rank-v3"
+FULL_STREAM_SCOPE = "observed_fixed_rl_full_stream"
+LEDGER_ONLY_SCOPE = "stock_checkpoint_ledger_only"
 CREDIT_SCOPE = "observed_fixed_rl_selected_prefix"
 CREDIT_FIELDS = ("updates", "positive_lr_updates", "valid_targets", "nonzero_credit_targets",
                  "positive_lr_nonzero_credit_updates", "positive_lr_nonzero_credit_targets")
@@ -668,7 +670,7 @@ def _step(reader, step, domain, done, model, unit, local, world, extrema):
              and all(_int(n, 1) and n <= MAX_NEW for n in decode), f"invalid RL prompt/decode/row geometry at step {step}, rank {rank}")
     valid, advantages, denominator, rates = credit
     _require(len(valid) == len(advantages) == len(rows) and _int(denominator, 1)
-             and all(_int(v) for v in valid) and denominator == max(1, sum(valid)),
+             and all(_int(v) for v in valid) and denominator == max(1, valid_total := sum(valid)),
              "RL shifted policy target count disagrees with stock denominator")
     _require(all(type(a) is int for a in advantages), "invalid RL centered advantage units")
     roll = 0
@@ -702,7 +704,7 @@ def _step(reader, step, domain, done, model, unit, local, world, extrema):
              and all(cumulative[i] == done[d] for i, d in enumerate(DOMAINS) if d != domain),
              "RL cumulative debit is invalid or changed the wrong domain")
     return (debit, cumulative[DOMAINS.index(domain)], roll, sum(batches), ids, batch_digest,
-            sum(valid), sum(v for v, a in zip(valid, advantages, strict=True) if a), rates)
+            valid_total, sum(v for v, a in zip(valid, advantages, strict=True) if a), rates)
 
 
 def _rounded_matches(observed, rank_values):
@@ -828,14 +830,15 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
             multiplier = 1.0 - min(1.0, (float(done["math"]) + float(done["code"])) / (budget["math"] + budget["code"]))
             _require(all(actual == start * multiplier for start, actual in rates),
                      "observed RL rate differs from the fixed post-debit schedule")
-            positive = any(actual > 0 for _, actual in rates)
-            counts = credit_domains[domain]
-            counts["updates"] += 1
-            counts["positive_lr_updates"] += positive
-            counts["valid_targets"] += valid
-            counts["nonzero_credit_targets"] += nonzero
-            counts["positive_lr_nonzero_credit_updates"] += positive and nonzero > 0
-            counts["positive_lr_nonzero_credit_targets"] += nonzero if positive else 0
+            if step <= steps:
+                positive = any(actual > 0 for _, actual in rates)
+                counts = credit_domains[domain]
+                counts["updates"] += 1
+                counts["positive_lr_updates"] += positive
+                counts["valid_targets"] += valid
+                counts["nonzero_credit_targets"] += nonzero
+                counts["positive_lr_nonzero_credit_updates"] += positive and nonzero > 0
+                counts["positive_lr_nonzero_credit_targets"] += nonzero if positive else 0
             if step % launch.get("save_every", 100) == 0 or step == terminal_steps:
                 boundary = _verify_save(readers, step, f"rl:{tag}:{step}", done, locals_by_rank)
                 if step == terminal_steps:
@@ -843,7 +846,7 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
                 if step == steps:
                     _require(boundary == [checkpoint_id, checkpoint_sha256, metadata_sha256, *_stock_charge(final)],
                              "RL selected checkpoint/metadata bind differs from observed stock save")
-                    selected = rollout, padded, dict(done), {d: dict(counts) for d, counts in credit_domains.items()}
+                    selected = rollout, padded, dict(done)
         for reader, pin in zip(readers, pins, strict=True):
             final_bind = terminal if reader.rank == 0 else None
             _require(reader.read() == ["end", terminal_steps, final_bind] and not reader.handle.read(1),
@@ -855,12 +858,12 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
     terminal_lineage_flops = inherited + rollout + padded * unit
     _require(terminal_lineage_flops <= CAP and terminal_lineage_flops <= bound["upper_lineage_flops"],
              "independent terminal RL charge with inherited ledger exceeds strict cap or conservative bound")
-    rollout, padded, done, selected_credit = selected
+    rollout, padded, done = selected
     policy = padded * unit
     exact_lineage_flops = inherited + rollout + policy
-    return {"status": "ok", "scope": "observed_fixed_rl_full_stream", "flops": rollout + policy,
+    return {"status": "ok", "scope": FULL_STREAM_SCOPE, "flops": rollout + policy,
             "rollout_flops": rollout, "policy_gradient_flops": policy, "padded_positions": padded,
-            "trajectory_credit": {"scope": CREDIT_SCOPE, "domains": selected_credit},
+            "trajectory_credit": {"scope": CREDIT_SCOPE, "domains": credit_domains},
             "lineage_flops_using_inherited_ledger": exact_lineage_flops, "stock_stage_flops": final["flops"],
             "ledger": final,
             "domain_overshoot_tokens": {d: max(0, done[d] - budget[d]) for d in DOMAINS},
@@ -897,7 +900,7 @@ def _audit(args):
     if args.manifest is None:
         _require(not any((args.manifest_sha256, args.parent_checkpoint, args.parent_metadata, args.estimator)),
                  "parent and estimator bindings require --manifest")
-        return _receipt(args, "partial", "stock_checkpoint_ledger_only", checkpoint_id=identity,
+        return _receipt(args, "partial", LEDGER_ONLY_SCOPE, checkpoint_id=identity,
                         checkpoint_sha256=model_sha, metadata_sha256=meta_sha, steps=final["step"],
                         domain_tokens={d: int(final[f"{d}_tokens"]) for d in DOMAINS},
                         stock_rollout_flops=final["rollout_flops"], stock_stage_flops=final["flops"],
