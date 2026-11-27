@@ -11,7 +11,7 @@ The [course handout](../project_description_BuildYourOwnLLM.pdf) (§§2–5, 7�
 | [D03](#d03-stability-and-systems-telemetry) | Is the run stable, and what limits feasible wall time? | Existing training logs plus sampled reductions/timers → `metrics.jsonl`, optional short trace |
 | [D04](#d04-replay-resume-and-validation) | Can a result be reproduced, compared, or safely continued? | Checkpoint/shards, tensor-stream IDs, fixed validation inputs → `replay.json` and validation points |
 | [D05](#d05-greedy-evaluation-and-uncertainty) | What changed the official score, and how strong is the evidence? | Official output rows plus optional generation/scorer observations → paired comparisons and failure counts |
-| [D06](#d06-fixed-rl-probes) | Is fixed RL providing useful training signal for this parent and token budget? | Fixed RL logs, ledger and bounded read-only group observations → `rl_probe.json` |
+| [D06](#d06-fixed-rl-probes) | Does the parent show usable sampled credit, and can we account for a fixed RL run? | Frozen-pool receipt for admission; whole-run debit and ledger receipts for accounting |
 | [D07](#d07-packaging-and-reporting) | Can the submitted model and claims be checked independently? | Pinned manifests, runner, package, ledger and official scores → release audit and report tables |
 
 Run `python -m scripts.diagnostics --help` or `python -m scripts.diagnostics COMMAND --help` for current flags. Put `--run-id "$RUN" --output "$EVIDENCE/<new-file>.json"` before the subcommand; create the evidence directory first. Use a separate ID for each launch or comparison and pin each checkpoint as `stage:tag:step`. Preserve raw outputs and their SHA-256 digests. Read both `scope` and `status`: `ok` is a check within that scope, `partial` is incomplete evidence, and `not_observed` is not a zero or a pass. The examples are commands to run when their prerequisites are met, not records of completed training or evaluation.
@@ -27,7 +27,24 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/runtime.json" 
   runtime --checkpoint "$MODEL_ID" --device cpu --length 16
 ```
 
+For C9, replace `--shared-depth` with `--full-depth-cycle`; do not supply both. For either cycle, match the exact config and require the expected projection-owner map, one optimizer owner per tensor, and 12 attention calls with distinct logical KV slots. At production shape C0/C5/C9 have identical train, prefill and decode ledger charges despite different stored matrix counts. Verify both ordinary and ragged cached use after strict reload; a short CPU fixture does not qualify the GPU release path.
+
 `runtime` can also provision a graph with `--config CONFIG.json` (all resolved `GPTConfig` fields); use `--tokenizer-dir` if that graph needs rendering and generation checks. The checkpoint form uses the fixed loader and cache tokenizer. It checks bounded train forward/backward, prefill, cached decode, causal/window behavior and, where a tokenizer is available, greedy engine behavior. It does not take an optimizer step or certify the target GPU kernel, production context, ragged batch size or throughput. An unsupported no-cache one-token path or cross-chunk smear path is not an engine failure. The dense math counter can include masked attention pairs; explain the difference rather than changing the ledger estimate.
+
+For C10 use `--window-pattern SSSL` without either cycling flag and resolve the production context 1024; a 16-token checker cannot exercise the intended local boundary. For the checkpoint-bound receipt, run `python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/runtime.json" runtime --checkpoint "$MODEL_ID" --device cpu --length 259`. That bounded length straddles the native 256-left edge. Verify nine local and three full calls, final slot full, unchanged logical KV shape, and ordinary/ragged cached parity beyond the window. CPU math SDPA may count dense masked work; report its delta from the logical ledger, not a measured FLOP or time saving. Qualify native FA3 window execution independently at production shapes and measure real training, prefill and decode on the selected backends. The bounded CPU receipt does not establish GPU speed or feasibility. The protected engine keeps a 36 MiB raw BF16 slab per 1024-token row.
+
+For native C10 launch qualification, put the rendered training plan's exact `.model_config` in a new JSON file and use the same visible hardware, BF16 and rank count as the planned training layout:
+
+```bash
+python -m scripts.experiment "$MANIFEST" > "$PLAN_JSON"
+jq '.model_config' "$PLAN_JSON" > "$C10_CONFIG"
+NANOCHAT_DTYPE=bfloat16 python -m scripts.diagnostics --run-id "$RUN" --output "$FA3_RECEIPT" \
+  fa3-window --config "$C10_CONFIG" --world-size "$NPROC"
+```
+
+`fa3-window` is a bounded synthetic forward/backward and ordinary/ragged cache/window parity check at production geometry, not a training job, timing claim or A100 release check. Use a clean executable checkout and require `status: "ok"`. In a C10 `train`, `sft` or `rl` approval add `"fa3_window": {"path": "<receipt path>", "sha256": "<receipt digest>"}` with the path absolute or relative to the approval file. The runner checks the receipt's hash, scope, revision, model config and native checks before launch, then compares the observed CUDA BF16 FA3 hardware layout and loaded FA3 kernel digest before stage or data verification. Matching GPU models do not excuse a different loaded artifact. The digest is recorded separately from the layout. Other candidates and development evaluation do not use this approval field. The 259-token CPU receipt remains separate.
+
+For C11 use `--laplacian-heads 3` on the unshared all-L graph. Check attention output and gradient against an explicit `V − PV` reference for those heads, stock behavior for the remaining heads and strict reload with ordinary/ragged KV parity. The matrix counter omits the 4,608 forward subtractions per position and their backward/traffic effects; report them separately. Identical ledger and cache shape do not certify equal runtime.
 
 For PT/SFT charges use actual global sequences, actual stage context and completed loop boundaries, including forward/backward work on scaler skips. Check strict reload and the selected path on the planned runtime before buying a long rung. A candidate needs its own resolved graph and check; a stock graph at the same depth cannot validate it. See the [model cost derivation](architecture-candidates.md#cost-model-and-feasibility-gates) and the [plan's stage reserves](experiment-plan.md#2-price-the-actual-model-and-packed-layout). Leave `--fp8` off unless independently accounted for.
 
@@ -40,7 +57,7 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/loop.json" \
   loop-probe --model "$MODEL_ID" --examples "$FROZEN_TOKEN_EXAMPLES" --device cpu
 ```
 
-Supply a frozen JSON array of `{id, tokens, mask}` objects with a binary mask aligned to the token sequence. Both arms use the same prefix and shifted targets. The receipt pins the model, metadata and examples, checks two-pass logits against ordinary forward, and reports NLL and both directions of top-1 flips. On C5, each visit records its logical slot, projection owner, output RMS and RMS change from the incoming residual; the two-pass result also reports RMS change across the second cycle. Skipping those visits changes the state feeding the mid-stack backout, so this comparison does not isolate the repeated projections. Use it to diagnose teacher-forced behavior, not to predict the official score.
+Supply a frozen JSON array of `{id, tokens, mask}` objects with a binary mask aligned to the token sequence. The one- and two-pass settings use the same prefix and shifted targets. The receipt pins the model, metadata and examples, checks two-pass logits against ordinary forward, and reports NLL and both directions of top-1 flips. For C5 and C9 each visit records its logical slot, projection owner, output RMS and RMS change from the incoming residual; the two-pass result also reports RMS change across the second cycle. Check 4 then 8 recurrent visit observations for C5 and 6 then 12 for C9. Omitting a pass also changes the path feeding the output (including the backout when its source is skipped), so this is not an isolated test of the tied weights. The one-pass setting is teacher-forced and diagnostic only, never the prefill or decoding path or evidence of official greedy gains.
 
 ## D02 Data and token exposure
 
@@ -161,12 +178,40 @@ An exact whole-batch output and meter match supports formatting, cap and syntax 
 
 Compare the selected SFT parent with the optional RL child using D05. Sampled reward is not the greedy score: GSM8K uses parsed reward, while TinyGSM and MBPP use the fixed runnable reference or training-prompt tests. See the [RL allocation plan](experiment-plan.md#fixed-optional-rl) for the no-RL control and conservative prompt bounds. Bounds need the minimum and maximum length across **all** built rows in each active source before checkability filtering; a replay sample cannot provide them.
 
+### Before authorizing RL: frozen-pool credit
+
+Use the exact proposed SFT parent and the prepared official pool in the pinned cache. Freeze the group budgets and prefix selection before sampling. Create a version-1 `POOL_LAUNCH` JSON with these fields:
+
+| Fields | Required value |
+| --- | --- |
+| `schema_version`, `run_id`, `source_revision` | `1`, the command's run ID, exact clean project revision |
+| `parent_checkpoint_id`, `parent_checkpoint_sha256`, `parent_metadata_sha256`, `tokenizer_sha256` | Exact `sft:tag:step`, model digest, metadata digest and `tokenizer.pkl` digest |
+| `data_fingerprints` | The built official fingerprints for exactly the requested domains: `gsm8k` for math; `tinygsm` and `mbpp` for code |
+| `groups_per_domain`, `device_type` | `{ "math": 4, "code": 0 }` for a math-only probe; each value can be 0–4, at least one positive. Use the intended device type (`cpu`, `cuda` or `mps`). |
+| optional `expected_roster` | `{ "math": [...], "code": [...] }`, exact problem IDs if repeating a previously frozen roster |
+
+The diagnostic runs one process. Match the proposed run's active domain set, even though the sample is much smaller: a combined probe uses seed 1234 for math and 1235 for code; a code-only probe uses 1234. It fails closed if the sampled IDs differ from `expected_roster` or the stock stream cannot supply the requested groups within 32 candidates per domain. That is a diagnostic work bound, not a limit or an eligibility change in fixed RL.
+
+Obtain separate independent approval for this bounded diagnostic before using both activation flags. Run in the disposable, network-disabled environment with no secrets or writable host mounts and pinned cache inputs read-only: stock TinyGSM checks and code rewards may run programs. The flags attest to isolation; they do not provide it.
+
+```bash
+NANOCHAT_BASE_DIR="$CACHE" python -m scripts.diagnostics --run-id "$POOL_RUN" \
+  --output "$EVIDENCE/rl-frozen-pool.json" rl-freeze-pool \
+  --launch "$POOL_LAUNCH" --execute --isolated-offline
+python -m scripts.diagnostics --run-id "$POOL_RUN" --output "$EVIDENCE/rl-pool-credit.json" \
+  rl-probe --observations "$EVIDENCE/rl-frozen-pool.json"
+```
+
+The capture uses the stock sampler and rewards on that bounded prefix and saves sampled IDs, rewards, masks/target fields and input pins without creating an optimizer, updating weights or modifying the trainer. Pin the launch and both receipts in the RL approval's evidence basis. For each proposed active domain, inspect the probe's `steps[].groups[]`: require at least one group with `reward_class: "mixed"` and `nonzero_credit_targets > 0`. The derived probe can be `partial` because policy work and timing were not observed; the group fields do not establish prevalence, positive-LR updates, parameter movement or greedy gain. An absent, failed or nonqualifying capture leaves that domain off. Review source-wide prompt bounds, post-debit LR and the occupied-time reserve separately.
+
+### Reading saved probes and actual run accounting
+
 ```bash
 python -m scripts.diagnostics --run-id "$RL_RUN" --output "$EVIDENCE/rl-probe.json" \
   rl-probe --log "$RL_LOG" --metadata "$RL_META"
 ```
 
-`rl-probe` analyzes saved inputs without starting generation, executing code or launching RL. Stdout rounds reward, cumulative debit and elapsed time; checkpoint metadata adds exact endpoint totals, not per-step credit. Optional `--observations OBSERVATIONS.json` imports up to 32 sampled steps. A `frozen_replay` describes only the sampled groups; `trajectory` requires a complete prefix from step 1 with every fixed group on every rank, plus budget and initial group LRs. Both modes provide world size, special IDs, rank/source/problem IDs, prompt/completion token IDs, reward bits and engine decode columns. The [probe reader](../scripts/diagnostics/probes.py) defines the version-1 format. Timings or costs not captured or reconstructible from these inputs remain unknown.
+`rl-probe` analyzes saved inputs without starting generation, executing code or launching RL. Stdout rounds reward, cumulative debit and elapsed time; checkpoint metadata adds exact endpoint totals, not per-step credit. `--observations OBSERVATIONS.json` accepts the `rl-freeze-pool` receipt directly as `frozen_replay`, or a `trajectory` file with a complete prefix from step 1, every fixed group on every rank, budget and initial group LRs. The [probe reader](../scripts/diagnostics/probes.py) defines the version-1 format. The two sources answer different questions; a prelaunch probe cannot verify how credit, minibatch masks or LR actually evolved in a later run.
 
 The probe checks group centering and shifted masks. All-equal rewards carry no centered credit. Forced calculator output can still appear in returned tokens but is masked for policy loss; a synthetic assistant end is not observed EOS. Domain credit matters only on a positive-LR update, and LR decays using the combined debit **after** that update's rollouts. Overshoot can set the LR to zero before the other domain has finished. Even positive LR with nonzero credit does not prove parameter movement or transfer.
 
@@ -236,4 +281,6 @@ Bounded single-thread CPU comparisons in the existing `.venv` preserved exact or
 
 The step-four integration check used a temporary synthetic cache and two real CPU updates per stage. It started SFT from an explicit pretraining checkpoint, checked the inherited AdamW step and exact ledger, reconciled emitted and consumed tensors, and reloaded the SFT weights through the fixed engine. The separate pretraining check distinguished resume from `--init-from`: the head optimizer step advanced from one to two on resume and restarted at one on the fork. A changed batch layout was rejected.
 
-All eight candidate shapes passed `scripts.check_flops` at their real widths and vocabulary with a 16-token CPU sequence. Materialized C0 tensors, RoPE buffers and logits matched the pinned starter exactly on a small fixture. C3–C7 also ran one synthetic BF16 forward/backward and cached decode at context 1,024 on an RTX 4070 Ti with PyTorch SDPA. Ordinary cache logit differences were at most 0.000489; the two grouped-KV arms also passed unequal-length ragged decode. These checks exercised the graphs and ledgers. They did not benchmark training or the A100 grading path, or score any model.
+C0–C11 passed `scripts.check_flops` at their configured widths and vocabulary with a 16-token CPU sequence. The short C10 check does not exercise its 256-token window boundary; a separate test checks that edge in ordinary and ragged SDPA decoding. On the small C0 fixture, model tensors, RoPE buffers and logits matched the pinned starter exactly.
+
+The follow-up exercised real tiny CPU PT→warm SFT chains for both loop topologies and an AdamW PT→fresh SFT chain. C9–C11 also completed one synthetic BF16 forward/backward with ordinary and unequal-length ragged cached decode at context 1,024 on an RTX 4070 Ti using PyTorch SDPA; the maximum cache logit difference was 0.000489. Earlier checks covered C3–C7 at the same geometry. These runs check correctness, not throughput, C10's FA3 training admission, A100 release performance or downstream scores.

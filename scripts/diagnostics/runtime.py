@@ -5,10 +5,17 @@ from dataclasses import asdict
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 import sys
 from unittest.mock import patch
+
+
+# The real T1024 short window has left distance 256 (257 retained keys).
+# Ragged parity seeds its longer row at length - 2, so observing an omitted
+# old key in that row's first measured decode requires length >= 259.
+_MAX_PROBE_LENGTH = 259
 
 
 def sha256_file(path):
@@ -17,6 +24,58 @@ def sha256_file(path):
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def fa3_kernel_identity():
+    """Fingerprint the loaded stock FA3 package, without searching the kernel cache."""
+    import torch
+    from nanochat import flash_attention
+
+    interface = flash_attention._fa3
+    if not flash_attention.USE_FA3 or interface is None:
+        raise ValueError("No loaded native FA3 kernel to fingerprint")
+    package = getattr(interface, "__package__", None)
+    package_file = getattr(sys.modules.get(package), "__file__", None)
+    interface_file = getattr(interface, "__file__", None)
+    if not package or not package_file or not interface_file:
+        raise ValueError("Cannot locate loaded native FA3 package and wrapper")
+    root = Path(package_file).absolute().parent
+    artifacts = {Path(package_file).absolute(), Path(interface_file).absolute()}
+    if not all(path.is_relative_to(root) for path in artifacts):
+        raise ValueError("Loaded native FA3 wrapper is outside its package")
+    # The kernels loader imports under metadata.id. Hopper imports its _C
+    # extension and the community build imports the versioned extension via
+    # _ops; both put the extension in this package's sys.modules namespace.
+    for name, module in tuple(sys.modules.items()):
+        if name.startswith(package + "."):
+            origin = getattr(module, "__file__", None)
+            if origin:
+                path = Path(origin).absolute()
+                if path.is_relative_to(root) and path.suffix in {".py", ".so"}:
+                    artifacts.add(path)
+    # Also recognize packages registering native ops through torch's loader.
+    for origin in torch.ops.loaded_libraries:
+        path = Path(origin).absolute()
+        if path.is_relative_to(root) and path.suffix == ".so":
+            artifacts.add(path)
+    if not any(path.suffix == ".so" for path in artifacts):
+        raise ValueError("Cannot identify a compiled artifact loaded by FA3")
+    # Both supported packages can import this file lazily (head size dispatch).
+    config = root / "flash_attn_config.py"
+    if config.is_file():
+        artifacts.add(config)
+    entries = []
+    for path in sorted(artifacts):
+        if not path.is_file():
+            raise ValueError("Loaded FA3 artifact no longer exists")
+        before = path.stat()
+        content = sha256_file(path)
+        after = path.stat()
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError("Loaded FA3 artifact changed while hashing")
+        entries.append((path.relative_to(root).as_posix(), content))
+    return sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
 
 def source_revision():
@@ -369,8 +428,8 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
     from nanochat.engine import KVCache
 
     cfg = model.config
-    if not 4 <= length <= min(cfg.sequence_len, 256):
-        raise ValueError("length must be in [4, min(model context, 256)]")
+    if not 4 <= length <= min(cfg.sequence_len, _MAX_PROBE_LENGTH):
+        raise ValueError(f"length must be in [4, min(model context, {_MAX_PROBE_LENGTH})]")
     if not 0 < tolerance <= 0.05:
         raise ValueError("FLOP tolerance must be positive and at most 0.05")
     device = model.get_device()
@@ -485,7 +544,8 @@ def provision_model(config, device, seed):
     import torch
     from nanochat.gpt import GPT, GPTConfig
 
-    if set(config) != set(GPTConfig.__dataclass_fields__):
+    fields = set(GPTConfig.__dataclass_fields__)
+    if not fields - {"full_depth_cycle", "laplacian_heads"} <= config.keys() <= fields:
         raise ValueError("config must contain exactly the resolved GPTConfig fields")
     cfg = GPTConfig(**config)
     fields = (cfg.sequence_len, cfg.vocab_size, cfg.n_layer, cfg.n_head, cfg.n_kv_head, cfg.n_embd)
@@ -537,7 +597,7 @@ def _run(args):
             metadata_step = terminal.get("step")
         config_keys = set(metadata["model_config"])
         config_fields = set(GPTConfig.__dataclass_fields__)
-        legacy_defaults = {"window_pattern", "mlp_type", "shared_depth", "mid_depth_read"}
+        legacy_defaults = {"window_pattern", "mlp_type", "shared_depth", "mid_depth_read", "full_depth_cycle", "laplacian_heads"}
         if (type(metadata_step) is not int or metadata_step != step
                 or not config_fields - legacy_defaults <= config_keys <= config_fields):
             raise ValueError("checkpoint step/config is inconsistent or not fully resolved")
@@ -577,7 +637,163 @@ def register(subparsers):
     source.add_argument("--checkpoint", help="Explicit base|sft|rl:tag:step (fixed cache tokenizer)")
     parser.add_argument("--tokenizer-dir", help="Matching tokenizer for a provisioned graph")
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
-    parser.add_argument("--length", type=int, help="Probe positions, 4..256 (default: min(16, model context))")
+    parser.add_argument("--length", type=int, help=f"Probe positions, 4..{_MAX_PROBE_LENGTH} (default: min(16, model context))")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--tolerance", type=float, default=0.05)
     parser.set_defaults(handler=_run)
+
+    fa3 = subparsers.add_parser("fa3-window", help="Qualify C10's real short window on stock BF16 CUDA FA3")
+    fa3.add_argument("--config", type=Path, required=True, help="JSON object containing the plan's resolved C10 model_config")
+    fa3.add_argument("--world-size", type=int, default=1, help="Intended homogeneous launch world size (probe runs on one GPU)")
+    fa3.set_defaults(handler=_run_fa3_window)
+
+
+def _independent_window_attention(q, k, v, *, causal, window_size):
+    """Reference for equal-length uncached MHA with explicit absolute-position masks."""
+    import torch
+    import torch.nn.functional as F
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    if not causal or q.shape != k.shape or k.shape != v.shape or window_size[1] != 0:
+        raise ValueError("FA3 window reference requires causal, equal-length MHA with zero right window")
+    left, _ = window_size
+    positions = torch.arange(q.shape[1], device=q.device)
+    distance = positions[:, None] - positions[None, :]
+    allowed = distance >= 0
+    if left >= 0:
+        allowed &= distance <= left
+    with sdpa_kernel(SDPBackend.MATH):
+        return F.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=allowed,
+        ).transpose(1, 2)
+
+
+def _window_cache_checks(model, ids, *, left, atol, rtol):
+    import torch
+    from nanochat.common import COMPUTE_DTYPE
+    from nanochat.engine import KVCache
+    from nanochat.flash_attention import flash_attn
+
+    cfg = model.config
+    starts = (left, left + 2)
+    if ids.shape != (2, left + 4):
+        raise ValueError("Two equal-length sequences must cover both sides of the local window edge")
+
+    def make_cache(rows, ragged=False):
+        return KVCache(batch_size=rows, num_heads=cfg.n_kv_head, seq_len=ids.shape[1],
+                       head_dim=cfg.n_embd // cfg.n_head, num_layers=cfg.n_layer,
+                       device=ids.device, dtype=COMPUTE_DTYPE, ragged=ragged)
+
+    def close(actual, expected):
+        return _rows_close(actual, expected, atol, rtol)
+
+    with torch.inference_mode():
+        # Gold logits come from uncached execution over exactly the same token
+        # prefixes by causality, without invoking any cache or fallback logic.
+        with patch.object(flash_attn, "flash_attn_func", _independent_window_attention):
+            reference = model(ids)
+        selected = slice(left - 1, None)
+        prefill = close(model(ids)[:, selected], reference[:, selected])
+        ordinary_checks, ragged_checks = [], []
+        ragged = make_cache(2, ragged=True)
+        for row, start in enumerate(starts):
+            cache = make_cache(1)
+            seq, ref = ids[row:row+1], reference[row:row+1]
+            cached = model(seq[:, :start], kv_cache=cache)
+            ordinary_checks.append(close(cached[:, -1:], ref[:, start-1:start]))
+            if cache.get_pos() != start:
+                raise ValueError("Incorrect ordinary FA3 prefill cache position")
+            ragged.prefill_rows(cache, row, row + 1)
+            for pos in (start, start + 1):
+                logits = model(seq[:, pos:pos+1], kv_cache=cache)
+                if cache.get_pos() != pos + 1:
+                    raise ValueError("Incorrect ordinary FA3 decode cache position")
+                ordinary_checks.append(close(logits, ref[:, pos:pos+1]))
+
+        if ragged.cache_seqlens.tolist() != list(starts):
+            raise ValueError("Incorrect FA3 ragged prefill positions")
+        for offset in range(2):
+            pos = [start + offset for start in starts]
+            step = model(torch.stack([ids[row, p:p+1] for row, p in enumerate(pos)]), kv_cache=ragged)
+            if ragged.cache_seqlens.tolist() != [p + 1 for p in pos]:
+                raise ValueError("Incorrect FA3 ragged decode positions")
+            for row, p in enumerate(pos):
+                ragged_checks.append(close(step[row:row+1], reference[row:row+1, p:p+1]))
+    return {"prefill": [prefill], "ordinary_decode": ordinary_checks, "ragged_decode": ragged_checks}
+
+
+def _run_fa3_window(args):
+    import torch
+
+    if args.world_size < 1:
+        raise ValueError("--world-size must be positive")
+    if any(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE")):
+        raise ValueError("Run FA3 qualification outside an existing distributed job")
+    if not torch.cuda.is_available():
+        raise ValueError("FA3 qualification requires BF16 CUDA and stock FA3; SDPA is not a qualification fallback")
+    # In a fresh CLI process, only allow the stock backend loader to use a
+    # locally installed/cached FA3 kernel. This probe requires no downloads.
+    with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), redirect_stdout(sys.stderr):
+        from nanochat.common import COMPUTE_DTYPE
+        from nanochat.flash_attention import HAS_FA3, USE_FA3
+        from nanochat.gpt import build_model_config
+        from .decision import _official_layout
+        from scripts.experiment import ROOT, _source_gate
+
+        if not HAS_FA3 or not USE_FA3 or COMPUTE_DTYPE != torch.bfloat16:
+            raise ValueError("FA3 qualification requires stock BF16 CUDA FA3 from a local kernel; SDPA is not a qualification fallback")
+        cfg = build_model_config(window_pattern="SSSL")
+        config = json.loads(args.config.read_text(encoding="utf-8"))
+        if config != asdict(cfg):
+            raise ValueError("FA3 qualification requires the exact resolved d12×768 C10 SSSL config")
+        layout = _official_layout("cuda", args.world_size)
+        revision = source_revision()
+        if revision is None:
+            raise ValueError("Cannot bind FA3 qualification to the source revision")
+        _source_gate(ROOT, revision)
+        kernel_sha256 = fa3_kernel_identity()
+        device = torch.device("cuda", 0)
+        model = provision_model(config, device, seed=42)
+    left = 256
+    if model.window_sizes != [(left, 0), (left, 0), (left, 0), (1024, 0)] * 3:
+        raise ValueError("Unexpected C10 local/global window pattern")
+    rng = torch.Generator(device=device).manual_seed(42)
+    tokens = torch.randint(cfg.vocab_size, (1, cfg.sequence_len + 1), generator=rng, device=device)
+    model.train()
+    loss = model(tokens[:, :-1], tokens[:, 1:])
+    params = tuple(model.parameters())
+    grads = torch.autograd.grad(loss, params, allow_unused=True)
+    absent = sum(g is None for g in grads)
+    finite = torch.stack([loss.detach().isfinite(), *(g.isfinite().all() for g in grads if g is not None)]).tolist()
+    loss_value = loss.detach().item() if finite[0] else None
+    del grads, loss
+    model.eval()
+    ids = torch.randint(cfg.vocab_size, (2, left + 4), generator=rng, device=device)
+    atol, rtol = 0.003, 0.02
+    # Isolate the cutoff as well: conspicuous old values make a one-key mask
+    # error visible even if the randomly initialized model's logits hide it.
+    with torch.inference_mode():
+        q = torch.zeros((1, left + 3, cfg.n_head, cfg.n_embd // cfg.n_head),
+                        dtype=COMPUTE_DTYPE, device=device)
+        v = q.clone()
+        v[:, 0], v[:, 1], v[:, 2] = 256, 128, 64
+        mask_args = {"causal": True, "window_size": (left, 0)}
+        from nanochat.flash_attention import flash_attn
+        edge = _rows_close(flash_attn.flash_attn_func(q, q, v, **mask_args)[:, left:],
+                           _independent_window_attention(q, q, v, **mask_args)[:, left:], atol, rtol)
+    details = _window_cache_checks(model, ids, left=left, atol=atol, rtol=rtol)
+    checks = {"training": absent == 0 and all(finite),
+              **{phase: all(row["ok"] for row in rows) for phase, rows in details.items()}}
+    checks["prefill"] &= edge["ok"]
+    return {"schema_version": 1, "run_id": args.run_id, "tool": "fa3-window",
+            "scope": "native_fa3_c10_synthetic_window_launch_qualification",
+            "status": "ok" if all(checks.values()) else "failed",
+            "source_revision": revision, "config": config, "layout": layout, "checks": checks,
+            "fa3_kernel_sha256": kernel_sha256,
+            "observations": {"train_loss": loss_value, "missing_gradients": absent,
+                             "finite_gradients": all(finite[1:]), "training_positions": cfg.sequence_len,
+                             "training_batch_size": 1, "ragged_batch_size": 2, "distributed_execution": False,
+                             "fields_compared": "Representative logits around the local edge and a sentinel attention edge",
+                             "native_attention_edge": edge,
+                             "reference": "uncached math SDPA with an independent explicit causal local mask",
+                             "logit_atol": atol, "logit_rtol": rtol, "logits": details}}

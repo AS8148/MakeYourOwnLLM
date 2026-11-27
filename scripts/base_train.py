@@ -75,7 +75,7 @@ parser.add_argument("--mixture", type=str, default="configs/mixtures/baseline.js
 add_model_architecture_arguments(parser)
 # Initialization
 parser.add_argument("--seed", type=int, default=None, help="explicit initialization seed (default: existing seed 42)")
-parser.add_argument("--init-from", type=str, default=None, help="continue from a base checkpoint '<model_tag>[:<step>]' (architecture args are then taken from it)")
+parser.add_argument("--init-from", type=str, default=None, help="initialize weights from a base checkpoint '<model_tag>[:<step>]' with a fresh optimizer (architecture is taken from the checkpoint)")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, required=True, help="number of optimization steps (the training length)")
 # Optimization
@@ -83,8 +83,10 @@ parser.add_argument("--device-batch-size", type=int, default=None, help="per-dev
 parser.add_argument("--batch-size", type=int, default=-1, help="sequences per optimization step, each of --max-seq-len tokens (-1 = chosen from the model size: 512 for a d12)")
 parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning rate for embedding parameters (Adam)")
 parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
-parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
-parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
+parser.add_argument("--weight-decay", type=float, default=None, help="reference Muon matrix decay before scaling and scheduling (default: 0.28)")
+parser.add_argument("--matrix-lr", type=float, default=None, help="matrix learning rate before batch scaling and scheduling (default: 0.02)")
+parser.add_argument("--matrix-optimizer", choices=("muon", "adamw"), default=None, help="matrix optimizer (default: Muon, or the saved kind on resume)")
+parser.add_argument("--matrix-weight-decay", type=float, default=None, help="static AdamW matrix decay (required for a fresh AdamW optimizer; not scaled)")
 parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars (resid_lambdas, x0_lambdas)")
 parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
@@ -119,10 +121,6 @@ if device_type == "cuda":
 else:
     gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/MPS
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
-
-# wandb logging init
-use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="cs433-llm", name=args.run, config=user_config)
 
 # Flash Attention status
 from nanochat.flash_attention import USE_FA3
@@ -210,11 +208,55 @@ else:
             raise ValueError("--seed does not match the resumed checkpoint")
         if args.seed is None:
             args.seed = saved_seed
+
+# Only an exact resume inherits any optimizer settings. Initialization from
+# checkpoint weights deliberately uses the fresh-run optimizer contract.
+explicit_matrix_lr = args.matrix_lr
+if resuming:
+    saved_user_config = meta_data.get("user_config", {})
+    saved_kind = meta_data.get("matrix_optimizer", "muon")
+    saved_matrix_decay = meta_data.get("matrix_weight_decay")
+    saved_muon_decay = saved_user_config.get("weight_decay", 0.28)
+    if args.matrix_optimizer not in (None, saved_kind):
+        raise ValueError("--matrix-optimizer does not match the resumed checkpoint")
+    if args.matrix_weight_decay not in (None, saved_matrix_decay):
+        raise ValueError("--matrix-weight-decay does not match the resumed checkpoint")
+    if args.weight_decay not in (None, saved_muon_decay):
+        raise ValueError("--weight-decay does not match the resumed checkpoint")
+    args.matrix_optimizer = saved_kind
+    args.matrix_weight_decay = saved_matrix_decay
+    args.weight_decay = saved_muon_decay if saved_kind == "muon" else None
+    if args.matrix_lr is None:
+        args.matrix_lr = saved_user_config.get("matrix_lr", 0.02)
+else:
+    if args.matrix_optimizer is None:
+        args.matrix_optimizer = "muon"
+    if args.matrix_lr is None:
+        args.matrix_lr = 0.02
+if not math.isfinite(args.matrix_lr) or args.matrix_lr <= 0:
+    raise ValueError("--matrix-lr must be finite and positive")
+if args.matrix_optimizer == "adamw":
+    if args.weight_decay is not None:
+        raise ValueError("--weight-decay applies only to Muon")
+    if args.matrix_weight_decay is None or not math.isfinite(args.matrix_weight_decay) or args.matrix_weight_decay < 0:
+        raise ValueError("AdamW requires a finite nonnegative --matrix-weight-decay")
+elif args.matrix_optimizer == "muon":
+    if args.matrix_weight_decay is not None:
+        raise ValueError("--matrix-weight-decay applies only to AdamW")
+    if args.weight_decay is None:
+        args.weight_decay = 0.28
+else:
+    raise ValueError("Unknown checkpoint matrix optimizer")
 if not resuming:
     output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
     checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 user_config.update(aspect_ratio=args.aspect_ratio, init_from=args.init_from, seed=args.seed,
-                   device_batch_size=args.device_batch_size)
+                   device_batch_size=args.device_batch_size, matrix_optimizer=args.matrix_optimizer,
+                   matrix_lr=args.matrix_lr, matrix_weight_decay=args.matrix_weight_decay,
+                   weight_decay=args.weight_decay)
+
+use_dummy_wandb = args.run == "dummy" or not master_process
+wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="cs433-llm", name=args.run, config=user_config)
 
 if args.seed is not None:
     # All DDP ranks must begin with the same model initialization.
@@ -391,25 +433,39 @@ if batch_ratio != 1.0:
 # Above, we used learning rate scaling η ∝ √(B/B_ref). So it's a matter of ~10 lines of math to derive that to keep T_epoch constant, we need:
 # λ = λ_ref · √(B/B_ref) · (D_ref/D)
 # Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
-weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
-if weight_decay_scaled != args.weight_decay:
-    print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
+weight_decay_scaled = None
+if args.matrix_optimizer == "muon":
+    weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
+    if weight_decay_scaled != args.weight_decay:
+        print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
 # -----------------------------------------------------------------------------
-# Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
+# Initialize the supplied MuonAdamW with the resolved matrix policy.
 optimizer = model.setup_optimizer(
     # AdamW hyperparameters
     unembedding_lr=args.unembedding_lr * batch_lr_scale,
     embedding_lr=args.embedding_lr * batch_lr_scale,
     scalar_lr=args.scalar_lr * batch_lr_scale,
-    # Muon hyperparameters
     matrix_lr=args.matrix_lr * batch_lr_scale,
-    weight_decay=weight_decay_scaled,
+    matrix_optimizer=args.matrix_optimizer,
+    weight_decay=weight_decay_scaled if args.matrix_optimizer == "muon" else args.matrix_weight_decay,
 )
 
 if resuming:
+    saved_groups = optimizer_data["param_groups"]
+    if [g["kind"] for g in saved_groups] != [g["kind"] for g in optimizer.param_groups]:
+        raise ValueError("Saved optimizer groups do not match the resolved matrix optimizer")
+    saved_matrix = saved_groups[-1]
+    if args.matrix_optimizer == "adamw" and saved_matrix["weight_decay"] != args.matrix_weight_decay:
+        raise ValueError("Saved AdamW group decay does not match checkpoint metadata")
+    if explicit_matrix_lr is not None and saved_matrix["initial_lr"] != explicit_matrix_lr * batch_lr_scale:
+        raise ValueError("--matrix-lr does not match the resumed checkpoint")
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
+matrix_initial_lr = optimizer.param_groups[-1]["initial_lr"]
+matrix_decay_note = (f"static decay {args.matrix_weight_decay:g}" if args.matrix_optimizer == "adamw"
+                     else f"initial cosine-decayed weight decay {weight_decay_scaled:g}")
+print0(f"Matrix optimizer: {args.matrix_optimizer} | initial LR {matrix_initial_lr:g} | {matrix_decay_note}")
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -584,6 +640,9 @@ while True:
                     "val_bpb": val_bpb, # loss at last step
                     "model_config": model_config_kwargs,
                     "user_config": user_config, # inputs to the training script
+                    "matrix_optimizer": args.matrix_optimizer,
+                    "matrix_weight_decay": args.matrix_weight_decay,
+                    "matrix_initial_lr": matrix_initial_lr,
                     "device_batch_size": args.device_batch_size,
                     "max_seq_len": args.max_seq_len,
                     "batch_size": batch_size, # sequences per step
@@ -648,8 +707,9 @@ while True:
     if measured:
         telemetry.phase_start("optimizer_host", event=True)
     lrm = get_lr_multiplier(step)
-    muon_momentum = get_muon_momentum(step)
-    muon_weight_decay = get_weight_decay(step)
+    if args.matrix_optimizer == "muon":
+        muon_momentum = get_muon_momentum(step)
+        muon_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':

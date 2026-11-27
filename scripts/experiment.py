@@ -36,6 +36,9 @@ CANDIDATES = {
     "C6": {"depth": 12, "aspect_ratio": 64, "mid_depth_read": True},
     "C7": {"depth": 12, "aspect_ratio": 64, "n_kv_head": 2, "mlp_type": "swiglu"},
     "C8": {"depth": 10, "aspect_ratio": 64},
+    "C9": {"depth": 12, "aspect_ratio": 64, "full_depth_cycle": True},
+    "C10": {"depth": 12, "aspect_ratio": 64, "window_pattern": "SSSL"},
+    "C11": {"depth": 12, "aspect_ratio": 64, "laplacian_heads": 3},
 }
 STAGES = rl_accounting.CHECKPOINT_DIRS
 COMPLEMENT = "focused_tinygsm_complement_v9"
@@ -162,7 +165,7 @@ def _model(candidate):
         import torch
         from nanochat.gpt import GPT, build_model_config, build_scaling_reference_config, model_architecture_argv
 
-        spec = dict(CANDIDATES[candidate], head_dim=128, max_seq_len=1024, window_pattern="L")
+        spec = {"head_dim": 128, "max_seq_len": 1024, "window_pattern": "L"} | CANDIDATES[candidate]
         config = build_model_config(**spec)
         reference_config = build_scaling_reference_config(config, aspect_ratio=spec["aspect_ratio"])
         with torch.device("meta"):
@@ -255,7 +258,7 @@ def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data
 
 def _sft(plan, options, lock, parent):
     _fields(options, ("tag", "recipe", "device_batch_size", "load_optimizer"),
-            ("steps", "cap_flops", "complement_train_count", "mixture", "observe"))
+            ("steps", "cap_flops", "complement_train_count", "mixture", "init_lr_frac", "observe"))
     tag, micro = _tag(options["tag"]), options["device_batch_size"]
     source, parent_tag, parent_step = _identity(parent)
     require(("steps" in options) != ("cap_flops" in options), "SFT needs exactly one of steps or cap_flops")
@@ -269,11 +272,13 @@ def _sft(plan, options, lock, parent):
         steps, shortfall = _int(options["steps"], "SFT steps"), None
     load = options["load_optimizer"]
     require(type(load) is int and load in (0, 1), "load_optimizer must be 0 or 1")
+    init_lr_frac = options.get("init_lr_frac", 0.8)
+    require(type(init_lr_frac) in (int, float) and 0 < init_lr_frac <= 1, "sft.init_lr_frac must be a finite number in (0, 1]")
     accumulation = _accumulation(32, micro, plan["layout"]["world_size"], 2)
     mixture, sources = _sft_recipe(options, lock)
     require(source in ("base", "sft") and tag != parent_tag, "SFT needs a distinct output tag and an explicit base/SFT parent")
     flags = dict(source=source, model_tag=parent_tag, model_step=parent_step, output_tag=tag, mixture=mixture,
-                 max_seq_len=1024, matrix_lr=0.02, load_optimizer=load, init_lr_frac=0.8, warmup_ratio=0.0,
+                 max_seq_len=1024, matrix_lr=0.02, load_optimizer=load, init_lr_frac=float(init_lr_frac), warmup_ratio=0.0,
                  warmdown_ratio=0.5, final_lr_frac=0.0, val_every=-1, eval_every=200, eval_tokens=10 * 524288)
     stage = _training_stage(plan, "sft", tag=tag, steps=steps, batch=32, micro=micro, accumulation=accumulation,
                             flags=flags, data={"sft": sources}, parent=parent, observe=options.get("observe"))
@@ -281,7 +286,9 @@ def _sft(plan, options, lock, parent):
 
 
 def _train(plan, manifest, lock, architecture, decay):
-    pt = _fields(manifest["pt"], ("tag", "device_batch_size"), ("cap_flops", "steps", "from_lineage_cap", "matrix_lr", "observe"))
+    pt = _fields(manifest["pt"], ("tag", "device_batch_size"),
+                 ("cap_flops", "steps", "from_lineage_cap", "matrix_lr", "matrix_optimizer", "matrix_weight_decay",
+                  "warmdown_ratio", "observe"))
     require(len(pt.keys() & {"cap_flops", "steps", "from_lineage_cap"}) == 1,
             "PT needs exactly one of cap_flops, steps or from_lineage_cap")
     tag = _tag(pt["tag"])
@@ -299,12 +306,27 @@ def _train(plan, manifest, lock, architecture, decay):
         steps = _int(budget // per_update, "affordable PT steps")
     micro = pt["device_batch_size"]
     accumulation = _accumulation(512, micro, plan["layout"]["world_size"], 1)
+    matrix_optimizer = pt.get("matrix_optimizer", "muon")
+    require(matrix_optimizer in ("muon", "adamw"), "pt.matrix_optimizer must be muon or adamw")
+    if matrix_optimizer == "adamw":
+        require("matrix_lr" in pt, "AdamW PT requires explicit pt.matrix_lr")
+        weight_decay = pt.get("matrix_weight_decay")
+        require(type(weight_decay) in (int, float) and 0 <= weight_decay <= sys.float_info.max,
+                "AdamW PT requires finite nonnegative pt.matrix_weight_decay")
+        require(sft["user_config"]["load_optimizer"] == 0, "AdamW PT requires fresh SFT optimizer (load_optimizer=0)")
+        optimizer_flags = dict(matrix_optimizer="adamw", matrix_weight_decay=float(weight_decay))
+    else:
+        require("matrix_weight_decay" not in pt, "pt.matrix_weight_decay is only for AdamW PT")
+        optimizer_flags = dict(weight_decay=decay)
     lr = pt.get("matrix_lr", 0.02)
     require(type(lr) in (int, float) and 0 < lr <= sys.float_info.max, "matrix_lr must be finite and positive")
     lr = float(lr)
-    flags = dict(model_tag=tag, seed=plan["seed"], mixture=str(MIXTURE), weight_decay=decay, matrix_lr=lr,
-                 scalar_lr=0.5, warmup_steps=40, warmdown_ratio=0.65, final_lr_frac=0.05,
-                 eval_every=250, eval_tokens=20 * 524288, sample_every=-1)
+    warmdown_ratio = pt.get("warmdown_ratio", 0.65)
+    require(type(warmdown_ratio) in (int, float) and 0 <= warmdown_ratio <= 1,
+            "pt.warmdown_ratio must be a finite number in [0, 1]")
+    flags = dict(model_tag=tag, seed=plan["seed"], mixture=str(MIXTURE), matrix_lr=lr,
+                 scalar_lr=0.5, warmup_steps=40, warmdown_ratio=float(warmdown_ratio), final_lr_frac=0.05,
+                 eval_every=250, eval_tokens=20 * 524288, sample_every=-1, **optimizer_flags)
     base = _training_stage(plan, "base", tag=tag, steps=steps, batch=512, micro=micro, accumulation=accumulation,
                            architecture=architecture, flags=flags, data={"pretrain": lock["sources"]["pretrain"]},
                            observe=pt.get("observe"))
@@ -362,7 +384,33 @@ def _checkpoint(root, base, slot, revision):
                    "candidate": result["candidate"], "seed": result["seed"], "layout": result["layout"],
                    "model_config": meta["model_config"], "result_sha256": slot["result"]["sha256"],
                    "originating_run_id": _tag(result["run_id"]), "reference_checkpoint_id": result.get("reference_checkpoint_id"),
-                   "optimizer_sha256": record.get("optimizer_sha256")}
+                   "optimizer_sha256": record.get("optimizer_sha256"), "matrix_optimizer": meta.get("matrix_optimizer", "muon")}
+
+
+def _needs_fa3_window(plan):
+    return plan.get("candidate") == "C10" and plan["action"] in ("train", "sft", "rl")
+
+
+def _fa3_window_qualification(plan, approval_dir, slot):
+    path, _ = _pin(approval_dir, slot)
+    receipt = decision.read_object(path)
+    checks = receipt.get("checks")
+    layout = receipt.get("layout")
+    kernel = receipt.get("fa3_kernel_sha256")
+    requested = plan["layout"]
+    require(type(receipt.get("schema_version")) is int and receipt["schema_version"] == 1
+            and receipt.get("tool") == "fa3-window" and receipt.get("status") == "ok"
+            and receipt.get("scope") == "native_fa3_c10_synthetic_window_launch_qualification"
+            and receipt.get("source_revision") == plan["source_revision"]
+            and receipt.get("config") == plan["model_config"]
+            and isinstance(checks, dict) and all(checks.get(key) is True
+                                                 for key in ("training", "prefill", "ordinary_decode", "ragged_decode"))
+            and isinstance(layout, dict) and layout.get("backend") == "FA3"
+            and layout.get("device_type") == "cuda" and layout.get("dtype") == "torch.bfloat16"
+            and type(layout.get("world_size")) is int and layout["world_size"] == requested["world_size"]
+            and decision.digest(kernel),
+            "C10 requires successful native BF16 FA3 window qualification for the exact revision, model and rank count")
+    return layout, kernel
 
 
 def _suite(root, slot, base, evidence):
@@ -498,8 +546,9 @@ def resolve(manifest, *, root=ROOT, revision=None):
         if action == "rl":
             _rl(plan, manifest["rl"], lock, parent, evidence)
             return plan
-        require(_identity(parent["checkpoint_id"])[0] == "sft", "extra SFT needs the exact SFT comparison parent")
         stage = _sft(plan, manifest["sft"], lock, parent["checkpoint_id"])
+        require(not stage["user_config"]["load_optimizer"] or parent["matrix_optimizer"] == "muon",
+                "SFT requires a fresh optimizer when starting from AdamW PT")
         require(not stage["user_config"]["load_optimizer"] or parent["layout"] == plan["layout"],
                 "warm start requires identical parent and child layouts")
         plan["stages"] = [stage]
@@ -515,10 +564,15 @@ def _authorize(plan, manifest_sha, approval, approval_sha, *, allow_downloads, i
     require(plan["source_revision_pinned"], "execution requires an explicit source_revision in the manifest")
     require(bool(allow_downloads) == (action == "prepare"), "only fresh prepare requires --allow-downloads")
     require(bool(isolated_offline) == (action in ("evaluate", "rl")), "evaluation and RL require --isolated-offline; it is not a sandbox")
+    native_window = _needs_fa3_window(plan)
+    if native_window:
+        require(plan["layout"]["backend"] == "FA3", "C10 training requires native window backend FA3; SDPA is render-only")
     require(approval is not None and approval_sha is not None, "execution requires a pinned independent approval")
     _digest(approval, approval_sha)
     evidence = decision.read_object(approval)
-    _fields(evidence, ("schema_version", "scope", "manifest_sha256", "operator", "reviewer", "checks", "basis", "occupied_gpu_seconds", "release_reserve_gpu_seconds"))
+    required = ("schema_version", "scope", "manifest_sha256", "operator", "reviewer", "checks", "basis",
+                "occupied_gpu_seconds", "release_reserve_gpu_seconds")
+    _fields(evidence, (*required, "fa3_window") if native_window else required)
     require(type(evidence["schema_version"]) is int and evidence["schema_version"] == 1
             and evidence["scope"] == "operator_attested_independent_launch_review"
             and evidence["manifest_sha256"] == manifest_sha
@@ -622,16 +676,24 @@ if sys.argv[1] == 'mps':
     import torch
     if not torch.backends.mps.is_available():
         raise RuntimeError('requested MPS backend is unavailable')
-print(json.dumps(layout))
+kernel = None
+if len(sys.argv) > 3:
+    from scripts.diagnostics.runtime import fa3_kernel_identity
+    kernel = fa3_kernel_identity()
+print(json.dumps({"layout": layout, "fa3_kernel_sha256": kernel}))
 """
     requested = plan["layout"]
     path = evidence / "runtime-layout.log"
-    _run(root, env, [sys.executable, "-B", "-c", code, requested["device"], str(requested["world_size"])], path)
-    observed = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+    args = [sys.executable, "-B", "-c", code, requested["device"], str(requested["world_size"])]
+    if _needs_fa3_window(plan):
+        args.append("fa3-window")
+    _run(root, env, args, path)
+    proof = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+    observed = proof["layout"]
     require(observed["device_type"] == requested["device"] and observed["dtype"] == f"torch.{requested['dtype']}"
             and observed["backend"] == requested["backend"] and observed["world_size"] == requested["world_size"],
             "runtime layout differs from plan; no automatic backend or dtype fallback")
-    return observed
+    return observed, proof["fa3_kernel_sha256"]
 
 
 def _verify_built(groups, base):
@@ -852,6 +914,8 @@ def _rl_action(plan, root, env, base, evidence, times):
 def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downloads=False, isolated_offline=False, root=ROOT):
     reviewed = _authorize(plan, manifest_sha, approval, approval_sha, allow_downloads=allow_downloads,
                           isolated_offline=isolated_offline)
+    qualification = (_fa3_window_qualification(plan, approval.parent, reviewed["fa3_window"])
+                     if _needs_fa3_window(plan) else None)
     action = plan["action"]
     _source_gate(root, plan["source_revision"])
     env = _environment(plan)
@@ -874,11 +938,17 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
     if action == "prepare":
         base.mkdir(parents=True, exist_ok=True)
         _write(base / ".focused-preparation.json", {"manifest_sha256": manifest_sha})
-    actual_layout = None if action == "prepare" else _runtime_gate(plan, root, env, evidence)
+    actual_layout, kernel_sha = (None, None) if action == "prepare" else _runtime_gate(plan, root, env, evidence)
+    if qualification is not None:
+        qualified_layout, qualified_kernel = qualification
+        require(actual_layout == qualified_layout, "C10 launch hardware or runtime layout differs from native FA3 qualification")
+        require(kernel_sha == qualified_kernel, "C10 loaded FA3 kernel differs from native window qualification")
     started = perf_counter()
     times = {}
     result = {k: plan[k] for k in ("schema_version", "run_id", "action", "source_revision", "cache_dir", "lock_sha256")}
     result.update(scope="completed_explicit_experiment_launch", manifest_sha256=manifest_sha, approval_sha256=approval_sha)
+    if kernel_sha is not None:
+        result["fa3_kernel_sha256"] = kernel_sha
     if action in ("prepare", "train", "sft"):
         for name, argv in plan["commands"].items():
             times[name] = _run(root, env, argv, evidence / f"{name}.log")
