@@ -532,8 +532,8 @@ At 2,642,411,520 targets, the length replay found 111,924 more distinct
 complete Web documents, zero repeated Web fetches (down from 204,352), and
 1,322 fewer complete Web occurrences. All CodeParrot and worked and context
 FineMath document sets matched; broad FineMath swapped one document. We
-confirmed that one new Web document contained a verified equality and
-reached the inputs in full. This comparison measures document exposure;
+verified that one worked calculation was byte-identical before and after
+preparation and reached the inputs whole. This comparison measures exposure;
 we have not compared model scores for these mixtures.
 
 Two independent, stratified quality samples covered 64 fifth-shard raw
@@ -546,12 +546,35 @@ unreached. The samples were not a factual accuracy audit. Receipt SHA-256
 prefixes: physical acceptance `f8f11eff9d2e90f4`, shell census
 `99f7fefc7c5774a7`.
 
-These findings do not support a broad Web filter or a new subset for a
-specific task. The separate evidence for worked FineMath and checked
-CodeParrot examples does not extend to this Web append. Changing which
-documents stock preparation selects can reorder the append and change
-what the loader reaches, so the measured exposure applies only to this
-build. FineWeb5 remains an optional breadth source.
+A separate scan of all 1,038,229 appended documents found one linked
+calculation under the exact rational-arithmetic rules. The earlier check
+missed its intermediate products because they use `x` and decimals written
+without a leading zero. No unfenced Python prompt and output matched
+the supported primitive-expression grammar. Twelve documents matched a
+loose methods/results cue, including three substantive research abstracts
+delivered whole, but none matched
+the stricter same-metric, same-unit rule. One abstract's fitted polynomials
+reproduce two reported rounded values if `θ1` denotes the linear term;
+that does not verify the study or define a selection rule. These checks
+do not cover all useful prose, symbolic or rounded calculations, or code.
+Positive assay receipt SHA-256 prefix: `10798016a4ff6dfe`.
+
+Under its stricter settings, an exact body-run scan of the append found
+eight candidate pairs. Seven shared the same work with minor page
+differences; the eighth had distinct opening-hours information. None
+delivered two whole copies at the measured horizon. Both looser candidate
+families with multiple whole copies shared
+site boilerplate around different articles or products. This scan did not
+compare against the four-shard prefix. Receipt SHA-256 prefixes:
+body scan `f75e8b437bef55c1f`, reached-only check `ca40b9477e275ee6`.
+
+The scan did not find enough checked examples to justify changing source
+weights or creating a task-specific Web subset, and the duplicate audit
+does not support a broad Web filter. The separate evidence for worked
+FineMath and checked CodeParrot examples does not extend to this Web append.
+Changing which documents stock preparation selects can reorder the append
+and change what the loader reaches, so the measured exposure applies only
+to this build. FineWeb5 remains an optional breadth source.
 
 On a machine with sufficient space for the additional raw shard, stock
 outputs and builder spill, acquire and verify the pinned raw files using the
