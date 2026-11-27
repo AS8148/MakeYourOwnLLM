@@ -72,6 +72,7 @@ class TrainingTelemetryTest(unittest.TestCase):
 
     def test_resume_unknown_prior_success_and_scaler_skip(self):
         self.args.telemetry_start = 10
+        self.args.diagnostics_run_id = "r"
         recorder = self._open(start=10, loss_contract=None)
         self.assertFalse(recorder.begin(9))
         scaler = torch.amp.GradScaler("cpu")
@@ -101,6 +102,9 @@ class TrainingTelemetryTest(unittest.TestCase):
         self.assertIsNone(update["valid_targets"])
         self.assertEqual(terminal["record_type"], "terminal")
         result = telemetry._telemetry_command(argparse.Namespace(metrics=[self.path], log=None, stage=None, run_id="r"))
+        self.assertEqual(result["source_run_id"], "r")
+        with self.assertRaisesRegex(ValueError, "does not match --run-id"):
+            telemetry._telemetry_command(argparse.Namespace(metrics=[self.path], log=None, stage=None, run_id="other"))
         self.assertEqual(result["update_counts"], {"sampled_attempts": 2, "sampled_successful_optimizer_calls": 1,
                                                   "sampled_overflow_skips": 1})
         self.assertEqual(result["timing"]["steady_state"]["attempts"], 1)

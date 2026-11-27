@@ -252,6 +252,7 @@ class LoopProbeTest(unittest.TestCase):
         self.assertEqual(result["examples"][0]["one_pass_top1_correct"], 0)
         self.assertEqual(result["examples"][0]["visit_activation_rms"], [[1.0], [1.0, 1.0]])
         self.assertEqual(result["examples"][0]["second_pass_delta_rms"], 0.25)
+        self.assertEqual(result["examples"][0]["logical_visits"], [None, None])
         self.assertGreater(result["examples"][0]["one_pass_seconds"], 0)
         result = probes.compare_loop(_Loop(useful=True, wrong_stock=True), self._examples, "cpu")
         self.assertEqual(result["status"], "failed")
@@ -268,3 +269,19 @@ class LoopProbeTest(unittest.TestCase):
         result = probes.compare_loop(BrokenLoop(), self._examples, "cpu")
         self.assertEqual(result["status"], "failed")
         self.assertIn("Non-finite", result["reason"])
+
+    def test_rejects_nonfinite_optional_visit_measurement(self):
+        class BrokenVisit(_Loop):
+            def diagnostic_loop_logits(self, tokens, *, passes, return_metrics=False):
+                self.requested_metrics = return_metrics
+                return {
+                    "logits": self._logits(tokens, passes),
+                    "logical_visits": ({"slot": 2, "matrix_owner": 2, "output_rms": 1.0,
+                                        "residual_change_rms": float("nan")},),
+                }
+
+        graph = BrokenVisit()
+        result = probes.compare_loop(graph, self._examples, "cpu")
+        self.assertTrue(graph.requested_metrics)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("visit residual-change RMS must be finite", result["reason"])

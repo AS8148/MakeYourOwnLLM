@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import pickle
 from random import Random
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -37,7 +38,8 @@ class DecisionTests(unittest.TestCase):
                     if not subset.startswith(f"{family}/"):
                         continue
                     for i in reversed(range(n)):
-                        item = {"id": f"{subset}/{i}-é", "family": family, "subset": subset.split("/")[1]}
+                        item = {"id": f"{subset}/{i}-é", "family": family, "subset": subset.split("/")[1],
+                                "question": "Use é exactly.\n" + "x " * (i * 8)}
                         stream.write(json.dumps(item, ensure_ascii=False, separators=(",", ": ")).encode() + b"\r\n")
         pins = {p.name: d.sha256(p) for p in self.released.iterdir()}
         for attribute, value in (("SUBSETS", self.counts), ("RELEASED_SHA256", pins), ("DRAW_COUNT", 100)):
@@ -81,7 +83,8 @@ class DecisionTests(unittest.TestCase):
                     {"stage": "base_train", "model_tag": tag, "step": 2, "flops": flops,
                      "data": {"pretrain": {"fineweb": "a" * 64}}}]}}
 
-    def _arm(self, tag, outcome, stage="base", metadata=None, swap_during_launch=False, full_authorization=None):
+    def _arm(self, tag, outcome, stage="base", metadata=None, swap_during_launch=False, full_authorization=None,
+             strata_plan=None, row_changes=None, tokenizer_bytes=b"toy tokenizer pin"):
         directory = self.root / tag
         directory.mkdir()
         checkpoint = directory / "model_000002.pt"
@@ -89,13 +92,14 @@ class DecisionTests(unittest.TestCase):
         metadata = metadata or self._base_meta(tag)
         meta_path = write_json(directory / "meta_000002.json", metadata)
         tokenizer, token_bytes = directory / "tokenizer.pkl", directory / "token_bytes.pt"
-        tokenizer.write_bytes(b"toy tokenizer pin")
+        tokenizer.write_bytes(tokenizer_bytes)
         token_bytes.write_bytes(b"toy byte-map pin")
         ident = f"{stage}:{tag}:2"
         panel_name = "full" if full_authorization else "development"
         panel = d.read_object(self.manifest)["panels"][panel_name]
         suite = self.released if full_authorization else self.partitions / "development"
-        rows = {(s, i): self._row(s, i, outcome(s, j)) for s, ids in panel["membership"].items() for j, i in enumerate(ids)}
+        rows = {(s, i): self._row(s, i, outcome(s, j)) | (row_changes(s, j) if row_changes else {})
+                for s, ids in panel["membership"].items() for j, i in enumerate(ids)}
         rows_file = directory / "results.jsonl"
         rows_file.write_text("".join(json.dumps(row) + "\n" for row in reversed(list(rows.values()))), encoding="utf-8")
         counts = d.official_counts(rows)
@@ -112,6 +116,9 @@ class DecisionTests(unittest.TestCase):
                                summary=directory / "captured.json", rows=directory / "captured.jsonl",
                                stdout=directory / "captured.log", output=None, run_id=tag, device_type="cpu",
                                expect_checkpoint_sha256=d.sha256(checkpoint), freeze_sha256=None)
+        if strata_plan is not None:
+            args.strata_prerun = strata_plan
+            args.strata_prerun_sha256 = d.sha256(strata_plan)
         if full_authorization:
             current = {"checkpoint_id": ident, "eligible": True, "checkpoint_sha256": d.sha256(checkpoint),
                        "checkpoint_metadata_sha256": d.sha256(meta_path)}
@@ -158,9 +165,9 @@ class DecisionTests(unittest.TestCase):
             "launch": {"receipt": str(launch), "receipt_sha256": d.sha256(launch)},
         }
 
-    def _pair(self, rows, diagnosis=None):
+    def _pair(self, rows, diagnosis=None, **extra):
         path = write_json(self.root / "pairs.json", {"schema_version": 1, "source_revision": REVISION,
-            "panel_sha256": self.panel["panel_sha256"], "paired_seeds": [row["seed"] for row in rows], "pairs": rows})
+            "panel_sha256": self.panel["panel_sha256"], "paired_seeds": [row["seed"] for row in rows], "pairs": rows, **extra})
         return d._paired(SimpleNamespace(released=self.released, manifest=self.manifest, panel="development",
                                          pairs=path, diagnosis=diagnosis, run_id="comparison"))
 
@@ -202,6 +209,133 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(receipt["comparison"]["macro"], {"delta": 0, "item_interval_95": [0, 0]})
         self.assertEqual(receipt["comparison"]["training_seed_delta_range"], [-1 / 12, 1 / 12])
 
+    def test_pinned_item_strata_expose_cancellation_and_select_only_a_diagnostic(self):
+        import tiktoken
+        from nanochat.tokenizer import SPECIAL_TOKENS
+        from scripts.diagnostics import strata
+
+        # No BPE merges: the rendered question body is one token per UTF-8 byte,
+        # plus the four fixed chat framing tokens.
+        enc = tiktoken.Encoding(name="strata-fixture", pat_str=r"(?s).",
+                                mergeable_ranks={bytes([i]): i for i in range(256)},
+                                special_tokens={token: 256 + i for i, token in enumerate(SPECIAL_TOKENS)})
+        tokenizer_bytes = pickle.dumps(enc)
+        tokenizer = self.root / "tokenizer.pkl"
+        tokenizer.write_bytes(tokenizer_bytes)
+        tokenizer_sha = d.sha256(tokenizer)
+        subset = "code/python_math"
+        ids = self.panel["membership"][subset]
+        annotated = [{"family": "code", "subset": "python_math", "id": item_id,
+                      "constraints": [{"start": 0, "end": 13, "text": "Use é exactly"}],
+                      "operations": ["add"] if j < 2 else ["add", "multiply"],
+                      "carry": False if j == 0 else None, "conditional": j == 3,
+                      "note": "Fixture derivation"} for j, item_id in enumerate(ids[:4])]
+        raw_annotations = {"schema_version": 1, "panel_sha256": self.panel["panel_sha256"], "items": annotated}
+        annotations = write_json(self.root / "annotations.json", raw_annotations)
+
+        def prepare():
+            return strata.prepare(SimpleNamespace(run_id="strata", released=self.released, tokenizer=tokenizer,
+                                                   tokenizer_sha256=tokenizer_sha, annotations=annotations,
+                                                   annotations_sha256=d.sha256(annotations)))
+
+        def compare(plan_path, pairs):
+            return self._pair(pairs, contrast_id="compose",
+                              strata_prerun={"manifest": str(plan_path), "manifest_sha256": d.sha256(plan_path)})
+
+        with (patch.object(strata, "_focused_tokenizer_sha256", return_value=tokenizer_sha),
+              patch("scripts.diagnostics.runtime.source_revision", return_value=REVISION)):
+            table = prepare()
+            measured = {row["id"]: row for row in table["items"]}
+            for item_id in ids[:2]:
+                raw_index = int(item_id.removesuffix("-é").rsplit("/", 1)[1])
+                question = "Use é exactly.\n" + "x " * (raw_index * 8)
+                self.assertEqual(measured[item_id]["prompt_tokens"], len(question.encode()) + 4)
+                self.assertEqual(measured[item_id]["constraint_distance_chars"], len(question) - 13)
+            self.assertNotEqual(measured[ids[0]]["prompt_tokens"], measured[ids[1]]["prompt_tokens"])
+            self.assertEqual(measured[ids[0]]["carry"], False)
+            self.assertIsNone(measured[ids[-1]]["operation_count"])
+            table_path = write_json(self.root / "strata.json", table)
+            doc = {"schema_version": 1, "panel": "development", "panel_sha256": self.panel["panel_sha256"],
+                   "source_revision": REVISION, "declared_at_utc": "2020-01-01T00:00:00Z",
+                   "attested_before_outcomes": True, "contrast_id": "compose",
+                   "pairs": [{"seed": 42, "reference": "base:control:2", "candidate": "base:candidate:2"},
+                             {"seed": 137, "reference": "base:control137:2", "candidate": "base:candidate137:2"}],
+                   "strata": {"receipt": str(table_path), "receipt_sha256": d.sha256(table_path)},
+                   "contrast": {"axis": "operation_count", "subset": subset, "low_max": 1, "high_min": 2, "min_items": 2}}
+            plan = write_json(self.root / "prerun.json", doc)
+            metadata = lambda tag: self._base_meta(tag) | {"model_config": {"sequence_len": 2048}}
+            extra_win = ("math/arithmetic", 0)
+            ref = self._arm("control", lambda s, j: (s, j) in ((subset, 2), extra_win), metadata=metadata("control"),
+                            strata_plan=plan, tokenizer_bytes=tokenizer_bytes)
+            candidate = self._arm("candidate", lambda s, j: (s, j) == (subset, 0), metadata=metadata("candidate"),
+                                  strata_plan=plan, tokenizer_bytes=tokenizer_bytes,
+                                  row_changes=lambda s, j: {"extracted": "def solution(", "output": "def solution("}
+                                  if (s, j) == (subset, 2) else {})
+            ref137 = self._arm("control137", lambda s, j: (s, j) == (subset, 2), metadata=metadata("control137"),
+                               strata_plan=plan, tokenizer_bytes=tokenizer_bytes)
+            candidate137 = self._arm("candidate137", lambda s, j: (s, j) in ((subset, 0), extra_win),
+                                     metadata=metadata("candidate137"), strata_plan=plan, tokenizer_bytes=tokenizer_bytes)
+            pairs = [{"seed": 42, "reference": ref, "candidate": candidate},
+                     {"seed": 137, "reference": ref137, "candidate": candidate137}]
+            receipt = compare(plan, pairs)
+            strata_report = receipt["item_strata"]
+            cells = strata_report["seeds"][0]["cells"]
+            self.assertEqual(receipt["comparison"]["macro"]["delta"], 0)
+            self.assertEqual(receipt["comparison"], self._pair(pairs)["comparison"])
+            self.assertEqual(strata_report["status"], "opposite_directions")
+            self.assertFalse(strata_report["chronology"]["independent_chronology_proven"])
+            self.assertEqual((cells["low"]["n"], cells["low"]["wins"], cells["high"]["n"], cells["high"]["losses"]),
+                             (2, 1, 2, 1))
+            self.assertEqual(cells["unknown"]["n"], len(ids) - 4)
+            self.assertEqual(cells["high"]["output_transitions"][
+                "standalone_syntax_valid -> syntactically_invalid_extracted_program"], 1)
+            for status, changes in (
+                ("context_or_rendering_confounded", {"context_headroom_limited": None}),
+                ("sparse", {"n": 1}),
+                ("no_membership", {"n": 0}),
+            ):
+                seed = strata_report["seeds"][0]
+                revised = {tier: cell | changes if tier in ("low", "high") else cell for tier, cell in cells.items()}
+                self.assertEqual(strata.report(doc, strata_report["binding"], [seed | {"cells": revised}])["status"], status)
+            target = cells["high"]["regression_targets"][0]
+            self.assertEqual((target["family"], target["subset"], target["id"], target["launch_sha256"]),
+                             ("code", "python_math", ids[2], candidate["launch"]["receipt_sha256"]))
+            arms = [(candidate, ref), (ref, candidate)]
+            baseline = self._round(receipt, arms, strata_pin=d.sha256(plan))
+            planned = self._round(receipt, arms, strata_pin=d.sha256(plan),
+                                  extra={"diagnose_checkpoint": candidate["checkpoint_id"]})
+            self.assertLess(receipt["seeds"][0]["macro_delta"], 0)
+            self.assertEqual(baseline["selected_checkpoint"], ref["checkpoint_id"])
+            self.assertEqual(baseline["next_experiment"]["focus_checkpoint"], ref["checkpoint_id"])
+            self.assertEqual(planned["selected_checkpoint"], ref["checkpoint_id"])
+            self.assertEqual(planned["next_experiment"]["focus_checkpoint"], candidate["checkpoint_id"])
+            self.assertNotEqual(planned["next_experiment"]["branch"], baseline["next_experiment"]["branch"])
+            self.assertEqual(planned["next_experiment"]["branch"], "localize_predeclared_stratum_regression")
+            self.assertEqual(planned["next_experiment"]["evidence"]["targets"], [target])
+            with self.assertRaisesRegex(ValueError, "strata prerun SHA differs"):
+                self._round(receipt, arms, strata_pin="f" * 64)
+
+            table_path.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "strata artifact digest mismatch"):
+                compare(plan, pairs)
+            audit_sha = d.read_object(self.manifest)["panels"]["audit"]["panel_sha256"]
+            wrong_table = write_json(self.root / "audit-table.json", table | {"panel_sha256": audit_sha})
+            wrong = write_json(self.root / "wrong.json", doc | {"strata": {
+                "receipt": str(wrong_table), "receipt_sha256": d.sha256(wrong_table)}})
+            with self.assertRaisesRegex(ValueError, "receipt panel, source, or pins differ"):
+                compare(wrong, pairs)
+            annotated[0]["operations"] = ["add", "multiply"]
+            write_json(annotations, raw_annotations)
+            swapped_table = write_json(table_path, prepare())
+            switched = write_json(self.root / "switched.json", doc | {"strata": {
+                "receipt": str(swapped_table), "receipt_sha256": d.sha256(swapped_table)}})
+            with self.assertRaisesRegex(ValueError, "official launch did not bind this strata prerun"):
+                compare(switched, pairs)
+            annotated[0]["constraints"][0]["text"] = "Use e exactly"
+            write_json(annotations, raw_annotations)
+            with self.assertRaisesRegex(ValueError, "span does not exactly match"):
+                prepare()
+
     def test_official_rows_reject_missing_and_duplicate_keys(self):
         entry = self._arm("arm", lambda s, j: False)
         rows = Path(entry["rows"])
@@ -222,7 +356,7 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(d._failure(dict(code, family="math", extracted="3")), "wrong_extracted_number")
         self.assertEqual(d._failure(dict(code, over_allowance=True)), "over_allowance")
 
-    def _round(self, receipt, arms, override=None, extra=None):
+    def _round(self, receipt, arms, override=None, extra=None, strata_pin=None):
         from scripts.diagnostics.telemetry import _telemetry_command
 
         def slot(path, doc):
@@ -263,6 +397,8 @@ class DecisionTests(unittest.TestCase):
                          "reference_checkpoint_sha256": ref["checkpoint_sha256"] if ref else None,
                          "comparison_run_id": "comparison", "evidence": evidence,
                          "feasibility": {"legal": True, "reproducible": True, "selected_path_admitted": True}})
+            if strata_pin is not None:
+                rows[-1]["strata_prerun_sha256"] = strata_pin
         config = write_json(self.root / "round.json", {"schema_version": 1, "source_revision": REVISION,
             "panel_sha256": self.panel["panel_sha256"], "trials": rows, **(extra or {})})
         return d._after_round(SimpleNamespace(round=config, released=self.released, run_id="round"))
@@ -387,7 +523,7 @@ class DecisionTests(unittest.TestCase):
 
     def test_mixed_loop_target_flips_route_despite_equal_aggregate_accuracy(self):
         import torch
-        from scripts.diagnostics.probes import compare_loop
+        from scripts.diagnostics.probes import LoopOutput, compare_loop
 
         class Loop(torch.nn.Module):
             config = SimpleNamespace(sequence_len=8, vocab_size=3)
@@ -404,13 +540,48 @@ class DecisionTests(unittest.TestCase):
         frozen = write_json(self.root / "loop-examples.json", examples)
         checkpoint = {"model_sha256": "a" * 64, "meta_sha256": "b" * 64}
         loop = compare_loop(Loop(), examples, "cpu")
-        loop.update(source_revision=REVISION, checkpoint=checkpoint, example_source={"sha256": d.sha256(frozen)})
-        bound = d._loop_evidence(self.root, {"examples": str(frozen), "examples_sha256": d.sha256(frozen)}, loop, checkpoint)
+        def bind(probe):
+            probe.update(schema_version=1, tool="loop-probe", run_id="loop", source_revision=REVISION,
+                         checkpoint=checkpoint, example_source={"sha256": d.sha256(frozen)})
+            path = write_json(self.root / "loop-receipt.json", probe)
+            slot = {"examples": str(frozen), "examples_sha256": d.sha256(frozen),
+                    "receipt": str(path), "receipt_sha256": d.sha256(path)}
+            pinned = d._bound_receipt(self.root, slot, "loop-probe", REVISION, "loop", {})
+            return d._loop_evidence(self.root, slot, pinned, checkpoint)
+
+        bound = bind(loop)
         self.assertEqual(bound["effect"], "mixed_target_flips")
         self.assertEqual(bound["examples"][0]["wrong_to_correct_targets"], 1)
         self.assertEqual(bound["examples"][0]["correct_to_wrong_targets"], 1)
         focus = {"findings": [f"loop_{bound['effect']}"], "missing_evidence": [], "exclusions": []}
         self.assertEqual(d._next_experiment([focus], None, focus)["branch"], "loop_mixed_target_flips")
+        self.assertEqual(bound["activation"]["status"], "not_observed")
+
+        class LoopWithMovement(Loop):
+            def diagnostic_loop_logits(self, tokens, passes):
+                visits = [{"slot": 0, "matrix_owner": 0, "output_rms": 1.0, "residual_change_rms": 0.25}]
+                if passes == 2:
+                    visits.append(dict(visits[0], slot=1))
+                return LoopOutput(super().diagnostic_loop_logits(tokens, passes=2), logical_visits=tuple(visits),
+                                  second_pass_delta_rms=0.5 if passes == 2 else None)
+
+            def forward(self, tokens):
+                return self.diagnostic_loop_logits(tokens, passes=2).logits
+
+        noop = compare_loop(LoopWithMovement(), examples, "cpu")
+        bound = bind(noop)
+        self.assertEqual(bound["activation"]["status"], "observed")
+        self.assertEqual(bound["activation"]["complete_examples"], 1)
+        self.assertEqual(bound["activation"]["receipt_sha256"], d.sha256(Path(bound["activation"]["receipt"])))
+        focus = dict(focus, findings=[f"loop_{bound['effect']}"], loop_evidence=bound)
+        recommendation = d._next_experiment([focus], None, focus)
+        self.assertEqual(recommendation["branch"], "loop_second_pass_noop")
+        self.assertEqual(recommendation["activation_evidence"], bound["activation"])
+        self.assertIn("same-cost non-recurrent control", recommendation["action"])
+        self.assertIn("backout boundary", recommendation["action"])
+        noop["examples"][0]["logical_visits"][1][0]["matrix_owner"] = 9
+        with self.assertRaisesRegex(ValueError, "matching loop visit owners differ"):
+            bind(noop)
 
     def test_only_consumed_matched_endpoints_justify_position_matched_followup(self):
         left, right = "base:left:2", "base:right:3"

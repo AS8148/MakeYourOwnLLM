@@ -29,19 +29,30 @@ import math
 import argparse
 from dataclasses import asdict
 from contextlib import contextmanager
+from pathlib import Path
 
 import wandb
 import torch
 import torch.distributed as dist
 
-from nanochat.gpt import GPT, GPTConfig, Linear
+from nanochat.gpt import (
+    GPT,
+    GPTConfig,
+    Linear,
+    MODEL_ARCHITECTURE_DEFAULTS,
+    add_model_architecture_arguments,
+    build_model_config,
+    build_scaling_reference_config,
+)
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.dataset import load_mixture, format_mixture
 from nanochat.compute import new_ledger, ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
 from nanochat.datapipe import fingerprints
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, find_last_step
+from nanochat.checkpoint_manager import (
+    _patch_missing_config_keys, _patch_missing_keys, find_last_step, load_checkpoint, save_checkpoint,
+)
 from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
@@ -61,17 +72,14 @@ parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["ro
 # Data
 parser.add_argument("--mixture", type=str, default="configs/mixtures/baseline.json", help="data mixture: json file, inline json, or 'source:weight,...'")
 # Model architecture
-parser.add_argument("--depth", type=int, default=12, help="depth of the Transformer model")
-parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
-parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
-parser.add_argument("--max-seq-len", type=int, default=1024, help="max context length")
-parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSSL'). Use S only with Flash Attention 3 (H100)")
+add_model_architecture_arguments(parser)
 # Initialization
+parser.add_argument("--seed", type=int, default=None, help="explicit initialization seed (default: existing seed 42)")
 parser.add_argument("--init-from", type=str, default=None, help="continue from a base checkpoint '<model_tag>[:<step>]' (architecture args are then taken from it)")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, required=True, help="number of optimization steps (the training length)")
 # Optimization
-parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")
+parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: 32 for fresh runs, saved size for resume)")
 parser.add_argument("--batch-size", type=int, default=-1, help="sequences per optimization step, each of --max-seq-len tokens (-1 = chosen from the model size: 512 for a d12)")
 parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning rate for embedding parameters (Adam)")
 parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
@@ -91,6 +99,10 @@ parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 add_training_arguments(parser)
 args = parser.parse_args()
+if args.num_iterations <= 0 or args.resume_from_step < -1 or args.resume_from_step > args.num_iterations:
+    parser.error("--num-iterations must be positive and not less than --resume-from-step (-1 disables resume)")
+if args.resume_from_step == -1 and args.device_batch_size is None:
+    args.device_batch_size = 32
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
@@ -139,61 +151,91 @@ print0(f"Vocab size: {vocab_size:,}")
 # -----------------------------------------------------------------------------
 # Initialize the Model
 
-def build_model_meta(depth):
-    """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
-    # Model dim is nudged up to nearest multiple of head_dim for clean division
-    # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
-    base_dim = depth * args.aspect_ratio
-    model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
-    num_heads = model_dim // args.head_dim
-    config = GPTConfig(
-        sequence_len=args.max_seq_len, vocab_size=vocab_size,
-        n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
-        window_pattern=args.window_pattern,
-    )
-    with torch.device("meta"):
-        model_meta = GPT(config)
-    return model_meta
-
-# If we continue from another base checkpoint, its architecture overrides the CLI arguments
+# Restore the exact checkpoint graph before materializing weights. The CLI is
+# authoritative only for a fresh model; the model tag still locates the resume.
 base_dir = get_base_dir()
-init_data, init_meta = None, None
-if args.init_from is not None:
+resuming = args.resume_from_step != -1
+model_data, init_meta, meta_data = None, None, None
+if resuming:
+    output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
+    checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+    shard_prefix = f"optim_{args.resume_from_step:06d}_rank"
+    shards = {path.name for path in Path(checkpoint_dir).glob(f"{shard_prefix}*.pt")}
+    expected_shards = {f"{shard_prefix}{rank}.pt" for rank in range(ddp_world_size)}
+    if shards != expected_shards:
+        raise ValueError("Resume requires the checkpoint's exact optimizer rank roster")
+    print0(f"Resuming optimization from step {args.resume_from_step}")
+    model_data, optimizer_data, meta_data = load_checkpoint(
+        checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank,
+    )
+    if meta_data.get("step") != args.resume_from_step or meta_data.get("world_size", ddp_world_size) != ddp_world_size:
+        raise ValueError("Resume step or world size does not match checkpoint metadata")
+    saved_device_batch, saved_batch = meta_data["device_batch_size"], meta_data["batch_size"]
+    if args.device_batch_size not in (None, saved_device_batch) or args.batch_size not in (-1, saved_batch):
+        raise ValueError("Resume requires the checkpoint's batch and device-batch sizes")
+    args.device_batch_size, args.batch_size = saved_device_batch, saved_batch
+elif args.init_from is not None:
     init_tag, _, init_step = args.init_from.partition(":")
     init_dir = os.path.join(base_dir, "base_checkpoints", init_tag)
     init_step = int(init_step) if init_step else find_last_step(init_dir)
     print0(f"Initializing from base checkpoint {init_dir} at step {init_step}")
-    init_data, _, init_meta = load_checkpoint(init_dir, init_step, device, load_optimizer=False)
-    init_data = {k.removeprefix("_orig_mod."): v for k, v in init_data.items()}
-    init_cfg = init_meta["model_config"]
-    args.depth, args.max_seq_len, args.window_pattern = init_cfg["n_layer"], init_cfg["sequence_len"], init_cfg["window_pattern"]
-    args.head_dim = init_cfg["n_embd"] // init_cfg["n_head"]
-    args.aspect_ratio = init_cfg["n_embd"] // init_cfg["n_layer"] # rounds back up to n_embd in build_model_meta
+    model_data, _, init_meta = load_checkpoint(init_dir, init_step, device, load_optimizer=False)
 
-# Build the model, move to device, init the weights
-model = build_model_meta(args.depth) # 1) Build on meta device (only shapes/dtypes, no data)
-model_config = model.config
+source_meta = meta_data if resuming else init_meta
+if source_meta is None:
+    model_config = build_model_config(
+        vocab_size=vocab_size, **{name: getattr(args, name) for name in MODEL_ARCHITECTURE_DEFAULTS},
+    )
+else:
+    checkpoint_config = dict(source_meta["model_config"])
+    _patch_missing_config_keys(checkpoint_config)
+    model_config = GPTConfig(**checkpoint_config)
+    if model_config.vocab_size != vocab_size:
+        raise ValueError(f"Checkpoint vocab size {model_config.vocab_size} does not match tokenizer size {vocab_size}")
+    args.depth = model_config.n_layer
+    args.max_seq_len = model_config.sequence_len
+    args.head_dim = model_config.n_embd // model_config.n_head
+    # The original ratio (before head alignment) determines the d12 anchor.
+    # An old init-from record may not describe the checkpoint graph; in that
+    # case use the inferred ratio, as the stock init-from path did.
+    saved_ratio = source_meta.get("user_config", {}).get("aspect_ratio")
+    if type(saved_ratio) is int and saved_ratio > 0 and -(-args.depth * saved_ratio // args.head_dim) == model_config.n_head:
+        args.aspect_ratio = saved_ratio
+    else:
+        args.aspect_ratio = max(1, model_config.n_embd // model_config.n_layer)
+    if resuming:
+        args.init_from = source_meta.get("user_config", {}).get("init_from", args.init_from)
+        saved_seed = source_meta.get("user_config", {}).get("seed")
+        if args.seed is not None and args.seed != (42 if saved_seed is None else saved_seed):
+            raise ValueError("--seed does not match the resumed checkpoint")
+        if args.seed is None:
+            args.seed = saved_seed
+if not resuming:
+    output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
+    checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+user_config.update(aspect_ratio=args.aspect_ratio, init_from=args.init_from, seed=args.seed,
+                   device_batch_size=args.device_batch_size)
+
+if args.seed is not None:
+    # All DDP ranks must begin with the same model initialization.
+    torch.manual_seed(args.seed)
+
+with torch.device("meta"):
+    model = GPT(model_config)
 model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
-model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
-model.init_weights() # 3) All tensors get initialized
-if init_data is not None:
-    assert init_meta["model_config"] == model_config_kwargs, f"Architecture mismatch with --init-from checkpoint: {init_meta['model_config']}"
-    model.load_state_dict(init_data, strict=True, assign=True)
-    del init_data
-
-# The compute ledger: everything that was spent to produce the parent checkpoint (if any)
-parent_ledger = ledger_from_meta(init_meta) if init_meta is not None else new_ledger()
-
-# If we are resuming, overwrite the model parameters with those of the checkpoint
-output_dirname = args.model_tag if args.model_tag else f"d{args.depth}" # e.g. d12
-checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
-resuming = args.resume_from_step != -1
-if resuming:
-    print0(f"Resuming optimization from step {args.resume_from_step}")
-    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+model.to_empty(device=device)
+model.init_weights()
+if model_data is not None:
+    model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
+    with torch.device(device):
+        _patch_missing_keys(model_data, model_config)
     model.load_state_dict(model_data, strict=True, assign=True)
-    del model_data # free up this memory after the copy
+    del model_data
+
+# Resume charges this run from its original start; init-from starts a new stage.
+parent_ledger = ledger_from_meta(init_meta) if init_meta is not None else new_ledger()
+if resuming:
     parent_ledger = ledger_from_meta({"compute_ledger": meta_data["parent_ledger"]})
 
 # -----------------------------------------------------------------------------
@@ -289,6 +331,7 @@ print0(f"Parameter counts:")
 for key, value in param_counts.items():
     print0(f"{key:24s}: {value:,}")
 num_params = param_counts['total']
+print0(f"Matrix weights: {model.num_stored_matmul_params():,} stored, {model.num_matmul_params():,} executed uses/position")
 num_flops_per_token = model.estimate_flops()
 print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 
@@ -305,7 +348,8 @@ ratio_for_scaling = 12 # the data:param ratio used for these extrapolations
 target_tokens = int(ratio_for_scaling * num_scaling_params) # optimal tokens for the model we are about to train
 
 # Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
-d12_ref = build_model_meta(12) # creates the model on meta device
+with torch.device("meta"):
+    d12_ref = GPT(build_scaling_reference_config(model_config, aspect_ratio=args.aspect_ratio))
 D_REF = ratio_for_scaling * get_scaling_params(d12_ref) # compute-optimal d12 training horizon in tokens (measured empirically)
 B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empirically)
 
@@ -319,6 +363,17 @@ if batch_size == -1:
     batch_size = max(1, 2 ** round(math.log2(predicted_batch_size)) // args.max_seq_len) # nearest power of 2 (tokens), in sequences
     print0(f"Auto-computed optimal batch size: {batch_size:,} sequences of {args.max_seq_len:,} tokens")
 total_batch_size = batch_size * args.max_seq_len # tokens per optimization step
+if resuming:
+    if (batch_size <= 0 or args.device_batch_size <= 0 or batch_size % (args.device_batch_size * ddp_world_size)
+            or meta_data["max_seq_len"] != args.max_seq_len or meta_data["total_batch_size"] != total_batch_size):
+        raise ValueError("Resume checkpoint has an inconsistent training layout")
+    positions = total_batch_size * args.resume_from_step
+    if meta_data.get("compute_ledger") is not None:
+        stages = meta_data["compute_ledger"]["stages"]
+        terminal = stages[-1] if stages else {}
+        if (terminal.get("stage") != "base_train" or terminal.get("step") != args.resume_from_step
+                or terminal.get("tokens") != positions or terminal.get("flops") != float(num_flops_per_token * positions)):
+            raise ValueError("Resume checkpoint has inconsistent charged positions or FLOPs")
 
 # 3) Knowing the batch size, we can now calculate a learning rate correction (bigger batch size allows higher learning rates)
 batch_lr_scale = 1.0
@@ -365,6 +420,8 @@ if scaler is not None:
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
 mixture = load_mixture(args.mixture)
+if resuming and meta_data.get("mixture") is not None and meta_data["mixture"] != dict(mixture):
+    raise ValueError("Resume requires the checkpoint's training mixture")
 print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
 train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device, resume_state_dict=dataloader_resume_state_dict)
@@ -375,7 +432,6 @@ x, y, dataloader_state_dict = next(train_loader) # kick off load of the very fir
 # Calculate the number of iterations we will train for and set up the various schedulers
 
 # num_iterations: the training length, always given (--num-iterations)
-assert args.num_iterations > 0, "--num-iterations must be positive"
 num_iterations = args.num_iterations
 print0(f"Number of iterations: {num_iterations:,} steps of {batch_size:,} sequences x {args.max_seq_len:,} tokens")
 total_tokens = total_batch_size * num_iterations # the actual number of tokens we will train for
@@ -531,6 +587,7 @@ while True:
                     "device_batch_size": args.device_batch_size,
                     "max_seq_len": args.max_seq_len,
                     "batch_size": batch_size, # sequences per step
+                    "world_size": ddp_world_size,
                     "total_batch_size": total_batch_size, # tokens per step
                     "dataloader_state_dict": dataloader_state_dict,
                     "mixture": dict(mixture),

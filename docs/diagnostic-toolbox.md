@@ -18,10 +18,11 @@ Run `python -m scripts.diagnostics --help` or `python -m scripts.diagnostics COM
 
 ## D01 Compute and architecture parity
 
-Use [`scripts.plan_budget`](../scripts/plan_budget.py) for projections. Before the pilot, check the actual graph and keep the production estimate separate from the observed short math-SDPA count:
+Use [`scripts.plan_budget`](../scripts/plan_budget.py) for projections. Pass the same architecture flags to the trainer and checker. For example, this checks the C5 graph at its actual width and vocabulary, with a short CPU sequence:
 
 ```bash
-python -m scripts.check_flops --depth 4 --max-seq-len 256
+python -m scripts.check_flops --depth 12 --aspect-ratio 64 --head-dim 128 \
+  --window-pattern L --shared-depth --max-seq-len 16
 python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/runtime.json" \
   runtime --checkpoint "$MODEL_ID" --device cpu --length 16
 ```
@@ -30,6 +31,8 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/runtime.json" 
 
 For PT/SFT charges use actual global sequences, actual stage context and completed loop boundaries, including forward/backward work on scaler skips. Check strict reload and the selected path on the planned runtime before buying a long rung. A candidate needs its own resolved graph and check; a stock graph at the same depth cannot validate it. See the [model cost derivation](architecture-candidates.md#cost-model-and-feasibility-gates) and the [plan's stage reserves](experiment-plan.md#2-price-the-actual-model-and-packed-layout). Leave `--fp8` off unless independently accounted for.
 
+For a trained C6 depth gate, inspect `mid_depth_read` on the `mid_depth_gate` projection in the runtime counts. It reports normalized score RMS, coefficient RMS and the fraction with `|tanh(score)| ≥ 0.95`. A small coefficient or saturation can explain why a trained gate warrants another diagnostic. Neither establishes a score effect or an eligibility rule.
+
 The optional `loop-probe` uses a loaded graph's explicit `diagnostic_loop_logits(tokens, *, passes)` extension:
 
 ```bash
@@ -37,7 +40,7 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/loop.json" \
   loop-probe --model "$MODEL_ID" --examples "$FROZEN_TOKEN_EXAMPLES" --device cpu
 ```
 
-Supply a small frozen JSON array of `{id, tokens, mask}` objects with a binary mask aligned to the full token sequence. Both passes get the same prefix and shifted targets. The receipt binds model, metadata and example bytes, checks full two-pass logits against normal forward, and records per-example NLL and both directions of target top-1 flips. Keep mixed gains and losses visible. This is teacher forcing, not an official greedy score; stock C0 reports non-recurrent without running a second pass.
+Supply a frozen JSON array of `{id, tokens, mask}` objects with a binary mask aligned to the token sequence. Both arms use the same prefix and shifted targets. The receipt pins the model, metadata and examples, checks two-pass logits against ordinary forward, and reports NLL and both directions of top-1 flips. On C5, each visit records its logical slot, projection owner, output RMS and RMS change from the incoming residual; the two-pass result also reports RMS change across the second cycle. Skipping those visits changes the state feeding the mid-stack backout, so this comparison does not isolate the repeated projections. Use it to diagnose teacher-forced behavior, not to predict the official score.
 
 ## D02 Data and token exposure
 
@@ -123,6 +126,18 @@ python -m scripts.diagnostics --run-id "$ROUND" --output "$EVIDENCE/round-result
 ```
 
 The version-1 pairs manifest declares `source_revision`, `panel_sha256`, `paired_seeds` and `pairs` ordered by seed. Each `reference`/`candidate` arm specifies `checkpoint_id`, `run_id`, `layout` (copy it from the launch receipt), and `suite_dir`, plus `checkpoint`, `summary` and `rows` paths with corresponding `*_sha256` pins. Set `launch` to `{receipt, receipt_sha256}` for the official launch. `paired-eval` checks exact keyed membership, reconciles counts, and reports subset wins/losses and stratified item uncertainty under the official macro. Training-seed spread is separate. A small interval or a small gap is not evidence of equivalence.
+
+Use `item-strata` for predeclared contrasts within a development subset. It renders prompts with the pinned tokenizer and records their length; it can also join annotations by `(family, subset, id)`. Annotate operation count, carry, conditions or explicit constraint spans before scoring. Constraint distance measures characters from the end of an annotated span to the end of the released question. It is not a token position or an attention measurement. Unknown labels remain unknown. Hide CUDA devices for this renderer-only command so importing the fixed inference stack cannot probe GPU kernels.
+
+```bash
+CUDA_VISIBLE_DEVICES="" python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/item-strata.json" \
+  item-strata --released data/val --tokenizer "$TOKENIZER" --tokenizer-sha256 "$TOKENIZER_SHA256" \
+  --annotations "$ANNOTATIONS" --annotations-sha256 "$ANNOTATIONS_SHA256"
+```
+
+Pin this receipt in the contrast's prerun manifest along with the split, revision, paired seeds and checkpoint IDs, stratum axis and group boundaries. Pass it to both `official-eval` launches with `--strata-prerun FILE --strata-prerun-sha256 SHA`, and set `strata_prerun` to `{manifest, manifest_sha256}` in the pairs manifest. The comparison reports common-item denominators, gains, losses and extraction or syntax transitions. Use the resulting item IDs for bounded `diagnose` replays. Hashes show the declared contrast was used for both launches; the declaration that it was chosen before seeing results is an attestation. Strata do not change the official macro or checkpoint eligibility.
+
+Set `strata_prerun_sha256` on the candidate trial in the round manifest to use this evidence in `after-round`. If the candidate lost and you want to diagnose it, set `diagnose_checkpoint` to that candidate's ID. This changes the diagnostic focus, not the freeze.
 
 The version-1 round manifest pins `source_revision`, the development `panel_sha256`, and the preregistered `trials` (checkpoint and reference IDs/hashes, run/comparison IDs, feasibility and hashed `evidence` slots). Attach `exposure_matches` and measured spending evidence where relevant; a loop slot also pins `examples` and `examples_sha256`. See the [manifest reader](../scripts/diagnostics/decision.py) for fields for optional evidence. `after-round` only reads receipts: it ranks eligible seed-42 checkpoints by exact development macro, breaks ties by charged FLOPs and checkpoint ID, and proposes a follow-up or reports what blocks one. It does not run training. For audit, use `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` with the same launch options for each member of the selected pair; pin the freeze in the audit pairs manifest too. Do not reopen selection after audit.
 
@@ -214,3 +229,7 @@ In the report, separate training lineage FLOPs, declared `C_data` and exploratio
 ## Implementation checks
 
 Bounded single-thread CPU comparisons in the existing `.venv` preserved exact ordinary and ragged cache parity checks and ragged counts. At 16 positions, elapsed time went from 117.048 to 109.166 ms and peak RSS from 341,076 to 334,792 KiB; at 256 positions, from 1,456.810 to 1,330.401 ms and from 598,568 to 517,736 KiB. Integer rollout charge matched exactly on 1,088 edge and mixed cases (median 110.703 to 5.264 ms). The paired bootstrap was bit-identical on 480 items × 3 seeds over 10,000 draws (494.537 to 480.100 ms). These measurements cover the diagnostic implementations only. They do not measure training throughput, CUDA behavior or official scores.
+
+The step-four integration check used a temporary synthetic cache and two real CPU updates per stage. It started SFT from an explicit pretraining checkpoint, checked the inherited AdamW step and exact ledger, reconciled emitted and consumed tensors, and reloaded the SFT weights through the fixed engine. The separate pretraining check distinguished resume from `--init-from`: the head optimizer step advanced from one to two on resume and restarted at one on the fork. A changed batch layout was rejected.
+
+All eight candidate shapes passed `scripts.check_flops` at their real widths and vocabulary with a 16-token CPU sequence. Materialized C0 tensors, RoPE buffers and logits matched the pinned starter exactly on a small fixture. C3–C7 also ran one synthetic BF16 forward/backward and cached decode at context 1,024 on an RTX 4070 Ti with PyTorch SDPA. Ordinary cache logit differences were at most 0.000489; the two grouped-KV arms also passed unequal-length ragged decode. These checks exercised the graphs and ledgers. They did not benchmark training or the A100 grading path, or score any model.
