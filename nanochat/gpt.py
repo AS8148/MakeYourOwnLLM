@@ -37,6 +37,106 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (quarter context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    mlp_type: str = "relu2"
+    shared_depth: bool = False
+    mid_depth_read: bool = False
+
+    def __post_init__(self):
+        if self.mlp_type not in ("relu2", "swiglu"):
+            raise ValueError(f"Unknown MLP type: {self.mlp_type}")
+        if self.mlp_type == "swiglu" and self.n_embd % 3:
+            raise ValueError("Matched-matrix SwiGLU requires model width divisible by 3")
+        if type(self.shared_depth) is not bool:
+            raise ValueError("shared_depth must be a boolean")
+        if self.shared_depth and self.n_layer != 12:
+            raise ValueError("Shared depth requires 12 logical slots (2 + 4 × 2 + 2)")
+        if type(self.mid_depth_read) is not bool:
+            raise ValueError("mid_depth_read must be a boolean")
+        if self.mid_depth_read and self.n_layer - 2 <= self.n_layer // 2:
+            raise ValueError("Mid-depth read needs its penultimate slot after the retained midpoint")
+
+
+MODEL_ARCHITECTURE_DEFAULTS = {
+    "depth": 12,
+    "aspect_ratio": 64,
+    "head_dim": 128,
+    "max_seq_len": 1024,
+    "window_pattern": "L",
+    "n_kv_head": None,
+    "mlp_type": "relu2",
+    "shared_depth": False,
+    "mid_depth_read": False,
+}
+
+
+def add_model_architecture_arguments(parser, **defaults):
+    """Register the same architecture options for training and measurement."""
+    defaults = _architecture_options(defaults)
+    parser.add_argument("--depth", type=int, default=defaults["depth"], help="logical Transformer depth")
+    parser.add_argument("--aspect-ratio", type=int, default=defaults["aspect_ratio"], help="model_dim = depth * aspect_ratio before head alignment")
+    parser.add_argument("--head-dim", type=int, default=defaults["head_dim"], help="attention head width")
+    parser.add_argument("--max-seq-len", type=int, default=defaults["max_seq_len"], help="maximum context length")
+    parser.add_argument("--window-pattern", default=defaults["window_pattern"], help="sliding-window pattern: L=full, S=quarter context (use S with Flash Attention 3)")
+    parser.add_argument("--n-kv-head", type=int, default=defaults["n_kv_head"], help="number of KV heads (default: one per query head)")
+    parser.add_argument("--mlp-type", choices=("relu2", "swiglu"), default=defaults["mlp_type"], help="ReLU² or matched-matrix SwiGLU")
+    parser.add_argument("--shared-depth", action="store_true", default=defaults["shared_depth"], help="repeat four middle projection sets at depth 12")
+    parser.add_argument("--mid-depth-read", action="store_true", default=defaults["mid_depth_read"], help="add a two-source residual read in the penultimate slot")
+
+
+def _architecture_options(overrides):
+    unknown = overrides.keys() - MODEL_ARCHITECTURE_DEFAULTS.keys()
+    if unknown:
+        raise TypeError(f"Unknown architecture fields: {', '.join(sorted(unknown))}")
+    return {**MODEL_ARCHITECTURE_DEFAULTS, **overrides}
+
+
+def build_model_config(*, vocab_size=32768, **architecture):
+    """Resolve base-train-style options to the exact checkpoint model configuration."""
+    spec = _architecture_options(architecture)
+    depth, aspect_ratio, head_dim, seq_len = (spec[k] for k in ("depth", "aspect_ratio", "head_dim", "max_seq_len"))
+    if min(depth, aspect_ratio, head_dim, seq_len) <= 0 or head_dim % 2:
+        raise ValueError("Depth, aspect ratio and context must be positive, and head width must be positive and even")
+    n_head = -(-depth * aspect_ratio // head_dim)
+    n_kv_head = n_head if spec["n_kv_head"] is None else spec["n_kv_head"]
+    if n_kv_head <= 0 or n_head % n_kv_head:
+        raise ValueError(f"KV head count {n_kv_head} must be a positive divisor of {n_head} query heads")
+    return GPTConfig(
+        sequence_len=seq_len, vocab_size=vocab_size, n_layer=depth, n_embd=n_head * head_dim,
+        n_head=n_head, n_kv_head=n_kv_head, window_pattern=spec["window_pattern"],
+        mlp_type=spec["mlp_type"], shared_depth=spec["shared_depth"],
+        mid_depth_read=spec["mid_depth_read"],
+    )
+
+
+def model_architecture_argv(**architecture):
+    """Render base trainer flags without losing non-stock topology."""
+    spec = _architecture_options(architecture)
+    argv = ["--depth", str(spec["depth"])]
+    for name, default in MODEL_ARCHITECTURE_DEFAULTS.items():
+        if name == "depth" or spec[name] == default:
+            continue
+        argv.append("--" + name.replace("_", "-"))
+        if type(default) is not bool:
+            argv.append(str(spec[name]))
+    return argv
+
+
+def build_scaling_reference_config(config, *, aspect_ratio):
+    """Resolve the stock d12 scaling anchor at the run's shape settings."""
+    return build_model_config(
+        aspect_ratio=aspect_ratio, head_dim=config.n_embd // config.n_head,
+        max_seq_len=config.sequence_len, window_pattern=config.window_pattern, vocab_size=config.vocab_size,
+    )
+
+
+@dataclass
+class _LoopObservations:
+    visits: list[tuple[int, int, torch.Tensor, torch.Tensor]]
+    second_pass_delta_rms: torch.Tensor | None = None
+
+
+def _rms(x):
+    return torch.linalg.vector_norm(x) / x.numel()**0.5
 
 
 def norm(x):
@@ -48,6 +148,12 @@ class Linear(nn.Linear):
     but matmuls run in the activation dtype (typically bf16 from embeddings)."""
     def forward(self, x):
         return F.linear(x, self.weight.to(dtype=x.dtype))
+
+
+class _MidDepthReadGate(Linear):
+    def reset_parameters(self):
+        # Unlike the default Linear constructor, don't advance the stock RNG.
+        nn.init.zeros_(self.weight)
 
 
 def has_ve(layer_idx, n_layer):
@@ -65,7 +171,7 @@ def apply_rotary_emb(x, cos, sin):
     return torch.cat([y1, y2], 3)
 
 class CausalSelfAttention(nn.Module):
-    def __init__(self, config, layer_idx):
+    def __init__(self, config, layer_idx, *, owns_projections=True):
         super().__init__()
         self.layer_idx = layer_idx
         self.n_head = config.n_head
@@ -74,21 +180,23 @@ class CausalSelfAttention(nn.Module):
         self.head_dim = self.n_embd // self.n_head
         assert self.n_embd % self.n_head == 0
         assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
-        self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
-        self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-        self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
+        if owns_projections:
+            self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
+            self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+            self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+            self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None):
+        source = self if source is None else source
         B, T, C = x.size()
 
         # Project the input to get queries, keys, and values
         # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
-        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
-        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+        q = source.c_q(x).view(B, T, self.n_head, self.head_dim)
+        k = source.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+        v = source.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
         # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
         if ve is not None:
@@ -119,39 +227,49 @@ class CausalSelfAttention(nn.Module):
                 window_size=window_size,
                 ragged=kv_cache.ragged,
             )
-            # Advance position after last layer processes
-            if self.layer_idx == kv_cache.n_layers - 1:
-                kv_cache.advance(T)
 
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
-        y = self.c_proj(y)
+        y = source.c_proj(y)
         return y
 
 
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False)
-        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
+        d = config.n_embd
+        gated = config.mlp_type == "swiglu"
+        width = 8 * d // 3 if gated else 4 * d
+        self.c_fc = Linear(d, width, bias=False)
+        self.c_gate = Linear(d, width, bias=False) if gated else None
+        self.c_proj = Linear(width, d, bias=False)
 
     def forward(self, x):
-        x = self.c_fc(x)
-        x = F.relu(x).square()
-        x = self.c_proj(x)
-        return x
+        up = self.c_fc(x)
+        x = F.relu(up).square() if self.c_gate is None else F.silu(self.c_gate(x)) * up
+        return self.c_proj(x)
 
 
 class Block(nn.Module):
-    def __init__(self, config, layer_idx):
+    def __init__(self, config, layer_idx, *, owns_projections=True):
         super().__init__()
-        self.attn = CausalSelfAttention(config, layer_idx)
-        self.mlp = MLP(config)
+        self.attn = CausalSelfAttention(config, layer_idx, owns_projections=owns_projections)
+        self.mlp = MLP(config) if owns_projections else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache):
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
-        x = x + self.mlp(norm(x))
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None):
+        # Shared projections deliberately keep a separate activation-dtype cast
+        # per visit so each gradient accumulates into the FP32 master separately.
+        source_attn = None if source is None else source.attn
+        mlp = self.mlp if source is None else source.mlp
+        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, source_attn)
+        x = x + mlp(norm(x))
         return x
+
+    def projection_count(self):
+        """Count the large projection weights, excluding the logical-slot gate."""
+        return sum(layer.weight.numel() for layer in (self.attn.c_q, self.attn.c_k, self.attn.c_v, self.attn.c_proj)) + sum(
+            parameter.numel() for parameter in self.mlp.parameters()
+        )
 
 
 class GPT(nn.Module):
@@ -171,9 +289,13 @@ class GPT(nn.Module):
         padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
         if padded_vocab_size != config.vocab_size:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
+        # Slots 6–9 own their gates, scalars and KV, but not any large projections.
+        self.block_sources = (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11) if config.shared_depth else tuple(range(config.n_layer))
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
-            "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
+            "h": nn.ModuleList([
+                Block(config, i, owns_projections=i == source) for i, source in enumerate(self.block_sources)
+            ]),
         })
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
         # Per-layer learnable scalars (inspired by modded-nanogpt)
@@ -191,6 +313,17 @@ class GPT(nn.Module):
         head_dim = config.n_embd // config.n_head
         kv_dim = config.n_kv_head * head_dim
         self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(padded_vocab_size, kv_dim) for i in range(config.n_layer) if has_ve(i, config.n_layer)})
+        # Two-source residual retrieval reuses the activation retained for backout.
+        self.mid_depth_read_layer = config.n_layer - 2 if config.mid_depth_read else None
+        self.mid_depth_gate = _MidDepthReadGate(config.n_embd, 1, bias=False) if config.mid_depth_read else None
+        self.mid_depth_gate_scale = config.n_embd ** -0.5 if config.mid_depth_read else None
+        # The topology is fixed. FP8 swaps nn.Linear implementations, not weights
+        # or GEMM shapes, and executes the same forward and two backward matmuls.
+        self._stored_matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+        self._repeated_matmul_params = sum(
+            self.transformer.h[source].projection_count()
+            for i, source in enumerate(self.block_sources) if i != source
+        )
         # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
         # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
@@ -225,11 +358,15 @@ class GPT(nn.Module):
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
         for block in self.transformer.h:
+            if block.mlp is None:
+                continue
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
             torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
+            if block.mlp.c_gate is not None:
+                torch.nn.init.uniform_(block.mlp.c_gate.weight, -s * 0.4, s * 0.4)
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
 
         # Per-layer scalars
@@ -254,6 +391,10 @@ class GPT(nn.Module):
         for block in self.transformer.h:
             if block.attn.ve_gate is not None:
                 torch.nn.init.uniform_(block.attn.ve_gate.weight, 0.0, 0.02)
+
+        # Do this after the stock draws; the optional gate begins as the identity.
+        if self.mid_depth_gate is not None:
+            torch.nn.init.zeros_(self.mid_depth_gate.weight)
 
         # Rotary embeddings
         head_dim = self.config.n_embd // self.config.n_head
@@ -339,14 +480,15 @@ class GPT(nn.Module):
         return num_flops_per_token
 
     def num_matmul_params(self):
-        """
-        The number of parameters that participate in matmuls with the token stream,
-        i.e. contribute 2 FLOPs/param to the forward pass. Counted structurally: every
-        matmul in this model goes through the Linear class, while non-matmul params
-        (embeddings = lookups, per-layer scalars) are nn.Embedding or raw Parameters.
-        """
-        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, Linear))
-        return matmul_params
+        """Matrix weight uses per token, including repeated shared projections."""
+        return self.num_stored_matmul_params() + self._repeated_matmul_params
+
+    def num_stored_matmul_params(self):
+        """Distinct matrix weights, excluding embedding lookups and scalars."""
+        # A graph subclass may register additional projections after GPT.__init__.
+        if type(self) is not GPT:
+            return sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+        return self._stored_matmul_params
 
     def estimate_decode_flops(self, context_len):
         """
@@ -405,6 +547,8 @@ class GPT(nn.Module):
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
         transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
         scalars = self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel() + self.smear_lambda.numel() + self.backout_lambda.numel()
+        if self.mid_depth_gate is not None:
+            scalars += self.mid_depth_gate.weight.numel()
         total = wte + value_embeds + lm_head + transformer_matrices + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
         return {
@@ -428,8 +572,10 @@ class GPT(nn.Module):
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
-        smear_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params)
+        small_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
+        if self.mid_depth_gate is not None:
+            small_params.append(self.mid_depth_gate.weight)
+        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(small_params)
 
         # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
@@ -443,7 +589,7 @@ class GPT(nn.Module):
             dict(kind='adamw', params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale * 0.5, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.01),
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
-            dict(kind='adamw', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
+            dict(kind='adamw', params=small_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         ]
         # Muon groups (matrix params, grouped by shape for stacking)
         for shape in sorted({p.shape for p in matrix_params}):
@@ -459,6 +605,42 @@ class GPT(nn.Module):
         return optimizer
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
+        logits = self._forward_logits(idx, kv_cache)
+        if targets is not None:
+            return F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1),
+                                   ignore_index=-1, reduction=loss_reduction)
+        return logits
+
+    @property
+    def diagnostic_loop_logits(self):
+        # A stock graph is not recurrent; the diagnostic tool detects no hook.
+        return self._diagnostic_loop_logits if self.config.shared_depth else None
+
+    @torch.inference_mode()
+    def _diagnostic_loop_logits(self, tokens, *, passes, return_metrics=False):
+        """Teacher-forced C5 ablation; metrics are opt-in and do not affect logits."""
+        if type(passes) is not int or passes not in (1, 2):
+            raise ValueError("Loop diagnostics require one or two passes")
+        observations = _LoopObservations([]) if return_metrics else None
+        logits = self._forward_logits(tokens, None, skip_second_pass=passes == 1, loop_observations=observations)
+        if observations is None:
+            return logits
+        scalars = [scalar for _, _, output, change in observations.visits for scalar in (output, change)]
+        if observations.second_pass_delta_rms is not None:
+            scalars.append(observations.second_pass_delta_rms)
+        numbers = torch.stack(scalars).tolist()  # one batched host transfer for the arm
+        visits = tuple(
+            {"slot": slot, "matrix_owner": owner, "output_rms": numbers[2 * i], "residual_change_rms": numbers[2 * i + 1]}
+            for i, (slot, owner, _, _) in enumerate(observations.visits)
+        )
+        return {
+            "logits": logits,
+            "logical_visits": visits,
+            "visit_activation_rms": tuple(visit["output_rms"] for visit in visits if 2 <= visit["slot"] <= 9),
+            "second_pass_delta_rms": numbers[-1] if passes == 2 else None,
+        }
+
+    def _forward_logits(self, idx, kv_cache, *, skip_second_pass=False, loop_observations=None):
         B, T = idx.size()
 
         # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
@@ -480,38 +662,55 @@ class GPT(nn.Module):
         x = norm(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
+        first = x[:, :1]
         if kv_cache is None:
-            # Training / naive generate: full sequence available, use fast slice
             assert T > 1, "Training forward pass should have T > 1"
-            gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
-            x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
-            # KV cache inference: read prev embedding from cache, store current for next step
-            x_pre_smear = kv_cache.prev_embedding
+            # Capture the pre-smear embedding for the next decode or chunk.
+            prev_embedding = kv_cache.prev_embedding
             kv_cache.prev_embedding = x[:, -1:, :]
-            if T > 1:
-                # Prefill: apply smear to positions 1+, same as training
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
-                x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
-            elif x_pre_smear is not None:
-                # Decode: single token, use cached prev embedding
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
-                x = x + gate * x_pre_smear
+            if prev_embedding is not None:
+                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(first[..., :24]))
+                first = first + gate * prev_embedding
+        if T > 1:
+            gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
+            x = torch.cat([first, x[:, 1:] + gate * x[:, :-1]], dim=1)
+        else:
+            x = first
 
         # Forward the trunk of the Transformer
         x0 = x  # save initial normalized embedding for x0 residual
         n_layer = self.config.n_layer
         backout_layer = n_layer // 2  # cache at halfway point
-        x_backout = None
-        for i, block in enumerate(self.transformer.h):
+        x_backout = x
+        blocks = self.transformer.h
+        read_layer = self.mid_depth_read_layer
+        for i, source in enumerate(self.block_sources):
+            if skip_second_pass and i != source:
+                if i == backout_layer:
+                    x_backout = x  # residual at the normal backout boundary, bypassing slot 6
+                continue
+            if loop_observations is not None:
+                visit_input = x.float()  # residual before this slot's scale and x0 blend
+                if i == 6:
+                    cycle_input = visit_input
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+            if i == read_layer:
+                score = self.mid_depth_gate(x_backout - x) * self.mid_depth_gate_scale
+                x = x + (0.2 * torch.tanh(score)) * x_backout
             ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
+            x = blocks[i](x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source])
+            if loop_observations is not None:
+                visit_output = x.float()
+                loop_observations.visits.append((i, source, _rms(visit_output), _rms(visit_output - visit_input)))
+                if i == 9:
+                    loop_observations.second_pass_delta_rms = _rms(visit_output - cycle_input)
             if i == backout_layer:
                 x_backout = x
+        if kv_cache is not None:
+            kv_cache.advance(T)
         # Subtract mid-layer residual to remove low-level features before logit projection
-        if x_backout is not None:
-            x = x - self.backout_lambda.to(x.dtype) * x_backout
+        x = x - self.backout_lambda.to(x.dtype) * x_backout
         x = norm(x)
 
         # Forward the lm_head (compute logits)
@@ -519,15 +718,7 @@ class GPT(nn.Module):
         logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
         logits = logits[..., :self.config.vocab_size] # slice to remove padding
         logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        logits = softcap * torch.tanh(logits / softcap) # squash the logits
-
-        if targets is not None:
-            # training: given the targets, compute and return the loss
-            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
-            return loss
-        else:
-            # inference: just return the logits directly
-            return logits
+        return softcap * torch.tanh(logits / softcap) # squash the logits
 
     @torch.inference_mode()
     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):

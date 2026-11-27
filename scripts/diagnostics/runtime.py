@@ -42,15 +42,25 @@ def _measure(model, call, *, train=False, cache_starts=None):
 
     projections, attention = [], []
     reference_by_shape, pending_flags = {}, []
+    gate_activity = []
+    mid_depth_gate = getattr(model, "mid_depth_gate", None)
     sdpa = F.scaled_dot_product_attention
 
-    def record_projection(module, args, _output):
+    def record_projection(module, args, output):
         x = args[0]
         projections.append({
             "module": names[module], "input_shape": list(x.shape),
             "weight_shape": list(module.weight.shape), "input_gradient": x.requires_grad,
             "weight_gradient": module.weight.requires_grad,
         })
+        if module is mid_depth_gate:
+            score = output.detach() * model.mid_depth_gate_scale
+            signed = score.tanh()
+            gate_activity.append((projections[-1], (
+                score.float().square().mean().sqrt(),
+                (0.2 * signed).float().square().mean().sqrt(),
+                (signed.float().abs() >= 0.95).float().mean(),
+            )))
 
     def record_attention(q, k, v, *args, **kwargs):
         slot = len(attention)
@@ -118,13 +128,23 @@ def _measure(model, call, *, train=False, cache_starts=None):
         scalars.append(loss)
         if finite is not None:
             scalars.append(finite)
+    gate_start = len(scalars)
+    scalars.extend(value for _, measurements in gate_activity for value in measurements)
     values = torch.stack(scalars).tolist() if scalars else []
     for (slot, _), flag in zip(pending_flags, values):
         attention[slot]["matches_independent_causal_window"] = bool(flag)
+    for i, (projection, _) in enumerate(gate_activity):
+        score, coefficient, saturation = values[gate_start + 3 * i:gate_start + 3 * (i + 1)]
+        projection["mid_depth_read"] = {
+            "slot": model.mid_depth_read_layer,
+            "normalized_score_rms": score if math.isfinite(score) else None,
+            "coefficient_rms": coefficient if math.isfinite(coefficient) else None,
+            "saturated_fraction_at_abs_tanh_0_95": saturation if math.isfinite(coefficient) else None,
+        }
     if train:
         loss = values[len(pending_flags)]
         result = {"loss": loss if math.isfinite(loss) else None,
-                  "finite_gradients": finite is not None and bool(values[-1]),
+                  "finite_gradients": finite is not None and bool(values[len(pending_flags) + 1]),
                   "absent_gradient_parameters": absent}
     projection_flops = sum(
         2 * math.prod(p["input_shape"][:-1]) * math.prod(p["weight_shape"])
@@ -515,7 +535,11 @@ def _run(args):
         metadata_step = metadata.get("step")
         if stage == "rl" and "step" not in metadata and terminal.get("stage") == "rl" and terminal.get("model_tag") == tag:
             metadata_step = terminal.get("step")
-        if type(metadata_step) is not int or metadata_step != step or set(metadata["model_config"]) != set(GPTConfig.__dataclass_fields__):
+        config_keys = set(metadata["model_config"])
+        config_fields = set(GPTConfig.__dataclass_fields__)
+        legacy_defaults = {"window_pattern", "mlp_type", "shared_depth", "mid_depth_read"}
+        if (type(metadata_step) is not int or metadata_step != step
+                or not config_fields - legacy_defaults <= config_keys <= config_fields):
             raise ValueError("checkpoint step/config is inconsistent or not fully resolved")
         if args.tokenizer_dir:
             raise ValueError("a cached checkpoint must use the fixed cache tokenizer")

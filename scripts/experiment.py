@@ -1,0 +1,941 @@
+"""Resolve or explicitly launch one preregistered focused experiment action."""
+
+import argparse
+from contextlib import redirect_stdout, suppress
+from dataclasses import asdict
+from functools import cache
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+from time import perf_counter
+from unittest.mock import patch
+
+from scripts.diagnostics import decision, rl_accounting
+from scripts.diagnostics.decision import require, sha256
+from scripts.diagnostics.release import SEAL_SHA256
+from scripts.diagnostics.runtime import source_revision
+
+ROOT = Path(__file__).resolve().parents[1]
+LOCK = Path("configs/data/focused.lock.json")
+DATA = Path("configs/data/focused.json")
+MIXTURE = Path("configs/mixtures/focused.json")
+RELEASED = Path("data/val")
+CAP = decision.CAP
+CANDIDATES = {
+    "C0": {"depth": 12, "aspect_ratio": 64},
+    "C1": {"depth": 16, "aspect_ratio": 40},
+    "C2": {"depth": 8, "aspect_ratio": 112},
+    "C3": {"depth": 12, "aspect_ratio": 64, "n_kv_head": 2},
+    "C4": {"depth": 12, "aspect_ratio": 64, "mlp_type": "swiglu"},
+    "C5": {"depth": 12, "aspect_ratio": 64, "shared_depth": True},
+    "C6": {"depth": 12, "aspect_ratio": 64, "mid_depth_read": True},
+    "C7": {"depth": 12, "aspect_ratio": 64, "n_kv_head": 2, "mlp_type": "swiglu"},
+}
+STAGES = rl_accounting.CHECKPOINT_DIRS
+COMPLEMENT = "focused_tinygsm_complement_v9"
+COVERAGE_WEIGHT = "0.0047651042242467939"
+DISTRIBUTED = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")
+SOURCE_PATHS = ("scripts", "nanochat", "tasks", "solvers", "catalog_pt_code_election.py")
+OFFLINE = {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+COMMON = ("schema_version", "run_id", "action", "cache_dir", "evidence_dir", "lock_sha256")
+LINEAGE = ("candidate", "seed", "layout", "lineage_cap_flops")
+ACTION_FIELDS = {
+    "prepare": (("workers", "prepare_rl"), ()),
+    "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id",)),
+    "sft": ((*LINEAGE, "parent", "sft", "reference_checkpoint_id"), ()),
+    "evaluate": (("layout", "checkpoint", "development"), ("reference_checkpoint_id", "strata_prerun")),
+    "rl": ((*LINEAGE, "parent", "rl", "reference_checkpoint_id"), ()),
+}
+APPROVAL_CHECKS = {
+    "prepare": {"fresh_cache_and_storage"},
+    "train": {"legal_inputs", "D01_selected_path_and_runtime", "D02_endpoint_exposure", "D03_measured_systems", "D04_replay_layout", "immutable_inputs", "occupied_time_and_release_reserve"},
+    "sft": {"legal_inputs", "D01_selected_path_and_runtime", "D02_endpoint_exposure", "D03_measured_systems", "D04_replay_layout", "immutable_inputs", "occupied_time_and_release_reserve"},
+    "evaluate": {"development_only_before_freeze", "checkpoint_and_reference_preregistered", "immutable_inputs", "external_offline_isolation"},
+    "rl": {"legal_inputs", "D01_selected_path_and_runtime", "D06_usable_credit", "immutable_inputs", "occupied_time_and_release_reserve", "external_offline_isolation"},
+}
+
+
+def _fields(value, required, optional=()):
+    require(isinstance(value, dict), f"expected an object with {', '.join(required)}")
+    missing, extra = set(required) - value.keys(), value.keys() - set(required) - set(optional)
+    require(not (missing or extra), f"missing fields {sorted(missing)}; unknown fields {sorted(extra)}")
+    return value
+
+
+def _int(value, name, minimum=1):
+    require(type(value) is int and value >= minimum, f"{name} must be an integer >= {minimum}")
+    return value
+
+
+def _tag(value):
+    require(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", value), f"invalid ID/tag: {value!r}")
+    return value
+
+
+def _identity(value):
+    require(decision.checkpoint_id(value), f"expected explicit stage:tag:step, got {value!r}")
+    stage, tag, step = value.split(":")
+    require(step == str(int(step)) and int(step) > 0, f"invalid checkpoint step: {value}")
+    return stage, _tag(tag), int(step)
+
+
+def _path(root, value):
+    require(decision.text(value) and "\0" not in value, f"invalid path: {value!r}")
+    path = root / value
+    require(path == path.resolve(), f"path may not traverse symlinks or '..': {path}")
+    return path
+
+
+def _digest(path, expected):
+    require(decision.digest(expected), f"missing SHA-256 pin: {path}")
+    require(path == path.resolve() and path.is_file(), f"missing or unsafe file: {path}")
+    require(sha256(path) == expected, f"digest mismatch: {path}")
+    return expected
+
+
+def _pin(root, slot):
+    _fields(slot, ("path", "sha256"))
+    path = _path(root, slot["path"])
+    return path, _digest(path, slot["sha256"])
+
+
+def _disjoint(a, b):
+    return not a.is_relative_to(b) and not b.is_relative_to(a)
+
+
+def _layout(value):
+    _fields(value, ("device", "dtype", "backend", "world_size"))
+    world = _int(value["world_size"], "world_size")
+    device, dtype, backend = (value[k] for k in ("device", "dtype", "backend"))
+    require(device in ("cpu", "cuda", "mps") and (world == 1 or device == "cuda"), "distributed execution requires CUDA")
+    require(dtype in ("float32", "bfloat16") and backend in ("PyTorch SDPA", "FA3"), "unsupported dtype/backend")
+    require(backend != "FA3" or (device, dtype) == ("cuda", "bfloat16"), "FA3 requires CUDA BF16")
+    return value
+
+
+def _command(module, *args, world=1, **flags):
+    result = [sys.executable, "-B", "-m"]
+    if world > 1:
+        result += ["torch.distributed.run", "--standalone", f"--nproc-per-node={world}", "--module"]
+    result += [module, *(str(a) for a in args)]
+    for name, value in flags.items():
+        flag = "--" + name.replace("_", "-")
+        if value is True:
+            result.append(flag)
+        elif value is not False and value is not None:
+            result.extend((flag, str(value)))
+    return result
+
+
+def _diagnostic(plan, command, *, output=None, world=1, **flags):
+    args = ["--run-id", plan["run_id"]]
+    if output is not None:
+        args.extend(("--output", output))
+    return _command("scripts.diagnostics", *args, command, world=world, **flags)
+
+
+def _recipe(root, expected):
+    require(expected == SEAL_SHA256, "run must use the active focused recipe lock")
+    _digest(root / LOCK, SEAL_SHA256)
+    lock = decision.read_object(root / LOCK)
+    for name, pin in lock["repository_inputs"]["files"].items():
+        _digest(root / name, pin)
+    _digest(root / MIXTURE, lock["pretrain_mixture_sha256"])
+    return lock
+
+
+def _recipe_command(evidence):
+    return _command("scripts.data_audit", "recipe", config=DATA, release_lock=LOCK,
+                    pretrain_mixture=MIXTURE, verify_exposure=True, output=evidence / "recipe.json")
+
+
+@cache
+def _model(candidate):
+    # Planning must not initialize CUDA's optional kernel downloader or materialize weights.
+    with patch.dict(os.environ, OFFLINE | {"CUDA_VISIBLE_DEVICES": ""}), redirect_stdout(sys.stderr):
+        import torch
+        from nanochat.gpt import GPT, build_model_config, build_scaling_reference_config, model_architecture_argv
+
+        spec = dict(CANDIDATES[candidate], head_dim=128, max_seq_len=1024, window_pattern="L")
+        config = build_model_config(**spec)
+        reference_config = build_scaling_reference_config(config, aspect_ratio=spec["aspect_ratio"])
+        with torch.device("meta"):
+            model = GPT(config)
+            reference = model if config == reference_config else GPT(reference_config)
+        counts = model.num_scaling_params()
+        reference_counts = reference.num_scaling_params()
+        scaling, ref = (c["transformer_matrices"] + c["lm_head"] for c in (counts, reference_counts))
+        flops = _int(model.estimate_flops(), "model FLOPs per position")
+    argv = model_architecture_argv(**spec)
+    for name, value in {
+        "aspect-ratio": spec["aspect_ratio"], "head-dim": spec["head_dim"], "max-seq-len": config.sequence_len,
+        "window-pattern": config.window_pattern, "n-kv-head": config.n_kv_head, "mlp-type": config.mlp_type,
+    }.items():
+        if f"--{name}" not in argv:
+            argv.extend((f"--{name}", str(value)))
+    return asdict(config), flops, argv, 0.28 * (scaling / ref)
+
+
+def _sft_recipe(options, lock):
+    recipe = options["recipe"]
+    v9 = lock["sft_mixture"]["spec"]
+    parts = v9.split(",")
+    names = [part.split(":", 1)[0] for part in parts]
+    require(recipe in ("v9", "coverage", "repeat", "expansion", "locked-aliases"), f"unknown SFT recipe: {recipe!r}")
+    require(("complement_train_count" in options) == (recipe == "expansion"), "complement_train_count is expansion-only")
+    require(("mixture" in options) == (recipe == "locked-aliases"), "mixture is only allowed for the locked-aliases treatment")
+    if recipe == "locked-aliases":
+        mixture = options["mixture"]
+        require(decision.text(mixture), "locked-aliases requires an inline mixture")
+        names = []
+        for entry in mixture.split(","):
+            name, sep, weight = entry.strip().partition(":")
+            require(name in lock["sources"]["sft"], f"SFT alias is not in the active lock: {name!r}")
+            amount = float(weight) if sep else 1.0
+            require(math.isfinite(amount) and amount > 0, "SFT weights must be positive and finite")
+            names.append(name)
+        return mixture, {name: lock["sources"]["sft"][name] for name in names}
+    if recipe != "v9":
+        parts = [f"{name}:{COVERAGE_WEIGHT if name == COMPLEMENT else '1'}" for name in names]
+        if recipe in ("repeat", "expansion"):
+            replacement = None
+            if recipe == "expansion":
+                count = _int(options["complement_train_count"], "complement_train_count")
+                prefix = int(float(COVERAGE_WEIGHT) * count)
+                require(0 < 2 * prefix < count, "invalid expanded complement prefix")
+                weight = (2 * prefix + 0.25) / count
+                require(int(weight * count) == 2 * prefix, "expanded complement does not give the declared count")
+                replacement = f"{COMPLEMENT}:{weight!r}"
+            parts = [p for part, name in zip(parts, names, strict=True)
+                     for p in ([replacement] if replacement and name == COMPLEMENT else [part, part])]
+    return ",".join(parts), {name: lock["sources"]["sft"][name] for name in names}
+
+
+def _accumulation(batch, micro, world, minimum):
+    accumulation, remainder = divmod(batch, _int(micro, "device_batch_size") * world)
+    require(remainder == 0 and accumulation >= minimum, "global batch does not admit the requested rank layout/accumulation")
+    return accumulation
+
+
+def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data, flags, parent=None, architecture=(), observe=None):
+    positions = batch * plan["model_config"]["sequence_len"] * steps
+    module = "scripts.base_train" if stage == "base" else "scripts.chat_sft"
+    if observe is not None:
+        _fields(observe, (), ("telemetry", "consumed_max_steps"))
+        evidence = Path(plan["evidence_dir"])
+        if "telemetry" in observe:
+            window = _fields(observe["telemetry"], ("start", "steps"))
+            start = _int(window["start"], "telemetry start", 0)
+            length = _int(window["steps"], "telemetry steps")
+            require(start < steps and length <= 200, "telemetry window must start within planned updates and sample at most 200")
+            flags |= dict(diagnostics_run_id=plan["run_id"])
+            flags |= dict(telemetry=str(evidence / f"{stage}-metrics.jsonl"), telemetry_start=start, telemetry_steps=length)
+        if "consumed_max_steps" in observe:
+            limit = _int(observe["consumed_max_steps"], "consumed_max_steps")
+            require(limit == steps, "terminal consumed receipt requires consumed_max_steps equal to planned steps")
+            flags |= dict(consumed_receipts=str(evidence / f"{stage}-consumed"),
+                          diagnostics_run_id=plan["run_id"], consumed_max_steps=limit)
+    return {
+        "checkpoint_id": f"{stage}:{tag}:{steps}", "parent": parent, "positions": positions,
+        "flops": positions * plan["flops_per_position"], "accumulation": accumulation, "data": data,
+        "argv": _command(module, *architecture, world=plan["layout"]["world_size"], run="dummy",
+                         device_type=plan["layout"]["device"], batch_size=batch, device_batch_size=micro,
+                         num_iterations=steps, embedding_lr=0.3, unembedding_lr=0.008, save_every=-1, **flags),
+        "user_config": flags | {"batch_size": batch, "device_batch_size": micro, "num_iterations": steps,
+                                "device_type": plan["layout"]["device"], "save_every": -1, "run": "dummy",
+                                "embedding_lr": 0.3, "unembedding_lr": 0.008},
+    }
+
+
+def _sft(plan, options, lock, parent):
+    _fields(options, ("tag", "recipe", "device_batch_size", "load_optimizer"),
+            ("steps", "cap_flops", "complement_train_count", "mixture", "observe"))
+    tag, micro = _tag(options["tag"]), options["device_batch_size"]
+    source, parent_tag, parent_step = _identity(parent)
+    require(("steps" in options) != ("cap_flops" in options), "SFT needs exactly one of steps or cap_flops")
+    if "cap_flops" in options:
+        require(source == "sft", "initial SFT must specify its exposure in exact steps")
+        cap = _int(options["cap_flops"], "incremental SFT cap_flops")
+        require(cap <= CAP, "incremental SFT cap exceeds strict course cap")
+        steps, shortfall = divmod(cap, plan["flops_per_position"] * 32 * 1024)
+        _int(steps, "affordable SFT steps")
+    else:
+        steps, shortfall = _int(options["steps"], "SFT steps"), None
+    load = options["load_optimizer"]
+    require(type(load) is int and load in (0, 1), "load_optimizer must be 0 or 1")
+    accumulation = _accumulation(32, micro, plan["layout"]["world_size"], 2)
+    mixture, sources = _sft_recipe(options, lock)
+    require(source in ("base", "sft") and tag != parent_tag, "SFT needs a distinct output tag and an explicit base/SFT parent")
+    flags = dict(source=source, model_tag=parent_tag, model_step=parent_step, output_tag=tag, mixture=mixture,
+                 max_seq_len=1024, matrix_lr=0.02, load_optimizer=load, init_lr_frac=0.8, warmup_ratio=0.0,
+                 warmdown_ratio=0.5, final_lr_frac=0.0, val_every=-1, eval_every=200, eval_tokens=10 * 524288)
+    stage = _training_stage(plan, "sft", tag=tag, steps=steps, batch=32, micro=micro, accumulation=accumulation,
+                            flags=flags, data={"sft": sources}, parent=parent, observe=options.get("observe"))
+    return stage | {"shortfall_flops": shortfall}
+
+
+def _train(plan, manifest, lock, architecture, decay):
+    pt = _fields(manifest["pt"], ("tag", "device_batch_size"), ("cap_flops", "steps", "from_lineage_cap", "matrix_lr", "observe"))
+    require(len(pt.keys() & {"cap_flops", "steps", "from_lineage_cap"}) == 1,
+            "PT needs exactly one of cap_flops, steps or from_lineage_cap")
+    tag = _tag(pt["tag"])
+    sft = _sft(plan, manifest["sft"], lock, f"base:{tag}:1")
+    per_update = plan["flops_per_position"] * 512 * 1024
+    if "steps" in pt:
+        steps, budget = _int(pt["steps"], "PT steps"), None
+    else:
+        if "from_lineage_cap" in pt:
+            require(pt["from_lineage_cap"] is True, "from_lineage_cap must be true")
+            budget = plan["lineage_cap_flops"] - sft["flops"]
+        else:
+            budget = _int(pt["cap_flops"], "PT cap_flops")
+            require(budget <= CAP, "PT cap exceeds strict course cap")
+        steps = _int(budget // per_update, "affordable PT steps")
+    micro = pt["device_batch_size"]
+    accumulation = _accumulation(512, micro, plan["layout"]["world_size"], 1)
+    lr = pt.get("matrix_lr", 0.02)
+    require(type(lr) in (int, float) and 0 < lr <= sys.float_info.max, "matrix_lr must be finite and positive")
+    lr = float(lr)
+    flags = dict(model_tag=tag, seed=plan["seed"], mixture=str(MIXTURE), weight_decay=decay, matrix_lr=lr,
+                 scalar_lr=0.5, warmup_steps=40, warmdown_ratio=0.65, final_lr_frac=0.05,
+                 eval_every=250, eval_tokens=20 * 524288, sample_every=-1)
+    base = _training_stage(plan, "base", tag=tag, steps=steps, batch=512, micro=micro, accumulation=accumulation,
+                           architecture=architecture, flags=flags, data={"pretrain": lock["sources"]["pretrain"]},
+                           observe=pt.get("observe"))
+    # PT cap and total cap are separate independent ceilings, not alternate schedules.
+    plan["pt_shortfall_flops"] = budget - base["flops"] if budget is not None else None
+    plan["effective_pt_cap_flops"] = budget
+    plan["stages"] = [base, _sft(plan, manifest["sft"], lock, base["checkpoint_id"])]
+    plan["planned_lineage_flops"] = base["flops"] + sft["flops"]
+    require(plan["planned_lineage_flops"] <= plan["lineage_cap_flops"], "planned PT/SFT exceeds strict lineage cap")
+
+
+def _checkpoint_paths(base, identity):
+    stage, tag, step = _identity(identity)
+    directory = base / STAGES[stage] / tag
+    require(directory == directory.resolve(), f"unsafe checkpoint directory: {directory}")
+    return directory / f"model_{step:06d}.pt", directory / f"meta_{step:06d}.json"
+
+
+def _snapshot_checkpoint(base, identity, *, saved_model_sha=None):
+    model, metadata = _checkpoint_paths(base, identity)
+    for path in (model, metadata):
+        require(path == path.resolve() and path.is_file() and path.stat().st_size > 0, f"missing exact checkpoint file: {path}")
+    model_sha = saved_model_sha if saved_model_sha is not None else sha256(model)
+    return dict(checkpoint_id=identity, checkpoint_sha256=model_sha, metadata_sha256=sha256(metadata)), decision.read_object(metadata)
+
+
+def _checkpoint(root, base, slot, revision):
+    _fields(slot, ("result", "checkpoint_id", "checkpoint_sha256", "metadata_sha256"))
+    result_path, _ = _pin(root, slot["result"])
+    result = decision.read_object(result_path)
+    require(result.get("schema_version") == 1 and result.get("scope") == "completed_explicit_experiment_launch"
+            and result.get("action") in ("train", "sft", "rl") and result.get("source_revision") == revision
+            and result.get("lock_sha256") == SEAL_SHA256 and result.get("cache_dir") == str(base),
+            "checkpoint must bind a completed pinned launch in this cache, checkout and lock")
+    pins = {key: slot[key] for key in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")}
+    record = next((r for r in result["checkpoints"] if all(r.get(k) == v for k, v in pins.items())), None)
+    require(record is not None, "checkpoint/metadata pins do not match the completed launch")
+    model, path = _checkpoint_paths(base, pins["checkpoint_id"])
+    require(all(decision.digest(pins[k]) for k in ("checkpoint_sha256", "metadata_sha256")), "invalid checkpoint digests")
+    # Render is read-only and does not hash multi-GB weights. Execute checks those bytes before launch.
+    require(model == model.resolve() and model.is_file(), f"missing exact checkpoint: {model}")
+    _digest(path, pins["metadata_sha256"])
+    meta = decision.read_object(path)
+    stage, tag, step = _identity(pins["checkpoint_id"])
+    tail = meta["compute_ledger"]["stages"][-1]
+    require(meta.get("step", tail.get("step") if stage == "rl" else None) == step and tail["step"] == step
+            and tail["model_tag"] == tag and tail["stage"] == ("base_train" if stage == "base" else stage)
+            and meta["model_config"] == result["model_config"], "checkpoint metadata identity or model config mismatch")
+    exact = _int(record["lineage_flops"], "recorded exact lineage FLOPs")
+    require(exact <= CAP and decision.number(meta["compute_ledger"]["train_flops"])
+            and meta["compute_ledger"]["train_flops"] <= CAP, "parent ledger exceeds the strict cap")
+    if stage != "rl":
+        require(meta["compute_ledger"]["train_flops"] == exact, "stock PT/SFT ledger differs from recorded exact charge")
+    return pins | {"lineage_flops": exact, "model_file": str(model), "metadata_file": str(path),
+                   "candidate": result["candidate"], "seed": result["seed"], "layout": result["layout"],
+                   "model_config": meta["model_config"], "result_sha256": slot["result"]["sha256"],
+                   "originating_run_id": _tag(result["run_id"]), "reference_checkpoint_id": result.get("reference_checkpoint_id"),
+                   "optimizer_sha256": record.get("optimizer_sha256")}
+
+
+def _suite(root, slot, base, evidence):
+    _fields(slot, ("path", "panel_sha256"))
+    path = _path(root, slot["path"])
+    released = root / RELEASED
+    require(_disjoint(path, released) and _disjoint(path, base) and _disjoint(path, evidence),
+            "development suite must be separate from released data, cache and outputs")
+    manifest, _ = decision.build_partitions(released)
+    panel = manifest["panels"]["development"]
+    require(slot["panel_sha256"] == panel["panel_sha256"], "development-only panel digest mismatch")
+    expected_files = panel["file_sha256"]
+    require({p.name for p in path.iterdir()} == set(expected_files), "development suite must contain only the frozen family files")
+    for name, expected in expected_files.items():
+        _digest(path / name, expected)
+    return path, panel
+
+
+def _prepare(plan, manifest, root, evidence):
+    workers = _int(manifest["workers"], "workers")
+    require(type(manifest["prepare_rl"]) is bool, "prepare_rl must be boolean")
+    config = decision.read_object(root / DATA)
+    rest = ",".join([name for name in config["pretrain"] if name != "fineweb"] + list(config["sft"]))
+    plan["commands"] = {
+        "fineweb": _command("scripts.prepare_data", config=DATA, only="fineweb", num_workers=workers),
+        "tokenizer": _command("scripts.tok_train"),
+        "election": _command("catalog_pt_code_election", release_lock=LOCK, num_workers=workers),
+        "remaining": _command("scripts.prepare_data", config=DATA, only=rest, num_workers=workers),
+    }
+    if manifest["prepare_rl"]:
+        plan["commands"]["fixed_rl_inputs"] = _command("scripts.prepare_data", rl=True, num_workers=workers)
+    plan["commands"]["recipe"] = _recipe_command(evidence)
+
+
+def _rl(plan, options, lock, parent, evidence):
+    _fields(options, ("tag", "math_tokens", "code_tokens", "data_fingerprints"))
+    budget = {domain: _int(options[f"{domain}_tokens"], f"{domain}_tokens", 0) for domain in rl_accounting.DOMAINS}
+    require(0 < sum(budget.values()) < 2**53, "RL needs a positive combined integer budget below 2**53")
+    require(_identity(parent["checkpoint_id"])[0] == "sft", "fixed RL requires an explicit SFT parent")
+    require(plan["reference_checkpoint_id"] == parent["checkpoint_id"], "RL requires the same-parent no-RL control")
+    world = plan["layout"]["world_size"]
+    require(rl_accounting.PROBLEMS % world == 0, "RL rank count must divide the stock global problem count")
+    sources = options["data_fingerprints"]
+    required = {source for d, amount in budget.items() if amount for source in rl_accounting.SOURCES[d]}
+    require(isinstance(sources, dict) and sources.keys() == required and all(decision.digest(pin) for pin in sources.values()),
+            "RL launch must pin each active official prepared stream")
+    tag = _tag(options["tag"])
+    require(tag != _identity(parent["checkpoint_id"])[1], "RL output must have a distinct tag")
+    require(parent["lineage_flops"] < plan["lineage_cap_flops"], "no lineage budget remains for RL")
+    plan["rl_launch"] = {
+        "schema_version": 1, "run_id": plan["run_id"], "source_revision": plan["source_revision"],
+        "parent_checkpoint_id": parent["checkpoint_id"], "parent_checkpoint_sha256": parent["checkpoint_sha256"],
+        "parent_metadata_sha256": parent["metadata_sha256"], "tokenizer_sha256": lock["tokenizer_sha256"],
+        "output_tag": tag, "world_size": world, "budget": budget, "data_fingerprints": sources,
+        "device_type": plan["layout"]["device"], "stock_run": "dummy", "save_every": 100,
+    }
+    plan["commands"] = {
+        "preflight": _diagnostic(plan, "rl-accounting-preflight", output=evidence / "rl-preflight.json", launch=evidence / "rl-launch.json"),
+        "capture_after_pinning_preflight": _diagnostic(plan, "rl-accounting-capture", world=world,
+            launch=evidence / "rl-launch.json", capture_dir=evidence / "capture", preflight=evidence / "rl-preflight.json"),
+        "seal": _diagnostic(plan, "rl-accounting-seal", output=evidence / "rl-seal.json", launch=evidence / "rl-launch.json",
+                            capture_dir=evidence / "capture"),
+    }
+
+
+def resolve(manifest, *, root=ROOT, revision=None):
+    """Validate a run spec and render argv; never create files or run training/scoring."""
+    require(isinstance(manifest, dict) and isinstance(manifest.get("action"), str)
+            and manifest["action"] in ACTION_FIELDS, "unknown experiment action")
+    action = manifest["action"]
+    required, optional = ACTION_FIELDS[action]
+    _fields(manifest, (*COMMON, *required), ("source_revision", *optional))
+    require(type(manifest["schema_version"]) is int and manifest["schema_version"] == 1, "unsupported experiment manifest schema")
+    revision = source_revision() if revision is None else revision
+    require(isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision), "could not identify exact checkout revision")
+    require(manifest.get("source_revision", revision) == revision, "manifest source revision differs from current checkout")
+    base, evidence = (_path(root, manifest[key]) for key in ("cache_dir", "evidence_dir"))
+    require(_disjoint(base, root) and _disjoint(evidence, base) and not root.is_relative_to(evidence)
+            and _disjoint(evidence, root / "data"), "cache/evidence/released directories must remain separate from inputs")
+    lock = _recipe(root, manifest["lock_sha256"])
+    require(all(_disjoint(evidence, root / path) for path in (*SOURCE_PATHS, ".git", "configs")),
+            "evidence directory must remain outside executable source and pinned config directories")
+    course = decision.check_course_files(tuple(dict.fromkeys((*decision.EVALUATOR_COURSE_PATHS, *rl_accounting.COURSE_FILES,
+                                                            "nanochat/dataset.py"))), root=root)
+    plan = {"schema_version": 1, "run_id": _tag(manifest["run_id"]), "action": action,
+            "scope": "resolved_plan_not_execution_evidence", "source_revision": revision,
+            "source_revision_pinned": "source_revision" in manifest, "course_revision": decision.COURSE_REVISION,
+            "protected_source_sha256": course, "lock_sha256": SEAL_SHA256,
+            "cache_dir": str(base), "evidence_dir": str(evidence),
+            "tokenizer_sha256": lock["tokenizer_sha256"], "token_bytes_sha256": lock["token_bytes_sha256"]}
+    if action == "prepare":
+        _prepare(plan, manifest, root, evidence)
+        return plan
+    plan["layout"] = _layout(manifest["layout"])
+    if "reference_checkpoint_id" in manifest:
+        _identity(manifest["reference_checkpoint_id"])
+        plan["reference_checkpoint_id"] = manifest["reference_checkpoint_id"]
+    if action == "evaluate":
+        suite, panel = _suite(root, manifest["development"], base, evidence)
+        checkpoint = _checkpoint(root, base, manifest["checkpoint"], revision)
+        require(plan["run_id"] == checkpoint["originating_run_id"],
+                "evaluation run_id must be the originating checkpoint's run_id; use a separate evidence directory")
+        if checkpoint["reference_checkpoint_id"] is not None:
+            require(plan.get("reference_checkpoint_id") == checkpoint["reference_checkpoint_id"],
+                    "evaluation must keep the completed branch's preregistered reference")
+        require(plan.get("reference_checkpoint_id") != checkpoint["checkpoint_id"], "development comparison cannot reference itself")
+        plan.update(checkpoint=checkpoint, development=dict(path=str(suite), panel_sha256=panel["panel_sha256"]),
+                    candidate=checkpoint["candidate"], seed=checkpoint["seed"], model_config=checkpoint["model_config"])
+        strata = {}
+        if "strata_prerun" in manifest:
+            path, pin = _pin(root, manifest["strata_prerun"])
+            strata = {"strata_prerun": str(path), "strata_prerun_sha256": pin}
+        plan["commands"] = {"official": _diagnostic(plan, "official-eval", output=evidence / "official.json",
+            model=checkpoint["checkpoint_id"], expect_checkpoint_sha256=checkpoint["checkpoint_sha256"],
+            panel="development", released=root / RELEASED, suite=suite, summary=evidence / "summary.json",
+            rows=evidence / "rows.jsonl", stdout=evidence / "official.log", device_type=plan["layout"]["device"],
+            world_size=plan["layout"]["world_size"], **strata)}
+        return plan
+    candidate, seed = manifest["candidate"], manifest["seed"]
+    require(isinstance(candidate, str) and candidate in CANDIDATES, "unknown architecture candidate")
+    require(type(seed) is int and -(2**63) <= seed < 2**64, "seed must be a supported torch initialization integer")
+    line_cap = _int(manifest["lineage_cap_flops"], "lineage_cap_flops")
+    require(line_cap <= CAP, "lineage_cap_flops exceeds strict course cap")
+    config, flops, architecture, decay = _model(candidate)
+    plan.update(candidate=candidate, seed=seed, model_config=config, flops_per_position=flops, lineage_cap_flops=line_cap)
+    if action == "train":
+        _train(plan, manifest, lock, architecture, decay)
+    else:
+        parent = _checkpoint(root, base, manifest["parent"], revision)
+        require((parent["candidate"], parent["seed"], parent["model_config"]) == (candidate, seed, config),
+                "parent candidate, seed or model config differs from plan")
+        plan["parent"] = parent
+        if action == "rl":
+            _rl(plan, manifest["rl"], lock, parent, evidence)
+            return plan
+        require(_identity(parent["checkpoint_id"])[0] == "sft", "extra SFT needs the exact SFT comparison parent")
+        stage = _sft(plan, manifest["sft"], lock, parent["checkpoint_id"])
+        require(not stage["user_config"]["load_optimizer"] or parent["layout"] == plan["layout"],
+                "warm start requires identical parent and child layouts")
+        plan["stages"] = [stage]
+        plan["planned_lineage_flops"] = parent["lineage_flops"] + stage["flops"]
+        require(plan["planned_lineage_flops"] <= line_cap, "planned extra SFT exceeds strict lineage cap")
+    require(plan.get("reference_checkpoint_id") not in {s["checkpoint_id"] for s in plan["stages"]}, "reference cannot be this branch")
+    plan["commands"] = {"recipe": _recipe_command(evidence)}
+    return plan
+
+
+def _authorize(plan, manifest_sha, approval, approval_sha, *, allow_downloads, isolated_offline):
+    action = plan["action"]
+    require(plan["source_revision_pinned"], "execution requires an explicit source_revision in the manifest")
+    require(bool(allow_downloads) == (action == "prepare"), "only fresh prepare requires --allow-downloads")
+    require(bool(isolated_offline) == (action in ("evaluate", "rl")), "evaluation and RL require --isolated-offline; it is not a sandbox")
+    require(approval is not None and approval_sha is not None, "execution requires a pinned independent approval")
+    _digest(approval, approval_sha)
+    evidence = decision.read_object(approval)
+    _fields(evidence, ("schema_version", "scope", "manifest_sha256", "operator", "reviewer", "checks", "basis", "occupied_gpu_seconds", "release_reserve_gpu_seconds"))
+    require(type(evidence["schema_version"]) is int and evidence["schema_version"] == 1
+            and evidence["scope"] == "operator_attested_independent_launch_review"
+            and evidence["manifest_sha256"] == manifest_sha
+            and all(decision.text(evidence[k]) for k in ("operator", "reviewer", "basis"))
+            and evidence["operator"].strip().casefold() != evidence["reviewer"].strip().casefold(),
+            "approval must attest independent launch review for the exact manifest bytes")
+    require(isinstance(evidence["checks"], dict) and evidence["checks"].keys() == APPROVAL_CHECKS[action]
+            and all(value is True for value in evidence["checks"].values()), "launch approval checks are incomplete")
+    _int(evidence["occupied_gpu_seconds"], "occupied_gpu_seconds", 0)
+    _int(evidence["release_reserve_gpu_seconds"], "release_reserve_gpu_seconds", 0)
+    return evidence
+
+
+def _write(path, value):
+    with path.open("x", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2, sort_keys=True, allow_nan=False)
+        stream.write("\n")
+
+
+def _source_gate(root, revision):
+    require(source_revision() == revision, "checkout revision changed after resolving the plan")
+    # Keep manifests, run logs and unrelated proposal edits out of this check.
+    changed = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_PATHS], cwd=root)
+    require(not changed, "launch requires a committed, clean executable source tree")
+
+
+def _environment(plan):
+    require(not any(name in os.environ for name in DISTRIBUTED), "invoke the experiment runner outside torchrun workers")
+    env = dict(os.environ)
+    # Do not inherit module injection or alternate tokenizer/cache/dtype configuration.
+    for key in ("PYTHONPATH", "PYTHONHOME", "DIAGNOSTICS_SOURCE_REVISION", *OFFLINE):
+        env.pop(key, None)
+    env.update(NANOCHAT_BASE_DIR=plan["cache_dir"], DIAGNOSTICS_SOURCE_REVISION=plan["source_revision"],
+               PYTHONNOUSERSITE="1", WANDB_MODE="disabled")
+    if plan["action"] != "prepare":
+        env.update(OFFLINE, NANOCHAT_DTYPE=plan["layout"]["dtype"])
+        if plan["layout"]["world_size"] > 1:
+            env.setdefault("OMP_NUM_THREADS", "1")
+        if plan["layout"]["device"] != "cuda":
+            env["CUDA_VISIBLE_DEVICES"] = ""
+    return env
+
+
+class _Terminated(KeyboardInterrupt):
+    pass
+
+
+def _run(root, env, argv, log):
+    start = perf_counter()
+    child = pending = None
+
+    def interrupt(signum, _frame):
+        nonlocal pending
+        if pending is None:
+            pending = signum
+            # Popen can create the child before returning its handle. Don't raise
+            # until the launcher owns a handle it can signal and reap.
+            if child is not None:
+                raise _Terminated(signum)
+
+    previous_int = signal.signal(signal.SIGINT, interrupt)
+    previous_term = signal.signal(signal.SIGTERM, interrupt)
+    try:
+        with log.open("x", encoding="utf-8") as stream:
+            if pending is not None:
+                raise _Terminated(pending)
+            child = subprocess.Popen(argv, cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+            if pending is not None:
+                raise _Terminated(pending)
+            code = child.wait()
+    except KeyboardInterrupt as error:
+        if child is not None:
+            signum = error.args[0] if isinstance(error, _Terminated) else signal.SIGINT
+            pending = signum  # ignore repeat signals until both child and group are cleaned up
+            with suppress(ProcessLookupError):
+                os.killpg(child.pid, signum)
+            try:
+                child.wait(timeout=35)  # allow torchrun to complete its own worker shutdown
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                pass
+            finally:
+                # Descendants that ignore the first signal must not outlive the launch.
+                with suppress(ProcessLookupError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous_term)
+        signal.signal(signal.SIGINT, previous_int)
+    require(code == 0, f"command exited {code}; see {log}")
+    return perf_counter() - start
+
+
+def _runtime_gate(plan, root, env, evidence):
+    # Use a fresh interpreter with exactly the same environment as the launched tools.
+    code = """import json, sys
+from scripts.diagnostics.decision import _official_layout
+layout = _official_layout(sys.argv[1], int(sys.argv[2]))
+if sys.argv[1] == 'mps':
+    import torch
+    if not torch.backends.mps.is_available():
+        raise RuntimeError('requested MPS backend is unavailable')
+print(json.dumps(layout))
+"""
+    requested = plan["layout"]
+    path = evidence / "runtime-layout.log"
+    _run(root, env, [sys.executable, "-B", "-c", code, requested["device"], str(requested["world_size"])], path)
+    observed = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+    require(observed["device_type"] == requested["device"] and observed["dtype"] == f"torch.{requested['dtype']}"
+            and observed["backend"] == requested["backend"] and observed["world_size"] == requested["world_size"],
+            "runtime layout differs from plan; no automatic backend or dtype fallback")
+    return observed
+
+
+def _verify_built(groups, base):
+    """Check loader-visible payloads once against the locked logical-content digests."""
+    from nanochat.datapipe import content_sha256
+    from scripts.data_audit.built import _files, _fingerprint
+
+    for kind, sources in groups.items():
+        for name, expected in sources.items():
+            directory = base / "data" / name if kind == "pretrain" else base / "data" / "sft" / name
+            path = directory / "manifest.json"
+            require(path.resolve() == path, f"unsafe built source: {path}")
+            built = decision.read_object(path)
+            actual = {p.relative_to(directory).as_posix(): p for paths in _files(directory, kind).values() for p in paths}
+            declared = {item["file"]: item["content_sha256"] for item in built["outputs"]}
+            require(actual.keys() == declared.keys() and len(declared) == len(built["outputs"])
+                    and _fingerprint(built["spec"], built["pipeline_version"], declared) == built["fingerprint"] == expected,
+                    f"built output roster or logical fingerprint differs from the lock: {name}")
+            for file, digest in declared.items():
+                payload = actual[file]
+                require(payload.resolve() == payload and content_sha256(str(payload)) == digest, f"built content digest mismatch: {payload}")
+
+
+def _tokenizer(plan, base):
+    _digest(base / "tokenizer/tokenizer.pkl", plan["tokenizer_sha256"])
+    _digest(base / "tokenizer/token_bytes.pt", plan["token_bytes_sha256"])
+
+
+def _verify_checkpoint(checkpoint):
+    for name in ("checkpoint", "metadata"):
+        path = Path(checkpoint["model_file" if name == "checkpoint" else "metadata_file"])
+        _digest(path, checkpoint[f"{name}_sha256"])
+
+
+def _optimizer_shards(base, identity, world):
+    model, _ = _checkpoint_paths(base, identity)
+    step = _identity(identity)[2]
+    expected = {f"optim_{step:06d}_rank{rank}.pt" for rank in range(world)}
+    require({p.name for p in model.parent.glob(f"optim_{step:06d}_rank*.pt")} == expected,
+            f"wrong optimizer shard roster for {identity}; refusing a fresh-state fallback")
+    shards = {name: model.parent / name for name in sorted(expected)}
+    for path in shards.values():
+        require(path == path.resolve() and path.is_file() and path.stat().st_size > 0, f"missing or unsafe optimizer shard: {path}")
+    return shards
+
+
+def _consumed_pins(plan, stage, kind, step):
+    directory = stage["user_config"].get("consumed_receipts")
+    if directory is None:
+        return None, None, []
+    world = plan["layout"]["world_size"]
+    inputs = {"schema_version": 1, "basis": "consumed", "stage": kind, "completed_step": step,
+              "run_id": plan["run_id"], "source_revision": plan["source_revision"]}
+    model_sha = metadata_sha = None
+    pins = []
+    for rank in range(world):
+        path = Path(directory) / f"consumed_{kind}_{step:06d}_rank{rank}.json"
+        row = decision.read_object(path)
+        require(row["rank"] == rank and all(row[key] == value for key, value in inputs.items()),
+                f"consumed evidence does not bind the launched rank and endpoint: {path}")
+        hashes = row["checkpoint_model_sha256"], row["checkpoint_meta_sha256"]
+        require(all(decision.digest(value) for value in hashes) and (rank == 0 or hashes == (model_sha, metadata_sha)),
+                f"consumed rank evidence disagrees on checkpoint digests: {path}")
+        model_sha, metadata_sha = hashes
+        pins.append({"path": str(path), "sha256": sha256(path)})
+    return model_sha, metadata_sha, pins
+
+
+
+def _checked_stage(plan, stage, base, parent_meta, pretrain_mixture):
+    identity = stage["checkpoint_id"]
+    # The native rank-zero recorder already hashed the saved model if enabled.
+    kind, tag, step = _identity(identity)
+    model_sha, metadata_sha, consumed = _consumed_pins(plan, stage, kind, step)
+    record, meta = _snapshot_checkpoint(base, identity, saved_model_sha=model_sha)
+    if consumed:
+        require(record["metadata_sha256"] == metadata_sha, "saved metadata differs from the consumed checkpoint seal")
+        record["consumed_receipts"] = consumed
+    ledger = meta["compute_ledger"]
+    expected_prefix = [] if parent_meta is None else parent_meta["compute_ledger"]["stages"]
+    inherited = 0 if parent_meta is None else int(parent_meta["compute_ledger"]["train_flops"])
+    tail = ledger["stages"][-1]
+    total = inherited + stage["flops"]
+    require(type(meta["step"]) is int and meta["step"] == step and meta["model_config"] == plan["model_config"]
+            and ledger["stages"][:-1] == expected_prefix
+            and meta["max_seq_len"] == plan["model_config"]["sequence_len"]
+            and meta["batch_size"] == stage["user_config"]["batch_size"]
+            and meta["device_batch_size"] == stage["user_config"]["device_batch_size"]
+            and meta["total_batch_size"] * step == tail["tokens"] == stage["positions"]
+            and tail["stage"] == ("base_train" if kind == "base" else "sft")
+            and (tail["model_tag"], tail["step"], tail["data"]) == (tag, step, stage["data"])
+            and tail["flops"] == stage["flops"] and ledger["train_flops"] == total <= plan["lineage_cap_flops"]
+            and all(meta["user_config"].get(key) == value for key, value in stage["user_config"].items()),
+            f"realized stage metadata/ledger does not match intended endpoint: {identity}")
+    if kind == "base":
+        require(tail.get("init_from") is None and meta["user_config"].get("resume_from_step") == -1
+                and meta["user_config"].get("fp8") is False and list(tail["mixture"].items()) == pretrain_mixture,
+                "PT metadata indicates a different mixture, non-fresh or FP8 run")
+    else:
+        require(tail["parent"] == stage["parent"] and tail["mixture"] == stage["user_config"]["mixture"], "SFT parent/mixture mismatch")
+    shards = _optimizer_shards(base, identity, plan["layout"]["world_size"])
+    return record | {"lineage_flops": total, "optimizer_sha256": {name: sha256(path) for name, path in shards.items()}}, meta
+
+
+def _train_action(plan, manifest, root, env, base, evidence, times):
+    verified = decision.read_object(evidence / "recipe.json")
+    require(verified["status"] == "passed" and verified["exposure"]["status"] == "passed", "locked exposure verification failed")
+    mixture = [tuple(part) for part in verified["exposure"]["pretrain_weights"]]
+    options = manifest["sft"]
+    if options["recipe"] == "expansion":
+        built = decision.read_object(base / "data" / "sft" / COMPLEMENT / "manifest.json")
+        require(built["counts"]["train"] == options["complement_train_count"], "expansion train count differs from the built complement")
+    records = []
+    parent = plan.get("parent")
+    if parent is not None:
+        _verify_checkpoint(parent)
+    parent_meta = decision.read_object(Path(parent["metadata_file"])) if parent else None
+    for stage in plan["stages"]:
+        kind, tag, _ = _identity(stage["checkpoint_id"])
+        warm = bool(stage["user_config"].get("load_optimizer"))
+        if warm:
+            shards = _optimizer_shards(base, stage["parent"], plan["layout"]["world_size"])
+            # A previous stage in this same invocation just pinned these files.
+            if not records:
+                pins = parent["optimizer_sha256"]
+                require(isinstance(pins, dict) and pins.keys() == shards.keys(), "parent result does not pin every optimizer shard")
+                for name, path in shards.items():
+                    _digest(path, pins[name])
+        # Reserve the tag atomically, then require exactly the planned terminal checkpoint.
+        (base / STAGES[kind] / tag).mkdir(parents=True)
+        log = evidence / f"{kind}.log"
+        times[kind] = _run(root, env, stage["argv"], log)
+        if warm:
+            with log.open(encoding="utf-8", errors="replace") as stream:
+                require(any("Loaded optimizer state from pretrained checkpoint" in line for line in stream),
+                        "stock rank zero did not report an optimizer warm-start")
+        record, parent_meta = _checked_stage(plan, stage, base, parent_meta, mixture)
+        if kind == "sft":
+            record["warm_start"] = {"requested": warm, "rank_zero_reported_load": warm}
+        records.append(record)
+    return records
+
+
+def _evaluate_action(plan, root, env, evidence, actual_layout, times):
+    checkpoint = plan["checkpoint"]
+    # Native capture checks the pinned weight hash and before/after snapshots.
+    _digest(Path(checkpoint["metadata_file"]), checkpoint["metadata_sha256"])
+    times["official"] = _run(root, env, [*plan["commands"]["official"], "--execute", "--isolated-offline"], evidence / "capture.log")
+    receipt_path = evidence / "official.json"
+    receipt = decision.read_object(receipt_path)
+    require(receipt["tool"] == "official-eval" and receipt["status"] == "ok" and receipt["source_revision"] == plan["source_revision"]
+            and receipt["run_id"] == plan["run_id"] and receipt["panel"] == "development"
+            and receipt["panel_sha256"] == plan["development"]["panel_sha256"] and receipt["layout"] == actual_layout
+            and all(receipt[k] == checkpoint[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256"))
+            and receipt["before"] == receipt["after"]
+            and all(receipt["after"][k]["sha256"] == plan[f"{k}_sha256"] for k in ("tokenizer", "token_bytes")),
+            "official receipt failed the plan's checkpoint, metadata, layout, panel or tokenizer binding")
+    return {"path": str(receipt_path), "sha256": sha256(receipt_path)}
+
+
+def _fixed_rl_manifest_pins(root, base, names):
+    from nanochat.datapipe import NGRAM, NGRAM_SHORT, PIPELINE_VERSION, exclude_signature, suite_signature
+    from nanochat.rl import PROBLEM_SOURCES, excluded_problems
+
+    suite = suite_signature([str(root / RELEASED)])
+    pins = {}
+    for name in names:
+        path = base / "data" / "rl" / name / "manifest.json"
+        require(path.resolve() == path, f"unsafe fixed RL manifest: {path}")
+        manifest = decision.read_object(path)
+        config = manifest["decontamination"]
+        require((manifest["name"], manifest["kind"], manifest["pipeline_version"], manifest["spec"]) ==
+                (name, "rl", PIPELINE_VERSION, PROBLEM_SOURCES[name])
+                and (config["suites"], config["ngram"], config["ngram_short"], config.get("exclude")) ==
+                (suite, NGRAM, NGRAM_SHORT, exclude_signature(excluded_problems(name)))
+                and decision.digest(manifest["fingerprint"]), f"source does not match stock --rl preparation: {name}")
+        pins[name] = manifest["fingerprint"]
+    return pins
+
+
+def _rl_action(plan, root, env, base, evidence, times):
+    parent = plan["parent"]
+    sources = plan["rl_launch"]["data_fingerprints"]
+    require(_fixed_rl_manifest_pins(root, base, sources) == sources, "fixed RL input fingerprints differ from launch pins")
+    _write(evidence / "rl-launch.json", plan["rl_launch"])
+    commands = plan["commands"]
+    times["preflight"] = _run(root, env, commands["preflight"], evidence / "rl-preflight.log")
+    preflight_path = evidence / "rl-preflight.json"
+    preflight = decision.read_object(preflight_path)
+    upper = _int(preflight["bound"]["upper_lineage_flops"], "RL lineage upper bound")
+    require(preflight["status"] == "ok" and preflight["scope"] == rl_accounting.PREFLIGHT_SCOPE
+            and preflight["model"]["config"] == plan["model_config"] and preflight["inherited_flops"] == parent["lineage_flops"]
+            and upper <= plan["lineage_cap_flops"], "RL built-prompt upper bound or parent exceeds the pinned run cap")
+    preflight_pin = sha256(preflight_path)
+    times["capture"] = _run(root, env, [*commands["capture_after_pinning_preflight"], "--preflight-sha256", preflight_pin,
+                                        "--execute", "--isolated-offline"], evidence / "rl-capture.log")
+    times["seal"] = _run(root, env, commands["seal"], evidence / "rl-seal.log")
+    seal = decision.read_object(evidence / "rl-seal.json")
+    seal_path = evidence / "capture/manifest.json"
+    require(seal["status"] == "partial" and seal["scope"] == "sealed_rank_streams_pending_audit", "missing stock RL stream seal")
+    _digest(Path(parent["metadata_file"]), parent["metadata_sha256"])
+    _digest(seal_path, seal["manifest_sha256"])
+    identity = seal["checkpoint_id"]
+    require(_identity(identity)[:2] == ("rl", plan["rl_launch"]["output_tag"]), "RL seal names a different output tag")
+    record, metadata = _snapshot_checkpoint(base, identity)
+    proof = rl_accounting.verify_lineage(seal_path, source_revision=plan["source_revision"], checkpoint_id=identity,
+        checkpoint_sha256=record["checkpoint_sha256"], metadata_sha256=record["metadata_sha256"], metadata=metadata,
+        parent_checkpoint_sha256=parent["checkpoint_sha256"], parent_metadata_sha256=parent["metadata_sha256"],
+        parent_metadata=decision.read_object(Path(parent["metadata_file"])), model=preflight["model"],
+        world_size=plan["layout"]["world_size"])
+    exact = _int(proof["lineage_flops_using_inherited_ledger"], "observed RL lineage FLOPs")
+    require(exact <= upper and proof["selected_checkpoint_is_terminal"] and proof["preflight_sha256"] == preflight_pin
+            and proof["manifest_sha256"] == seal["manifest_sha256"], "RL realized ledger exceeds reserve or differs from the stock seal")
+    _write(evidence / "rl-accounting.json", {"schema_version": 1, "tool": "rl-accounting", **proof})
+    return record | {"lineage_flops": exact, "rl_manifest_sha256": proof["manifest_sha256"]}
+
+
+def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downloads=False, isolated_offline=False, root=ROOT):
+    reviewed = _authorize(plan, manifest_sha, approval, approval_sha, allow_downloads=allow_downloads,
+                          isolated_offline=isolated_offline)
+    action = plan["action"]
+    _source_gate(root, plan["source_revision"])
+    env = _environment(plan)
+    base, evidence = Path(plan["cache_dir"]), Path(plan["evidence_dir"])
+    require(not evidence.exists(), "evidence directory must be fresh; never resume or overwrite an experiment")
+    if action == "prepare":
+        require(not base.exists() or (base.is_dir() and not any(base.iterdir())), "fresh preparation requires an empty cache")
+    else:
+        _tokenizer(plan, base)
+    for stage in plan.get("stages", []):
+        model, _ = _checkpoint_paths(base, stage["checkpoint_id"])
+        require(not model.parent.exists(), f"output checkpoint tag exists: {model.parent}")
+    if action == "rl":
+        model, _ = _checkpoint_paths(base, f"rl:{plan['rl_launch']['output_tag']}:1")
+        require(not model.parent.exists(), f"RL output checkpoint tag exists: {model.parent}")
+    evidence.mkdir(parents=True)
+    _write(evidence / "attempt.json", {"scope": "attempt_not_completion_evidence", "manifest_sha256": manifest_sha,
+        "approval_sha256": approval_sha, "approval": reviewed, "plan": plan, "allow_downloads": allow_downloads,
+        "isolated_offline_operator_attestation": isolated_offline})
+    if action == "prepare":
+        base.mkdir(parents=True, exist_ok=True)
+        _write(base / ".focused-preparation.json", {"manifest_sha256": manifest_sha})
+    actual_layout = None if action == "prepare" else _runtime_gate(plan, root, env, evidence)
+    started = perf_counter()
+    times = {}
+    result = {k: plan[k] for k in ("schema_version", "run_id", "action", "source_revision", "cache_dir", "lock_sha256")}
+    result.update(scope="completed_explicit_experiment_launch", manifest_sha256=manifest_sha, approval_sha256=approval_sha)
+    if action in ("prepare", "train", "sft"):
+        for name, argv in plan["commands"].items():
+            times[name] = _run(root, env, argv, evidence / f"{name}.log")
+        groups = decision.read_object(root / LOCK)["sources"] if action == "prepare" else {}
+        for stage in plan.get("stages", []):
+            for kind, sources in stage["data"].items():
+                groups.setdefault(kind, {}).update(sources)
+        hash_start = perf_counter()
+        _verify_built(groups, base)
+        times["built_payload_hashes"] = perf_counter() - hash_start
+    if action == "prepare" and manifest["prepare_rl"]:
+        names = dict.fromkeys(source for group in rl_accounting.SOURCES.values() for source in group)
+        result["prepared_rl_source_fingerprints"] = _fixed_rl_manifest_pins(root, base, names)
+    if action in ("train", "sft"):
+        result["checkpoints"] = _train_action(plan, manifest, root, env, base, evidence, times)
+    if action == "evaluate":
+        result["official_eval"] = _evaluate_action(plan, root, env, evidence, actual_layout, times)
+    if action == "rl":
+        result["checkpoints"] = [_rl_action(plan, root, env, base, evidence, times)]
+    _source_gate(root, plan["source_revision"])
+    _tokenizer(plan, base)
+    result.update({k: plan[k] for k in ("candidate", "seed", "layout", "model_config", "reference_checkpoint_id") if k in plan})
+    result.update(runtime_layout=actual_layout, phase_elapsed_seconds=times, elapsed_seconds=perf_counter() - started)
+    _write(evidence / "result.json", result)
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--execute", action="store_true", help="launch the single resolved action instead of just printing its plan")
+    parser.add_argument("--approval", type=Path, help="independent operator-reviewed approval of the exact manifest")
+    parser.add_argument("--approval-sha256")
+    parser.add_argument("--allow-downloads", action="store_true", help="authorize network-enabled fresh cache preparation only")
+    parser.add_argument("--isolated-offline", action="store_true", help="attest external network-off, no-secrets isolation and immutable inputs")
+    args = parser.parse_args(argv)
+    try:
+        require(args.execute or not any((args.allow_downloads, args.isolated_offline, args.approval, args.approval_sha256)),
+                "authorization flags require --execute")
+        manifest_path = args.manifest.resolve(strict=True)
+        manifest_sha = sha256(manifest_path)
+        manifest = decision.read_object(manifest_path)
+        require(sha256(manifest_path) == manifest_sha, "manifest changed while reading")
+        plan = resolve(manifest)
+        if args.execute:
+            approval = args.approval.resolve(strict=True) if args.approval else None
+            result = execute(plan, manifest, manifest_sha, approval, args.approval_sha256,
+                             allow_downloads=args.allow_downloads, isolated_offline=args.isolated_offline)
+        else:
+            result = plan | {"manifest_sha256": manifest_sha, "required_approval_checks": sorted(APPROVAL_CHECKS[plan["action"]])}
+        print(json.dumps(result, indent=2, allow_nan=False))
+    except KeyboardInterrupt as error:
+        signum = error.args[0] if isinstance(error, _Terminated) else signal.SIGINT
+        parser.exit(128 + signum, f"{parser.prog}: interrupted\n")
+    except (OSError, ValueError, IndexError, KeyError, RuntimeError, TypeError, subprocess.SubprocessError) as exc:
+        parser.exit(2, f"{parser.prog}: {exc}\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -22,7 +22,7 @@ def add_training_arguments(parser):
     parser.add_argument("--telemetry-update-elements", type=int, default=0,
                         help="Probe this many prefix elements of the first optimizer tensor per group on rank zero (0–4096)")
     parser.add_argument("--consumed-receipts", help="Write rank-local used-batch receipts at saved checkpoint boundaries")
-    parser.add_argument("--diagnostics-run-id", help="Run identity used by the matching emitted-stream trace")
+    parser.add_argument("--diagnostics-run-id", help="Bind measured telemetry and consumed batches to this run ID without enabling external logging")
     parser.add_argument("--consumed-max-steps", type=int, default=200, help="Bound consumed receipt recording to this many steps")
 
 
@@ -71,9 +71,11 @@ class _TrainingTelemetry:
         self.completed = 0
         self.loss_contract = loss_contract
         self.initial_index = start_index
+        diagnostic_id = getattr(args, "diagnostics_run_id", None)
         self.provenance = {
             "schema_version": 1, "tool": "telemetry", "scope": "measured", "stage": stage,
-            "run_id": args.run, "source_revision": os.getenv("DIAGNOSTICS_SOURCE_REVISION"),
+            "run_id": diagnostic_id or args.run, "run_id_is_explicit": bool(diagnostic_id),
+            "source_revision": os.getenv("DIAGNOSTICS_SOURCE_REVISION"),
             "launch_id": uuid4().hex if rank == 0 else None,
             "resumed_from_step": resumed_from_step,
             "checkpoint_tag": checkpoint_tag, "initial_loop_index": start_index,
@@ -288,6 +290,8 @@ def _telemetry_command(args):
                     row = json.loads(line)
                     if row.get("schema_version") != 1 or row.get("tool") != "telemetry" or not row.get("launch_id"):
                         raise ValueError(f"Not a v1 training telemetry receipt with a launch ID: {path}")
+                    if row.get("run_id_is_explicit") is True and row["run_id"] != args.run_id:
+                        raise ValueError(f"Measured telemetry run ID does not match --run-id: {path}")
                     observed = (row["stage"], row["source_revision"], row["run_id"], row["checkpoint_tag"], row["launch_id"])
                     if ((stage is not None and stage != row["stage"]) or
                             (identity is not None and identity != observed)):
@@ -341,7 +345,8 @@ def _telemetry_command(args):
             "scope": "measured" if args.metrics else "derived", "stage": stage, "source_revision": revision,
             "timing": timing, "steps": rows, "terminal": terminal, "sources": sources, "update_counts": counts,
             "first_sampled_adjacent_lr_decrease_loop_index": first_lr_decrease,
-            "launch_id": identity[-1] if identity else None, "measured_loss": loss_summary,
+            "launch_id": identity[-1] if identity else None, "source_run_id": identity[2] if identity else None,
+            "measured_loss": loss_summary,
             "notes": ["Timing strata use loop index 0–10 vs 11+; compilation may extend beyond that split.",
                       "Measured rates use the slowest rank per attempt; stdout is rank zero only.",
                       "Host and CUDA-stream spans can overlap; CUDA spans include stream gaps, not a kernel sum.",

@@ -1,14 +1,17 @@
 """Read-only diagnostics for fixed RL receipts and explicit recurrent graph ablations."""
 
 import hashlib
+import inspect
 import json
 import math
 import os
 import re
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from time import perf_counter
+from unittest.mock import patch
 
 
 _DOMAINS = ("math", "code")
@@ -304,14 +307,16 @@ def _rl_command(args):
 class LoopOutput:
     """Optional sparse stats returned by a loaded graph's diagnostic_loop_logits hook.
 
-    `logits` is the normal LM output after the configured suffix. Activation RMS
-    uses every element of each logical shared-block visit; `second_pass_delta_rms`
-    uses the elementwise difference between cycle-entry and cycle-exit hidden states.
+    `logits` is the LM output after the configured suffix. The legacy activation
+    RMS array contains shared-block visits only. `logical_visits` also identifies
+    each executed slot and its matrix owner, with output and residual-change RMS.
+    `second_pass_delta_rms` compares the residual at cycle entry and exit.
     """
 
     logits: object
     visit_activation_rms: tuple[float, ...] = ()
     second_pass_delta_rms: float | None = None
+    logical_visits: tuple[dict, ...] = ()
 
 
 def compare_loop(model, examples, device, *, tolerance=1e-5):
@@ -331,6 +336,10 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
     if not isinstance(examples, list) or not 1 <= len(examples) <= 16:
         raise ValueError("Supply 1–16 frozen token examples")
     _number(tolerance, "loop tolerance")
+    try:
+        metrics_kwargs = {"return_metrics": True} if "return_metrics" in inspect.signature(hook).parameters else {}
+    except (TypeError, ValueError):
+        metrics_kwargs = {}  # Legacy callable without an inspectable signature.
     device = torch.device(device)
     model.eval()
     rows = []
@@ -355,17 +364,19 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
             for passes in (1, 2):
                 start = perf_counter()
                 # Both arms start from the same frozen values, even for in-place graph extensions.
-                output = hook(tokens.clone(), passes=passes)
+                output = hook(tokens.clone(), passes=passes, **metrics_kwargs)
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
                 elapsed.append(perf_counter() - start)
-                if not isinstance(output, LoopOutput):
+                if isinstance(output, dict):
+                    output = LoopOutput(**output)
+                elif not isinstance(output, LoopOutput):
                     output = LoopOutput(output)
                 if output.logits.shape != (1, tokens.shape[1], model.config.vocab_size):
                     raise ValueError("diagnostic_loop_logits must return [batch, sequence, vocab] logits")
                 full = output.logits
                 full_finite.append(full.isfinite().all())
-                stats.append((output.visit_activation_rms, output.second_pass_delta_rms))
+                stats.append((output.visit_activation_rms, output.second_pass_delta_rms, output.logical_visits))
                 logits.append(full[0, valid].float())
             stock = model(tokens)
             if stock.shape != full.shape:
@@ -384,6 +395,18 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
         if not all(map(math.isfinite, values[:9])) or not all(values[9:]):
             return {"status": "failed", "loop_extension": True, "examples": rows,
                     "reason": f"Non-finite logits or diagnostic metrics in example {ident}"}
+        try:
+            activation = [[_number(v, "activation RMS") for v in visit] or None for visit, _, _ in stats]
+            cycle_delta = None if stats[1][1] is None else _number(stats[1][1], "second-pass delta RMS")
+            logical_visits = []
+            for _, _, visits in stats:
+                for visit in visits:
+                    _number(visit["output_rms"], "visit output RMS")
+                    _number(visit["residual_change_rms"], "visit residual-change RMS")
+                logical_visits.append(list(visits) or None)
+        except ValueError as exc:
+            return {"status": "failed", "loop_extension": True, "examples": rows,
+                    "reason": f"Invalid diagnostic metrics in example {ident}: {exc}"}
         loss1, loss2, hit1, hit2, flips, gains, losses, delta, stock_error = values[:9]
         rows.append({"id": ident, "valid_targets": n, "one_pass_nll_sum": loss1, "two_pass_nll_sum": loss2,
                      "token_ids_sha256": hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest(),
@@ -393,9 +416,8 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
                      "two_pass_top1_correct": int(hit2), "argmax_flips": int(flips),
                      "max_abs_log_probability_change": delta, "two_pass_vs_stock_max_abs_logit_error": stock_error,
                      "one_pass_seconds": elapsed[0], "two_pass_seconds": elapsed[1],
-                     "visit_activation_rms": [[_number(v, "activation RMS") for v in visit] or None for visit, _ in stats],
-                     "second_pass_delta_rms": (_number(stats[1][1], "second-pass delta RMS")
-                                               if stats[1][1] is not None else None)})
+                     "visit_activation_rms": activation, "second_pass_delta_rms": cycle_delta,
+                     "logical_visits": logical_visits})
     n = sum(row["valid_targets"] for row in rows)
     delta_nll = sum(row["two_pass_nll_sum"] - row["one_pass_nll_sum"] for row in rows) / n
     movement = max(row["max_abs_log_probability_change"] for row in rows)
@@ -422,6 +444,7 @@ def _file_identity(path):
 
 def _loop_command(args):
     import torch
+    from nanochat import flash_attention
     from nanochat.checkpoint_manager import build_model, checkpoint_dir_of
     from nanochat.gpt import GPT
 
@@ -449,7 +472,9 @@ def _loop_command(args):
             recorded_step = entries[-1].get("step")
     if type(recorded_step) is not int or recorded_step != step:
         raise ValueError("Loaded checkpoint metadata step does not match the pinned checkpoint boundary")
-    comparison = compare_loop(model, examples, device, tolerance=args.tolerance)
+    backend = patch.object(flash_attention, "USE_FA3", False) if device.type == "cpu" else nullcontext()
+    with backend:
+        comparison = compare_loop(model, examples, device, tolerance=args.tolerance)
     if type(model) is GPT and not comparison["loop_extension"]:
         comparison["reason"] = "The loaded stock GPT runs each transformer block once; C0 is non-recurrent."
         comparison["graph_classification"] = "non_recurrent"
@@ -459,7 +484,9 @@ def _loop_command(args):
             "checkpoint": {"stage": stage, "tag": tag, "step": step, **digests},
             "device": str(device), "example_source": source, **comparison,
             "notes": ["Finiteness covers both passes, parity covers the full two-pass prefix, and only target metrics use the shifted mask.",
-                      "Visit RMS measures block output; second-pass delta RMS compares repeat entry and exit.",
+                      "Logical visit RMS identifies each slot and its matrix owner; residual-change RMS includes the slot's residual scaling and input blend.",
+                      "Second-pass delta RMS compares residuals before slot 6 and after slot 9; it does not measure quality.",
+                      "On C5 the one-pass arm bypasses slots 6–9; its backout source is the residual entering slot 6 rather than the output of that slot.",
                       "Single-example timing includes diagnostic observation and cold-start effects; it is not a throughput benchmark.",
                       "The ablation uses token teacher forcing, not generation, answer extraction or program execution.",
                       _OFFICIAL_DIFFERENCE]}

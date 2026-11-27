@@ -389,7 +389,8 @@ class FullRLAccountingTest(unittest.TestCase):
         self.preflight_path.write_bytes(accounting._encode(proof))
         args = NS(execute=True, isolated_offline=True, launch=self.launch_path, run_id=self.launch["run_id"],
                   preflight=self.preflight_path, preflight_sha256=accounting.sha256_file(self.preflight_path))
-        with patch.object(accounting, "_base_dir", side_effect=AssertionError("cache must not be accessed")):
+        with patch.object(accounting, "_origin", return_value=self.core), \
+                patch.object(accounting, "_base_dir", side_effect=AssertionError("cache must not be accessed")):
             with self.assertRaisesRegex(ValueError, "conservative RL preflight bound exceeds"):
                 accounting._capture(args)
 

@@ -35,14 +35,21 @@ import argparse
 
 import torch
 
-from nanochat.gpt import GPT, GPTConfig
+from nanochat.gpt import (
+    GPT,
+    MODEL_ARCHITECTURE_DEFAULTS,
+    add_model_architecture_arguments,
+    build_model_config,
+    build_scaling_reference_config,
+    model_architecture_argv,
+)
 from nanochat import rl
 from nanochat.compute import TOTAL_BUDGET_FLOPS, BUDGET_TOLERANCE, train_flops
 
 A100_FLOPS_PER_SEC = 1.72e14  # training throughput of the baseline (d12, bf16, SDPA) on one A100-80GB; ~55% MFU
 B_REF = 2**19 # tokens per step of the d12 reference (base_train's default batch: 512 sequences of 1,024 tokens)
 SFT_BATCH_SIZE = 512 # sequences per SFT step (the baseline's)
-MODEL_DEFAULTS = {"depth": 12, "aspect_ratio": 64, "head_dim": 128, "max_seq_len": 1024, "window_pattern": "L", "vocab_size": 32768}
+MODEL_DEFAULTS = {**MODEL_ARCHITECTURE_DEFAULTS, "vocab_size": 32768}
 
 # -----------------------------------------------------------------------------
 # Models and token counts
@@ -51,10 +58,7 @@ def build_model(spec):
     """A GPT on the meta device, from base_train-style arguments (depth, aspect_ratio, ...)."""
     s = {**MODEL_DEFAULTS, **spec}
     assert s["vocab_size"] == MODEL_DEFAULTS["vocab_size"], "The tokenizer is fixed: 32,768 tokens (README §5.2)"
-    model_dim = -(-s["depth"] * s["aspect_ratio"] // s["head_dim"]) * s["head_dim"] # rounded up as in base_train
-    num_heads = model_dim // s["head_dim"]
-    config = GPTConfig(sequence_len=s["max_seq_len"], vocab_size=s["vocab_size"], n_layer=s["depth"],
-                       n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim, window_pattern=s["window_pattern"])
+    config = build_model_config(**s)
     with torch.device("meta"):
         return GPT(config)
 
@@ -67,14 +71,20 @@ def scaling_params(model):
 
 def default_batch_size(model, spec):
     """base_train's default --batch-size (sequences per step) for this model: ~B_REF x (N / N_d12)^0.383 tokens."""
-    ratio = scaling_params(model) / scaling_params(build_model({**spec, "depth": 12}))
+    ref_config = build_scaling_reference_config(model.config, aspect_ratio=spec.get("aspect_ratio", MODEL_DEFAULTS["aspect_ratio"]))
+    with torch.device("meta"):
+        ref = GPT(ref_config)
+    ratio = scaling_params(model) / scaling_params(ref)
     return max(1, 2 ** round(math.log2(B_REF * ratio ** 0.383)) // model.config.sequence_len)
 
 
 def describe(model):
     c = model.config
-    return (f"d{c.n_layer}: {c.n_layer} layers, width {c.n_embd}, {c.n_head} heads, context {c.sequence_len} | "
-            f"{scaling_params(model) / 1e6:.1f}M scaling params, {model.num_scaling_params()['total'] / 1e6:.1f}M total | "
+    return (f"d{c.n_layer}: {c.n_layer} slots, width {c.n_embd}, {c.n_head}Q/{c.n_kv_head}KV heads, "
+            f"{c.mlp_type}{', mid-depth read' if c.mid_depth_read else ''}, context {c.sequence_len} | "
+            f"{model.num_scaling_params()['total'] / 1e6:.1f}M total params, "
+            f"{model.num_stored_matmul_params() / 1e6:.1f}M stored matrix weights, "
+            f"{model.num_matmul_params() / 1e6:.1f}M executed uses/position | "
             f"{model.estimate_flops():.3g} FLOPs per training token")
 
 
@@ -156,17 +166,19 @@ def training_flags(plan, report):
                           f"the fixed RL pipeline; its exact cost is in the ledger (~{rl.COST_PER_TOKEN:g} x training FLOPs per token)"))
         else:
             spec = {**MODEL_DEFAULTS, **plan["models"][name]}
-            batch = default_batch_size(model, spec)
+            batch = stage.get("batch_size")
+            if batch is None:
+                batch = SFT_BATCH_SIZE if "steps" in stage else default_batch_size(model, spec)
+            seed = f" --seed {stage['seed']}" if stage.get("seed") is not None else ""
             steps = max(1, int(flops / per_token // (batch * model.config.sequence_len)))
             note = (f"{steps} steps x {batch} x {model.config.sequence_len} tokens = {steps * batch * model.config.sequence_len:.3g} "
                     f"tokens ({steps * batch * model.config.sequence_len / scaling_params(model):.1f} tokens/param)")
             if name not in started: # the first pretraining stage creates the model
-                arch = [f"--depth {spec['depth']}"] + [f"--{k.replace('_', '-')} {spec[k]}" for k in
-                                                       ("aspect_ratio", "head_dim", "max_seq_len", "window_pattern") if spec[k] != MODEL_DEFAULTS[k]]
-                lines.append((f"{name} {kind}", f"python -m scripts.base_train {' '.join(arch)} --num-iterations {steps} --batch-size {batch}", note))
+                arch = model_architecture_argv(**{k: spec[k] for k in MODEL_ARCHITECTURE_DEFAULTS})
+                lines.append((f"{name} {kind}", f"python -m scripts.base_train {' '.join(arch)} --num-iterations {steps} --batch-size {batch}{seed}", note))
             else: # later pretraining stages continue from the previous one
                 lines.append((f"{name} {kind}", f"python -m scripts.base_train --init-from <tag of the previous stage> "
-                              f"--num-iterations {steps} --batch-size {batch}", note))
+                              f"--num-iterations {steps} --batch-size {batch}{seed}", note))
         if kind not in ("sft", "rl"):
             started.add(name)
     for source in plan.get("data", []):
@@ -207,6 +219,8 @@ def print_report(plan, report):
 def plan_from_args(args):
     model = {k: getattr(args, k, MODEL_DEFAULTS[k]) for k in MODEL_DEFAULTS} # vocab_size: fixed (no flag)
     pretraining = {"model": "policy", "stage": "pretraining"}
+    if args.seed is not None:
+        pretraining["seed"] = args.seed
     if args.fill:
         pretraining["fill"] = True
     elif args.pretrain_tokens is not None:
@@ -232,13 +246,9 @@ def main():
     parser.add_argument("--print-plan", action="store_true", help="print the plan built from the flags (json) and exit")
     parser.add_argument("--sweep", type=str, nargs="?", const="4,6,8,10,12,14,16,18,20", default=None,
                         help="depths to compare: each one pretrains on everything left after SFT/RL/data")
-    # model (same arguments as base_train)
-    parser.add_argument("--depth", type=int, default=MODEL_DEFAULTS["depth"])
-    parser.add_argument("--aspect-ratio", type=int, default=MODEL_DEFAULTS["aspect_ratio"])
-    parser.add_argument("--head-dim", type=int, default=MODEL_DEFAULTS["head_dim"])
-    parser.add_argument("--max-seq-len", type=int, default=MODEL_DEFAULTS["max_seq_len"])
-    parser.add_argument("--window-pattern", type=str, default=MODEL_DEFAULTS["window_pattern"])
+    add_model_architecture_arguments(parser)
     # training
+    parser.add_argument("--seed", type=int, default=None, help="explicit seed to include in pretraining flags")
     parser.add_argument("--tokens-per-param", type=float, default=12, help="pretraining tokens per scaling param (turned into base_train's --num-iterations)")
     parser.add_argument("--pretrain-tokens", type=float, default=None, help="pretraining tokens (overrides --tokens-per-param)")
     parser.add_argument("--fill", action="store_true", help="pretrain on all the budget that is left")
@@ -271,8 +281,10 @@ def main():
         p["models"]["policy"]["depth"] = depth
         for stage in p["train"]:
             if stage["model"] == "policy" and stage.get("stage", "pretraining") == "pretraining":
-                stage.clear()
-                stage.update({"model": "policy", "stage": "pretraining", "fill": True})
+                stage.pop("tokens", None)
+                stage.pop("tokens_per_param", None)
+                stage.pop("steps", None)
+                stage["fill"] = True
         r = cost(p)
         model = r["models"]["policy"]
         tokens = r["rows"][0][3] / model.estimate_flops()

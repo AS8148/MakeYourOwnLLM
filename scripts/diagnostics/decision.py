@@ -296,23 +296,32 @@ def validate_official(summary, rows):
     return counts
 
 
-def _failure(row):
-    if row["correct"]:
-        return "correct"
-    if row["over_allowance"]:
-        return "over_allowance"
+def _output_state(row):
     extracted = row["extracted"]
     if row["family"] == "math":
-        return "missing_extracted_number" if not extracted else "wrong_extracted_number"
+        return "number_extracted" if extracted else "missing_extracted_number"
     if not extracted.strip():
         return "empty_extracted_program"
-    # Compile for syntax only; never execute or import submitted/model-produced code.
+    # Compile for standalone syntax only; never execute model-produced code.
     try:
         compile(extracted, "<extracted-program>", "exec", dont_inherit=True)
     except SyntaxError:
         return "syntactically_invalid_extracted_program"
     except (RecursionError, OverflowError):
-        pass  # Standalone compiler diagnostic is inconclusive at resource limits.
+        return "standalone_syntax_inconclusive"
+    return "standalone_syntax_valid"
+
+
+def _failure(row, output_state=None):
+    if row["correct"]:
+        return "correct"
+    if row["over_allowance"]:
+        return "over_allowance"
+    state = output_state or _output_state(row)
+    if row["family"] == "math":
+        return "wrong_extracted_number" if state == "number_extracted" else state
+    if state in ("empty_extracted_program", "syntactically_invalid_extracted_program"):
+        return state
     return "other_boolean_failure"
 
 
@@ -450,6 +459,7 @@ def _capture_eval(args):
             and getattr(args, "compliance_failure", None) is None),
             "reproduction requires full suite, an explicit fresh model and a pinned release manifest/original package; declare any fallback proof in the manifest")
     from .diagnosis import fixed_source_sha256
+    from .strata import launch_binding as strata_launch_binding
     from .runtime import source_revision
 
     revision = source_revision()
@@ -465,6 +475,7 @@ def _capture_eval(args):
     ident = args.model or args.checkpoint_id
     require(digest(args.expect_checkpoint_sha256) and before["checkpoint"]["sha256"] == args.expect_checkpoint_sha256,
             "resolved evaluation checkpoint does not match the predeclared weight hash")
+    strata_fields = strata_launch_binding(args, panel, revision, ident, before)
     layout = _official_layout(args.device_type, args.world_size)
     reproduction_sha = None
     if args.panel == "audit":
@@ -536,6 +547,7 @@ def _capture_eval(args):
                     reproduction_authorization_sha256=reproduction_sha,
                     reproduction_manifest_sha256=args.reproduction_manifest_sha256 if reproduction_sha is not None else None,
                     summary=str(summary), summary_sha256=sha256(summary), rows=str(rows), rows_sha256=sha256(rows),
+                    **strata_fields,
                     stdout=str(stdout), stdout_sha256=sha256(stdout))
 
 
@@ -591,6 +603,7 @@ def _arm(base, entry, panel, revision):
         "rows_sha256": entry["rows_sha256"], "summary_sha256": entry["summary_sha256"],
         "layout": entry["layout"], "run_id": entry["run_id"], "counts": counts, "macro": float(macro(counts)),
         "audit_freeze_sha256": launch.get("freeze_sha256"),
+        "strata_binding": launch.get("strata_binding"), "model_context_tokens": launch.get("model_context_tokens"),
         "lineage_flops": flops, "meter": summary["summary"]["inference_tokens_per_problem"],
     }, rows)
 
@@ -691,6 +704,8 @@ def _diagnoses(path, panel_sha256, arms, source_revision, opponents):
 
 
 def _paired(args):
+    from . import strata
+
     require(args.diagnosis is None or args.panel == "development", "trace diagnosis is development only")
     frozen, _ = build_partitions(args.released)
     require(read_object(args.manifest) == frozen, "partition manifest is not the plan's exact frozen partition")
@@ -704,6 +719,14 @@ def _paired(args):
     raw = config["pairs"]
     require([row["seed"] for row in raw] == seeds and all(type(row["seed"]) is int for row in raw),
             "official pairs must be in declared seed order, without omissions or repeats")
+    stratified = config.get("strata_prerun")
+    if stratified is not None:
+        require(args.panel == "development", "item strata are development only")
+        plan, strata_binding, stratum_members = strata.load(args.pairs.parent, stratified, panel, config["source_revision"])
+        declared_pairs = [{"seed": pair["seed"], **{role: (pair.get(role) or {}).get("checkpoint_id")
+                                                   for role in ("reference", "candidate")}} for pair in raw]
+        require(plan["pairs"] == declared_pairs and plan["contrast_id"] == config.get("contrast_id"),
+                "paired contrast or arm orientation differs from the strata prerun")
     unpaired = [pair for pair in raw if pair.get("reference") is None]
     require(not unpaired or (len(raw) == 1 and seeds == [42] and args.panel != "audit"),
             "unpaired result allowed only for a single seed-42 fallback or acceptance evaluation")
@@ -722,6 +745,7 @@ def _paired(args):
                 and selected[0]["checkpoint_layout"] == candidate["layout"],
                 "audit comparison does not match the frozen development choice and reference")
     by_seed, scores, pairs = [], [], []
+    stratum_seeds = []
     arms = {}
     opponents = {}
     checkpoint_ids = set()
@@ -762,11 +786,21 @@ def _paired(args):
         scores.append(delta)
         pairs.append((a, b))
         if args.panel == "development":
-            seed_transitions = {s: Counter() for s in SUBSETS}
-            for (subset, item_id), row in a.items():
-                label = f"{_failure(row)} -> {_failure(b[subset, item_id])}"
-                seed_transitions[subset][label] += 1
-                transitions[subset][label] += 1
+            if stratified is not None:
+                require(all(arm["strata_binding"] == strata_binding and
+                            arm["source_and_tokenizer"]["tokenizer_sha256"] == strata_binding["tokenizer_sha256"] and
+                            (arm["model_context_tokens"] is None
+                             or count(arm["model_context_tokens"]) and arm["model_context_tokens"] > 0)
+                            for arm in (ref, candidate)), "official launch did not bind this strata prerun and tokenizer")
+                report, seed_transitions = strata.compare_seed(stratum_members, (ref, candidate), (a, b), pair["seed"],
+                                                               (reference, pair["candidate"]), args.pairs.parent)
+                stratum_seeds.append(report)
+            else:
+                seed_transitions = {s: Counter() for s in SUBSETS}
+                for (subset, item_id), row in a.items():
+                    seed_transitions[subset][f"{_failure(row)} -> {_failure(b[subset, item_id])}"] += 1
+            for subset, counts in seed_transitions.items():
+                transitions[subset].update(counts)
             by_seed[-1]["failure_transitions"] = {s: dict(v) for s, v in seed_transitions.items()}
     diagnosis = _diagnoses(args.diagnosis, panel["panel_sha256"], arms, config["source_revision"], opponents) if args.diagnosis else None
     diagnosis_status = "not_observed"
@@ -790,11 +824,12 @@ def _paired(args):
         "training_seed_delta_range": [min(scores), max(scores)] if len(seeds) > 1 else None,
         "limitations": "Conditional on scored checkpoints and panel; does not quantify training-seed uncertainty or correct for selection.",
     }
+    strata_report = strata.report(plan, strata_binding, stratum_seeds) if stratified is not None else None
     return _receipt(args, "paired-eval", "derived", panel=args.panel, panel_sha256=panel["panel_sha256"],
                     source_revision=config["source_revision"], seeds=by_seed, comparison=comparison,
                     contrast_id=config.get("contrast_id"), rung_id=config.get("rung_id"),
                     failure_transitions={s: dict(v) for s, v in transitions.items()} if args.panel == "development" else None,
-                    diagnoses=diagnosis, diagnosis_status=diagnosis_status)
+                    diagnoses=diagnosis, diagnosis_status=diagnosis_status, item_strata=strata_report)
 
 
 def _cached_receipt(base, slot, cache):
@@ -819,6 +854,46 @@ def _bound_receipt(base, slot, tool, source_revision, run_id, cache):
     revision = receipt.get("source_revision")
     require(revision is None or revision == source_revision, f"{tool} source revision mismatch")
     return receipt
+
+
+def _loop_activation_reference(base, slot, examples):
+    """Validate presence of keyed forward measurements without copying the archived arrays."""
+    paired_visits = cycle_deltas = complete = 0
+    any_visit = False
+    for row in examples:
+        visits = row.get("logical_visits")
+        cycle = row.get("second_pass_delta_rms")
+        require(cycle is None or number(cycle), "invalid loop cycle residual-change RMS")
+        owners = []
+        if visits is not None:
+            require(isinstance(visits, list) and len(visits) == 2, "expected one- and two-pass logical visit arrays")
+            for arm in visits:
+                by_slot = {}
+                if arm is not None:
+                    require(isinstance(arm, list) and arm, "invalid loop logical visit array")
+                    for visit in arm:
+                        require(isinstance(visit, dict), "invalid keyed loop visit observation")
+                        key, owner = visit.get("slot"), visit.get("matrix_owner")
+                        require(count(key) and key not in by_slot and count(owner)
+                                and number(visit.get("output_rms")) and number(visit.get("residual_change_rms")),
+                                "invalid keyed loop visit observation")
+                        by_slot[key] = owner
+                owners.append(by_slot)
+            if all(owners):
+                require(all(owners[1].get(key) == owner for key, owner in owners[0].items()),
+                        "one- and two-pass matching loop visit owners differ")
+        has_pair = bool(owners) and all(owners)
+        has_cycle = cycle is not None
+        paired_visits += has_pair
+        cycle_deltas += has_cycle
+        complete += has_pair and has_cycle
+        any_visit |= any(owners)
+    status = "observed" if complete == len(examples) else (
+        "partial" if any_visit or cycle_deltas else "not_observed")
+    return {"status": status, "examples": len(examples), "paired_visit_examples": paired_visits,
+            "cycle_delta_examples": cycle_deltas, "complete_examples": complete,
+            "receipt": str((base / slot["receipt"]).resolve()), "receipt_sha256": slot["receipt_sha256"],
+            "scope": "forward_residual_rms_only_not_gradient_update_or_greedy_evidence"}
 
 
 def _loop_evidence(base, slot, probe, checkpoint):
@@ -860,11 +935,14 @@ def _loop_evidence(base, slot, probe, checkpoint):
     return {"scope": "teacher_forced_shifted_targets_only", "example_sha256": slot["examples_sha256"], "valid_targets": targets,
             "effect": "mixed_target_flips" if upward and downward else observed_effect,
             "producer_effect": observed_effect, "delta_nll_per_target": nll,
+            "activation": _loop_activation_reference(base, slot, examples),
             "examples": [{k: x[k] for k in ("id", "target_mask_sha256", "valid_targets",
                          "wrong_to_correct_targets", "correct_to_wrong_targets")} for x in examples]}
 
 
 def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
+    from .strata import next_evidence as strata_evidence
+
     ident = trial.get("checkpoint_id")
     checkpoint_sha = trial.get("checkpoint_sha256")
     require(checkpoint_id(ident) and digest(checkpoint_sha) and text(trial.get("run_id")), "invalid preregistered checkpoint")
@@ -1025,6 +1103,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
             exclusions.append("strict_lineage_flop_cap")
         if paired.get("status") != "ok":
             score = None
+    item_strata = strata_evidence(trial, paired, row if paired else None)
     diagnosed_regressions = ((paired or {}).get("diagnoses") or {}).get("regression_label_counts", {}).get(checkpoint_sha, {})
     findings.extend(f"trace_{label}" for label in diagnosed_regressions)
     loop = _loop_evidence(base, evidence.get("loop-probe"), receipts.get("loop-probe"), runtime_checkpoint)
@@ -1095,6 +1174,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
         "findings": sorted(set(findings)), "eligible": None if exclusions else score is not None and not selection_needs.intersection(missing),
         "replay_first_mismatch": replay_comparison.get("first_mismatch"),
         "loop_evidence": loop,
+        "item_strata": item_strata,
         "typed_regression_counts": diagnosed_regressions,
         "receipt_sha256": {tool: value["receipt_sha256"] for tool, value in sorted(evidence.items())},
         "checkpoint_layout": arm["layout"] if paired else None,
@@ -1275,7 +1355,16 @@ def _next_experiment(records, spending, focus, exposures=()):
     if "loop_mixed_target_flips" in findings:
         return {"branch": "loop_mixed_target_flips", "action": "Separate wrong-to-correct and correct-to-wrong targets by frozen composition stratum on the same checkpoint before another recurrent rung; this is not greedy evidence."}
     if "loop_no_distribution_change_within_tolerance" in findings:
-        return {"branch": "loop_second_pass_noop", "action": "Hold the graph fixed and compare per-visit activation/delta RMS on the frozen examples before paying for a second pass."}
+        activation = (focus.get("loop_evidence") or {}).get("activation")
+        if activation and activation["status"] == "observed":
+            return {"branch": "loop_second_pass_noop", "activation_evidence": activation,
+                    "action": "Use the pinned per-visit and cycle residual RMS to inspect where movement occurs despite "
+                              "unchanged frozen target distributions. C5 cycle omission also changes the backout boundary. "
+                              "If continuing, compare a same-cost non-recurrent control before buying another recurrent rung; "
+                              "forward RMS does not establish gradients, optimizer updates, or greedy benefit."}
+        return {"branch": "loop_second_pass_noop", "activation_evidence": activation,
+                "action": "Collect the missing keyed visit or cycle residual RMS on the same frozen examples and checkpoint "
+                          "before deciding on another recurrent rung; a logit no-op alone does not show a residual no-op."}
     if "loop_worsened_frozen_target_nll" in findings:
         return {"branch": "loop_second_pass_degradation", "action": "Localize the teacher-forced mismatch by stratum and compare against a same-cost non-recurrent control; do not infer a greedy score decline."}
     if "loop_improved_frozen_target_nll" in findings:
@@ -1290,6 +1379,13 @@ def _next_experiment(records, spending, focus, exposures=()):
         return {"branch": "code_syntax_regression", "action": "Separate invalid generated syntax from extracted fences and fixed test assembly; use the recorded syntax locations to select a targeted structured-output comparison."}
     if findings & {"trace_parser_precedence", "trace_missing_extractable_answer", "trace_unterminated_code_fence", "trace_empty_extracted_program"}:
         return {"branch": "observed_extraction_regression", "action": "Compare target answer/fence markers and raw traces on the same development prompts without changing the fixed extractor."}
+    strata = focus.get("item_strata") if focus else None
+    if strata and strata["status"] == "opposite_directions":
+        single_rank = strata["target_replay_scope"] == "single_rank_launch_replay_subject_to_diagnose_checks"
+        action = ("Inspect the predeclared loss tier's keyed failed rows with bounded diagnose"
+                  + (" and matched native replay when eligible" if single_rank else " in archive-only mode")
+                  + "; separate extraction/syntax from other failures before choosing a matched mechanism follow-up.")
+        return {"branch": "localize_predeclared_stratum_regression", "action": action, "evidence": strata}
     if "more_malformed_extracted_code" in findings:
         return {"branch": "code_output_regression", "action": "Pair fixed rendering and loss-mask exposure with a bounded development decode trace; test response fit or truncation before changing architecture."}
     if "more_parseable_code_boolean_failures" in findings:
@@ -1361,6 +1457,16 @@ def _after_round(args):
 
 
 def register(subparsers):
+    from .strata import prepare as prepare_item_strata
+
+    prepare = subparsers.add_parser("item-strata", help="render and annotate frozen development prompts without scoring")
+    prepare.add_argument("--released", type=Path, default=Path("data/val"))
+    prepare.add_argument("--tokenizer", type=Path, required=True, help="trusted focused-lock tokenizer.pkl")
+    prepare.add_argument("--tokenizer-sha256", required=True)
+    prepare.add_argument("--annotations", type=Path, required=True)
+    prepare.add_argument("--annotations-sha256", required=True)
+    prepare.set_defaults(handler=prepare_item_strata)
+
     partition = subparsers.add_parser("partition", help="derive or verify the frozen released-suite split")
     partition.add_argument("--released", type=Path, default=Path("data/val"))
     write_verify = partition.add_mutually_exclusive_group()
@@ -1404,6 +1510,8 @@ def register(subparsers):
     official.add_argument("--device-type", choices=("cpu", "cuda", "mps"), required=True)
     official.add_argument("--world-size", type=int, default=1)
     official.add_argument("--execute", action="store_true", help="actually run the fixed evaluator; no scoring without this flag")
+    official.add_argument("--strata-prerun", type=Path, help="attested pre-outcome item-strata plan for this development arm")
+    official.add_argument("--strata-prerun-sha256")
     official.set_defaults(handler=_capture_eval)
     official.add_argument("--isolated-offline", action="store_true",
                           help="attest external network-off, host/secrets isolation; the evaluator does not verify isolation")

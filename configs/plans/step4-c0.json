@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "run_id": "c0-p025-s42",
+  "action": "train",
+  "cache_dir": "/tmp/cs433-focused-cache",
+  "evidence_dir": "runs/step4-c0-p025-s42",
+  "lock_sha256": "8e6c15d0a8934d0bba7cb4211daf96379a3668f42d610aa73be68019fe4c727c",
+  "candidate": "C0",
+  "seed": 42,
+  "layout": {
+    "device": "cuda",
+    "dtype": "bfloat16",
+    "backend": "PyTorch SDPA",
+    "world_size": 1
+  },
+  "lineage_cap_flops": 3000000000000000000,
+  "pt": {
+    "tag": "c0_p025_s42",
+    "device_batch_size": 2,
+    "cap_flops": 250000000000000000
+  },
+  "sft": {
+    "tag": "c0_p025_s42_v9",
+    "recipe": "v9",
+    "steps": 127,
+    "device_batch_size": 2,
+    "load_optimizer": 1
+  }
+}
