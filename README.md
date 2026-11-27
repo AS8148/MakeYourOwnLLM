@@ -559,6 +559,14 @@ that does not verify the study or define a selection rule. These checks
 do not cover all useful prose, symbolic or rounded calculations, or code.
 Positive assay receipt SHA-256 prefix: `10798016a4ff6dfe`.
 
+An expanded check of the full append found no additional unconditional
+linked calculation or explanatory Python fixture that could be verified as
+shown. Two unreached pages contained Python examples with flattened
+indentation: one illustrated a syntax-highlighting request, and the other
+explained a real doctest ambiguity but did not provide a self-contained
+fixture. These checks do not measure all useful code or math. Expanded assay
+receipt SHA-256 prefix: `28f37425627b5e05`.
+
 Under its stricter settings, an exact body-run scan of the append found
 eight candidate pairs. Seven shared the same work with minor page
 differences; the eighth had distinct opening-hours information. None
@@ -568,13 +576,31 @@ site boilerplate around different articles or products. This scan did not
 compare against the four-shard prefix. Receipt SHA-256 prefixes:
 body scan `f75e8b437bef55c1f`, reached-only check `ca40b9477e275ee6`.
 
-The scan did not find enough checked examples to justify changing source
-weights or creating a task-specific Web subset, and the duplicate audit
-does not support a broad Web filter. The separate evidence for worked
-FineMath and checked CodeParrot examples does not extend to this Web append.
-Changing which documents stock preparation selects can reorder the append
-and change what the loader reaches, so the measured exposure applies only
-to this build. FineWeb5 remains an optional breadth source.
+A cross-shard scan compared all 4,182,360 earlier training documents with all
+1,038,229 appended documents. It looked for an exact match of one selected
+prose run per document after normalizing whitespace, not for every form of
+near-duplication. Of the 117 candidate pairs delivered whole on both sides at
+2,642,411,520 targets, 103 shared only boilerplate, nine repeated the same work
+without material new content in the append, and five shared substantive text
+but had useful differences outside the matched run. The nine repeats accounted
+for 4,277 identical contiguous input token IDs inside the matched bodies.
+In a separate replay of five pairs with substantive matches and both copies
+cropped, the matching body was visible in full in two pairs and only in part
+in three. They shared 4,876 identical contiguous input token IDs. Both counts
+exclude BOS, wrappers and tokens crossing the body boundary. Neither count
+estimates corpus-wide redundancy or training savings. Receipt SHA-256
+prefixes: cross-shard census `2eb37d0235f0fd5c`, whole-pair originals
+`56602aa4eee415b0`, whole token spans `241f20c8d4631b50`, cropped token spans
+`9c596798e5973639`.
+
+A narrow metadata rule matched three checked append documents. In a
+counterfactual using the stock shuffle, omitting those three moved the verified
+worked example from training ordinal 4,375,358 to 4,745,847, beyond the
+original fetch boundary. That is a change in order, not a measurement of
+whether the reordered loader would reach it. The checks do not establish a
+gain from filtering or reweighting, so FineWeb5 remains an optional breadth
+source with unchanged weights. Counterfactual receipt SHA-256 prefix:
+`250c69487c13d410`.
 
 On a machine with sufficient space for the additional raw shard, stock
 outputs and builder spill, acquire and verify the pinned raw files using the
