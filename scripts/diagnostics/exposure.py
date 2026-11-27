@@ -9,6 +9,7 @@ from itertools import islice
 import json
 import math
 from pathlib import Path
+import re
 from unittest.mock import patch
 
 from .runtime import sha256_file, source_revision
@@ -39,7 +40,7 @@ def _hash_json(obj):
 
 
 def _sha_valid(value):
-    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def _tensor_sha256(tensor):
@@ -80,13 +81,15 @@ def batch_digest(inputs, targets, *, stage, layout):
 
 def _best_fit(buffer, remaining):
     # Entries are (tokens, metadata). Stable ties select the earliest buffer entry.
-    best, shortest, best_length = None, 0, 0
+    best, shortest, best_length, shortest_length = None, 0, 0, math.inf
     for i, (tokens, _) in enumerate(buffer):
         length = len(tokens)
-        if best_length < length <= remaining:
+        if length == remaining:
+            return i, None
+        if best_length < length < remaining:
             best, best_length = i, length
-        if length < len(buffer[shortest][0]):
-            shortest = i
+        if length < shortest_length:
+            shortest, shortest_length = i, length
     return best, shortest
 
 
@@ -240,7 +243,7 @@ def _sft_batches(dataset, tokenizer, token_bytes, identify, layout, rank, num_it
 
     bos = tokenizer.get_bos_token_id()
     specials = {name: tokenizer.encode_special(f"<|{name}|>") for name in
-                ("assistant_start", "assistant_end", "python_start", "python_end", "output_start", "output_end")}
+                ("assistant_end", "python_start", "python_end", "output_start", "output_end")}
     size, capacity = len(dataset), layout.seq_len + 1
     packed = np.empty((layout.microbatch, capacity), dtype=np.int64)
     masks = np.empty(packed.shape, dtype=np.bool_)
@@ -264,15 +267,19 @@ def _sft_batches(dataset, tokenizer, token_bytes, identify, layout, rank, num_it
                 raise ValueError("SFT renderer returned invalid BOS/mask")
             source, locator = identify(cursor)
             cursor = (cursor + layout.world_size) % size
-            shortened, shift_mask = ids[:max_tokens], mask[:max_tokens]
+            cropped = len(ids) > max_tokens
+            shortened, shift_mask = (ids[:max_tokens], mask[:max_tokens]) if cropped else (ids, mask)
             attribution.digest_fetch(source, locator, _hash_json(conversation))
             source_counts = attribution.sources[source]
             source_counts.update(fetched_records=1, fetched_tokens=len(shortened), rendered_full_tokens=len(ids))
             tags = _tool_block_counts(shortened, specials)
-            tags.update(supervised_targets_cropped=sum(mask[max_tokens:]),
-                        assistant_ends_cropped=ids[max_tokens:].count(specials["assistant_end"]),
+            cropped_supervised = cropped_ends = 0
+            for i in range(max_tokens, len(ids)):
+                cropped_supervised += mask[i]
+                cropped_ends += ids[i] == specials["assistant_end"]
+            tags.update(supervised_targets_cropped=cropped_supervised, assistant_ends_cropped=cropped_ends,
                         assistant_ends_placed=shortened.count(specials["assistant_end"]),
-                        discarded_crop_tokens=max(0, len(ids) - max_tokens))
+                        discarded_crop_tokens=len(ids) - len(shortened))
             captured.append((shortened, {"source": source, "locator": locator, "mask": shift_mask, "tags": tags}))
             return shortened, shift_mask
 
@@ -306,15 +313,23 @@ def _sft_batches(dataset, tokenizer, token_bytes, identify, layout, rank, num_it
                     cropped = tags["discarded_crop_tokens"] > 0
                     attribution.place(name, locator, not cropped)
                     counts = attribution.sources[name]
-                    valid_targets = [token for token, valid in zip(tokens, record["mask"], strict=True) if valid]
+                    supervised = positive_bytes = total_bytes = 0
+                    placed_mask = record["mask"]
+                    for token, valid in zip(tokens, placed_mask, strict=True):
+                        if valid:
+                            supervised += 1
+                            size_in_bytes = token_bytes[token]
+                            positive_bytes += size_in_bytes > 0
+                            total_bytes += size_in_bytes
+                    input_positions = min(end, layout.seq_len) - start
+                    target_positions = end - max(start, 1)
+                    supervised_inputs = supervised - (placed_mask[-1] if end == capacity else 0)
                     counts.update(tags)
                     counts.update(placed_records=1, cropped_records=int(cropped), placed_tokens=len(tokens),
-                                  input_positions=min(end, layout.seq_len)-start,
-                                  target_positions=end-max(start, 1), supervised_targets=len(valid_targets),
-                                  masked_real_targets=end-max(start, 1)-len(valid_targets),
-                                  conditioning_inputs=sum(not bit for bit in record["mask"][:layout.seq_len-start]),
-                                  supervised_positive_byte_positions=sum(token_bytes[token] > 0 for token in valid_targets),
-                                  supervised_bytes=sum(token_bytes[token] for token in valid_targets))
+                                  input_positions=input_positions, target_positions=target_positions,
+                                  supervised_targets=supervised, masked_real_targets=target_positions - supervised,
+                                  conditioning_inputs=input_positions - supervised_inputs,
+                                  supervised_positive_byte_positions=positive_bytes, supervised_bytes=total_bytes)
                 packed[row_index] = row
                 masks[row_index] = mask
             shifted.fill(-1)
@@ -485,8 +500,8 @@ def _validate_batch_digest(digest, stage):
         raise ValueError("invalid mask digest for the stage")
 
 
-def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, inputs_sha256=None):
-    """Check the rank recorder contract, independently of any emitted loader trace."""
+def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, inputs_sha256=None, emitted_per_rank=None):
+    """Validate each rank capture, retaining its digests only when there is no emitted trace to verify against."""
     step = checkpoint["step"]
     if (not _sha_valid(checkpoint.get("model_sha256")) or not _sha_valid(checkpoint.get("meta_sha256"))
             or (inputs_sha256 is not None and not _sha_valid(inputs_sha256))):
@@ -494,7 +509,7 @@ def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, 
     same = {"schema_version": 1, "basis": "consumed", "stage": stage, "layout": asdict(layout),
             "run_id": run_id, "source_revision": revision, "completed_step": step,
             "checkpoint_meta_sha256": checkpoint["meta_sha256"], "checkpoint_model_sha256": checkpoint["model_sha256"]}
-    roster, starts = {}, set()
+    roster, ranks, start_step = {}, set(), None
     for receipt in receipts:
         rank, start = receipt.get("rank"), receipt.get("start_step")
         inputs = receipt.get("inputs_sha256")
@@ -503,23 +518,33 @@ def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, 
         if (any(receipt.get(key) != value for key, value in same.items())
                 or not _sha_valid(inputs) or inputs != inputs_sha256):
             raise ValueError("consumed receipt identity, provenance or checkpoint boundary differs")
-        if type(rank) is not int or not 0 <= rank < layout.world_size or rank in roster:
+        if type(rank) is not int or not 0 <= rank < layout.world_size or rank in ranks:
             raise ValueError("invalid or duplicate consumed rank")
         if type(start) is not int or not 0 <= start < step:
             raise ValueError("invalid receipt start boundary")
+        if start_step is not None and start != start_step:
+            raise ValueError("consumed receipts must cover every rank and agree on the start step")
+        start_step = start
+        ranks.add(rank)
         actual = receipt.get("batch_digests", {})
         first, end = start * layout.accumulation + 1, step * layout.accumulation + 1
-        if not isinstance(actual, dict) or len(actual) != end - first or any(str(i) not in actual for i in range(first, end)):
+        if not isinstance(actual, dict) or len(actual) != end - first:
             raise ValueError(f"rank {rank}: incomplete, extra (possibly prefetched), or unobserved consumed batches")
-        for value in actual.values():
-            _validate_batch_digest(value, stage)
-        roster[rank] = actual
-        starts.add(start)
-    if len(roster) != layout.world_size or len(starts) != 1:
+        emitted = emitted_per_rank[str(rank)]["batch_digests"] if emitted_per_rank is not None else None
+        for i in range(first, end):
+            key = str(i)
+            if key not in actual or emitted is not None and key not in emitted:
+                raise ValueError(f"rank {rank}: incomplete, extra (possibly prefetched), or unobserved consumed batches")
+            observed = actual[key]
+            _validate_batch_digest(observed, stage)
+            if emitted is not None and observed != emitted[key]:
+                raise ValueError(f"rank {rank} batch {i}: consumed tensor/mask digest differs from emitted trace")
+        if emitted is None:
+            roster[rank] = actual
+    if len(ranks) != layout.world_size:
         raise ValueError("consumed receipts must cover every rank and agree on the start step")
-    start = starts.pop()
-    return {"basis": "consumed", "start_step": start, "completed_step": step, "inputs_sha256": inputs_sha256,
-            "padded_positions": (step - start) * layout.positions_per_step, "ranks": sorted(roster)}, roster
+    return {"basis": "consumed", "start_step": start_step, "completed_step": step, "inputs_sha256": inputs_sha256,
+            "padded_positions": (step - start_step) * layout.positions_per_step, "ranks": sorted(ranks)}, roster
 
 
 def _compare_fresh_captures(left, right, left_layout, right_layout):
@@ -558,17 +583,9 @@ def verify_consumed(receipts, expected, checkpoint):
     through = expected["stream"].get("training_comparable_through_batch")
     if through is not None and checkpoint["step"] * layout.accumulation > through:
         raise ValueError("consumed boundary exceeds the trace's comparable training prefix")
-    summary, roster = _consumed_capture(
+    summary, _ = _consumed_capture(
         receipts, layout=layout, stage=expected["stage"], run_id=expected["run_id"], revision=expected["source_revision"],
-        checkpoint=checkpoint, inputs_sha256=expected["inputs_sha256"])
-    for rank, actual in roster.items():
-        emitted = expected["stream"]["per_rank"][str(rank)]["batch_digests"]
-        for i in range(summary["start_step"] * layout.accumulation + 1, checkpoint["step"] * layout.accumulation + 1):
-            key = str(i)
-            if key not in emitted:
-                raise ValueError(f"rank {rank}: incomplete, extra (possibly prefetched), or unobserved consumed batches")
-            if actual[key] != emitted[key]:
-                raise ValueError(f"rank {rank} batch {i}: consumed tensor/mask digest differs from emitted trace")
+        checkpoint=checkpoint, inputs_sha256=expected["inputs_sha256"], emitted_per_rank=expected["stream"]["per_rank"])
     return dict(summary, claim="supplied rank boundary receipts match all covered emitted tensor/mask digests; not proof of update success or receipt origin")
 
 
@@ -694,6 +711,8 @@ def _layout_check(meta, exposure):
     expected = {"max_seq_len": layout.seq_len, "device_batch_size": layout.microbatch,
                 "batch_size": layout.microbatch * layout.world_size * layout.accumulation,
                 "total_batch_size": layout.positions_per_step}
+    if "world_size" in meta:
+        expected["world_size"] = layout.world_size
     checks = {key: {"trace": value, "checkpoint": meta.get(key),
                     "matches": (meta[key] == value) if key in meta else None} for key, value in expected.items()}
     stages = meta.get("compute_ledger", {}).get("stages", [])
@@ -972,7 +991,7 @@ def _run_replay(args):
             checks["resume_anchor"] = {"matches": resume["checkpoint"]["meta_sha256"] == checkpoint["meta_sha256"],
                                        "scope": "saved rank-zero cursor/counters; pending prefetched tensors, document buffer and exact RNG/scaler state not restored"}
         if args.consumed_receipt:
-            consumed = verify_consumed([_load_json(path) for path in args.consumed_receipt], right, checkpoint)
+            consumed = verify_consumed((_load_json(path) for path in args.consumed_receipt), right, checkpoint)
             if not approximate:
                 through_batch = required
     elif args.consumed_receipt:
@@ -1070,7 +1089,7 @@ def _matched_arm(artifact, meta_path, receipt_paths):
     stop = artifact["stream"]["stock_sft_completed_loop_steps_inferred"]
     if stop is not None and step > stop:
         raise ValueError("checkpoint is beyond the observed stock SFT stopping boundary")
-    consumed = (verify_consumed([_load_json(p) for p in receipt_paths], artifact, checkpoint)
+    consumed = (verify_consumed((_load_json(p) for p in receipt_paths), artifact, checkpoint)
                 if receipt_paths else None)
     snapshot = _endpoint_snapshot(artifact, step)
     exact = consumed is not None and consumed["start_step"] == 0
@@ -1161,7 +1180,7 @@ def _run_exposure_match(args):
     if comparison["result"] == "mismatch":
         recommendation = ("localize_consumed_prefix_divergence" if common["scope"] == "matched_to_consumed_receipts"
                           else "localize_emitted_prefix_divergence")
-    elif shifts:
+    elif shifts and matched and l["charged_positions"] != r["charged_positions"] and comparison["inputs_identical"]:
         recommendation = ("matched_position_contrast" if exact and common_complete and comparison["result"] == "match"
                           else "verify_consumed_before_follow_up")
     return {"schema_version": 1, "tool": "exposure-match", "run_id": args.run_id, "source_revision": source_revision(),

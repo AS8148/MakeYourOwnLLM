@@ -9,17 +9,27 @@ import subprocess
 from types import SimpleNamespace
 
 from .decision import (
-    CAP, RELEASED_SHA256, _artifact, _check_suite, _equal_number, _launch_binding, _layout, _receipt,
-    build_partitions, checkpoint_id, count, digest, digest_json, macro, number, read_object,
-    read_official_rows, require, sha256, text, validate_official,
+    CAP, RELEASED_SHA256, _artifact, _artifact_bytes, _artifact_object, _check_suite, _decode, _equal_number,
+    _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count, digest, digest_json, macro,
+    number, read_official_rows, require, sha256, text, validate_official,
 )
 
-SEAL_SHA256 = "bfb8727243a04e64b477efe67b9a4095cdcbf62f9bb2297dff4f914e3c25d4d4"
+SEAL_SHA256 = "2de16c674a96f8b1b5c103839b5f50a734272977d245925ca3c3ab5b0c27e8c1"
 TOP_FILES = {"submission.json", "data_manifest.json", "data_card.json", "experiment.sh"}
 TOKENIZER = {"tokenizer.pkl": "tokenizer_sha256", "token_bytes.pt": "token_bytes_sha256"}
 RUNNER_PATH = "runs/experiment.sh"
 STAGES = {"base_train": "base", "sft": "sft", "rl": "rl"}
 STAGE_SOURCES = {"base": "pretrain", "sft": "sft", "rl": "rl"}
+_COMPLIANCE_SCOPE = "verified_pinned_release_compliance_violation"
+
+
+class _ComplianceViolation(ValueError):
+    """An observed violation in a package, not a missing or invalid evidence pin."""
+
+
+def _compliance(condition, message):
+    if not condition:
+        raise _ComplianceViolation(message)
 
 
 def _package_path(root, name):
@@ -30,35 +40,87 @@ def _package_path(root, name):
     current = root
     for part in path.parts:
         current = current / part
-        require(not current.is_symlink(), f"symbolic links are not package artifacts: {name}")
+        _compliance(not current.is_symlink(), f"symbolic links are not package artifacts: {name}")
     return current
 
 
-def _verify_package(root, identity, pins, seal):
+def _json_object(raw, name):
+    result = _decode(raw.decode("utf-8"))
+    require(isinstance(result, dict), f"{name}: expected JSON object")
+    return result
+
+
+def _read_seal(path):
+    raw = path.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == SEAL_SHA256, "focused lock differs from the plan")
+    return _json_object(raw, path)
+
+
+def _package_json(raw, name):
+    try:
+        return _json_object(raw, name)
+    except ValueError as exc:
+        raise _ComplianceViolation(f"invalid package JSON: {name}: {exc}") from exc
+
+
+def _package_checkpoint(root, identity, pins):
     step = int(identity.rsplit(":", 1)[1])
     require(root.is_dir() and not root.is_symlink(), "package must be a directory, not a symlink")
-    manifest = read_object(_package_path(root, "submission.json"))
-    require(manifest == {"models": {"policy": "policy"}, "data_card": "data_card.json",
-                         "data_manifest": "data_manifest.json", "runner": "experiment.sh"},
-            "submission does not have the official one-policy package layout")
-    model = f"policy/model_{step:06d}.pt"
-    meta = f"policy/meta_{step:06d}.json"
-    wanted = TOP_FILES | {model, meta} | {f"policy/tokenizer/{name}" for name in TOKENIZER}
+    paths = tuple(_package_path(root, f"policy/{stem}_{step:06d}.{suffix}")
+                  for stem, suffix in (("model", "pt"), ("meta", "json")))
+    model, metadata = paths
+    for path in paths:
+        name = path.relative_to(root).as_posix()
+        require(path.is_file() and digest(pins.get(name)), f"package digest mismatch: {name}")
+    model_name, meta_name = (path.relative_to(root).as_posix() for path in paths)
+    require(sha256(model) == pins[model_name], f"package digest mismatch: {model_name}")
+    raw_meta = metadata.read_bytes()
+    require(hashlib.sha256(raw_meta).hexdigest() == pins[meta_name], f"package digest mismatch: {meta_name}")
+    return model, metadata, raw_meta
+
+
+def _pinned_runner_header(path, expected):
+    with path.open("rb") as runner:
+        header = runner.read(2)
+        content = hashlib.sha256(header)
+        for block in iter(lambda: runner.read(1 << 20), b""):
+            content.update(block)
+    require(content.hexdigest() == expected, "package digest mismatch: experiment.sh")
+    return header
+
+
+def _verify_package(root, checkpoint_paths, pins, seal):
+    model, metadata = checkpoint_paths
+    checkpoint_names = {path.relative_to(root).as_posix() for path in checkpoint_paths}
+    wanted = TOP_FILES | checkpoint_names | {f"policy/tokenizer/{name}" for name in TOKENIZER}
     require(set(pins) == wanted and all(digest(v) for v in pins.values()), "expect exact package-file SHA-256 pins")
     # Compare complete directory inventories; reject hidden extras, additional weights and symlinks.
-    require({p.name for p in root.iterdir()} == TOP_FILES | {"policy"}, "unexpected or missing top-level package entry")
-    require({p.name for p in _package_path(root, "policy").iterdir()}
-            == {Path(model).name, Path(meta).name, "tokenizer"}, "unexpected or missing policy entry")
-    require({p.name for p in _package_path(root, "policy/tokenizer").iterdir()} == TOKENIZER.keys(),
-            "unexpected or missing tokenizer entry")
-    for name in sorted(wanted):
+    _compliance({p.name for p in root.iterdir()} == TOP_FILES | {"policy"}, "unexpected or missing top-level package entry")
+    _compliance({p.name for p in model.parent.iterdir()} == {model.name, metadata.name, "tokenizer"},
+                "unexpected or missing policy entry")
+    tokenizer = _package_path(root, "policy/tokenizer")
+    _compliance(tokenizer.is_dir() and {p.name for p in tokenizer.iterdir()} == TOKENIZER.keys(),
+                "unexpected or missing tokenizer entry")
+    documents = {}
+    for name in sorted(wanted - checkpoint_names):
         path = _package_path(root, name)
-        require(path.is_file(), f"expected a regular package file: {name}")
-        require(sha256(path) == pins[name], f"package digest mismatch: {name}")
+        _compliance(path.is_file(), f"expected a regular package file: {name}")
+        if name.endswith(".json"):
+            raw = path.read_bytes()
+            require(hashlib.sha256(raw).hexdigest() == pins[name], f"package digest mismatch: {name}")
+            documents[name] = _package_json(raw, name)
+        elif name == "experiment.sh":
+            runner_header = _pinned_runner_header(path, pins[name])
+        else:
+            require(sha256(path) == pins[name], f"package digest mismatch: {name}")
+    manifest = documents["submission.json"]
+    _compliance(manifest == {"models": {"policy": "policy"}, "data_card": "data_card.json",
+                             "data_manifest": "data_manifest.json", "runner": "experiment.sh"},
+                "submission does not have the official one-policy package layout")
     for name, field in TOKENIZER.items():
-        require(pins[f"policy/tokenizer/{name}"] == seal[field], f"bundled {name} differs from the training seal")
-    require(_package_path(root, "experiment.sh").read_bytes().startswith(b"#!"), "runner lacks its interpreter line")
-    return _package_path(root, model), _package_path(root, meta)
+        _compliance(pins[f"policy/tokenizer/{name}"] == seal[field], f"bundled {name} differs from the training seal")
+    _compliance(runner_header == b"#!", "runner lacks its interpreter line")
+    return documents["data_manifest.json"], documents["data_card.json"]
 
 
 def _completed_metadata(meta):
@@ -108,7 +170,7 @@ def _completed_metadata(meta):
         sum_flops += flops
         identities.append(ident)
     require(number(ledger.get("train_flops")) and ledger["train_flops"] == sum_flops, "inconsistent compute ledger total")
-    require(sum_flops <= CAP, "lineage exceeds the strict 3e18 FLOP cap")
+    _compliance(sum_flops <= CAP, "lineage exceeds the strict 3e18 FLOP cap")
     require(meta.get("step", stages[-1]["step"]) == stages[-1]["step"], "metadata step differs from ledger boundary")
     return identities, required_sources, totals, sum_flops
 
@@ -124,13 +186,12 @@ def _assert_semantic(original, reproduced):
     require(original["model_config"] == reproduced["model_config"], "reproduced model configuration differs")
 
 
-def _built_sources(root, required, locked, declared):
-    package = read_object(root / "data_manifest.json")
-    require(package.get("problems") == [], "package reports data warnings")
+def _built_sources(package, card, required, locked, declared):
+    _compliance(package.get("problems") == [], "package reports data warnings")
     files, total = {}, 0.0
     for source in package["sources"]:
         key = source.get("kind"), source.get("name")
-        require(key in required and key not in files, f"extra or duplicate source manifest: {key}")
+        _compliance(key in required and key not in files, f"extra or duplicate source manifest: {key}")
         kind, name = key
         output_digests = []
         for item in source["outputs"]:
@@ -140,30 +201,29 @@ def _built_sources(root, required, locked, declared):
                 f"missing or duplicate output pins in {key}")
         value = {"spec": source["spec"], "version": source["pipeline_version"], "outputs": output_digests}
         fingerprint = hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
-        require(source.get("fingerprint") == required[key] == fingerprint,
-                f"source fingerprint mismatch between manifest and ledger: {key}")
+        _compliance(source.get("fingerprint") == required[key] == fingerprint,
+                    f"source fingerprint mismatch between manifest and ledger: {key}")
         pin = locked.get(kind, {}).get(name, declared.get(kind, {}).get(name))
         require(fingerprint == pin, f"source not pinned by the seal or frozen supplemental source pins: {key}")
         data_flops = source.get("data_flops")
         require(number(data_flops) and data_flops == source["spec"].get("data_flops", 0.0), f"invalid data FLOPs: {key}")
         total += data_flops
         files[key] = source
-    require(files.keys() == required.keys(), "package is missing lineage source manifests")
-    card = read_object(root / "data_card.json")
-    require(all(text(card.get(key)) and not card[key].lstrip().startswith("<") for key in ("team", "notes")),
-            "data card has missing or template team/notes")
-    require(_equal_number(card.get("data_flops"), total), "C_data differs from bundled manifests")
+    _compliance(files.keys() == required.keys(), "package is missing lineage source manifests")
+    _compliance(all(text(card.get(key)) and not card[key].lstrip().startswith("<") for key in ("team", "notes")),
+                "data card has missing or template team/notes")
+    _compliance(_equal_number(card.get("data_flops"), total), "C_data differs from bundled manifests")
     seen = set()
     for source in card["sources"]:
         key = source.get("kind"), source.get("name")
-        require(key in files and key not in seen, f"extra or duplicate data card source: {key}")
+        _compliance(key in files and key not in seen, f"extra or duplicate data card source: {key}")
         seen.add(key)
         row = files[key]
-        require(text(source.get("how_used")) and not source["how_used"].lstrip().startswith("<")
-                and source.get("spec") == row["spec"] and source.get("train_docs") == row["counts"]["train"]
-                and source.get("contaminated_removed") == row["counts"]["contaminated"]
-                and source.get("data_flops") == row["data_flops"], f"incomplete or mismatched data card source: {key}")
-    require(seen == files.keys(), "data card is missing lineage sources")
+        _compliance(text(source.get("how_used")) and not source["how_used"].lstrip().startswith("<")
+                    and source.get("spec") == row["spec"] and source.get("train_docs") == row["counts"]["train"]
+                    and source.get("contaminated_removed") == row["counts"]["contaminated"]
+                    and source.get("data_flops") == row["data_flops"], f"incomplete or mismatched data card source: {key}")
+    _compliance(seen == files.keys(), "data card is missing lineage sources")
     return total
 
 
@@ -183,10 +243,10 @@ def _stage_files(base, entries, terminal, selected, *, package_terminal=False):
             meta = terminal
         else:
             model_path = _artifact(base, row, "checkpoint")
-            meta_path = _artifact(base, row, "metadata")
+            meta_path = base / row["metadata"]
             require(model_path.name == f"model_{step:06d}.pt" and meta_path.name == f"meta_{step:06d}.json"
                     and model_path.resolve().parent == meta_path.resolve().parent, f"stage checkpoint filename mismatch: {ident}")
-            meta = read_object(meta_path)
+            meta = _artifact_object(base, row, "metadata")
             ids, _, _, _ = _completed_metadata(meta)
             require(ids == identities[:index + 1] and meta["compute_ledger"]["stages"] == stages[:index + 1],
                     f"checkpoint metadata does not prove the ledger prefix: {ident}")
@@ -214,8 +274,8 @@ def _recorded_eval(base, entry, model, ident, checkpoint_sha256, metadata_sha256
                    totals, revision, seal, freeze_sha, data_flops=None, *, reproduction_sha=None):
     require(entry.get("checkpoint_sha256") == checkpoint_sha256, "official evaluation checkpoint hash mismatch")
     layout = _layout(entry["layout"])
-    summary_path = _artifact(base, entry, "summary")
-    rows_path = _artifact(base, entry, "rows")
+    rows_pin = entry.get("rows_sha256")
+    require(digest(rows_pin), "rows requires a SHA-256 pin")
     launch = _launch_binding(base, entry, panel, revision, ident, metadata_sha=metadata_sha256)
     require(launch.get("panel") == "full" and launch.get("freeze_sha256") == freeze_sha,
             "full-suite evaluator launch was not authorized by this development freeze")
@@ -224,7 +284,7 @@ def _recorded_eval(base, entry, model, ident, checkpoint_sha256, metadata_sha256
     require(launch["before"]["tokenizer"]["sha256"] == seal["tokenizer_sha256"]
             and launch["before"]["token_bytes"]["sha256"] == seal["token_bytes_sha256"],
             "official evaluator used a tokenizer or token-byte map outside the release seal")
-    summary = read_object(summary_path)
+    summary = _artifact_object(base, entry, "summary")
     actual = summary.get("model")
     require(launch.get("resolved_model") == actual, "release result differs from the bound evaluator launch target")
     require(actual == model or (isinstance(model, Path) and text(actual) and Path(actual).resolve() == model.resolve()),
@@ -232,7 +292,7 @@ def _recorded_eval(base, entry, model, ident, checkpoint_sha256, metadata_sha256
     suite = base / entry["suite_dir"]
     require(Path(summary["suite"]).resolve() == suite.resolve(), "full-suite evaluator path differs")
     _check_suite(suite, panel)
-    rows = read_official_rows(rows_path, panel)
+    rows = read_official_rows(base / entry["rows"], panel, sha256_pin=rows_pin)
     counts = validate_official(summary, rows)
     expected = dict(totals, total_flops=sum(totals.values()), budget_flops=CAP)
     if data_flops is not None:
@@ -246,7 +306,7 @@ def _recorded_eval(base, entry, model, ident, checkpoint_sha256, metadata_sha256
               "process_elapsed_seconds": launch.get("process_elapsed_seconds")}
     stdout_entry = entry if entry.get("stdout") is not None else launch
     require(stdout_entry.get("stdout_sha256") == launch["stdout_sha256"], "stdout does not match the evaluator launch")
-    stdout = _artifact(base, stdout_entry, "stdout").read_text(encoding="utf-8")
+    stdout = _artifact_bytes(base, stdout_entry, "stdout").decode("utf-8")
     matches = re.findall(r"^Evaluation time: (\d+)s\s*$", stdout, re.M)
     require(len(matches) == 1, "evaluation stdout must record one official elapsed time")
     result["evaluation_seconds_rounded"] = int(matches[0])
@@ -267,7 +327,7 @@ def _score_parity(original, fresh, rule):
 def _wall_time(base, slot, revision, checkpoint_sha, run_id):
     if slot is None:
         return None
-    record = read_object(_artifact(base, slot, "receipt"))
+    record = _artifact_object(base, slot, "receipt")
     require(record.get("source_revision") == revision and record.get("checkpoint_sha256") == checkpoint_sha
             and record.get("run_id") == run_id and record.get("scope") == "measured", "wall-time receipt identity mismatch")
     phases = record["phases"]
@@ -285,7 +345,7 @@ def _wall_time(base, slot, revision, checkpoint_sha, run_id):
 def _check_runtime(base, config, package_eval, revision, checkpoint_sha, run_id):
     if config is None:
         return {"status": "not_observed", "offline": None, "a100_qualification": None}
-    record = read_object(_artifact(base, config, "receipt"))
+    record = _artifact_object(base, config, "receipt")
     require(record.get("source_revision") == revision and record.get("checkpoint_sha256") == checkpoint_sha
             and record.get("run_id") == run_id and record.get("scope") == "measured"
             and record.get("rows_sha256") == package_eval["rows_sha256"]
@@ -305,7 +365,9 @@ def _check_runtime(base, config, package_eval, revision, checkpoint_sha, run_id)
     require(capacity is None or (count(capacity) and capacity > 0), "invalid observed device capacity")
     require(peak is None or capacity is None or peak <= capacity, "peak GPU memory exceeds observed device capacity")
     qualification = None
-    process_elapsed = package_eval.get("process_elapsed_seconds", record.get("process_elapsed_seconds"))
+    process_elapsed = package_eval.get("process_elapsed_seconds")
+    if process_elapsed is None:
+        process_elapsed = record.get("process_elapsed_seconds")
     require(process_elapsed is None or (number(process_elapsed) and process_elapsed > 0
             and (elapsed is None or elapsed <= process_elapsed + 0.5)), "invalid end-to-end process elapsed time")
     if (on_a100 and package_eval["layout"]["world_size"] == 1 and offline and elapsed is not None
@@ -320,7 +382,7 @@ def _check_runtime(base, config, package_eval, revision, checkpoint_sha, run_id)
 
 def _freeze(base, config, identity, checkpoint_sha, metadata_sha, development):
     slot = config["freeze"]
-    freeze = read_object(_artifact(base, slot, "receipt"))
+    freeze = _artifact_object(base, slot, "receipt")
     require(freeze.get("schema_version") == 1 and freeze.get("tool") == "after-round"
             and freeze.get("status") in ("ok", "partial") and freeze.get("source_revision") == config["source_revision"]
             and freeze.get("panel_sha256") == development and checkpoint_id(freeze.get("selected_checkpoint")),
@@ -331,9 +393,11 @@ def _freeze(base, config, identity, checkpoint_sha, metadata_sha, development):
         require(identity == freeze.get("compliance_fallback_checkpoint"),
                 "package does not contain the frozen development winner")
         require("compliance_failure" in config, "frozen fallback requires the winner's pinned failed release audit")
-        failure = read_object(_artifact(base, config["compliance_failure"], "receipt"))
+        failure = _artifact_object(base, config["compliance_failure"], "receipt")
         winner_rows = [row for row in freeze["trials"] if row["checkpoint_id"] == winner]
-        require(failure.get("tool") == "release-audit" and failure.get("status") == "failed"
+        require(failure.get("schema_version") == 1 and failure.get("tool") == "release-audit"
+                and failure.get("status") == "failed" and failure.get("scope") == _COMPLIANCE_SCOPE
+                and text(failure.get("failed_check"))
                 and failure.get("source_revision") == config["source_revision"] and failure.get("checkpoint_id") == winner
                 and len(winner_rows) == 1 and failure.get("checkpoint_sha256") == winner_rows[0]["checkpoint_sha256"]
                 and failure.get("metadata_sha256") == winner_rows[0]["checkpoint_metadata_sha256"]
@@ -367,7 +431,7 @@ def _generation_flops(model, group):
 def _compute_proof(base, stage, descriptor, revision, observed, meta, seal, parent=None, parent_meta=None):
     if not descriptor.get("estimator"):
         return None
-    estimator = read_object(_artifact(base, descriptor["estimator"], "receipt"))
+    estimator = _artifact_object(base, descriptor["estimator"], "receipt")
     checkpoint = estimator.get("checkpoint") or {}
     ident = observed["checkpoint_id"]
     selected_stage, tag, _ = ident.split(":")
@@ -401,14 +465,16 @@ def _compute_proof(base, stage, descriptor, revision, observed, meta, seal, pare
     from .rl_accounting import verify_lineage
 
     require(parent is not None and parent_meta is not None, "fixed RL accounting needs the actual pinned parent metadata and weights")
-    manifest = _artifact(base, descriptor["rl_accounting"], "manifest")
-    proof = verify_lineage(manifest, source_revision=revision, checkpoint_id=ident,
+    slot = descriptor["rl_accounting"]
+    manifest = base / slot["manifest"]
+    manifest_sha = slot.get("manifest_sha256")
+    require(digest(manifest_sha), "manifest requires a SHA-256 pin")
+    proof = verify_lineage(manifest, manifest_sha256=manifest_sha, source_revision=revision, checkpoint_id=ident,
                            checkpoint_sha256=observed["checkpoint_sha256"], metadata_sha256=observed["metadata_sha256"], metadata=meta,
                            parent_checkpoint_sha256=parent["checkpoint_sha256"], parent_metadata_sha256=parent["metadata_sha256"],
                            parent_metadata=parent_meta, model=model, world_size=(observed["layout"] or {}).get("world_size"))
     require(proof.get("scope") == "observed_fixed_rl_full_stream" and proof.get("status") == "ok"
             and proof.get("flops_per_padded_position") == unit and proof.get("stock_stage_flops") == stage["flops"]
-            and proof.get("manifest_sha256") == descriptor["rl_accounting"]["manifest_sha256"]
             and proof.get("tokenizer_sha256") == seal["tokenizer_sha256"],
             f"full-stream RL accounting does not reconcile with the observed graph: {ident}")
     return proof
@@ -424,29 +490,40 @@ def _verify_tagged_runner(revision, expected):
     require(hashlib.sha256(contents).hexdigest() == expected, "packaged runner differs from the tagged revision")
 
 
-def _release(args, *, reproduction_config=None):
-    config = reproduction_config if reproduction_config is not None else read_object(args.manifest)
+def _release(args, *, reproduction_config=None, report_compliance=False):
+    manifest_raw = args.manifest.read_bytes() if reproduction_config is None else None
+    config = _json_object(manifest_raw, args.manifest) if manifest_raw is not None else reproduction_config
     identity = config.get("checkpoint_id")
     source_revision = config.get("source_revision")
     require(config.get("schema_version") == 1 and checkpoint_id(identity) and text(source_revision), "invalid release manifest")
-    require(sha256(args.seal) == SEAL_SHA256, "focused lock differs from the plan")
-    seal = read_object(args.seal)
+    seal = _read_seal(args.seal)
     require(all(seal["repository_inputs"]["files"].get(f"data/val/{name}") == expected
                 for name, expected in RELEASED_SHA256.items()), "released-suite pins differ from the seal")
     frozen, _ = build_partitions(args.released)
     panel = frozen["panels"]["full"]
     require(config.get("panel_sha256") == panel["panel_sha256"], "release manifest full-suite panel differs")
+    chosen_rule = config.get("parity_rule")
+    require(chosen_rule in {"exact_official_rows", "exact_item_outcomes"}, "preregister a release evaluation parity rule")
     root = args.package
     pins = config["files"]
-    model, metadata = _verify_package(root, identity, pins, seal)
+    model, metadata, raw_meta = _package_checkpoint(root, identity, pins)
     model_digest = pins[model.relative_to(root).as_posix()]
     metadata_digest = pins[metadata.relative_to(root).as_posix()]
     base = args.manifest.parent
     frozen_trial = _freeze(base, config, identity, model_digest, metadata_digest, frozen["panels"]["development"]["panel_sha256"])
-    terminal = read_object(metadata)
-    stages, sources, totals, lineage_flops = _completed_metadata(terminal)
-    require(stages[-1] == identity, "packaged checkpoint is not the frozen lineage endpoint")
-    data_flops = _built_sources(root, sources, seal["sources"], config.get("supplemental_source_pins", {}))
+    try:
+        package_data, data_card = _verify_package(root, (model, metadata), pins, seal)
+        terminal = _package_json(raw_meta, metadata.name)
+        stages, sources, totals, lineage_flops = _completed_metadata(terminal)
+        _compliance(stages[-1] == identity, "packaged checkpoint is not the frozen lineage endpoint")
+        data_flops = _built_sources(package_data, data_card, sources, seal["sources"], config.get("supplemental_source_pins", {}))
+    except _ComplianceViolation as error:
+        if not report_compliance:
+            raise
+        return _receipt(args, "release-audit", _COMPLIANCE_SCOPE, status="failed",
+                        checkpoint_id=identity, checkpoint_sha256=model_digest, metadata_sha256=metadata_digest,
+                        source_revision=source_revision, freeze_sha256=config["freeze"]["receipt_sha256"],
+                        release_manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(), failed_check=str(error))
     require(_equal_number(frozen_trial.get("lineage_flops"), lineage_flops), "package ledger differs from the development freeze")
     missing = []
     lineage = None
@@ -468,8 +545,6 @@ def _release(args, *, reproduction_config=None):
                 "independent charge verification exceeds the strict 3e18 FLOP cap")
     if not cap_verified:
         missing.append("independent_lineage_charge_verification")
-    chosen_rule = config.get("parity_rule")
-    require(chosen_rule in {"exact_official_rows", "exact_item_outcomes"}, "preregister a release evaluation parity rule")
     original_evaluation = package_evaluation = None
     package_score_comparison = None
     if "selected_evaluation" in config:
@@ -502,11 +577,11 @@ def _release(args, *, reproduction_config=None):
     reproduction = None
     if "fresh_reproduction" in config:
         fresh = config["fresh_reproduction"]
-        runner_path = _artifact(base, fresh, "runner_log")
-        require(bool(runner_path.stat().st_size) and fresh.get("source_revision") == source_revision
+        _artifact(base, fresh, "runner_log")
+        require(fresh["runner_log_sha256"] != hashlib.sha256().hexdigest() and fresh.get("source_revision") == source_revision
                 and fresh.get("runner_sha256") == pins["experiment.sh"] and fresh.get("seal_sha256") == SEAL_SHA256
                 and fresh.get("fresh_cache") is True, "fresh runner receipt does not bind the frozen runner and seal")
-        fresh_terminal = read_object(_artifact(base, fresh["stages"][-1], "metadata"))
+        fresh_terminal = _artifact_object(base, fresh["stages"][-1], "metadata")
         _completed_metadata(fresh_terminal)
         old_uids = {row["uid"] for row in terminal["compute_ledger"]["stages"]}
         fresh_uids = {row["uid"] for row in fresh_terminal["compute_ledger"]["stages"]}
@@ -561,8 +636,10 @@ def _release(args, *, reproduction_config=None):
                         "official_parity_checked": bool(evaluation and original_evaluation)}
     else:
         missing.append("fresh_runner_reproduction")
-    return _receipt(args, "release-audit", "derived_from_pinned_files_and_independent_receipts",
-                    status="failed" if runtime and runtime["status"] == "failed" else "partial" if missing else "ok",
+    runtime_failure = runtime is not None and runtime["status"] == "failed"
+    return _receipt(args, "release-audit", _COMPLIANCE_SCOPE if runtime_failure else "derived_from_pinned_files_and_independent_receipts",
+                    status="failed" if runtime_failure else "partial" if missing else "ok",
+                    **({"failed_check": "offline A100 public workload did not finish in under two hours"} if runtime_failure else {}),
                     source_revision=source_revision, freeze_sha256=config["freeze"]["receipt_sha256"],
                     checkpoint_id=identity, checkpoint_sha256=model_digest, metadata_sha256=metadata_digest,
                     panel_sha256=panel["panel_sha256"], files=pins, lineage_flops=lineage_flops, data_flops=data_flops,
@@ -577,12 +654,12 @@ def _release(args, *, reproduction_config=None):
 def _authorize_reproduction(args, revision, snapshot, layout, editable_model_sha256):
     manifest = args.reproduction_manifest.resolve()
     slot = {"manifest": manifest, "manifest_sha256": args.reproduction_manifest_sha256}
-    config = read_object(_artifact(Path(), slot, "manifest"))
+    config = _artifact_object(Path(), slot, "manifest")
     require(config.get("source_revision") == revision and config["freeze"]["receipt_sha256"] == args.freeze_sha256
             and config["checkpoint_id"] == args.model and "fresh_reproduction" in config,
             "reproduction manifest does not bind the frozen winner and source")
     base = manifest.parent
-    require(_artifact(base, config["freeze"], "receipt").resolve() == args.freeze.resolve(),
+    require((base / config["freeze"]["receipt"]).resolve() == args.freeze.resolve(),
             "reproduction manifest and launch name different freeze receipts")
     fresh = config["fresh_reproduction"]
     require("evaluation" not in fresh, "authorize from the preregistered reproduction manifest, before its evaluation")
@@ -591,8 +668,7 @@ def _authorize_reproduction(args, revision, snapshot, layout, editable_model_sha
         require((base / terminal[key]).resolve() == Path(snapshot[key]["path"])
                 and terminal[f"{key}_sha256"] == snapshot[key]["sha256"],
                 "resolved evaluation files differ from the authorized fresh checkpoint")
-    require(sha256(args.reproduction_seal) == SEAL_SHA256, "focused lock differs from the plan")
-    seal = read_object(args.reproduction_seal)
+    seal = _read_seal(args.reproduction_seal)
     require(snapshot["tokenizer"]["sha256"] == seal["tokenizer_sha256"]
             and snapshot["token_bytes"]["sha256"] == seal["token_bytes_sha256"],
             "fresh evaluation tokenizer or token-byte map differs from the release seal")
@@ -608,28 +684,7 @@ def _authorize_reproduction(args, revision, snapshot, layout, editable_model_sha
 
 
 def _release_command(args):
-    try:
-        return _release(args)
-    except ValueError as error:
-        # Emit a compliance failure only for an attempted artifact whose declared
-        # weight and metadata pins match a valid, previously frozen selection.
-        config = read_object(args.manifest)
-        identity = config.get("checkpoint_id")
-        if config.get("schema_version") != 1 or not checkpoint_id(identity):
-            raise
-        step = int(identity.rsplit(":", 1)[1])
-        files = config["files"]
-        checkpoint_sha = files.get(f"policy/model_{step:06d}.pt")
-        metadata_sha = files.get(f"policy/meta_{step:06d}.json")
-        if not digest(checkpoint_sha) or not digest(metadata_sha):
-            raise
-        frozen, _ = build_partitions(args.released)
-        _freeze(args.manifest.parent, config, identity, checkpoint_sha, metadata_sha,
-                frozen["panels"]["development"]["panel_sha256"])
-        return _receipt(args, "release-audit", "contradicted_pinned_release_attempt", status="failed",
-                        checkpoint_id=identity, checkpoint_sha256=checkpoint_sha, metadata_sha256=metadata_sha,
-                        source_revision=config["source_revision"], freeze_sha256=config["freeze"]["receipt_sha256"],
-                        release_manifest_sha256=sha256(args.manifest), failed_check=str(error))
+    return _release(args, report_compliance=True)
 
 
 def register(subparsers):

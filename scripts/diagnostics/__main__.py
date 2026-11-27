@@ -19,6 +19,11 @@ def main(argv=None):
     if not args.run_id.strip():
         parser.error("--run-id cannot be blank")
     try:
+        if args.output is not None:
+            if args.output.exists() or args.output.is_symlink():
+                raise ValueError(f"output already exists: {args.output}")
+            if not args.output.parent.is_dir():
+                raise ValueError(f"output parent is not a directory: {args.output.parent}")
         result = args.handler(args)
         if (not isinstance(result, dict) or result.get("schema_version") != 1
                 or result.get("run_id") != args.run_id or result.get("tool") != args.command

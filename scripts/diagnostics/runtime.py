@@ -26,6 +26,15 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def _file_identity(path):
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def _input_identities(paths):
+    return {name: _file_identity(path) for name, path in paths.items()}
+
+
 def fa3_kernel_identity():
     """Fingerprint the loaded stock FA3 package, without searching the kernel cache."""
     import torch
@@ -68,11 +77,9 @@ def fa3_kernel_identity():
     for path in sorted(artifacts):
         if not path.is_file():
             raise ValueError("Loaded FA3 artifact no longer exists")
-        before = path.stat()
+        before = _file_identity(path)
         content = sha256_file(path)
-        after = path.stat()
-        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
-                after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+        if _file_identity(path) != before:
             raise ValueError("Loaded FA3 artifact changed while hashing")
         entries.append((path.relative_to(root).as_posix(), content))
     return sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
@@ -589,7 +596,11 @@ def _run(args):
         step = int(step_string)
         root = Path(checkpoint_dir_of(stage, tag))
         meta_path, model_path = root / f"meta_{step:06d}.json", root / f"model_{step:06d}.pt"
-        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        inputs = {"meta_sha256": meta_path, "model_sha256": model_path,
+                  "tokenizer_sha256": Path(get_base_dir()) / "tokenizer/tokenizer.pkl"}
+        identities = _input_identities(inputs)
+        meta_bytes = meta_path.read_bytes()
+        metadata = json.loads(meta_bytes)
         ledger_stages = metadata.get("compute_ledger", {}).get("stages", [])
         terminal = ledger_stages[-1] if ledger_stages else {}
         metadata_step = metadata.get("step")
@@ -603,26 +614,34 @@ def _run(args):
             raise ValueError("checkpoint step/config is inconsistent or not fully resolved")
         if args.tokenizer_dir:
             raise ValueError("a cached checkpoint must use the fixed cache tokenizer")
+        digests = {"meta_sha256": sha256(meta_bytes).hexdigest(),
+                   "model_sha256": sha256_file(model_path),
+                   "tokenizer_sha256": sha256_file(inputs["tokenizer_sha256"])}
         with redirect_stdout(sys.stderr):
             model, tokenizer, _ = build_model(root, step, device, phase="eval")
-        checkpoint = {"stage": stage, "tag": tag, "step": step, "meta_sha256": sha256_file(meta_path),
-                      "model_sha256": sha256_file(model_path),
-                      "tokenizer_sha256": sha256_file(Path(get_base_dir()) / "tokenizer/tokenizer.pkl"),
+        if _input_identities(inputs) != identities:
+            raise ValueError("Checkpoint or tokenizer changed while sealing the loaded graph")
+        checkpoint = {"stage": stage, "tag": tag, "step": step, **digests,
                       "compute_ledger": metadata.get("compute_ledger"),
                       "layout": {key: metadata.get(key) for key in ("max_seq_len", "batch_size", "device_batch_size", "total_batch_size")}}
         origin = {"type": "official_strict_checkpoint_load"}
     else:
-        path = Path(args.config)
-        config = json.loads(path.read_text(encoding="utf-8"))
+        config_bytes = Path(args.config).read_bytes()
+        config = json.loads(config_bytes)
         with redirect_stdout(sys.stderr):
             model = provision_model(config, device, args.seed)
+        tokenizer_sha = None
         if args.tokenizer_dir:
+            path = Path(args.tokenizer_dir) / "tokenizer.pkl"
+            identity = _file_identity(path)
+            tokenizer_sha = sha256_file(path)
             tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir)
+            if _file_identity(path) != identity:
+                raise ValueError("Tokenizer changed while sealing the provisioned graph")
             if tokenizer.get_vocab_size() != model.config.vocab_size:
                 raise ValueError("tokenizer vocabulary does not match resolved model config")
         origin = {"type": "resolved_config_provisioned_attention_and_smear_exercised",
-                  "config_sha256": sha256_file(path),
-                  "tokenizer_sha256": sha256_file(Path(args.tokenizer_dir) / "tokenizer.pkl") if tokenizer else None}
+                  "config_sha256": sha256(config_bytes).hexdigest(), "tokenizer_sha256": tokenizer_sha}
     length = args.length if args.length is not None else min(16, model.config.sequence_len)
     result = probe_model(model, length=length, tokenizer=tokenizer, tolerance=args.tolerance, seed=args.seed)
     return {"schema_version": 1, "tool": "runtime", "run_id": args.run_id,

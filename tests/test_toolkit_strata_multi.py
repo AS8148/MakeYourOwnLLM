@@ -90,6 +90,12 @@ class MultiStrataLaunchTests(unittest.TestCase):
         registrations = {tag: [(str(path), pins[pair]) for pair, path in plans.items() if tag in pair] for tag in tags}
         # One endpoint registered this additional contrast; that cannot authorize the other endpoint.
         registrations["c5"].append((str(unbound), decision.sha256(unbound)))
+        duplicate_seed_arm = decision.read_object(plans["c0", "c5"])
+        duplicate_seed_arm["pairs"].append({"seed": 137, "reference": identities["c0"], "candidate": identities["c9"]})
+        duplicate_plan = dump(root / "duplicate-seed-arm.json", duplicate_seed_arm)
+        with self.assertRaisesRegex(ValueError, "checkpoint IDs cannot be reused"):
+            strata.load(root, {"manifest": duplicate_plan.name, "manifest_sha256": decision.sha256(duplicate_plan)},
+                        panel, revision)
 
         def capture(tag):
             folder = root / tag

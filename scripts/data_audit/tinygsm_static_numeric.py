@@ -173,6 +173,13 @@ def numeric_return(response):
     source = response[10:-4]
     try:
         body = ast.parse(source).body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    return _numeric_return(source, body)
+
+
+def _numeric_return(source, body):
+    try:
         math_module = bool(body and isinstance(body[0], ast.Import) and len(body[0].names) == 1
                            and body[0].names[0].name == 'math' and body[0].names[0].asname is None)
         if math_module:

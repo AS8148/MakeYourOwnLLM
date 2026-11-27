@@ -2,6 +2,7 @@ from fractions import Fraction
 from unittest import TestCase
 
 from scripts.data_audit import tinygsm_combined as joint
+from tasks.eval_suite import render_python_math_question
 
 
 class CombinedProofTests(TestCase):
@@ -25,9 +26,12 @@ class CombinedProofTests(TestCase):
     def test_scope_is_incumbent_vote_not_result_override(self):
         question = 'A pizza is divided into 10 slices. If 3 people each eat 2 slices, how many slices are left?'
         response = '```python\ndef solution():\n    return 10 - 3 * 2\n```'
-        document = {'messages': [{'role': 'user', 'content': question}, {'role': 'assistant', 'content': response}]}
+        document = {'messages': [{'role': 'user', 'content': render_python_math_question(question)},
+                                 {'role': 'assistant', 'content': response}]}
         adopted = joint.relations_vote(question, response, ('no_closed_contract', 'unresolved'))
         self.assertEqual((adopted.reason, adopted.grade), ('single_portion_event', 'computed_agreement'))
+        self.assertEqual(joint.evidence(document, ('no_closed_contract', 'unresolved'))[1],
+                         (adopted.reason, adopted.grade))
         for incumbent in (('extraction_scope', 'unresolved'), ('closed_reference', 'reject'),
                           ('ordered_fractional_balance', 'unresolved'), ('legacy', 'computed_agreement')):
             self.assertIsNone(joint.relations_vote(question, response, incumbent))

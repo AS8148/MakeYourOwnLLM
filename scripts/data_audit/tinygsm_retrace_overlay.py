@@ -1,6 +1,5 @@
 """TinyGSM V9: bounded retraced-route answers, with unchanged stock election rules."""
 from functools import lru_cache
-import os
 
 import pyarrow.parquet as pq
 
@@ -41,10 +40,7 @@ def decision(document):
     reason, grade = quality(document)
     if grade == 'reject':
         return reason, grade, False
-    configured = os.environ.get('NANOCHAT_BASE_DIR')
-    if configured and not os.path.isabs(configured):
-        configured = os.path.join(os.getcwd(), configured)
-    chosen = _elections(configured or None)
+    chosen = _elections(base._raw_base())
     question, response = base.unpack(document)
     winner = chosen.get(base.family_key(question))
     return reason, grade, winner is None or winner[1] == base._document_key(document['messages'][0]['content'], response)

@@ -7,7 +7,7 @@ import re
 from approved_catalog_contracts import _MARKER
 from approved_mbpp_full_contracts import keep_reference
 from tasks.mbpp import MBPP
-from v28_positive_contracts import FAILED, assertion, check_examples, parsed, prepare_calculator
+from v28_positive_contracts import FAILED, assertion, check_examples, parsed
 
 _PYTHON = re.compile(r'```python\n(.*?)\n```',re.S)
 _UNBOUND_PARALLELOGRAM = re.compile(
@@ -42,11 +42,8 @@ def full_fixture_agreement(document):
         return None
     try:
         code=parsed(m[1]).body
-        if len(code)!=1:
+        if len(code)!=1 or not isinstance(fn:=code[0],ast.FunctionDef):
             return None
-        # Validate the whole body even if every stored fixture falls on one path.
-        fn=code[0]
-        prepare_calculator(fn)
         cases=[]
         for source in tests:
             body=parsed(source).body

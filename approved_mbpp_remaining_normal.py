@@ -78,8 +78,10 @@ _EXTRA = {p:(lab,n,_body(module),shape(args,body)) for p,(lab,n,module,args,body
 
 
 def normal_contradiction(document):
-    if prior:=full_contradiction(document):
-        return prior
+    return full_contradiction(document) or _additional_contradiction(document)
+
+
+def _additional_contradiction(document):
     user,response=(m['content'] for m in document['messages'])
     prompt,marker,raw_test=user.partition(_MARKER)
     if (not marker or not (match:=re.fullmatch(r'Write a (?:python )?function to (.+)\.',prompt,re.I))
@@ -107,7 +109,7 @@ def normal_contradiction(document):
 
 
 def keep_normal(document,record):
-    return keep_reference(document,record) and normal_contradiction(document) is None
+    return keep_reference(document,record) and _additional_contradiction(document) is None
 
 
 def keep_affirmative(document,record):

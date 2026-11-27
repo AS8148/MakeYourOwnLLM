@@ -36,7 +36,7 @@ class RunnerTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.tmp = Path(directory.name)
+        self.tmp = Path(directory.name).resolve()
         self.manifest = decision.read_object(EXAMPLE)
         self.manifest.update(source_revision=REVISION, cache_dir=str(self.tmp / "model cache"),
                              evidence_dir=str(self.tmp / "evidence space; no shell"))
@@ -401,8 +401,7 @@ class RunnerTests(unittest.TestCase):
         receipt.update(scope="completed_explicit_experiment_launch", checkpoints=[pins | {"lineage_flops": lineage}])
         return pins | {"result": {"path": str(result), "sha256": write_json(result, receipt)}}
 
-    def test_development_mapping_and_artifact_drift(self):
-        checkpoint = self._pinned_checkpoint()
+    def _development_evaluation(self, checkpoint):
         suite = self.tmp / "only development; no shell"
         suite.mkdir()
         panel, bodies = decision.build_partitions(ex.ROOT / ex.RELEASED)
@@ -412,13 +411,18 @@ class RunnerTests(unittest.TestCase):
         evaluation.update(action="evaluate", checkpoint=checkpoint, development={
             "path": str(suite), "panel_sha256": panel["panels"]["development"]["panel_sha256"],
         })
+        return evaluation, panel
+
+    def test_development_mapping_and_artifact_drift(self):
+        checkpoint = self._pinned_checkpoint()
+        evaluation, panel = self._development_evaluation(checkpoint)
         strata = self.tmp / "pinned strata prerun.json"
         prerun_sha = write_json(strata, {"fixture": "the native command validates its contents"})
         evaluation["strata_prerun"] = {"path": str(strata), "sha256": prerun_sha}
         plan = render(evaluation)
         command = plan["commands"]["official"]
         self.assertEqual(flag(command, "panel"), "development")
-        self.assertEqual(flag(command, "suite"), str(suite))
+        self.assertEqual(flag(command, "suite"), evaluation["development"]["path"])
         self.assertEqual(flag(command, "model"), checkpoint["checkpoint_id"])
         self.assertEqual(flag(command, "run-id"), self.manifest["run_id"])
         self.assertEqual(flag(command, "strata-prerun"), str(strata))
@@ -448,18 +452,12 @@ class RunnerTests(unittest.TestCase):
 
     def test_development_passes_all_strata_pins_without_rescoring(self):
         checkpoint = self._pinned_checkpoint()
-        suite = self.tmp / "development"
-        suite.mkdir()
-        panel, bodies = decision.build_partitions(ex.ROOT / ex.RELEASED)
-        for name, body in bodies["development"].items():
-            (suite / name).write_bytes(body)
-        evaluation = {k: self.manifest[k] for k in (*ex.COMMON, "source_revision", "layout")}
+        evaluation, _ = self._development_evaluation(checkpoint)
         slots = []
         for name in ("c5-c0", "c9-c5"):
             path = self.tmp / name
             slots.append({"path": str(path), "sha256": write_json(path, {"contrast": name})})
-        evaluation.update(action="evaluate", checkpoint=checkpoint, strata_preruns=slots,
-                          development={"path": str(suite), "panel_sha256": panel["panels"]["development"]["panel_sha256"]})
+        evaluation["strata_preruns"] = slots
         argv = render(evaluation)["commands"]["official"]
         self.assertEqual(argv[-6:], ["--strata-preruns", slots[0]["path"], slots[0]["sha256"],
                                      "--strata-preruns", slots[1]["path"], slots[1]["sha256"]])
@@ -511,6 +509,46 @@ class RunnerTests(unittest.TestCase):
         follow["rl"]["data_fingerprints"]["mbpp"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "each active official prepared stream"):
             render(follow)
+
+    def test_rl_capture_pin_covers_the_preflight_bytes_checked_against_run_cap(self):
+        parent = self._pinned_checkpoint()
+        manifest = {k: self.manifest[k] for k in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
+        sources = {"gsm8k": "e" * 64}
+        cap = ex.CAP - 1
+        manifest.update(action="rl", parent=parent, reference_checkpoint_id=parent["checkpoint_id"],
+                        lineage_cap_flops=cap,
+                        rl=dict(tag="fixed_rl", math_tokens=200000, code_tokens=0, data_fingerprints=sources))
+        plan = render(manifest)
+        base, evidence = (Path(plan[key]) for key in ("cache_dir", "evidence_dir"))
+        evidence.mkdir()
+        preflight = evidence / "rl-preflight.json"
+        receipt = {"status": "ok", "scope": ex.rl_accounting.PREFLIGHT_SCOPE,
+                   "model": {"config": plan["model_config"]}, "inherited_flops": plan["parent"]["lineage_flops"],
+                   "bound": {"upper_lineage_flops": cap}}
+        over_cap = receipt | {"bound": {"upper_lineage_flops": cap + 1}}
+
+        def replace_after_read(read):
+            def read_and_replace(path, *args, **kwargs):
+                content = read(path, *args, **kwargs)
+                if path == preflight:
+                    write_json(preflight, over_cap)
+                return content
+            return read_and_replace
+
+        def run(_root, _env, argv, _log):
+            if "rl-accounting-preflight" in argv:
+                write_json(preflight, receipt)
+            elif "rl-accounting-capture" in argv:
+                ex.rl_accounting._object(preflight, expected_sha256=flag(argv, "preflight-sha256"))
+            else:
+                self.fail("capture should have refused the changed preflight")
+            return 0.0
+
+        with patch.object(ex, "_fixed_rl_manifest_pins", return_value=sources), patch.object(ex, "_run", side_effect=run), \
+                patch.object(Path, "read_bytes", replace_after_read(Path.read_bytes)), \
+                patch.object(Path, "read_text", replace_after_read(Path.read_text)):
+            with self.assertRaisesRegex(ValueError, "RL accounting SHA-256 pin mismatch"):
+                ex._rl_action(plan, ex.ROOT, {}, base, evidence, {})
 
     def _rl_priced_sft(self):
         parent = self._pinned_checkpoint()
@@ -700,9 +738,16 @@ class RunnerTests(unittest.TestCase):
                                    device_batch_size=2, total_batch_size=32 * 1024, user_config=cfg, compute_ledger=ledger))
         consumed = Path(cfg["consumed_receipts"]) / "consumed_sft_000127_rank0.json"
         consumed.parent.mkdir(parents=True)
-        write_json(consumed, dict(schema_version=1, basis="consumed", stage="sft", completed_step=127, rank=0,
-                                  run_id=plan["run_id"], source_revision=REVISION,
-                                  checkpoint_model_sha256=ex.sha256(model_file), checkpoint_meta_sha256=ex.sha256(meta_file)))
+        sealed = dict(schema_version=1, basis="consumed", stage="sft", start_step=0, completed_step=127, rank=0,
+                      run_id=plan["run_id"], source_revision=REVISION,
+                      layout={"seq_len": 1024, "microbatch": 2, "world_size": 1, "accumulation": 16},
+                      checkpoint_model_sha256=ex.sha256(model_file), checkpoint_meta_sha256=ex.sha256(meta_file))
+        for invalid in ({"start_step": 1}, {"layout": sealed["layout"] | {"accumulation": 8}}, {"rank": False}):
+            with self.subTest(invalid=invalid):
+                write_json(consumed, sealed | invalid)
+                with self.assertRaisesRegex(ValueError, "launched rank, layout and endpoint"):
+                    ex._checked_stage(plan, stage, base, parent_meta, None)
+        write_json(consumed, sealed)
         record, _ = ex._checked_stage(plan, stage, base, parent_meta, None)
         self.assertEqual(record["consumed_receipts"], [{"path": str(consumed), "sha256": ex.sha256(consumed)}])
         self.assertEqual(record["lineage_flops"], lineage)

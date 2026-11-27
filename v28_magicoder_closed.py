@@ -3,7 +3,7 @@ import ast
 import re
 
 from scripts.data_audit.catalog_contracts import keep_magicoder_complement
-from v28_positive_contracts import FAILED, check_examples, fixture, parsed, prepare_calculator
+from v28_positive_contracts import FAILED, _check_examples_with_calculator, fixture, parsed
 
 FENCE = re.compile(r'```(?:python|py)[ \t]*\n(.*?)\n```', re.S|re.I)
 CALENDAR = re.compile(
@@ -44,7 +44,7 @@ def examples(block):
     return cases
 
 
-def _leap(fn,m,cases):
+def _leap(fn,m,cases,calculate):
     if tuple(map(int,(m['a'],m['b'],m['c'])))!=(4,100,400) or len(fn.args.args)!=1 or fn.args.args[0].arg!=m['var']:
         return None
     # Every observation of the input is reduced mod a divisor of 400. No
@@ -63,7 +63,6 @@ def _leap(fn,m,cases):
         return None
     if any(len(args)!=1 or type(args[0]) is not int or want is not expected(args[0]) for _,args,want in cases):
         return None
-    calculate = prepare_calculator(fn)
     if any(calculate((y,))[1] is not expected(y) for y in range(400)):
         return None
     return 'gregorian_residue_classes',400
@@ -95,10 +94,8 @@ def closed_magicoder_contract(document):
     q,a=(m['content'] for m in document['messages'])
     if len(q)>3500 or len(a)>3500:
         return None
-    matcher=CALENDAR.fullmatch(q)
-    proof=_leap
-    if matcher is None:
-        matcher=STRING.fullmatch(q); proof=_string
+    calendar=CALENDAR.fullmatch(q)
+    matcher=calendar or STRING.fullmatch(q)
     block=FENCE.fullmatch(a)
     if matcher is None or block is None:
         return None
@@ -106,8 +103,13 @@ def closed_magicoder_contract(document):
         body=parsed(block[1]).body
         if len(body)!=1 or not isinstance(fn:=body[0],ast.FunctionDef) or fn.name!=matcher['fn']:
             return None
-        cases=examples(matcher['examples']); result=check_examples(fn,cases)
-        return proof(fn,matcher,cases) if result and result[0] else None
+        cases=examples(matcher['examples'])
+        checked=_check_examples_with_calculator(fn,cases)
+        if checked is None or not checked[1][0]:
+            return None
+        if calendar is not None:
+            return _leap(fn,calendar,cases,checked[0])
+        return _string(fn,matcher,cases)
     except FAILED:
         return None
 

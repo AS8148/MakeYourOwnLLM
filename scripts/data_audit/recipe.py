@@ -210,7 +210,11 @@ def _exposure(args, selected, lock, tokenizer_digest, token_bytes_digest, pins, 
                 or {"exclude", "excluded"} & decontamination.keys()):
             raise ValueError(f"{kind}/{alias}: built manifest differs from the default released-suite settings")
         files = {str(p.relative_to(root)): p.stat().st_size for split in _files(root, kind).values() for p in split}
-        if files != {o["file"]: o["bytes"] for o in manifest["outputs"]}:
+        outputs = manifest["outputs"]
+        declared = {output["file"]: output["bytes"] for output in outputs}
+        if len(declared) != len(outputs):
+            raise ValueError(f"{kind}/{alias}: duplicate output file entries in the manifest")
+        if files != declared:
             raise ValueError(f"{kind}/{alias}: built output names or sizes differ from the manifest")
         if kind == "pretrain":
             _pretrain_inputs(alias, spec, manifest, lock["raw_inputs"][kind][spec["registry"]])

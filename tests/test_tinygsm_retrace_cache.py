@@ -1,10 +1,16 @@
 """Exercise process snapshot boundaries without touching the actual raw cache."""
 from contextlib import nullcontext
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 from scripts.data_audit import tinygsm_retrace_overlay as overlay
+from tasks.eval_suite import render_python_math_question
 
 
 def doc(q, response):
@@ -44,12 +50,13 @@ class ElectionCacheTests(TestCase):
                 for cwd in ('/test/a','/test/b'):
                     with patch.object(os, 'getcwd', return_value=cwd):
                         self.assertTrue(overlay.decision(row)[2])
-            with patch.dict(os.environ, NANOCHAT_BASE_DIR=''):
+            with patch.dict(os.environ, HOME='/test/default', NANOCHAT_BASE_DIR=''):
                 self.assertTrue(overlay.decision(row)[2])
                 del os.environ['NANOCHAT_BASE_DIR']
                 self.assertTrue(overlay.decision(row)[2])
             self.assertEqual([c.args[0] for c in elections.call_args_list],
-                             ['/test/a/nested/../data','/test/b/nested/../data',None,None])
+                             ['/test/a/nested/../data', '/test/b/nested/../data',
+                              '/test/default/.cache/nanochat', '/test/default/.cache/nanochat'])
 
     def test_changed_during_scan_is_not_cached(self):
         base = overlay.base
@@ -63,3 +70,37 @@ class ElectionCacheTests(TestCase):
             self.assertEqual(overlay._elections('/test/cache'), {})
             self.assertEqual(overlay._elections('/test/cache'), {})
             self.assertEqual(stat.call_count, 4)
+
+    def test_default_home_switch_elects_the_first_top_grade_in_each_shard(self):
+        question = 'If a train has 7 cars and each car has 31 seats, how many seats are on the train?'
+        first, second = '7 * 31', '31 * 7'
+        rows = tuple(doc(render_python_math_question(question),
+                         f'```python\ndef solution():\n    return {value}\n```')
+                     for value in (first, second, '217'))
+        with TemporaryDirectory() as tmp:
+            homes = [Path(tmp) / name for name in ('a', 'b')]
+            for index, home in enumerate(homes):
+                shard = home / '.cache/nanochat/task_data/TinyGSM--TinyGSM/00000.parquet'
+                shard.parent.mkdir(parents=True)
+                candidates = (first, second) if index == 0 else (second, first)
+                values = ('12', '217', *candidates)
+                pq.write_table(pa.table({
+                    'question': [question] * len(values),
+                    'code': [f'def simple_math_problem():\n    return {value}' for value in values],
+                }), shard, row_group_size=2)
+            # A lexical collapse of link/.. would miss the second shard.
+            target = homes[1] / '.cache' / 'target'
+            target.mkdir()
+            link = homes[0] / 'link'
+            link.symlink_to(target, target_is_directory=True)
+            for selector in (overlay.base, overlay):
+                for index in (0, 1, 0):
+                    with (self.subTest(selector=selector.__name__, index=index),
+                          patch.dict(os.environ, HOME=str(homes[index]), NANOCHAT_BASE_DIR='')):
+                        self.assertTrue(selector.keep_affirmative(rows[index], None))
+                        self.assertFalse(selector.keep_affirmative(rows[1 - index], None))
+                        self.assertFalse(selector.keep_complement(rows[index], None))
+                        self.assertFalse(selector.keep_complement(rows[2], None))
+                with patch.dict(os.environ, NANOCHAT_BASE_DIR=f'{link}/../nanochat'):
+                    self.assertTrue(selector.keep_affirmative(rows[1], None))
+                    self.assertFalse(selector.keep_affirmative(rows[0], None))

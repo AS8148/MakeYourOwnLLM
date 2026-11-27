@@ -5,8 +5,10 @@ No torch, rollout, optimizer, reward execution, or dataset access is involved.
 
 from contextlib import ExitStack
 from copy import deepcopy
+from io import BytesIO
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace as NS
 import unittest
@@ -62,7 +64,10 @@ class FullRLAccountingTest(unittest.TestCase):
             "output_tag": "candidate", "world_size": self.WORLD, "budget": self.budget, "data_fingerprints": self.data,
             "save_every": self.SAVE_EVERY,
         }
-        self.core = accounting._origin(self.launch)
+        self.populate_trace()
+
+    def populate_trace(self, *, capture=False):
+        self.core = accounting._origin(self.launch, capture=capture)
         self.extrema = {name: {"rows": 1000, "min_prompt": 3, "max_prompt": 5} for name in self.data}
         inherited = self.parent_meta["compute_ledger"]["train_flops"]
         self.preflight = {
@@ -194,6 +199,7 @@ class FullRLAccountingTest(unittest.TestCase):
                          parent_checkpoint_sha256=self.launch["parent_checkpoint_sha256"],
                          parent_metadata_sha256=self.launch["parent_metadata_sha256"], parent_metadata=self.parent_meta,
                          model=self.model, world_size=self.WORLD)
+        arguments["manifest_sha256"] = accounting.sha256_file(self.manifest)
         return accounting.verify_lineage(self.manifest, **(arguments | overrides))
 
     def change_rank(self, fn, rank=0, *, reseal=True):
@@ -257,6 +263,23 @@ class FullRLAccountingTest(unittest.TestCase):
                                        manifest=self.manifest, manifest_sha256=accounting.sha256_file(self.manifest),
                                        parent_checkpoint=self.parent_model, parent_metadata=self.parent_meta_path,
                                        estimator=self.estimator(self.STEPS)))
+
+    def test_audit_hashes_and_decodes_each_metadata_snapshot_once(self):
+        paths = (self.final_meta_path, self.parent_meta_path)
+        first_reads = {path: path.read_bytes() for path in paths}
+        reads = dict.fromkeys(paths, 0)
+        open_path = Path.open
+
+        def opened(path, *args, **kwargs):
+            if path not in first_reads:
+                return open_path(path, *args, **kwargs)
+            reads[path] += 1
+            return BytesIO(first_reads[path] if reads[path] == 1 else b"{\"changed\": true}")
+
+        with patch.object(Path, "open", opened):
+            proof = self.audit_receipt()
+        self.assertEqual(reads, dict.fromkeys(paths, 1))
+        self.assertEqual(proof["metadata_sha256"], self.final_pin[2])
 
     def test_pinned_d06_accounting_credit_needs_no_tokens_and_excludes_zero_lr(self):
         receipt = self.audit_receipt()
@@ -454,6 +477,55 @@ class FullRLAccountingTest(unittest.TestCase):
         rank.write_bytes(rank.read_bytes().replace(b"[33,", b"[ 33,", 1))
         with self.assertRaisesRegex(ValueError, "rank stream digest mismatch"):
             self.verify()
+
+    def test_bad_manifest_pin_precedes_decoding_and_rank_io(self):
+        bad_pin = "0" * 64
+        with patch.object(accounting, "_json", side_effect=AssertionError("decoded before checking manifest pin")), \
+             patch.object(accounting, "_rank_path", side_effect=AssertionError("looked for rank streams")):
+            with self.assertRaisesRegex(ValueError, "RL manifest SHA-256 pin mismatch"):
+                self.verify(manifest_sha256=bad_pin)
+
+    def test_committed_v3_observer_stays_verifiable_across_revisions(self):
+        root = self.base / "history"
+        root.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args], cwd=root,
+            ).decode().strip()
+
+        git("init", "-q")
+        paths = (*accounting.COURSE_FILES, *accounting.PROJECT_FILES, accounting.EDITABLE_MODEL, accounting.OBSERVER)
+        for name in paths:
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes((accounting.ROOT / name).read_bytes())
+            git("update-index", "--add", "--cacheinfo", f"100644,{git('hash-object', '-w', name)},{name}")
+        old = git("commit-tree", git("write-tree"), "-m", "Historical v3 observer")
+        observer = root / accounting.OBSERVER
+        old_digest = accounting.sha256_file(observer)
+        self.launch["source_revision"] = old
+        self.traces = self.base / "historical-capture"
+        self.traces.mkdir()
+        with patch.object(accounting, "ROOT", root), patch.object(accounting, "__file__", str(observer)):
+            git("update-ref", "HEAD", old)
+            with patch.object(accounting, "source_revision", side_effect=lambda: git("rev-parse", "HEAD")):
+                self.populate_trace(capture=True)
+                self.assertEqual(self.origin["observer_sha256"], old_digest)
+                observer.write_bytes(observer.read_bytes() + b"\n# different verifier revision\n")
+                with self.assertRaisesRegex(ValueError, "dirty observer is unconfirmed"):
+                    accounting._origin(self.launch, capture=True)
+                git("update-index", accounting.OBSERVER)
+                newer = git("commit-tree", git("write-tree"), "-p", old, "-m", "Different observer bytes")
+                git("update-ref", "HEAD", newer)
+                self.assertNotEqual(accounting.sha256_file(observer), old_digest)
+                self.assertEqual(self.verify()["steps"], self.STEPS)
+
+                manifest = json.loads(self.manifest.read_bytes())
+                manifest["origin"]["observer_sha256"] = accounting.sha256_file(observer)
+                self.manifest.write_bytes(accounting._encode(manifest))
+                with self.assertRaisesRegex(ValueError, "observer provenance mismatch at launch revision"):
+                    self.verify()
 
     def test_stable_project_revision_cannot_redefine_protected_rl_source(self):
         paths = (*accounting.COURSE_FILES, *accounting.PROJECT_FILES, accounting.EDITABLE_MODEL)

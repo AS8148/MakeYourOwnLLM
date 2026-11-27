@@ -225,7 +225,10 @@ def assign(node):
 
 def bounded_reference(response, *, augmented=False):
     """Reduce a closed straight-line function; track arithmetic feeding its return."""
-    stmts = shape(response)
+    return _reduce_straight_line(shape(response), augmented)
+
+
+def _reduce_straight_line(stmts, augmented):
     if not stmts:
         return None
     assignments = []
@@ -264,7 +267,10 @@ def bounded_reference(response, *, augmented=False):
 
 def recurrence_overshoot(response, initial, rate, goal):
     """Prove the narrow geometric-threshold/overshoot AST by structure and an exact recurrence bound."""
-    stmts=shape(response)
+    return _recurrence_overshoot(shape(response), initial, rate, goal)
+
+
+def _recurrence_overshoot(stmts, initial, rate, goal):
     if not stmts or len(stmts)!=6 or not all(assign(s) for s in (*stmts[:3],stmts[4])):
         return None
     (start,u),(part,v),(total,w)=map(assign,stmts[:3]); result,end=assign(stmts[4]); loop=stmts[3]
@@ -284,16 +290,22 @@ def recurrence_overshoot(response, initial, rate, goal):
             and same(stmts[1],loop.body[1]) and same(stmts[2],loop.body[2])
             and binop(end,ast.Sub,lambda x:name(x,total),lambda x:lit(x,goal)) and name(stmts[-1].value,result)):
         return None
-    for n in range(1,33):
-        after=initial*(1+rate/100)**n
+    growth = 1 + rate / 100
+    margin = F(1, 10**5)
+    for n in range(1, 33):
+        after = initial * growth ** n
         # This conservative margin avoids threshold ties due to elementary Python float rounding.
-        if abs(after-goal)<F(1,10**5): return None
+        if abs(after-goal) < margin:
+            return None
         if after>goal: return after-goal
     return None
 
 
 def evidence(q,response):
-    c=claim(q)
+    return _compare_claim(claim(q), response)
+
+
+def _compare_claim(c, response):
     if not c:
         return None,'unresolved_prompt',None
     if c.relation=='infeasible': return c,'infeasible',None
@@ -301,9 +313,10 @@ def evidence(q,response):
         # Yield is not given. A batch-count expression can agree with a
         # consistent yield; this prompt proves neither correctness nor error.
         return c,'unresolved_yield',None
-    outcome = bounded_reference(response)
+    stmts = shape(response)
+    outcome = _reduce_straight_line(stmts, augmented=False)
     if outcome is None and c.family=='remaining_percent':
-        if (actual := recurrence_overshoot(response,*c.operands)) is not None:
+        if (actual := _recurrence_overshoot(stmts, *c.operands)) is not None:
             outcome = actual, True
     if outcome is None:
         return c,'unresolved_reference',None

@@ -4,6 +4,7 @@ import argparse
 from contextlib import redirect_stdout, suppress
 from dataclasses import asdict
 from functools import cache
+import hashlib
 import json
 import math
 import os
@@ -106,10 +107,36 @@ def _digest(path, expected):
     return expected
 
 
-def _pin(root, slot):
+def _json_artifact(path, expected=None):
+    """Decode the same bytes that are verified or recorded in a pin."""
+    require(path == path.resolve() and path.is_file(), f"missing or unsafe file: {path}")
+    payload = path.read_bytes()
+    observed = hashlib.sha256(payload).hexdigest()
+    if expected is not None:
+        require(observed == expected, f"digest mismatch: {path}")
+    text = payload.decode("utf-8")
+    del payload
+    value = decision._decode(text)
+    require(isinstance(value, dict), f"{path}: expected JSON object")
+    return value, observed
+
+
+def _pin_path(root, slot):
     _fields(slot, ("path", "sha256"))
     path = _path(root, slot["path"])
-    return path, _digest(path, slot["sha256"])
+    require(decision.digest(slot["sha256"]), f"missing SHA-256 pin: {path}")
+    return path, slot["sha256"]
+
+
+def _pin(root, slot):
+    path, expected = _pin_path(root, slot)
+    return path, _digest(path, expected)
+
+
+def _read_pin(root, slot):
+    path, expected = _pin_path(root, slot)
+    value, _ = _json_artifact(path, expected)
+    return path, expected, value
 
 
 def _disjoint(a, b):
@@ -149,8 +176,7 @@ def _diagnostic(plan, command, *, output=None, world=1, **flags):
 
 def _recipe(root, expected):
     require(expected == SEAL_SHA256, "run must use the active focused recipe lock")
-    _digest(root / LOCK, SEAL_SHA256)
-    lock = decision.read_object(root / LOCK)
+    lock, _ = _json_artifact(root / LOCK, SEAL_SHA256)
     for name, pin in lock["repository_inputs"]["files"].items():
         _digest(root / name, pin)
     _digest(root / MIXTURE, lock["pretrain_mixture_sha256"])
@@ -241,8 +267,8 @@ def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data
             start = _int(window["start"], "telemetry start", 0)
             length = _int(window["steps"], "telemetry steps")
             require(start < steps and length <= 200, "telemetry window must start within planned updates and sample at most 200")
-            flags |= dict(diagnostics_run_id=plan["run_id"])
-            flags |= dict(telemetry=str(evidence / f"{stage}-metrics.jsonl"), telemetry_start=start, telemetry_steps=length)
+            flags |= dict(diagnostics_run_id=plan["run_id"], telemetry=str(evidence / f"{stage}-metrics.jsonl"),
+                          telemetry_start=start, telemetry_steps=length)
         if "consumed_max_steps" in observe:
             require(_int(observe["consumed_max_steps"], "consumed_max_steps") == steps,
                     "terminal consumed receipt requires consumed_max_steps equal to planned steps")
@@ -297,8 +323,9 @@ def _sft(plan, options, lock, parent, exposure, *, v9_copies=None):
         mixture = ",".join([mixture] * v9_copies)
     require(source in ("base", "sft") and tag != parent_tag, "SFT needs a distinct output tag and an explicit base/SFT parent")
     flags = dict(source=source, model_tag=parent_tag, model_step=parent_step, output_tag=tag, mixture=mixture,
-                 max_seq_len=1024, matrix_lr=0.02, load_optimizer=load, init_lr_frac=float(init_lr_frac), warmup_ratio=0.0,
-                 warmdown_ratio=0.5, final_lr_frac=0.0, val_every=-1, eval_every=200, eval_tokens=10 * 524288)
+                 max_seq_len=plan["model_config"]["sequence_len"], matrix_lr=0.02, load_optimizer=load,
+                 init_lr_frac=float(init_lr_frac), warmup_ratio=0.0, warmdown_ratio=0.5, final_lr_frac=0.0,
+                 val_every=-1, eval_every=200, eval_tokens=10 * 524288)
     stage = _training_stage(plan, "sft", tag=tag, steps=steps, batch=SFT_BATCH, micro=micro, accumulation=accumulation,
                             flags=flags, data={"sft": sources}, parent=parent, observe=options.get("observe"))
     return stage | {"shortfall_flops": shortfall}
@@ -370,16 +397,16 @@ def _checkpoint_paths(base, identity):
 
 def _snapshot_checkpoint(base, identity, *, saved_model_sha=None):
     model, metadata = _checkpoint_paths(base, identity)
-    for path in (model, metadata):
-        require(path == path.resolve() and path.is_file() and path.stat().st_size > 0, f"missing exact checkpoint file: {path}")
+    require(model == model.resolve() and model.is_file() and model.stat().st_size > 0,
+            f"missing exact checkpoint file: {model}")
     model_sha = saved_model_sha if saved_model_sha is not None else sha256(model)
-    return dict(checkpoint_id=identity, checkpoint_sha256=model_sha, metadata_sha256=sha256(metadata)), decision.read_object(metadata)
+    meta, metadata_sha = _json_artifact(metadata)
+    return dict(checkpoint_id=identity, checkpoint_sha256=model_sha, metadata_sha256=metadata_sha), meta
 
 
 def _checkpoint(root, base, slot, revision):
     _fields(slot, ("result", *CHECKPOINT_BINDING))
-    result_path, result_pin = _pin(root, slot["result"])
-    result = decision.read_object(result_path)
+    _, result_pin, result = _read_pin(root, slot["result"])
     require(result.get("schema_version") == 1 and result.get("scope") == "completed_explicit_experiment_launch"
             and result.get("action") in ("train", "sft", "rl") and result.get("source_revision") == revision
             and result.get("lock_sha256") == SEAL_SHA256 and result.get("cache_dir") == str(base),
@@ -391,8 +418,7 @@ def _checkpoint(root, base, slot, revision):
     require(all(decision.digest(pins[k]) for k in ("checkpoint_sha256", "metadata_sha256")), "invalid checkpoint digests")
     # Render is read-only and does not hash multi-GB weights. Execute checks those bytes before launch.
     require(model == model.resolve() and model.is_file(), f"missing exact checkpoint: {model}")
-    _digest(path, pins["metadata_sha256"])
-    meta = decision.read_object(path)
+    meta, _ = _json_artifact(path, pins["metadata_sha256"])
     stage, tag, step = _identity(pins["checkpoint_id"])
     tail = meta["compute_ledger"]["stages"][-1]
     require(meta.get("step", tail.get("step") if stage == "rl" else None) == step and tail["step"] == step
@@ -412,8 +438,7 @@ def _checkpoint(root, base, slot, revision):
 
 
 def _rl_sft_cost(plan, root, slot):
-    result_path, result_pin = _pin(root, slot)
-    result = decision.read_object(result_path)
+    result_path, result_pin, result = _read_pin(root, slot)
     require(result.get("schema_version") == 1 and result.get("action") == "rl"
             and result.get("scope") == "completed_explicit_experiment_launch"
             and all(result.get(k) == plan[k] for k in ("source_revision", "cache_dir", "lock_sha256",
@@ -425,9 +450,8 @@ def _rl_sft_cost(plan, root, slot):
     identity = record["checkpoint_id"]
     require(_identity(identity)[0] == "rl" and all(decision.digest(record[k]) for k in CHECKPOINT_BINDING[1:]),
             "RL result lacks a valid terminal checkpoint binding")
-    path, pin = _pin(root, result["rl_accounting"])
+    path, pin, ledger = _read_pin(root, result["rl_accounting"])
     limit = _int(result.get("sft_v9_max_copies"), "preregistered RL sft_v9_max_copies")
-    ledger = decision.read_object(path)
     parent = plan["parent"]
     expected_parent = {k: parent[k] for k in CHECKPOINT_BINDING}
     require(ledger.get("parent") == expected_parent,
@@ -452,7 +476,7 @@ def _rl_sft_cost(plan, root, slot):
             "accounting": {"path": str(path), "sha256": pin}}
 
 
-def _v9_replay_layout(plan, stage):
+def _stage_layout(plan, stage):
     return {"seq_len": plan["model_config"]["sequence_len"], "microbatch": stage["user_config"]["device_batch_size"],
             "world_size": plan["layout"]["world_size"], "accumulation": stage["accumulation"]}
 
@@ -487,11 +511,11 @@ def _rl_priced_sft(plan, options, lock, root, parent_stage):
     stage = _sft(plan, options, lock, identity, exposure, v9_copies=copies)
     replay = plan["v9_replay"] = {"max_copies": limit}
     if selected is not None:
-        path, pin = _pin(root, selected["receipt"])
+        path, pin, receipt = _read_pin(root, selected["receipt"])
         require(_disjoint(path, Path(plan["evidence_dir"])) and _disjoint(path, Path(plan["cache_dir"])),
                 "V9 replay receipt must stay outside the cache and launch evidence directory")
-        require(_v9_replay_covers(decision.read_object(path), plan, stage, stage["user_config"]["mixture"],
-                                  _v9_replay_layout(plan, stage)), "V9 replay does not reach the exact paid endpoint")
+        require(_v9_replay_covers(receipt, plan, stage, stage["user_config"]["mixture"],
+                                  _stage_layout(plan, stage)), "V9 replay does not reach the exact paid endpoint")
         replay.update(copies=copies, receipt={"path": str(path), "sha256": pin})
     return stage
 
@@ -501,8 +525,7 @@ def _needs_fa3_window(plan):
 
 
 def _fa3_window_qualification(plan, approval_dir, slot):
-    path, _ = _pin(approval_dir, slot)
-    receipt = decision.read_object(path)
+    _, _, receipt = _read_pin(approval_dir, slot)
     checks = receipt.get("checks")
     layout = receipt.get("layout")
     kernel = receipt.get("fa3_kernel_sha256")
@@ -702,8 +725,8 @@ def _authorize(plan, manifest_sha, approval, approval_sha, *, allow_downloads, i
     if native_window:
         require(plan["layout"]["backend"] == "FA3", "C10 training requires native window backend FA3; SDPA is render-only")
     require(approval is not None and approval_sha is not None, "execution requires a pinned independent approval")
-    _digest(approval, approval_sha)
-    evidence = decision.read_object(approval)
+    require(decision.digest(approval_sha), f"missing SHA-256 pin: {approval}")
+    evidence, _ = _json_artifact(approval, approval_sha)
     required = ("schema_version", "scope", "manifest_sha256", "operator", "reviewer", "checks", "basis",
                 "occupied_gpu_seconds", "release_reserve_gpu_seconds")
     _fields(evidence, (*required, "fa3_window") if native_window else required)
@@ -856,10 +879,6 @@ def _tokenizer(plan, base):
     _digest(base / "tokenizer/token_bytes.pt", plan["token_bytes_sha256"])
 
 
-def _verify_checkpoint(checkpoint):
-    _digest(Path(checkpoint["model_file"]), checkpoint["checkpoint_sha256"])
-    _digest(Path(checkpoint["metadata_file"]), checkpoint["metadata_sha256"])
-
 
 def _optimizer_shards(base, identity, world):
     model, _ = _checkpoint_paths(base, identity)
@@ -877,21 +896,23 @@ def _consumed_pins(plan, stage, kind, step):
     directory = stage["user_config"].get("consumed_receipts")
     if directory is None:
         return None, None, []
-    world = plan["layout"]["world_size"]
-    inputs = {"schema_version": 1, "basis": "consumed", "stage": kind, "completed_step": step,
-              "run_id": plan["run_id"], "source_revision": plan["source_revision"]}
+    layout = _stage_layout(plan, stage)
+    inputs = {"schema_version": 1, "basis": "consumed", "stage": kind, "start_step": 0, "completed_step": step,
+              "layout": layout, "run_id": plan["run_id"], "source_revision": plan["source_revision"]}
     model_sha = metadata_sha = None
     pins = []
-    for rank in range(world):
+    for rank in range(layout["world_size"]):
         path = Path(directory) / f"consumed_{kind}_{step:06d}_rank{rank}.json"
-        row = decision.read_object(path)
-        require(row["rank"] == rank and all(row[key] == value for key, value in inputs.items()),
-                f"consumed evidence does not bind the launched rank and endpoint: {path}")
+        row, digest = _json_artifact(path)
+        require(type(row.get("rank")) is int and row["rank"] == rank
+                and all(row.get(key) == value for key, value in inputs.items()),
+                f"consumed evidence does not bind the launched rank, layout and endpoint: {path}")
         hashes = row["checkpoint_model_sha256"], row["checkpoint_meta_sha256"]
         require(all(decision.digest(value) for value in hashes) and (rank == 0 or hashes == (model_sha, metadata_sha)),
                 f"consumed rank evidence disagrees on checkpoint digests: {path}")
         model_sha, metadata_sha = hashes
-        pins.append({"path": str(path), "sha256": sha256(path)})
+        pins.append({"path": str(path), "sha256": digest})
+        del row  # Don't hold one rank's tensor digests while decoding the next.
     return model_sha, metadata_sha, pins
 
 
@@ -942,14 +963,14 @@ def _train_action(plan, manifest, root, env, base, evidence, times):
     records = []
     parent_meta = None
     if (parent := plan.get("parent")) is not None:
-        _verify_checkpoint(parent)
-        parent_meta = decision.read_object(Path(parent["metadata_file"]))
+        _digest(Path(parent["model_file"]), parent["checkpoint_sha256"])
+        parent_meta, _ = _json_artifact(Path(parent["metadata_file"]), parent["metadata_sha256"])
     for stage in plan["stages"]:
         kind, tag, _ = _identity(stage["checkpoint_id"])
         warm = bool(stage["user_config"].get("load_optimizer"))
         if warm:
             shards = _optimizer_shards(base, stage["parent"], plan["layout"]["world_size"])
-            # A previous stage in this same invocation just pinned these files.
+            # The previous stage in this invocation already hashed its own shards.
             if not records:
                 pins = parent["optimizer_sha256"]
                 require(isinstance(pins, dict) and pins.keys() == shards.keys(), "parent result does not pin every optimizer shard")
@@ -976,7 +997,7 @@ def _evaluate_action(plan, root, env, evidence, actual_layout, times):
     _digest(Path(checkpoint["metadata_file"]), checkpoint["metadata_sha256"])
     times["official"] = _run(root, env, [*plan["commands"]["official"], "--execute", "--isolated-offline"], evidence / "capture.log")
     receipt_path = evidence / "official.json"
-    receipt = decision.read_object(receipt_path)
+    receipt, receipt_pin = _json_artifact(receipt_path)
     require(receipt["tool"] == "official-eval" and receipt["status"] == "ok" and receipt["source_revision"] == plan["source_revision"]
             and receipt["run_id"] == plan["run_id"] and receipt["panel"] == "development"
             and receipt["panel_sha256"] == plan["development"]["panel_sha256"] and receipt["layout"] == actual_layout
@@ -984,7 +1005,7 @@ def _evaluate_action(plan, root, env, evidence, actual_layout, times):
             and receipt["before"] == receipt["after"]
             and all(receipt["after"][k]["sha256"] == plan[f"{k}_sha256"] for k in ("tokenizer", "token_bytes")),
             "official receipt failed the plan's checkpoint, metadata, layout, panel or tokenizer binding")
-    return {"path": str(receipt_path), "sha256": sha256(receipt_path)}
+    return {"path": str(receipt_path), "sha256": receipt_pin}
 
 
 def _fixed_rl_manifest_pins(root, base, names):
@@ -1015,31 +1036,31 @@ def _rl_action(plan, root, env, base, evidence, times):
     commands = plan["commands"]
     times["preflight"] = _run(root, env, commands["preflight"], evidence / "rl-preflight.log")
     preflight_path = evidence / "rl-preflight.json"
-    preflight = decision.read_object(preflight_path)
+    preflight, preflight_pin = _json_artifact(preflight_path)
     upper = _int(preflight["bound"]["upper_lineage_flops"], "RL lineage upper bound")
     require(preflight["status"] == "ok" and preflight["scope"] == rl_accounting.PREFLIGHT_SCOPE
             and preflight["model"]["config"] == plan["model_config"] and preflight["inherited_flops"] == parent["lineage_flops"]
             and upper <= plan["lineage_cap_flops"], "RL built-prompt upper bound or parent exceeds the pinned run cap")
-    preflight_pin = sha256(preflight_path)
     times["capture"] = _run(root, env, [*commands["capture_after_pinning_preflight"], "--preflight-sha256", preflight_pin,
                                         "--execute", "--isolated-offline"], evidence / "rl-capture.log")
     times["seal"] = _run(root, env, commands["seal"], evidence / "rl-seal.log")
     seal = decision.read_object(evidence / "rl-seal.json")
     seal_path = evidence / "capture/manifest.json"
     require(seal["status"] == "partial" and seal["scope"] == "sealed_rank_streams_pending_audit", "missing stock RL stream seal")
-    _digest(Path(parent["metadata_file"]), parent["metadata_sha256"])
-    _digest(seal_path, seal["manifest_sha256"])
+    parent_metadata, _ = _json_artifact(Path(parent["metadata_file"]), parent["metadata_sha256"])
+    require(seal_path == seal_path.resolve() and seal_path.is_file(), f"missing or unsafe file: {seal_path}")
     identity = seal["checkpoint_id"]
     require(_identity(identity)[:2] == ("rl", plan["rl_launch"]["output_tag"]), "RL seal names a different output tag")
     record, metadata = _snapshot_checkpoint(base, identity)
-    proof = rl_accounting.verify_lineage(seal_path, source_revision=plan["source_revision"], checkpoint_id=identity,
+    proof = rl_accounting.verify_lineage(seal_path, manifest_sha256=seal["manifest_sha256"],
+        source_revision=plan["source_revision"], checkpoint_id=identity,
         checkpoint_sha256=record["checkpoint_sha256"], metadata_sha256=record["metadata_sha256"], metadata=metadata,
         parent_checkpoint_sha256=parent["checkpoint_sha256"], parent_metadata_sha256=parent["metadata_sha256"],
-        parent_metadata=decision.read_object(Path(parent["metadata_file"])), model=preflight["model"],
+        parent_metadata=parent_metadata, model=preflight["model"],
         world_size=plan["layout"]["world_size"])
     exact = _int(proof["lineage_flops_using_inherited_ledger"], "observed RL lineage FLOPs")
-    require(exact <= upper and proof["selected_checkpoint_is_terminal"] and proof["preflight_sha256"] == preflight_pin
-            and proof["manifest_sha256"] == seal["manifest_sha256"], "RL realized ledger exceeds reserve or differs from the stock seal")
+    require(exact <= upper and proof["selected_checkpoint_is_terminal"] and proof["preflight_sha256"] == preflight_pin,
+            "RL realized ledger exceeds reserve or differs from the stock seal")
     _write(evidence / "rl-accounting.json", {"schema_version": 1, "tool": "rl-accounting", **proof,
                                             "parent": {k: parent[k] for k in CHECKPOINT_BINDING}})
     return record | {"lineage_flops": exact, "rl_manifest_sha256": proof["manifest_sha256"]}
@@ -1132,7 +1153,7 @@ def _plan_rl_sft_replay(plan, manifest, directory, *, root=ROOT):
     (stage,) = plan["stages"]
     v9 = stage["user_config"]["mixture"]
     steps = stage["user_config"]["num_iterations"]
-    layout = _v9_replay_layout(plan, stage)
+    layout = _stage_layout(plan, stage)
     max_batches = steps * layout["accumulation"] + 1
     max_copies = replay["max_copies"]
     env = _environment(plan)
@@ -1149,14 +1170,15 @@ def _plan_rl_sft_replay(plan, manifest, directory, *, root=ROOT):
             argv = _diagnostic(plan, "exposure-sft", output=path, mixture=mixture, **layout,
                                num_iterations=steps, horizon=steps, max_batches=max_batches)
             elapsed = _run(root, env, argv, path.with_suffix(".log"))
-            report = decision.read_object(path)
+            report, report_pin = _json_artifact(path)
             covered = _v9_replay_covers(report, plan, stage, mixture, layout)
-            pin = {"path": str(directory / path.name), "sha256": sha256(path)}
+            pin = {"path": str(directory / path.name), "sha256": report_pin}
             stream = report["stream"]
             attempts.append({"copies": copies, "elapsed_seconds": elapsed, "receipt": pin,
                              "inferred_steps": stream["stock_sft_completed_loop_steps_inferred"],
                              "training_comparable_batches_per_rank": stream["training_comparable_through_batch"],
                              "min_emitted_batches_per_rank": stream["min_batches_per_rank"]})
+            del report, stream
             if covered:
                 chosen = {"copies": copies, "receipt": pin}
                 break
@@ -1188,9 +1210,7 @@ def main(argv=None):
         require(args.execute or not any((args.allow_downloads, args.isolated_offline, args.approval, args.approval_sha256)),
                 "authorization flags require --execute")
         manifest_path = args.manifest.resolve(strict=True)
-        manifest_sha = sha256(manifest_path)
-        manifest = decision.read_object(manifest_path)
-        require(sha256(manifest_path) == manifest_sha, "manifest changed while reading")
+        manifest, manifest_sha = _json_artifact(manifest_path)
         plan = resolve(manifest)
         if args.execute:
             approval = args.approval.resolve(strict=True) if args.approval else None

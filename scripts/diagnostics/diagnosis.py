@@ -51,8 +51,8 @@ def _missing(reason):
 
 
 def _binding(path, pin, suite, panel, revision, sources, course_sources):
-    path = official._artifact(Path(), {"launch": path, "launch_sha256": pin}, "launch").resolve()
-    launch = official.read_object(path)
+    path = path.resolve()
+    launch = official._artifact_object(Path(), {"launch": path, "launch_sha256": pin}, "launch")
     ident = launch.get("checkpoint_id")
     official.require(launch.get("tool") == "official-eval" and launch.get("schema_version") == 1
                      and launch.get("scope") == "measured_unchanged_official_evaluator_launch"
@@ -77,13 +77,16 @@ def _binding(path, pin, suite, panel, revision, sources, course_sources):
                              and Path(v["path"]).is_absolute() for v in before.values())
                      and all(before[k]["sha256"] == launch.get(f"{k}_sha256") for k in ("checkpoint", "metadata")),
                      "launch has inconsistent checkpoint, metadata, or tokenizer fingerprints")
-    paths = {k: official._artifact(Path(), launch, k) for k in ("summary", "rows", "stdout")}
+    paths = {k: Path(launch[k]) for k in ("summary", "rows", "stdout")}
     official.require(all(p.is_absolute() for p in paths.values()) and len(set(paths.values())) == 3,
                      "expected distinct absolute official outputs")
-    summary = official.read_object(paths["summary"])
+    official._artifact(Path(), launch, "stdout")
+    summary = official._artifact_object(Path(), launch, "summary")
     official.require(summary.get("model") == ident and summary.get("suite") == str(suite),
                      "official summary model or suite differs from launch")
-    rows = official.read_official_rows(paths["rows"], panel)
+    rows_pin = launch.get("rows_sha256")
+    official.require(official.digest(rows_pin), "rows requires a SHA-256 pin")
+    rows = official.read_official_rows(paths["rows"], panel, sha256_pin=rows_pin)
     official.validate_official(summary, rows)
     return {"launch": launch, "rows": rows, "pins": {path: pin, **{p: launch[f"{k}_sha256"] for k, p in paths.items()}}}
 
@@ -98,14 +101,13 @@ def _target(rows, item_id):
 
 
 def _archive(item, row):
-    from tasks.eval_suite import extract_math_answer, extract_program, score_item
+    from tasks.eval_suite import extract_program, score_item
 
     official.require(official._key(item) == official._key(row), "development item and official row differ")
     if row["family"] == "math":
         correct, extracted = score_item(item, row["output"])
         official.require((bool(correct) and not row["over_allowance"]) == row["correct"],
                          "archived math score differs from exact scorer")
-        official.require(extracted == extract_math_answer(row["output"]), "archived math extraction differs")
     else:
         extracted = extract_program(row["output"])
     official.require(extracted == row["extracted"], "archived extraction differs from exact scorer input")
@@ -406,7 +408,8 @@ def _replay_batches(lm, solver, items, batch_size, plan, traces, rows, execute_c
                 trace.update(parity="drift", scorer_parity="drift", parity_reason="official_scorer_drift")
                 evidence["score"] = _observed(kind="replay_drift", first_mismatch={"id": key, "fields": fields})
                 continue
-            evidence["score"] = _observed(kind="exact", correct=bool(correct), extracted=extracted)
+            evidence["score"] = _observed(kind="exact", correct=result["correct"], extracted=extracted,
+                                         correct_before_allowance=bool(correct))
             trace.update(replayed_official_row=result, parity="exact", scorer_parity="exact", parity_reason=None,
                          observed_labels=_labels(evidence))
 

@@ -127,5 +127,14 @@ class FullCapacityTest(unittest.TestCase):
         self.assertEqual([r['exact_sha256'] for r in row['other_copies']],[sha256(residual.encode()).hexdigest()])
         self.assertNotEqual(election.ast_identity(inside),election.ast_identity(outside))
 
+    def test_source_election_rejects_a_changed_row_between_passes(self):
+        first = 'def f(x):\n    return x + 1\n'
+        copy = 'def f(x):\n\treturn x + 1\n'
+        changed = 'def f(x):\n    return x + 2\n'
+        reads = [iter([first]), iter([copy]), iter([changed])]
+        with patch.object(election, '_docs', side_effect=reads):
+            with self.assertRaisesRegex(ValueError, 'raw shard changed during election at first:0'):
+                election.elect(['first', 'second'])
+
 
 if __name__=='__main__': unittest.main()

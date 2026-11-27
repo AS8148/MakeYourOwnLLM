@@ -205,8 +205,9 @@ def _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, er
                 return report
             field = schema.field(text_column)
             text_type = field.type.value_type if pa.types.is_dictionary(field.type) else field.type
-            if not (pa.types.is_string(text_type) or pa.types.is_large_string(text_type) or
-                    pa.types.is_string_view(text_type)):
+            string_schema = (pa.types.is_string(text_type) or pa.types.is_large_string(text_type)
+                             or pa.types.is_string_view(text_type))
+            if not string_schema:
                 errors.append(f"Expected string {text_column!r} in {path}; found {field.type}")
             metadata_columns = [name for name in _METADATA[registry] if schema.names.count(name) == 1]
             report["projected_columns"] = [text_column, *metadata_columns]
@@ -275,7 +276,10 @@ def _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, er
         return report
     if not scan_error and row != report["rows_expected"]:
         errors.append(f"Parquet row count mismatch for {path}: scanned {row}, metadata {report['rows_expected']}")
-    report["status"] = "complete" if not scan_error and row == report["rows_expected"] else "partial"
+    if scan_error or row != report["rows_expected"]:
+        report["status"] = "partial"
+    else:
+        report["status"] = "complete" if string_schema else "invalid_schema"
     review, tokens, parser = _finish_sample(registry, pool, tokenizer, args.max_seq_len, clones)
     report.update(rows_scanned=row, counts=dict(counts), review_samples=review, targeted_samples=dict(targets),
                   sample_coverage={"requested": sample_size, "reviewed": len(review)}, sample_tokens=tokens)

@@ -6,7 +6,7 @@ from fractions import Fraction as F
 import math
 import re
 
-from scripts.data_audit.tinygsm_static_numeric import NumericReturn, _Reader, _Unsupported, _binary, numeric_return
+from scripts.data_audit.tinygsm_static_numeric import NumericReturn, _Reader, _Unsupported, _binary, _numeric_return
 from tasks.eval_suite import extract_program
 
 
@@ -151,14 +151,15 @@ def _math_import(statement):
 
 def extended_numeric_return(response):
     """Statically read bounded numeric fields or a proved text/None return."""
-    if (len(response) > 4096 or not response.startswith('```python\n')
-            or not response.endswith('\n```') or response[10:-4] != extract_program(response)):
+    if len(response) > 4096 or not response.startswith('```python\n') or not response.endswith('\n```'):
         return None
-    if (ordinary := numeric_return(response)) is not None:
-        return ordinary
     source = response[10:-4]
+    if source != extract_program(response):
+        return None
     try:
         body = ast.parse(source).body
+        if response.isascii() and (ordinary := _numeric_return(source, body)) is not None:
+            return ordinary
         import_name = _math_import(body[0]) if body else None
         if import_name:
             body = body[1:]

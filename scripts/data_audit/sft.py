@@ -800,6 +800,7 @@ def audit_built(args, db, name, source, plan, raw_status, tokenizer, errors):
                 status = "integrity_error"
                 errors.append(f"{name}/{split}: JSONL content SHA-256 {actual_hash} does not match manifest {expected_hash!r}")
             if scan.counts["jsonl_rows"] != count:
+                status = "integrity_error"
                 errors.append(f"{name}/{split}: scanned {scan.counts['jsonl_rows']} JSONL lines, manifest declares {count}")
         if scan.counts["hard_defects"]:
             errors.append(f"{name}/{split}: {scan.counts['hard_defects']} unusable conversation records")
@@ -902,7 +903,9 @@ def audit(args: argparse.Namespace) -> dict:
                 coverage = "raw_to_official_formatter"
             elif raw_status == "partial":
                 coverage = "partial_raw_to_official_formatter"
-            elif built["status"] == "available":
+            elif built["status"] == "available" and any(
+                split["status"] == "scanned" for split in built["splits"].values()
+            ):
                 coverage = "formatted_only_no_raw_provenance"
             else:
                 coverage = "unavailable"
@@ -917,7 +920,7 @@ def audit(args: argparse.Namespace) -> dict:
             "Reads only the official task_data parquet cache and manifest-backed built JSONL. It does not fetch data, inspect other HF caches, or read the evaluation suite.",
             "Raw reviews use physical shard order, not the catalog's shuffled order. Only get_example and approved subset selection are replayed; filtering, deduplication, decontamination and build caps are not replayed.",
             "Parallel raw checks consume batches in physical order; the parent retains formatting, seeded selection, hashing and SQLite writes. Built reads and hashes are not parallelized here.",
-            "Built JSONL SHA-256 is checked against the manifest while tracing each built split. An exact JSON-content match adds one upstream cache candidate, not authoritative lineage; missing shards, multiple matches, and source revisions limit attribution.",
+            "Built JSONL SHA-256 and line counts are checked against the manifest while tracing each built split. Formatted-only coverage requires a matching manifest and at least one split that passes both checks. An exact JSON-content match adds one upstream cache candidate, not authoritative lineage; missing shards, multiple matches, and source revisions limit attribution.",
             "An omitted count in a scanned split means that check did not fire; unavailable splits have no observed counts. Defects are observed structural failures or checked inconsistencies, not a semantic grade. Review flags and uncheckable cases are counted separately.",
             "Entrypoint checks cover top-level Python definitions: TinyGSM solution(), one inferred bare call in the MBPP visible assert, or one inferred function name in Magicoder prompt fences. An alternating conversation ending with a user turn is accepted and flagged for review.",
             "Calculator comparisons cover bounded literal +, -, *, / arithmetic, without evaluating dataset code; uncheckable expressions and prose/last-result disagreements are not proof of wrong answers.",
