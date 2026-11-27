@@ -1,6 +1,6 @@
 {
   "codeparrot_election_sha256": "3c132e7ff512eebe039f590e71c0c53dd84ce807cc0be963266ff5f1a0c1fcdc",
-  "pretrain_mixture_sha256": "6a78de3bce393fee3515a82f01371dca6fa9125e93537238461d6b5fb9fc4f33",
+  "pretrain_mixture_sha256": "4a1638689c2fc0a9c9ac6da00eddbfea3c6877495e49c5770db75cbe6e26aeed",
   "raw_inputs": {
     "pretrain": {
       "codeparrot": [
@@ -425,9 +425,10 @@
       "scripts/data_audit/tinygsm_other_joint_work.py": "64a734dd2b27aef473a1c21d1432f4c30cdd9ac79af16d9857ab54c11173a6cd",
       "scripts/data_audit/tinygsm_other_retrace.py": "e47df6524384f14cb85b59f998deca4505147c66631f8c101be27c2a5aef2135",
       "scripts/data_audit/tinygsm_retrace_overlay.py": "6d8ee7fc17dfa029e128007fc8310593697e75849f6a9b74df81af39d8b638eb",
+      "catalog_finemath_context_v2.py": "635cbd5c4f37ad8f5e08e5a45d64b48c707288d99893d080de720adfea93d455",
       "catalog_pt_code_election.py": "d5009bf7a7ada88a7b83d6d239b9925d80b25fa29f42fd4e3d6d297faa4c55aa",
       "catalog_pt_full_capacity.py": "17db769feab67c4a2453de18da7bf9cacd36874bd7b8ad0201fa24ac2c691ad1",
-      "configs/data/focused.json": "04afd1fa4a0fd220f5ed2375f0c8a1f7050c86f87cec2d2af106426f8d8eebea",
+      "configs/data/focused.json": "774fe003b4d70b44203d62bfe148fdb405e86c18c912b8f063cdc2949ad01106",
       "data/val/code_val.jsonl": "2d8b9a099ac3cee47d71c8ca27f4958eeafb34da17b54eccdc84289b9f9909e1",
       "data/val/math_val.jsonl": "51f486f5817e0890d6d12718afe7f50489f28c8626777a0e3c5add9c2c014a32",
       "nanochat/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -439,6 +440,7 @@
       "scripts/data_audit/__init__.py": "496cce222e6fbcaafee98cd4cc5b33bd8127b5eefb91f7f093865d6ffa12167b",
       "scripts/data_audit/built.py": "502105ed9aca2704f8f6d481e0cec760dcc041600070ebb9986e3a444887d359",
       "scripts/data_audit/catalog_contracts.py": "d5dd5ebe488e2abea873dd2784d4505f87545f9463893689392fd1ed8454868a",
+      "scripts/data_audit/finemath_cumulative_rate.py": "18b5fa645abb72fb40e50e33ca6fe2f7eed525fc135d7f1ac2da478b5fed654e",
       "scripts/data_audit/gsm8k_filters.py": "6da77860f3d6900107d908ba48ca88bb1a1f38a451da6f64a56c7ea809ad7e20",
       "scripts/data_audit/mbpp_boundary.py": "6ac8374f02e6917f40380e5a4df9f63abd4532f2eacb8396a2c05f6a00125677",
       "scripts/data_audit/mbpp_contract_v13.py": "cff341994ea29fb66354855f4130f44439326ded21ee4468400cf461e7c5bf22",
@@ -449,7 +451,7 @@
       "scripts/data_audit/mbpp_semantics.py": "fa4c384f5c0bd75e1d367a55463afca8ef2846c273ca35d099b6e68f475fab91",
       "scripts/data_audit/pretrain_filters.py": "76b860263fe533c9dc88adb5d940efd4dbeb3c226fa92c7b6a32704705599ac8",
       "scripts/data_audit/pretrain_quality.py": "3f8631fca4dea977a02bbc2076f401e0458996644261e83f72dde78cca1f0cd5",
-      "scripts/data_audit/recipe.py": "6b2fcfc311528ba691c592f1affe5f421f5f1d2d82bbe6dda95a8475d76a3ff3",
+      "scripts/data_audit/recipe.py": "dcaf26db10deadfbd32faaafe8e4c20a3993920c6ac2366528dd7b2832a541c3",
       "scripts/data_audit/sft.py": "f0170534b3996658b11e3246c25a4a2663af4d54e599805b60587358ebfaab24",
       "scripts/data_audit/sft_filters.py": "e1a04313a441f50a9ae8d9868d8da3cf79a970a96526806dd7951363bcb517ef",
       "scripts/data_audit/tinygsm_bounds.py": "842c0acff332462e8ec87909e068bfc7bcd3fc6356f7ef3e286080d3bb509377",
@@ -507,7 +509,7 @@
       "catalog_codeparrot_context_logic_four": "f5b41101b8efe1bb36c8a8ad40e3cb5a95aca42889bd5f2bb11c8d87aed0e441",
       "catalog_codeparrot_examples_four": "dc0beac02813801aae4b498c6624070c4cd39e387f3d38f25d2a6365561934be",
       "catalog_finemath_broad_other": "646960eb51e1fd16aeac8bcb33237cb149b452cc7acf6eac8a56edbee3e0f8b1",
-      "catalog_finemath_context_exact_nine": "5b419f098189e6e66132d5e831ea9ffc243bc57d8eab95c1b0be47bad5355d84",
+      "catalog_finemath_context_exact_v2": "db5125798f5bb03af8c5074738bd9816b46675c339e2b72f9410072861283d4a",
       "fineweb": "3ffcc40e161ce26cbef6b1763f875fc4f33e110477c2b31a6499bd20cfb19c98",
       "quota_finemath_worked_reach": "650da7cc064deb810dc4d1594e2b81c7e52c97ebb86e6a51daa37a1ce641b8c0"
     },

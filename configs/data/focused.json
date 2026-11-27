@@ -7,7 +7,7 @@
     "catalog_codeparrot_broad_other": {"registry": "codeparrot", "num_shards": 10, "filter": "catalog_pt_full_capacity:keep_codeparrot_other"},
     "catalog_codeparrot_examples_four": {"registry": "codeparrot", "num_shards": 10, "filter": "scripts.data_audit.pretrain_quality:keep_codeparrot_examples_v4"},
     "catalog_codeparrot_context_logic_four": {"registry": "codeparrot", "num_shards": 10, "filter": "catalog_pt_full_capacity:keep_codeparrot_fit_logic"},
-    "catalog_finemath_context_exact_nine": {"registry": "finemath", "num_shards": 64, "filter": "catalog_pt_full_capacity:keep_finemath_fit_exact"}
+    "catalog_finemath_context_exact_v2": {"registry": "finemath", "num_shards": 64, "filter": "catalog_finemath_context_v2:keep_finemath_fit_exact_v2", "seed": 1342}
   },
   "sft": {
     "focused_gsm8k_worked_v2": {"registry": "gsm8k", "filter": "scripts.data_audit.gsm8k_filters:keep_worked_arithmetic_v2"},

@@ -16,7 +16,7 @@ _CONFIG_PATH = "configs/data/focused.json"
 _RELEASED_SUITE_FILES = {"data/val/code_val.jsonl", "data/val/math_val.jsonl"}
 _REPOSITORY_FILES = {
     _CONFIG_PATH, "scripts/prepare_data.py", "scripts/decontaminate.py", "scripts/tok_train.py",
-    "catalog_pt_full_capacity.py", "catalog_pt_code_election.py",
+    "catalog_pt_full_capacity.py", "catalog_pt_code_election.py", "catalog_finemath_context_v2.py",
     "scripts/data_audit/built.py", "scripts/data_audit/recipe.py",
     "approved_catalog_contracts.py", "approved_mbpp_affirmative.py", "approved_mbpp_full_contracts.py",
     "approved_mbpp_remaining_normal.py", "approved_metamath_inverse.py", "approved_smol_worked.py",
@@ -27,7 +27,8 @@ _REPOSITORY_FILES = {
         "registry", "customjson",
     )),
     *("scripts/data_audit/" + n + ".py" for n in (
-        "__init__", "pretrain_quality", "pretrain_filters", "gsm8k_filters", "sft", "sft_filters",
+        "__init__", "pretrain_quality", "pretrain_filters", "finemath_cumulative_rate",
+        "gsm8k_filters", "sft", "sft_filters",
         "mbpp_boundary", "mbpp_coordinates", "mbpp_families", "mbpp_list_filter", "mbpp_semantics",
         "mbpp_contract_v13", "mbpp_contract_v14", "catalog_contracts",
         "tinygsm_bounds", "tinygsm_cohort_v22", "tinygsm_cohort_v23", "tinygsm_count_savings",

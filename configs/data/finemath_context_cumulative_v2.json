@@ -1,9 +1,0 @@
-{
-  "pretrain": {
-    "catalog_finemath_context_exact_v2": {
-      "registry": "finemath",
-      "num_shards": 64,
-      "filter": "catalog_finemath_context_v2:keep_finemath_fit_exact_v2"
-    }
-  }
-}
