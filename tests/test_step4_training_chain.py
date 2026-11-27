@@ -23,7 +23,6 @@ SEED = 137
 RUN_ID = "tiny-training-chain"
 PT_SOURCE, SFT_SOURCE = "fixture_pt", "fixture_sft"
 PT_TAG, SFT_TAG = "tiny_pt", "tiny_sft"
-PROJECTION_OWNERS = (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11)
 ENV = {
     "CUDA_VISIBLE_DEVICES": "", "NANOCHAT_DTYPE": "float32", "TORCH_COMPILE_DISABLE": "1",
     "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "RAYON_NUM_THREADS": "1",
@@ -76,11 +75,13 @@ def _fixture(base):
     return tokenizer, pins
 
 
-def _plan(base, evidence, vocab_size, pins):
+def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer):
     from nanochat.gpt import GPT, build_model_config, model_architecture_argv
 
     architecture = dict(depth=12, aspect_ratio=4, head_dim=12, max_seq_len=CONTEXT,
-                        n_kv_head=2, mlp_type="swiglu", shared_depth=True)
+                        n_kv_head=2, mlp_type="swiglu")
+    if topology is not None:
+        architecture[topology] = True
     config = build_model_config(vocab_size=vocab_size, **architecture)
     with torch.device("meta"):
         flops_per_position = GPT(config).estimate_flops()
@@ -90,17 +91,19 @@ def _plan(base, evidence, vocab_size, pins):
                 flops_per_position=flops_per_position,
                 lineage_cap_flops=(PT_STEPS + SFT_STEPS) * ACCUMULATION * CONTEXT * flops_per_position)
     layout = dict(batch=ACCUMULATION, micro=1, accumulation=ACCUMULATION)
+    matrix_policy = (dict(matrix_optimizer="adamw", matrix_weight_decay=0.1, matrix_lr=0.0006)
+                     if matrix_optimizer == "adamw" else {})
     pt = experiment._training_stage(
         plan, "base", tag=PT_TAG, steps=PT_STEPS, **layout, architecture=model_architecture_argv(**architecture),
         flags=dict(model_tag=PT_TAG, seed=SEED, mixture=f"{PT_SOURCE}:1", warmup_steps=0,
-                   eval_every=PT_STEPS, eval_tokens=CONTEXT, sample_every=-1),
+                   eval_every=PT_STEPS, eval_tokens=CONTEXT, sample_every=-1, **matrix_policy),
         data={"pretrain": pins["pretrain"]}, observe={"consumed_max_steps": PT_STEPS},
     )
     sft = experiment._training_stage(
         plan, "sft", tag=SFT_TAG, steps=SFT_STEPS, **layout, parent=pt["checkpoint_id"],
         flags=dict(source="base", model_tag=PT_TAG, model_step=PT_STEPS, output_tag=SFT_TAG,
-                   mixture=f"{SFT_SOURCE}:1", max_seq_len=CONTEXT, load_optimizer=1,
-                   val_every=-1, eval_every=-1, eval_tokens=CONTEXT, final_lr_frac=0.25),
+                   mixture=f"{SFT_SOURCE}:1", max_seq_len=CONTEXT, load_optimizer=int(matrix_optimizer == "muon"),
+                   matrix_lr=0.02, val_every=-1, eval_every=-1, eval_tokens=CONTEXT, final_lr_frac=0.25),
         data={"sft": pins["sft"]}, observe={"consumed_max_steps": SFT_STEPS},
     )
     return plan | {"stages": [pt, sft]}
@@ -170,7 +173,7 @@ class Step4TrainingChainTest(unittest.TestCase):
             self.assertEqual(set(digests), keys)
             self.assertTrue(all(d["mask"] is None for d in digests.values()))
 
-    def _restore(self, record, stage, plan, base):
+    def _restore(self, record, stage, plan, base, owners):
         from nanochat.checkpoint_manager import build_model
 
         identity = record["checkpoint_id"]
@@ -185,13 +188,28 @@ class Step4TrainingChainTest(unittest.TestCase):
         model, _, meta = build_model(model_path.parent, step, torch.device("cpu"), phase="eval")
         self.assertFalse(model.training)
         self.assertEqual(asdict(model.config), plan["model_config"])
-        self.assertEqual(model.block_sources, PROJECTION_OWNERS)
+        self.assertEqual(model.block_sources, owners)
         self.assertEqual(model.transformer.h[0].attn.c_k.weight.shape, (24, 48))
         mlp = model.transformer.h[0].mlp
         self.assertEqual(mlp.c_fc.weight.shape, (128, 48))
         self.assertEqual(mlp.c_gate.weight.shape, (128, 48))
         self.assertEqual(mlp.c_proj.weight.shape, (48, 128))
-        self.assertTrue(all(model.transformer.h[i].mlp is None for i in range(6, 10)))
+        for slot, (block, owner) in enumerate(zip(model.transformer.h, owners, strict=True)):
+            self.assertEqual(block.attn.layer_idx, slot)
+            self.assertEqual(block.mlp is not None, slot == owner)
+            for projection in ("c_q", "c_k", "c_v", "c_proj"):
+                self.assertEqual(hasattr(block.attn, projection), slot == owner)
+            self.assertEqual(block.attn.ve_gate is not None, slot % 2 == 1)
+        self.assertEqual(set(model.value_embeds), {"1", "3", "5", "7", "9", "11"})
+        projection_weights = 2 * 48**2 + 2 * 48 * 24 + 3 * 48 * 128
+        # Logits are trimmed after the full 64-aligned unembedding projection.
+        padded_vocab = ((model.config.vocab_size + 63) // 64) * 64
+        self.assertEqual(model.lm_head.weight.shape, (padded_vocab, 48))
+        other_matmul_weights = padded_vocab * 48 + 6 * 12 * 2 + 24
+        executed = 12 * projection_weights + other_matmul_weights
+        self.assertEqual(model.num_matmul_params(), executed)
+        self.assertEqual(model.num_stored_matmul_params(), len(set(owners)) * projection_weights + other_matmul_weights)
+        self.assertEqual(plan["flops_per_position"], 6 * executed + 12 * 12 * 48 * CONTEXT)
         self.assertEqual(meta["step"], step)
         self.assertEqual(meta["total_batch_size"], CONTEXT * ACCUMULATION)
         self.assertTrue(math.isfinite(meta["val_bpb"]))
@@ -199,11 +217,17 @@ class Step4TrainingChainTest(unittest.TestCase):
         self.assertEqual((tail["step"], tail["tokens"], tail["flops"], tail["data"]),
                          (step, step * CONTEXT * ACCUMULATION, stage["flops"], stage["data"]))
 
-        optimizer = model.setup_optimizer()
+        matrix_policy = {}
+        if stage["user_config"].get("matrix_optimizer") == "adamw":
+            self.assertEqual(meta["matrix_optimizer"], "adamw")
+            self.assertEqual(meta["matrix_weight_decay"], 0.1)
+            matrix_policy = {"matrix_optimizer": "adamw", "weight_decay": 0.1}
+        optimizer = model.setup_optimizer(**matrix_policy)
         saved = torch.load(optimizer_path, map_location="cpu", weights_only=True)
         optimizer.load_state_dict(saved)
         names = {id(param): name for name, param in model.named_parameters()}
         groups = [(g["kind"], tuple(names[id(p)] for p in g["params"])) for g in optimizer.param_groups]
+        self.assertEqual(sorted(name for _, group in groups for name in group), sorted(names.values()))
         self.assertIn(("adamw", ("lm_head.weight",)), groups)
         head = optimizer.state[model.lm_head.weight]
         for name in ("exp_avg", "exp_avg_sq"):
@@ -214,9 +238,20 @@ class Step4TrainingChainTest(unittest.TestCase):
                 param = group["params"][0]
                 self.assertEqual(optimizer.state[param]["momentum_buffer"].shape,
                                  (len(group["params"]), *param.shape))
+        if matrix_policy:
+            self.assertTrue(all(group["kind"] == "adamw" for group in optimizer.param_groups))
+            trunk = mlp.c_proj.weight
+            (group,) = [group for group in optimizer.param_groups if any(p is trunk for p in group["params"])]
+            self.assertEqual((group["betas"], group["eps"], group["weight_decay"]), ((0.9, 0.95), 1e-10, 0.1))
+            trunk_state = optimizer.state[trunk]
+            self.assertEqual(int(trunk_state["step"]), PT_STEPS)
+            for name in ("exp_avg", "exp_avg_sq"):
+                self.assertEqual(trunk_state[name].shape, trunk.shape)
+                self.assertTrue(torch.isfinite(trunk_state[name]).all() and torch.count_nonzero(trunk_state[name]))
+            self.assertNotIn("momentum_buffer", trunk_state)
         return model, meta, meta_path, groups, int(head["step"])
 
-    def _assert_inference(self, record, tokenizer, evidence):
+    def _assert_inference(self, record, tokenizer, evidence, owners, first_pass_slots, visit_counts):
         identity = record["checkpoint_id"]
         expression, answer = (tokenizer.encode(text) for text in ("1+1", "2"))
         self.assertEqual(tokenizer.decode(expression), "1+1")
@@ -225,7 +260,7 @@ class Step4TrainingChainTest(unittest.TestCase):
                                    "--device", "cpu", "--length", CONTEXT, "--seed", SEED)
         self.assertEqual(runtime["origin"]["type"], "official_strict_checkpoint_load")
         self.assertEqual(runtime["model"]["logical_attention_calls"], 12)
-        self.assertEqual(runtime["model"]["block_projection_sources"], list(PROJECTION_OWNERS))
+        self.assertEqual(runtime["model"]["block_projection_sources"], list(owners))
         self.assertEqual(runtime["checkpoint"]["model_sha256"], record["checkpoint_sha256"])
         self.assertEqual(runtime["checkpoint"]["meta_sha256"], record["metadata_sha256"])
         parity = runtime["parity"]
@@ -249,16 +284,27 @@ class Step4TrainingChainTest(unittest.TestCase):
         (row,) = loop["examples"]
         self.assertEqual(row["valid_targets"], len(answer))
         self.assertEqual(row["two_pass_vs_stock_max_abs_logit_error"], 0)
-        self.assertEqual(tuple(map(len, row["visit_activation_rms"])), (4, 8))
+        self.assertEqual(tuple(map(len, row["visit_activation_rms"])), visit_counts)
         self.assertTrue(math.isfinite(row["second_pass_delta_rms"]))
         self.assertGreater(row["second_pass_delta_rms"], 0)
-        for visits, slots in zip(row["logical_visits"], ((*range(6), 10, 11), range(12)), strict=True):
+        for visits, slots in zip(row["logical_visits"], (first_pass_slots, range(12)), strict=True):
             self.assertEqual([(v["slot"], v["matrix_owner"]) for v in visits],
-                             [(slot, PROJECTION_OWNERS[slot]) for slot in slots])
+                             [(slot, owners[slot]) for slot in slots])
             self.assertTrue(all(math.isfinite(v[k]) and v[k] >= 0 for v in visits
                                 for k in ("output_rms", "residual_change_rms")))
 
-    def test_stock_pt_to_warm_sft(self):
+    def test_c5_stock_pt_to_warm_sft(self):
+        self._assert_stock_pt_to_sft(
+            "shared_depth", (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11), (*range(6), 10, 11), (4, 8)
+        )
+
+    def test_c9_stock_pt_to_warm_sft(self):
+        self._assert_stock_pt_to_sft("full_depth_cycle", tuple(range(6)) * 2, range(6), (6, 12))
+
+    def test_adamw_pt_to_fresh_sft(self):
+        self._assert_stock_pt_to_sft(None, tuple(range(12)), matrix_optimizer="adamw")
+
+    def _assert_stock_pt_to_sft(self, topology, owners, first_pass_slots=None, visit_counts=None, *, matrix_optimizer="muon"):
         threads = torch.get_num_threads()
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, threads)
@@ -268,7 +314,7 @@ class Step4TrainingChainTest(unittest.TestCase):
             evidence.mkdir()
             with patch.dict(os.environ, ENV | {"NANOCHAT_BASE_DIR": str(base), "XDG_CACHE_HOME": str(root / "xdg")}):
                 tokenizer, pins = _fixture(base)
-                plan = _plan(base, evidence, tokenizer.get_vocab_size(), pins)
+                plan = _plan(base, evidence, tokenizer.get_vocab_size(), pins, topology, matrix_optimizer=matrix_optimizer)
                 env = experiment._environment(plan)
                 verified = evidence / "recipe.json"
                 _write(verified, {"status": "passed", "exposure": {"status": "passed", "pretrain_weights": [[PT_SOURCE, 1.0]]}})
@@ -292,10 +338,11 @@ class Step4TrainingChainTest(unittest.TestCase):
                 pt, sft = records
                 self.assertEqual(pt["checkpoint_id"], f"base:{PT_TAG}:{PT_STEPS}")
                 self.assertEqual(sft["checkpoint_id"], f"sft:{SFT_TAG}:{SFT_STEPS}")
-                self.assertEqual(sft["warm_start"], {"requested": True, "rank_zero_reported_load": True})
+                warm = matrix_optimizer == "muon"
+                self.assertEqual(sft["warm_start"], {"requested": warm, "rank_zero_reported_load": warm})
                 pt_stage, sft_stage = plan["stages"]
-                pt_model, pt_meta, pt_path, pt_groups, pt_updates = self._restore(pt, pt_stage, plan, base)
-                model, sft_meta, sft_path, groups, updates = self._restore(sft, sft_stage, plan, base)
+                pt_model, pt_meta, pt_path, pt_groups, pt_updates = self._restore(pt, pt_stage, plan, base, owners)
+                model, sft_meta, sft_path, groups, updates = self._restore(sft, sft_stage, plan, base, owners)
                 self.assertEqual(pt_meta["user_config"]["seed"], SEED)
                 self.assertEqual(sft_meta["compute_ledger"]["stages"][:-1], pt_meta["compute_ledger"]["stages"])
                 self.assertEqual(sft_meta["compute_ledger"]["stages"][-1]["parent"], pt["checkpoint_id"])
@@ -303,9 +350,12 @@ class Step4TrainingChainTest(unittest.TestCase):
                 self.assertEqual(sft_meta["compute_ledger"]["train_flops"], sft["lineage_flops"])
                 self.assertEqual((pt["lineage_flops"], sft["lineage_flops"]),
                                  (pt_stage["flops"], pt_stage["flops"] + sft_stage["flops"]))
-                self.assertEqual(groups, pt_groups)
-                self.assertEqual((pt_updates, updates), (PT_STEPS, PT_STEPS + SFT_STEPS))
+                self.assertEqual((pt_updates, updates), (PT_STEPS, (PT_STEPS if warm else 0) + SFT_STEPS))
                 self.assertFalse(torch.equal(model.lm_head.weight, pt_model.lm_head.weight))
-                self._assert_replay(pt_stage, pt, pt_path, evidence)
-                self._assert_replay(sft_stage, sft, sft_path, evidence)
-                self._assert_inference(sft, tokenizer, evidence)
+                if warm:
+                    self.assertEqual(groups, pt_groups)
+                    self._assert_replay(pt_stage, pt, pt_path, evidence)
+                    self._assert_replay(sft_stage, sft, sft_path, evidence)
+                    self._assert_inference(sft, tokenizer, evidence, owners, first_pass_slots, visit_counts)
+                else:
+                    self.assertTrue(any(kind == "muon" for kind, _ in groups))

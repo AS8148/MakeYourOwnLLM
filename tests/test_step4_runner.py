@@ -52,6 +52,9 @@ class RunnerTests(unittest.TestCase):
             ("C6", 773856432, {"mid-depth-read": True}),
             ("C7", 717226992, {"n-kv-head": "2", "mlp-type": "swiglu"}),
             ("C8", 499386264, {"depth": "10", "aspect-ratio": "64", "n-kv-head": "5"}),
+            ("C9", 773851824, {"full-depth-cycle": True}),
+            ("C10", 710150832, {"window-pattern": "SSSL", "depth": "12", "aspect-ratio": "64"}),
+            ("C11", 773851824, {"laplacian-heads": "3"}),
         )
         lock = decision.read_object(ex.ROOT / ex.LOCK)
         for candidate, unit, architecture in cases:
@@ -77,10 +80,33 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(base["checkpoint_id"], f"base:{manifest['pt']['tag']}:4201")
                     self.assertEqual(base["positions"], 2_202_533_888)
                     self.assertEqual(base["flops"], 1_099_915_169_661_714_432)
+                if candidate == "C10":
+                    self.assertEqual(pt_steps, 671)
+                    self.assertEqual(plan["model_config"]["window_pattern"], "SSSL")
+                    self.assertEqual(base["positions"], 351_797_248)
+                    self.assertEqual(base["flops"], 249_829_108_362_510_336)
+                    self.assertEqual(sft["flops"], 2_955_318_252_797_952)
+                if candidate == "C11":
+                    self.assertEqual(plan["model_config"]["laplacian_heads"], 3)
+                    self.assertNotIn("--laplacian-heads", sft["argv"])
+                    self.assertEqual(base["positions"], 322_961_408)
+                    self.assertEqual(plan["planned_lineage_flops"], 253_144_686_886_649_856)
+                if candidate in {"C0", "C5", "C9"}:
+                    self.assertEqual(plan["model_config"]["n_layer"], 12)
+                    for key, owner in (("shared_depth", "C5"), ("full_depth_cycle", "C9")):
+                        self.assertIs(plan["model_config"][key], candidate == owner)
+                        switch = "--" + key.replace("_", "-")
+                        self.assertEqual(base["argv"].count(switch), int(candidate == owner))
+                        self.assertNotIn(switch, sft["argv"])  # SFT rebuilds its pinned PT parent's graph.
+                    self.assertEqual(pt_steps, 616)
+                    self.assertEqual(base["positions"], 322_961_408)
+                    self.assertEqual(base["flops"], 249_924_274_662_408_192)
+                    self.assertEqual(sft["flops"], 3_220_412_224_241_664)
+                    self.assertEqual(plan["planned_lineage_flops"], 253_144_686_886_649_856)
                 self.assertEqual(plan["pt_shortfall_flops"], remainder)
                 self.assertEqual(flag(base["argv"], "num-iterations"), str(pt_steps))
                 self.assertEqual(flag(base["argv"], "seed"), "53")
-                self.assertEqual(flag(base["argv"], "window-pattern"), "L")
+                self.assertEqual(flag(base["argv"], "window-pattern"), "SSSL" if candidate == "C10" else "L")
                 self.assertNotIn("--fp8", base["argv"])
                 self.assertEqual(flag(sft["argv"], "source"), "base")
                 self.assertEqual(flag(sft["argv"], "model-step"), str(pt_steps))
@@ -89,9 +115,17 @@ class RunnerTests(unittest.TestCase):
                 self.assertEqual(sft["parent"], base["checkpoint_id"])
                 self.assertEqual(sft["positions"], 127 * 32768)
                 self.assertEqual(sft["accumulation"], 16)
+                self._assert_sft_lrs(sft)
                 self.assertEqual(plan["planned_lineage_flops"], unit * (base["positions"] + sft["positions"]))
                 self.assertEqual(flag(sft["argv"], "mixture"), lock["sft_mixture"]["spec"])
                 self._assert_decay(plan, base["argv"])
+
+    def _assert_sft_lrs(self, stage):
+        for name, value in (("embedding_lr", 0.3), ("unembedding_lr", 0.008), ("matrix_lr", 0.02)):
+            switch = name.replace("_", "-")
+            self.assertEqual(stage["argv"].count("--" + switch), 1)
+            self.assertEqual(flag(stage["argv"], switch), str(value))
+            self.assertEqual(stage["user_config"][name], value)
 
     def _assert_decay(self, plan, argv):
         import torch
@@ -133,6 +167,125 @@ class RunnerTests(unittest.TestCase):
         manifest["sft"]["device_batch_size"] = 3
         with self.assertRaisesRegex(ValueError, "accumulation"):
             render(manifest)
+
+    def test_pt_warmdown_override_changes_only_pt_schedule(self):
+        control = render(self.manifest)
+        probe = render(self.manifest | {"pt": self.manifest["pt"] | {"warmdown_ratio": 0.20}})
+        base, sft = control["stages"]
+        self.assertEqual(flag(base["argv"], "warmdown-ratio"), "0.65")
+        argv = base["argv"].copy()
+        argv[argv.index("--warmdown-ratio") + 1] = "0.2"
+        changed_base = base | {"argv": argv, "user_config": base["user_config"] | {"warmdown_ratio": 0.20}}
+        self.assertEqual(probe, control | {"stages": [changed_base, sft]})
+
+    def test_sft_initial_lr_override_changes_only_sft_schedule(self):
+        control = render(self.manifest)
+        probe = render(self.manifest | {"sft": self.manifest["sft"] | {"init_lr_frac": 0.4}})
+        base, sft = control["stages"]
+        self.assertEqual(flag(sft["argv"], "init-lr-frac"), "0.8")
+        argv = sft["argv"].copy()
+        argv[argv.index("--init-lr-frac") + 1] = "0.4"
+        changed_sft = sft | {"argv": argv, "user_config": sft["user_config"] | {"init_lr_frac": 0.4}}
+        self.assertEqual(probe, control | {"stages": [base, changed_sft]})
+
+    def test_schedule_fraction_domains_are_finite_and_numeric(self):
+        for key, field in (("pt", "warmdown_ratio"), ("sft", "init_lr_frac")):
+            for value in (True, "0.2", -0.01, 1.01, float("inf"), float("nan")):
+                with self.subTest(stage=key, field=field, value=value):
+                    with self.assertRaisesRegex(ValueError, rf"{key}\.{field} must be a finite number"):
+                        render(self.manifest | {key: self.manifest[key] | {field: value}})
+        with self.assertRaisesRegex(ValueError, r"sft\.init_lr_frac must be a finite number"):
+            render(self.manifest | {"sft": self.manifest["sft"] | {"init_lr_frac": 0}})
+
+    def test_local_window_same_position_plan_blocks_sdpa_training(self):
+        pt = {"tag": self.manifest["pt"]["tag"], "device_batch_size": 2, "steps": 616}
+        plan = render(self.manifest | {"candidate": "C10", "pt": pt})
+        base, sft = plan["stages"]
+        self.assertEqual(base["positions"], 322_961_408)
+        self.assertEqual(base["flops"], 229_351_312_595_091_456)
+        self.assertEqual(sft["flops"], 2_955_318_252_797_952)
+        with self.assertRaisesRegex(ValueError, "C10 training requires native window backend FA3"):
+            ex.execute(plan, self.manifest, "a" * 64, None, None)
+
+    def test_c10_requires_pinned_fa3_window_receipt_on_observed_hardware(self):
+        manifest = self.manifest | {"candidate": "C10", "layout": self.manifest["layout"] | {"backend": "FA3"}}
+        plan = render(manifest)
+        approval, qualification = self.tmp / "approval.json", self.tmp / "native-window.json"
+        manifest_sha = "a" * 64
+        doc = dict(schema_version=1, scope="operator_attested_independent_launch_review", manifest_sha256=manifest_sha,
+                   operator="Operator", reviewer="Independent reviewer", basis="Synthetic receipt test only",
+                   checks=dict.fromkeys(ex.APPROVAL_CHECKS["train"], True), occupied_gpu_seconds=1, release_reserve_gpu_seconds=1)
+        layout = dict(device_type="cuda", dtype="torch.bfloat16", backend="FA3", world_size=1,
+                      batch_size=256, device="fixture CUDA", torch_version="fixture torch")
+        receipt = dict(schema_version=1, tool="fa3-window", scope="native_fa3_c10_synthetic_window_launch_qualification",
+                       status="ok", source_revision=REVISION, config=plan["model_config"], layout=layout,
+                       fa3_kernel_sha256="f" * 64,
+                       checks=dict.fromkeys(("training", "prefill", "ordinary_decode", "ragged_decode"), True))
+
+        def execute():
+            ex.execute(plan, manifest, manifest_sha, approval, write_json(approval, doc))
+
+        with self.assertRaisesRegex(ValueError, "fa3_window"):
+            execute()
+        doc["fa3_window"] = {"path": qualification.name, "sha256": "b" * 64}
+        write_json(qualification, receipt)
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            execute()
+        for updates in ({"source_revision": "c" * 40},
+                        {"config": plan["model_config"] | {"window_pattern": "L"}},
+                        {"status": "partial"},
+                        {"layout": layout | {"backend": "PyTorch SDPA"}},
+                        {"fa3_kernel_sha256": None},
+                        {"checks": receipt["checks"] | {"ragged_decode": False}}):
+            with self.subTest(updates=updates):
+                doc["fa3_window"]["sha256"] = write_json(qualification, receipt | updates)
+                with self.assertRaisesRegex(ValueError, "successful native BF16 FA3 window qualification"):
+                    execute()
+
+        doc["fa3_window"]["sha256"] = write_json(qualification, receipt)
+        with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                patch.object(ex, "_runtime_gate", return_value=(layout | {"device": "wrong CUDA"}, "f" * 64)), \
+                patch.object(ex, "_run") as run:
+            with self.assertRaisesRegex(ValueError, "hardware or runtime layout differs"):
+                execute()
+            run.assert_not_called()
+        plan["evidence_dir"] = str(self.tmp / "wrong-kernel")
+        with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                patch.object(ex, "_runtime_gate", return_value=(layout, "e" * 64)), patch.object(ex, "_run") as run:
+            with self.assertRaisesRegex(ValueError, "loaded FA3 kernel differs"):
+                execute()
+            run.assert_not_called()
+        plan["evidence_dir"] = str(self.tmp / "accepted")
+        with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                patch.object(ex, "_runtime_gate", return_value=(layout, "f" * 64)), patch.object(ex, "_verify_built"), \
+                patch.object(ex, "_run", return_value=0.0), patch.object(ex, "_train_action", return_value=[]) as train:
+            result = ex.execute(plan, manifest, manifest_sha, approval, write_json(approval, doc))
+            self.assertEqual(result["fa3_kernel_sha256"], "f" * 64)
+            self.assertEqual(result["runtime_layout"], layout)
+            train.assert_called_once()
+
+    def test_adamw_pt_is_explicit_and_requires_fresh_sft(self):
+        pt = self.manifest["pt"] | {"matrix_optimizer": "adamw", "matrix_weight_decay": 0.1, "matrix_lr": 0.0006}
+        sft = self.manifest["sft"] | {"load_optimizer": 0}
+        manifest = self.manifest | {"pt": pt, "sft": sft}
+        plan = render(manifest)
+        base, stage = plan["stages"]
+        for name, value in (("matrix_optimizer", "adamw"), ("matrix_weight_decay", 0.1), ("matrix_lr", 0.0006)):
+            self.assertEqual(flag(base["argv"], name.replace("_", "-")), str(value))
+            self.assertEqual(base["user_config"][name], value)
+        self.assertNotIn("--weight-decay", base["argv"])
+        self.assertNotIn("weight_decay", base["user_config"])
+        self.assertNotIn("--matrix-optimizer", stage["argv"])
+        self.assertEqual(flag(stage["argv"], "load-optimizer"), "0")
+        self._assert_sft_lrs(stage)
+        self.assertEqual(plan["planned_lineage_flops"], 253_144_686_886_649_856)
+        with self.assertRaisesRegex(ValueError, "requires fresh SFT optimizer"):
+            render(manifest | {"sft": self.manifest["sft"]})
+        for key, error in (("matrix_lr", "explicit pt.matrix_lr"), ("matrix_weight_decay", "finite nonnegative")):
+            with self.subTest(missing=key), self.assertRaisesRegex(ValueError, error):
+                render(manifest | {"pt": {name: value for name, value in pt.items() if name != key}})
+        with self.assertRaisesRegex(ValueError, "only for AdamW PT"):
+            render(manifest | {"pt": pt | {"matrix_optimizer": "muon"}})
 
     def test_pt_cap_is_not_silently_reduced_to_fit_lineage(self):
         with self.assertRaisesRegex(ValueError, "planned PT/SFT exceeds strict lineage cap"):
@@ -190,27 +343,29 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "explicit source_revision"):
             validate()
 
-    def _pinned_sft(self):
+    def _pinned_checkpoint(self, *, kind="sft", matrix_optimizer="muon"):
         """A synthetic reference for render/provenance rejection; not execution evidence."""
         plan = render(self.manifest)
-        stage = plan["stages"][-1]
+        stage = plan["stages"][0 if kind == "base" else 1]
         base = Path(plan["cache_dir"])
         model, meta = ex._checkpoint_paths(base, stage["checkpoint_id"])
         model.parent.mkdir(parents=True)
         model.write_bytes(b"synthetic-not-a-real-checkpoint")
-        write_json(meta, {"step": 127, "model_config": plan["model_config"], "compute_ledger": {
-            "train_flops": plan["planned_lineage_flops"],
-            "stages": [{"stage": "sft", "step": 127, "model_tag": self.manifest["sft"]["tag"]}],
-        }})
+        _, tag, step = ex._identity(stage["checkpoint_id"])
+        lineage = stage["flops"] if kind == "base" else plan["planned_lineage_flops"]
+        write_json(meta, {"step": step, "model_config": plan["model_config"], "matrix_optimizer": matrix_optimizer,
+                          "compute_ledger": {"train_flops": lineage, "stages": [
+                              {"stage": "base_train" if kind == "base" else "sft", "step": step, "model_tag": tag},
+                          ]}})
         pins = dict(checkpoint_id=stage["checkpoint_id"], checkpoint_sha256=ex.sha256(model), metadata_sha256=ex.sha256(meta))
         result = self.tmp / "synthetic-result.json"
         receipt = {k: plan[k] for k in ("schema_version", "run_id", "source_revision", "action", "lock_sha256",
                                        "cache_dir", "candidate", "seed", "model_config", "layout")}
-        receipt.update(scope="completed_explicit_experiment_launch", checkpoints=[pins | {"lineage_flops": plan["planned_lineage_flops"]}])
+        receipt.update(scope="completed_explicit_experiment_launch", checkpoints=[pins | {"lineage_flops": lineage}])
         return pins | {"result": {"path": str(result), "sha256": write_json(result, receipt)}}
 
     def test_development_mapping_and_artifact_drift(self):
-        checkpoint = self._pinned_sft()
+        checkpoint = self._pinned_checkpoint()
         suite = self.tmp / "only development; no shell"
         suite.mkdir()
         panel, bodies = decision.build_partitions(ex.ROOT / ex.RELEASED)
@@ -255,7 +410,7 @@ class RunnerTests(unittest.TestCase):
             render(evaluation)
 
     def test_extra_sft_and_stock_rl_keep_same_pinned_parent(self):
-        checkpoint = self._pinned_sft()
+        checkpoint = self._pinned_checkpoint()
         follow = {k: self.manifest[k] for k in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
         follow.update(action="sft", parent=checkpoint, reference_checkpoint_id=checkpoint["checkpoint_id"])
         follow["sft"] = dict(tag="extra_sft", recipe="locked-aliases", device_batch_size=2, load_optimizer=1,
@@ -266,6 +421,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(flag(stage["argv"], "mixture"), follow["sft"]["mixture"])
         self.assertEqual(flag(stage["argv"], "num-iterations"), "2")
         self.assertEqual(stage["shortfall_flops"], 9)
+        self._assert_sft_lrs(stage)
+        lock = decision.read_object(ex.ROOT / ex.LOCK)
+        v9 = lock["sft_mixture"]["spec"]
+        follow["sft"] |= {"mixture": ",".join([v9] * 8), "cap_flops": 824 * 773851824 * 32768 + 9}
+        long_stage = render(follow)["stages"][0]
+        self.assertEqual(flag(long_stage["argv"], "mixture"), ",".join([v9] * 8))
+        self.assertEqual(flag(long_stage["argv"], "num-iterations"), "824")
+        self.assertEqual(long_stage["shortfall_flops"], 9)
         follow["sft"]["mixture"] = "non_catalog:1"
         with self.assertRaisesRegex(ValueError, "not in the active lock"):
             render(follow)
@@ -281,6 +444,67 @@ class RunnerTests(unittest.TestCase):
         follow["rl"]["data_fingerprints"]["mbpp"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "each active official prepared stream"):
             render(follow)
+
+    def test_base_parent_sft_receipt_can_feed_stock_rl(self):
+        checkpoint = self._pinned_checkpoint(kind="base")
+        follow = {key: self.manifest[key] for key in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
+        follow.update(action="sft", parent=checkpoint, reference_checkpoint_id="sft:control_v9:127",
+                      sft=self.manifest["sft"] | {"tag": "v9_lr40", "init_lr_frac": 0.4,
+                                                  "observe": {"consumed_max_steps": 127}})
+        plan = render(follow)
+        (stage,) = plan["stages"]
+        self.assertEqual(flag(stage["argv"], "source"), "base")
+        self.assertEqual(flag(stage["argv"], "model-step"), "616")
+        self.assertEqual(flag(stage["argv"], "init-lr-frac"), "0.4")
+        self.assertEqual(flag(stage["argv"], "consumed-max-steps"), "127")
+        parent_meta = decision.read_object(Path(plan["parent"]["metadata_file"]))
+        lineage = parent_meta["compute_ledger"]["train_flops"] + stage["flops"]
+        self.assertEqual(plan["planned_lineage_flops"], lineage)
+        cap_sft = {k: v for k, v in follow["sft"].items() if k != "steps"} | {"cap_flops": stage["flops"]}
+        with self.assertRaisesRegex(ValueError, "initial SFT must specify"):
+            render(follow | {"sft": cap_sft})
+
+        base = Path(plan["cache_dir"])
+        model_file, meta_file = ex._checkpoint_paths(base, stage["checkpoint_id"])
+        model_file.parent.mkdir(parents=True)
+        model_file.write_bytes(b"synthetic test fixture")
+        model_file.with_name("optim_000127_rank0.pt").write_bytes(b"synthetic shard fixture")
+        cfg = stage["user_config"]
+        tail = dict(step=127, tokens=stage["positions"], stage="sft", model_tag="v9_lr40", flops=stage["flops"],
+                    data=stage["data"], parent=checkpoint["checkpoint_id"], mixture=cfg["mixture"])
+        ledger = dict(train_flops=lineage, stages=parent_meta["compute_ledger"]["stages"] + [tail])
+        write_json(meta_file, dict(step=127, model_config=plan["model_config"], max_seq_len=1024, batch_size=32,
+                                   device_batch_size=2, total_batch_size=32 * 1024, user_config=cfg, compute_ledger=ledger))
+        consumed = Path(cfg["consumed_receipts"]) / "consumed_sft_000127_rank0.json"
+        consumed.parent.mkdir(parents=True)
+        write_json(consumed, dict(schema_version=1, basis="consumed", stage="sft", completed_step=127, rank=0,
+                                  run_id=plan["run_id"], source_revision=REVISION,
+                                  checkpoint_model_sha256=ex.sha256(model_file), checkpoint_meta_sha256=ex.sha256(meta_file)))
+        record, _ = ex._checked_stage(plan, stage, base, parent_meta, None)
+        self.assertEqual(record["consumed_receipts"], [{"path": str(consumed), "sha256": ex.sha256(consumed)}])
+        self.assertEqual(record["lineage_flops"], lineage)
+        result = {k: plan[k] for k in ("schema_version", "action", "run_id", "source_revision", "cache_dir",
+                                      "lock_sha256", "candidate", "seed", "model_config", "layout")}
+        result.update(scope="completed_explicit_experiment_launch", checkpoints=[record])
+        result_path = self.tmp / "sft-fork-result.json"
+        pins = {k: record[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")}
+        pins["result"] = {"path": str(result_path), "sha256": write_json(result_path, result)}
+        del follow["sft"]
+        follow.update(action="rl", parent=pins, reference_checkpoint_id=pins["checkpoint_id"],
+                      rl=dict(tag="rl_from_lr40", math_tokens=200_000, code_tokens=0, data_fingerprints={"gsm8k": "e" * 64}))
+        child = render(follow)
+        self.assertEqual(child["rl_launch"]["parent_checkpoint_id"], "sft:v9_lr40:127")
+        self.assertEqual(child["parent"]["lineage_flops"], lineage)
+
+    def test_base_parent_adamw_requires_fresh_sft(self):
+        checkpoint = self._pinned_checkpoint(kind="base", matrix_optimizer="adamw")
+        follow = {key: self.manifest[key] for key in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
+        follow.update(action="sft", parent=checkpoint, reference_checkpoint_id="sft:control_v9:127",
+                      sft=self.manifest["sft"])
+        with self.assertRaisesRegex(ValueError, "fresh optimizer when starting from AdamW PT"):
+            render(follow)
+        follow["sft"] = follow["sft"] | {"load_optimizer": 0}
+        self.assertEqual(flag(render(follow)["stages"][0]["argv"], "load-optimizer"), "0")
 
     def test_repeated_vs_expanded_prefixes(self):
         lock = decision.read_object(ex.ROOT / ex.LOCK)
@@ -382,7 +606,7 @@ Path({str(completed)!r}).touch()
         self.assertFalse(completed.exists())
 
     def test_exact_tag_never_uses_latest_and_rejects_symlink(self):
-        checkpoint = self._pinned_sft()
+        checkpoint = self._pinned_checkpoint()
         base = Path(self.manifest["cache_dir"])
         model, metadata = ex._checkpoint_paths(base, checkpoint["checkpoint_id"])
         later = deepcopy(checkpoint)

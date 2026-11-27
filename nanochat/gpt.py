@@ -40,6 +40,8 @@ class GPTConfig:
     mlp_type: str = "relu2"
     shared_depth: bool = False
     mid_depth_read: bool = False
+    full_depth_cycle: bool = False
+    laplacian_heads: int = 0
 
     def __post_init__(self):
         if self.mlp_type not in ("relu2", "swiglu"):
@@ -50,10 +52,20 @@ class GPTConfig:
             raise ValueError("shared_depth must be a boolean")
         if self.shared_depth and self.n_layer != 12:
             raise ValueError("Shared depth requires 12 logical slots (2 + 4 × 2 + 2)")
+        if type(self.full_depth_cycle) is not bool:
+            raise ValueError("full_depth_cycle must be a boolean")
+        if self.full_depth_cycle and self.shared_depth:
+            raise ValueError("Full depth cycle and shared middle depth are mutually exclusive")
+        if self.full_depth_cycle and self.n_layer != 12:
+            raise ValueError("Full depth cycle requires 12 logical slots (6 × 2)")
         if type(self.mid_depth_read) is not bool:
             raise ValueError("mid_depth_read must be a boolean")
         if self.mid_depth_read and self.n_layer - 2 <= self.n_layer // 2:
             raise ValueError("Mid-depth read needs its penultimate slot after the retained midpoint")
+        if type(self.laplacian_heads) is not int or not 0 <= self.laplacian_heads <= self.n_head:
+            raise ValueError("laplacian_heads must be an integer between 0 and the query head count")
+        if self.laplacian_heads and self.n_kv_head != self.n_head:
+            raise ValueError("Laplacian heads currently require multi-head attention (matching query and KV head counts)")
 
 
 MODEL_ARCHITECTURE_DEFAULTS = {
@@ -66,6 +78,8 @@ MODEL_ARCHITECTURE_DEFAULTS = {
     "mlp_type": "relu2",
     "shared_depth": False,
     "mid_depth_read": False,
+    "full_depth_cycle": False,
+    "laplacian_heads": 0,
 }
 
 
@@ -79,8 +93,11 @@ def add_model_architecture_arguments(parser, **defaults):
     parser.add_argument("--window-pattern", default=defaults["window_pattern"], help="sliding-window pattern: L=full, S=quarter context (use S with Flash Attention 3)")
     parser.add_argument("--n-kv-head", type=int, default=defaults["n_kv_head"], help="number of KV heads (default: one per query head)")
     parser.add_argument("--mlp-type", choices=("relu2", "swiglu"), default=defaults["mlp_type"], help="ReLU² or matched-matrix SwiGLU")
-    parser.add_argument("--shared-depth", action="store_true", default=defaults["shared_depth"], help="repeat four middle projection sets at depth 12")
+    recurrence = parser.add_mutually_exclusive_group()
+    recurrence.add_argument("--shared-depth", action="store_true", default=defaults["shared_depth"], help="repeat four middle projection sets at depth 12")
+    recurrence.add_argument("--full-depth-cycle", action="store_true", default=defaults["full_depth_cycle"], help="run six projection sets twice across all 12 logical slots")
     parser.add_argument("--mid-depth-read", action="store_true", default=defaults["mid_depth_read"], help="add a two-source residual read in the penultimate slot")
+    parser.add_argument("--laplacian-heads", type=int, default=defaults["laplacian_heads"], help="number of heads in each MHA layer using local value minus context instead of context")
 
 
 def _architecture_options(overrides):
@@ -104,7 +121,8 @@ def build_model_config(*, vocab_size=32768, **architecture):
         sequence_len=seq_len, vocab_size=vocab_size, n_layer=depth, n_embd=n_head * head_dim,
         n_head=n_head, n_kv_head=n_kv_head, window_pattern=spec["window_pattern"],
         mlp_type=spec["mlp_type"], shared_depth=spec["shared_depth"],
-        mid_depth_read=spec["mid_depth_read"],
+        mid_depth_read=spec["mid_depth_read"], full_depth_cycle=spec["full_depth_cycle"],
+        laplacian_heads=spec["laplacian_heads"],
     )
 
 
@@ -178,6 +196,7 @@ class CausalSelfAttention(nn.Module):
         self.n_kv_head = config.n_kv_head
         self.n_embd = config.n_embd
         self.head_dim = self.n_embd // self.n_head
+        self.laplacian_heads = config.laplacian_heads
         assert self.n_embd % self.n_head == 0
         assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
         if owns_projections:
@@ -227,6 +246,15 @@ class CausalSelfAttention(nn.Module):
                 window_size=window_size,
                 ragged=kv_cache.ragged,
             )
+
+        # Use the gated current-token value for the local term, including on
+        # cached decode. The attention output may be saved by its backward op.
+        if self.laplacian_heads:
+            if self.laplacian_heads == self.n_head:
+                y = v - y
+            else:
+                n = self.laplacian_heads
+                y = torch.cat((v[:, :, :n] - y[:, :, :n], y[:, :, n:]), dim=2)
 
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
@@ -289,8 +317,17 @@ class GPT(nn.Module):
         padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
         if padded_vocab_size != config.vocab_size:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
-        # Slots 6–9 own their gates, scalars and KV, but not any large projections.
-        self.block_sources = (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11) if config.shared_depth else tuple(range(config.n_layer))
+        # Every slot owns its gates, scalars and KV. Repeated slots borrow only
+        # the large projections from the indicated first-pass owner.
+        if config.full_depth_cycle:
+            self.block_sources = tuple(range(6)) * 2
+            self._loop_slots = range(12)
+        elif config.shared_depth:
+            self.block_sources = (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11)
+            self._loop_slots = range(2, 10)
+        else:
+            self.block_sources = tuple(range(config.n_layer))
+            self._loop_slots = None
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
             "h": nn.ModuleList([
@@ -560,7 +597,8 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5):
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
+                        weight_decay=0.0, scalar_lr=0.5, *, matrix_optimizer="muon"):
         # Your optimizer, for pretraining and SFT (README §5.3): every group is Muon ('muon', matrices only) or AdamW
         # ('adamw'); change the groups and their hyperparameters here. RL does not use this (nanochat/rl.py).
         model_dim = self.config.n_embd
@@ -577,9 +615,9 @@ class GPT(nn.Module):
             small_params.append(self.mid_depth_gate.weight)
         assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(small_params)
 
-        # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
+        # Scale the stock embedding and unembedding rates by ∝1/√dmodel.
         dmodel_lr_scale = (model_dim / 768) ** -0.5
-        print0(f"Scaling the LR for the AdamW parameters ∝1/√({model_dim}/768) = {dmodel_lr_scale:.6f}")
+        print0(f"Scaling the embedding and unembedding LRs ∝1/√({model_dim}/768) = {dmodel_lr_scale:.6f}")
 
         # Build param_groups with all required fields explicit
         param_groups = [
@@ -591,13 +629,21 @@ class GPT(nn.Module):
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
             dict(kind='adamw', params=small_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         ]
-        # Muon groups (matrix params, grouped by shape for stacking)
-        for shape in sorted({p.shape for p in matrix_params}):
-            group_params = [p for p in matrix_params if p.shape == shape]
+        if matrix_optimizer == "adamw":
             param_groups.append(dict(
-                kind='muon', params=group_params, lr=matrix_lr,
-                momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
+                kind='adamw', params=matrix_params, lr=matrix_lr,
+                betas=(0.9, 0.95), eps=1e-10, weight_decay=weight_decay,
             ))
+        elif matrix_optimizer == "muon":
+            # Muon batches weights of the same shape for stacking.
+            for shape in sorted({p.shape for p in matrix_params}):
+                group_params = [p for p in matrix_params if p.shape == shape]
+                param_groups.append(dict(
+                    kind='muon', params=group_params, lr=matrix_lr,
+                    momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
+                ))
+        else:
+            raise ValueError(f"Unknown matrix optimizer: {matrix_optimizer}")
 
         optimizer = MuonAdamW(param_groups)
         for group in optimizer.param_groups:
@@ -614,11 +660,11 @@ class GPT(nn.Module):
     @property
     def diagnostic_loop_logits(self):
         # A stock graph is not recurrent; the diagnostic tool detects no hook.
-        return self._diagnostic_loop_logits if self.config.shared_depth else None
+        return self._diagnostic_loop_logits if self._loop_slots is not None else None
 
     @torch.inference_mode()
     def _diagnostic_loop_logits(self, tokens, *, passes, return_metrics=False):
-        """Teacher-forced C5 ablation; metrics are opt-in and do not affect logits."""
+        """Teacher-forced loop ablation; metrics are opt-in and do not affect logits."""
         if type(passes) is not int or passes not in (1, 2):
             raise ValueError("Loop diagnostics require one or two passes")
         observations = _LoopObservations([]) if return_metrics else None
@@ -636,7 +682,7 @@ class GPT(nn.Module):
         return {
             "logits": logits,
             "logical_visits": visits,
-            "visit_activation_rms": tuple(visit["output_rms"] for visit in visits if 2 <= visit["slot"] <= 9),
+            "visit_activation_rms": tuple(visit["output_rms"] for visit in visits if visit["slot"] in self._loop_slots),
             "second_pass_delta_rms": numbers[-1] if passes == 2 else None,
         }
 
@@ -685,14 +731,17 @@ class GPT(nn.Module):
         x_backout = x
         blocks = self.transformer.h
         read_layer = self.mid_depth_read_layer
+        if loop_observations is not None:
+            cycle_start = (self._loop_slots.start + self._loop_slots.stop) // 2
+            cycle_end = self._loop_slots.stop - 1
         for i, source in enumerate(self.block_sources):
             if skip_second_pass and i != source:
                 if i == backout_layer:
-                    x_backout = x  # residual at the normal backout boundary, bypassing slot 6
+                    x_backout = x  # use the residual entering the bypassed backout slot
                 continue
             if loop_observations is not None:
                 visit_input = x.float()  # residual before this slot's scale and x0 blend
-                if i == 6:
+                if i == cycle_start:
                     cycle_input = visit_input
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
             if i == read_layer:
@@ -703,7 +752,7 @@ class GPT(nn.Module):
             if loop_observations is not None:
                 visit_output = x.float()
                 loop_observations.visits.append((i, source, _rms(visit_output), _rms(visit_output - visit_input)))
-                if i == 9:
+                if i == cycle_end:
                     loop_observations.second_pass_delta_rms = _rms(visit_output - cycle_input)
             if i == backout_layer:
                 x_backout = x

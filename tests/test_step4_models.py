@@ -12,6 +12,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
+from nanochat import optim
 from nanochat.checkpoint_manager import build_model as load_checkpoint_model, load_checkpoint, save_checkpoint
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.engine import Engine, KVCache
@@ -25,14 +26,15 @@ from nanochat.gpt import (
     model_architecture_argv,
 )
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
-from scripts.diagnostics import probes
-from scripts.diagnostics.runtime import _run as runtime_command, probe_model
+from scripts.diagnostics import decision, probes
+from scripts.diagnostics.runtime import _run as runtime_command, probe_model, provision_model, sha256_file
 from scripts.plan_budget import cost, training_flags
 
 
 TINY = dict(depth=12, aspect_ratio=4, head_dim=8, max_seq_len=8)
 IDS = torch.tensor([[1, 3, 14, 31, 28, 47, 9, 7]])
 SOURCES = (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11)
+FULL_CYCLE_SOURCES = (0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5)
 ATTN_PROJECTIONS = ("attn.c_q.weight", "attn.c_k.weight", "attn.c_v.weight", "attn.c_proj.weight")
 MLP_PROJECTIONS = ("mlp.c_fc.weight", "mlp.c_proj.weight")
 
@@ -85,6 +87,8 @@ class CandidateModelsTest(unittest.TestCase):
         self.assertEqual(build_model_config().mlp_type, "relu2")
         self.assertFalse(build_model_config().shared_depth)
         self.assertFalse(build_model_config().mid_depth_read)
+        self.assertFalse(build_model_config().full_depth_cycle)
+        self.assertEqual(build_model_config().laplacian_heads, 0)
         arms = [
             ({}, 286261730, 110100936, 110100936, 773851824),
             ({"depth": 16, "aspect_ratio": 40}, 288358938, 99615224, 99615224, 723520464),
@@ -93,6 +97,8 @@ class CandidateModelsTest(unittest.TestCase):
             ({"mlp_type": "swiglu"}, 286261730, 110100936, 110100936, 773851824),
             ({"shared_depth": True}, 257950178, 81789384, 110100936, 773851824),
             ({"mid_depth_read": True}, 286262498, 110101704, 110101704, 773856432),
+            ({"full_depth_cycle": True}, 243794402, 67633608, 110100936, 773851824),
+            ({"laplacian_heads": 3}, 286261730, 110100936, 110100936, 773851824),
         ]
         with torch.device("meta"):
             for spec, total, stored, active, flops in arms:
@@ -139,8 +145,40 @@ class CandidateModelsTest(unittest.TestCase):
             build_model_config(depth=4, mid_depth_read=True)
         self.assertTrue(build_model_config(depth=5, mid_depth_read=True).mid_depth_read)
 
+    def test_full_cycle_cli_config_and_plan(self):
+        spec = {**TINY, "full_depth_cycle": True}
+        parser = argparse.ArgumentParser()
+        add_model_architecture_arguments(parser)
+        argv = model_architecture_argv(**spec)
+        self.assertIn("--full-depth-cycle", argv)
+        self.assertNotIn("--shared-depth", argv)
+        self.assertEqual(build_model_config(**vars(parser.parse_args(argv))), build_model_config(**spec))
+        with self.assertRaises(SystemExit):
+            parser.parse_args([*argv, "--shared-depth"])
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            build_model_config(**spec, shared_depth=True)
+        with self.assertRaisesRegex(ValueError, "12 logical slots"):
+            build_model_config(depth=10, full_depth_cycle=True)
+        with self.assertRaisesRegex(ValueError, "must be a boolean"):
+            build_model_config(**TINY, full_depth_cycle=1)
+        plan = {"models": {"cycle": spec}, "train": [{"model": "cycle", "steps": 2, "batch_size": 3, "seed": 17}]}
+        report = cost(plan)
+        self.assertEqual(report["total"], report["models"]["cycle"].estimate_flops() * 48)
+        self.assertIn(" ".join(argv), training_flags(plan, report)[0][1])
+
+    def test_provision_accepts_previous_resolved_config(self):
+        cfg = build_model_config(**TINY, vocab_size=64, shared_depth=True)
+        previous_config = asdict(cfg)
+        previous_config.pop("full_depth_cycle")
+        previous_config.pop("laplacian_heads")
+        model = provision_model(previous_config, "cpu", 17)
+        self.assertEqual(model.config, cfg)
+        self.assertEqual(model.block_sources, SOURCES)
+
     def test_native_candidate_graph_shapes_and_executed_math(self):
-        for spec in ({"n_kv_head": 2}, {"mlp_type": "swiglu"}, {"shared_depth": True}, {"mid_depth_read": True}):
+        arms = ({"n_kv_head": 2}, {"mlp_type": "swiglu"}, {"shared_depth": True},
+                {"mid_depth_read": True}, {"full_depth_cycle": True}, {"laplacian_heads": 3})
+        for spec in arms:
             with self.subTest(spec=spec), sdpa_kernel(SDPBackend.MATH):
                 cfg = build_model_config(**TINY, **spec, vocab_size=63)
                 model = make_model(cfg, active=True)
@@ -187,18 +225,30 @@ class CandidateModelsTest(unittest.TestCase):
 
     def test_shared_gradients_are_sum_of_independent_visits(self):
         cfg = build_model_config(**TINY, vocab_size=64, shared_depth=True)
+        self.assert_shared_gradients_match_untied(cfg, SOURCES, range(2, 6), 4)
+
+    def test_full_cycle_gradients_are_sum_of_independent_visits(self):
+        cfg = build_model_config(**TINY, vocab_size=64, full_depth_cycle=True)
+        self.assert_shared_gradients_match_untied(cfg, FULL_CYCLE_SOURCES, range(6), 6)
+
+    def assert_shared_gradients_match_untied(self, cfg, sources, owners, stride):
         # BF16 eager casts must accumulate independent visit gradients into FP32,
         # rather than adding the two local BF16 gradients before converting.
         with patch("nanochat.gpt.COMPUTE_DTYPE", torch.bfloat16), sdpa_kernel(SDPBackend.MATH):
             shared = make_model(cfg, active=True)
-            separate = make_model(replace(cfg, shared_depth=False), active=True)
+            with torch.no_grad():
+                shared.resid_lambdas.copy_(torch.linspace(0.85, 1.15, cfg.n_layer))
+                shared.x0_lambdas.copy_(torch.linspace(0.15, -0.15, cfg.n_layer))
+            separate = make_model(replace(cfg, shared_depth=False, full_depth_cycle=False), active=True)
             source_state = shared.state_dict()
             untied_state = source_state.copy()
-            for logical, source in enumerate(SOURCES):
+            for logical, source in enumerate(sources):
                 if logical != source:
                     for suffix in ATTN_PROJECTIONS + MLP_PROJECTIONS:
                         untied_state[f"transformer.h.{logical}.{suffix}"] = source_state[f"transformer.h.{source}.{suffix}"]
             separate.load_state_dict(untied_state, strict=True)
+            with torch.no_grad():
+                torch.testing.assert_close(shared(IDS), separate(IDS), rtol=0, atol=0)
             targets = IDS.roll(-1, dims=1)
             actual_loss, expected_loss = shared(IDS, targets), separate(IDS, targets)
             torch.testing.assert_close(actual_loss, expected_loss, rtol=0, atol=0)
@@ -206,19 +256,21 @@ class CandidateModelsTest(unittest.TestCase):
             expected_loss.backward()
         shared_parameters = dict(shared.named_parameters())
         separate_parameters = dict(separate.named_parameters())
-        self.assertEqual(shared.block_sources, SOURCES)
-        self.assertEqual(len(shared.state_dict()), len(separate.state_dict()) - 4 * 6)
-        for owner in range(2, 6):
+        self.assertEqual(shared.block_sources, sources)
+        self.assertEqual(len(shared.state_dict()), len(separate.state_dict()) - len(owners) * 6)
+        for owner in owners:
             for suffix in ATTN_PROJECTIONS + MLP_PROJECTIONS:
                 first = f"transformer.h.{owner}.{suffix}"
-                second = f"transformer.h.{owner + 4}.{suffix}"
+                second = f"transformer.h.{owner + stride}.{suffix}"
                 self.assertNotIn(second, source_state)
                 a, b = separate_parameters[first].grad, separate_parameters[second].grad
                 self.assertEqual(a.dtype, torch.float32)
                 self.assertGreater(a.abs().max(), 0)
                 self.assertGreater(b.abs().max(), 0)
                 torch.testing.assert_close(shared_parameters[first].grad, a + b, rtol=0, atol=0)
-        for first, second in ((3, 7), (5, 9)):
+        for first in (owner for owner in owners if owner % 2):
+            # Repeated odd slots must still use distinct logical gates and tables.
+            second = first + stride
             self.assertIsNot(shared.transformer.h[first].attn.ve_gate.weight, shared.transformer.h[second].attn.ve_gate.weight)
             self.assertIsNot(shared.value_embeds[str(first)].weight, shared.value_embeds[str(second)].weight)
         optimizer = shared.setup_optimizer()
@@ -396,6 +448,8 @@ class CandidateModelsTest(unittest.TestCase):
                     model = make_model(cfg, active=True).eval()
                     raw = asdict(cfg)
                     state = model.state_dict()
+                    raw.pop("full_depth_cycle")  # C0 and C5 artifacts produced before full looping.
+                    raw.pop("laplacian_heads")
                     if not cfg.shared_depth:
                         for key in ("mlp_type", "shared_depth", "mid_depth_read", "window_pattern"):
                             raw.pop(key)
@@ -469,3 +523,331 @@ class CandidateModelsTest(unittest.TestCase):
                     self.assertGreater(cycle_delta, 0)
                     self.assertAlmostEqual(row["second_pass_delta_rms"], cycle_delta, places=5)
                     self.assertFalse(restored.training)
+
+    def test_full_cycle_checkpoint_cache_work_and_loop_receipt(self):
+        tokenizer = make_tokenizer()
+        cfg = build_model_config(**TINY, vocab_size=tokenizer.get_vocab_size(), full_depth_cycle=True)
+        model = make_model(cfg, active=True).eval()
+        with TemporaryDirectory() as tmp, sdpa_kernel(SDPBackend.MATH):
+            root = Path(tmp)
+            tokenizer_dir = root / "tokenizer"
+            tokenizer.save(tokenizer_dir)
+            path = root / "base_checkpoints" / "cycle"
+            save_checkpoint(path, 1, model.state_dict(), model.setup_optimizer().state_dict(),
+                            {"step": 1, "model_config": asdict(cfg)})
+            restored, _, _ = load_checkpoint_model(path, 1, torch.device("cpu"), "eval", tokenizer_dir=tokenizer_dir)
+            _, optimizer_state, _ = load_checkpoint(path, 1, torch.device("cpu"), load_optimizer=True)
+            optimizer = restored.setup_optimizer()
+            optimizer.load_state_dict(optimizer_state)
+            self.assertEqual(restored.config, cfg)
+            self.assertEqual(restored.block_sources, FULL_CYCLE_SOURCES)
+            owners = [(id(p), group["kind"]) for group in optimizer.param_groups for p in group["params"]]
+            self.assertCountEqual([pid for pid, _ in owners], map(id, restored.parameters()))
+            by_id = dict(owners)
+            for i, slot in enumerate(restored.transformer.h):
+                if i < 6:
+                    self.assertEqual(by_id[id(slot.attn.c_q.weight)], "muon")
+                else:
+                    self.assertIsNone(slot.mlp)
+                    self.assertFalse(hasattr(slot.attn, "c_q"))
+
+            outputs = {}
+            with ExitStack() as stack, torch.inference_mode():
+                for i in (5, 6, 10, 11):
+                    stack.enter_context(restored.transformer.h[i].register_forward_hook(
+                        lambda _m, _args, out, i=i: outputs.__setitem__(i, out)))
+                baseline = restored(IDS)
+                torch.testing.assert_close(baseline, model(IDS), rtol=0, atol=0)
+            midpoint, last_first_pass = outputs[6], outputs[5]
+            one = restored.diagnostic_loop_logits(IDS, passes=1, return_metrics=True)
+            with torch.inference_mode():
+                backed_out = last_first_pass - restored.backout_lambda.to(last_first_pass.dtype) * last_first_pass
+                normalized = nn.functional.rms_norm(backed_out, (cfg.n_embd,))
+                expected_one = 15 * (restored.lm_head(normalized)[..., :cfg.vocab_size].float() / 15).tanh()
+            torch.testing.assert_close(one["logits"], expected_one, rtol=0, atol=0)
+            self.assertIsNone(one["second_pass_delta_rms"])
+
+            examples_path = root / "frozen.json"
+            examples_path.write_text(json.dumps([
+                {"id": "synthetic", "tokens": [*IDS[0].tolist(), 50], "mask": [0] + [1] * IDS.numel()},
+            ]))
+            args = argparse.Namespace(model="base:cycle:1", examples=examples_path, device="cpu",
+                                      tolerance=1e-6, run_id="synthetic")
+            with patch.dict("os.environ", {"NANOCHAT_BASE_DIR": tmp, "DIAGNOSTICS_SOURCE_REVISION": "synthetic"}):
+                receipt = probes._loop_command(args)
+            self.assertEqual(receipt["status"], "ok")
+            self.assertTrue(receipt["two_pass_stock_parity"])
+            self.assertEqual(receipt["checkpoint"]["tag"], "cycle")
+            self.assertTrue(any("backout source" in note for note in receipt["notes"]))
+            row, = receipt["examples"]
+            one_visit, two_visit = row["logical_visits"]
+            self.assertEqual([(v["slot"], v["matrix_owner"]) for v in one_visit], list(enumerate(range(6))))
+            self.assertEqual([(v["slot"], v["matrix_owner"]) for v in two_visit], list(enumerate(FULL_CYCLE_SOURCES)))
+            self.assertEqual(row["visit_activation_rms"], [[v["output_rms"] for v in arm] for arm in (one_visit, two_visit)])
+            self.assertAlmostEqual(two_visit[11]["output_rms"], outputs[11].float().square().mean().sqrt().item(), places=5)
+            self.assertAlmostEqual(two_visit[6]["residual_change_rms"],
+                                   (midpoint.float() - last_first_pass.float()).square().mean().sqrt().item(), places=5)
+            self.assertAlmostEqual(two_visit[11]["residual_change_rms"],
+                                   (outputs[11].float() - outputs[10].float()).square().mean().sqrt().item(), places=5)
+            cycle_delta = (outputs[11].float() - last_first_pass.float()).square().mean().sqrt().item()
+            self.assertGreater(cycle_delta, 0)
+            self.assertAlmostEqual(row["second_pass_delta_rms"], cycle_delta, places=5)
+            receipt_path = root / "loop.json"
+            receipt_path.write_text(json.dumps(receipt, allow_nan=False))
+            slot = {"receipt": receipt_path.name, "receipt_sha256": sha256_file(receipt_path),
+                    "examples": examples_path.name, "examples_sha256": sha256_file(examples_path)}
+            bound = decision._bound_receipt(root, slot, "loop-probe", "synthetic", "synthetic", {})
+            evidence = decision._loop_evidence(root, slot, bound, {
+                "meta_sha256": sha256_file(path / "meta_000001.json"),
+                "model_sha256": sha256_file(path / "model_000001.pt"),
+            })
+            self.assertEqual(evidence["activation"]["status"], "observed")
+            self.assertEqual(evidence["valid_targets"], IDS.numel())
+
+            with torch.inference_mode():
+                cache = make_cache(cfg)
+                logits_close(restored(IDS, kv_cache=cache), baseline)
+                for i in range(6):
+                    self.assertFalse(torch.equal(cache.k_cache[i], cache.k_cache[i + 6]))
+                    self.assertFalse(torch.equal(cache.v_cache[i], cache.v_cache[i + 6]))
+
+            report = probe_model(restored, length=4)
+            self.assertEqual(report["status"], "partial", report)  # No tokenizer/Engine claim.
+            self.assertEqual(report["model"]["physical_block_modules"], 6)
+            self.assertEqual(report["model"]["block_projection_sources"], list(FULL_CYCLE_SOURCES))
+            self.assertEqual(report["parity"]["cache_shape"][0], 12)
+            for phase in report["counts"].values():
+                self.assertEqual(len(phase["sdpa_calls"]), 12)
+                self.assertEqual(phase["unreconciled_flops"], 0)
+                self.assertEqual([p["module"] for p in phase["projections"] if p["module"].endswith(".attn.c_q")],
+                                 [f"transformer.h.{i}.attn.c_q" for i in FULL_CYCLE_SOURCES])
+            self.assertTrue(all(check["ok"] for check in report["parity"]["ordinary"].values()))
+            self.assertTrue(all(check["ok"] for item in report["parity"]["ragged"] for check in item["checks"].values()))
+            self.assertFalse(restored.training)
+
+    def test_matrix_optimizer_step_keeps_one_owner_and_static_adamw_decay(self):
+        cfg = build_model_config(depth=12, aspect_ratio=2, head_dim=8, max_seq_len=3,
+                                 vocab_size=64, full_depth_cycle=True)
+        ids = IDS[:, :3]
+        decay, initial_lr, multiplier = 0.2, 0.02, 0.5
+        # Execute the supplied kernels eagerly to avoid whole-kernel compilation for this tiny fixture.
+        with sdpa_kernel(SDPBackend.MATH), \
+                patch.object(optim, "adamw_step_fused", optim.adamw_step_fused.__wrapped__), \
+                patch.object(optim, "muon_step_fused", optim.muon_step_fused.__wrapped__):
+            others = None
+            for kind in ("muon", "adamw"):
+                with self.subTest(kind=kind):
+                    model = make_model(cfg, active=True)
+                    trunk_ids = {id(p) for p in model.transformer.h.parameters()}
+                    weight = model.transformer.h[0].attn.c_q.weight
+                    before = weight.detach().clone()
+                    model(ids, ids.roll(-1, dims=1)).backward()
+                    grad = weight.grad
+                    self.assertTrue(grad.isfinite().all())
+                    self.assertGreater(grad.abs().max(), 0)
+                    option = {} if kind == "muon" else {"matrix_optimizer": kind}
+                    optimizer = model.setup_optimizer(matrix_lr=initial_lr, weight_decay=decay, **option)
+                    groups = optimizer.param_groups
+                    self.assertCountEqual([id(p) for g in groups for p in g["params"]], map(id, model.parameters()))
+                    matrix_groups = [g for g in groups if any(id(p) in trunk_ids for p in g["params"])]
+                    self.assertCountEqual([id(p) for g in matrix_groups for p in g["params"]], trunk_ids)
+                    nontrunk = [{k: v for k, v in g.items() if k != "params"} for g in groups
+                                if all(id(p) not in trunk_ids for p in g["params"])]
+                    if others is None:
+                        others = nontrunk
+                    else:
+                        self.assertEqual(nontrunk, others)
+                    for group in matrix_groups:
+                        self.assertEqual(group["kind"], kind)
+                        self.assertEqual(group["initial_lr"], initial_lr)
+                        self.assertEqual(group["weight_decay"], decay)
+                    if kind == "adamw":
+                        group, = matrix_groups
+                        self.assertEqual(group["betas"], (0.9, 0.95))
+                        self.assertEqual(group["eps"], 1e-10)
+                    for group in groups:
+                        group["lr"] = group["initial_lr"] * multiplier
+                    optimizer.step()
+                    self.assertTrue(weight.isfinite().all())
+                    self.assertGreater((weight - before).abs().max(), 0)
+                    if kind == "adamw":
+                        lr = initial_lr * multiplier
+                        expected = before * (1 - lr * decay) - lr * grad / (grad.abs() + 1e-10)
+                        torch.testing.assert_close(weight, expected, atol=2e-7, rtol=2e-6)
+                        self.assertCountEqual(map(id, optimizer.state), map(id, model.parameters()))
+                        self.assertEqual(optimizer.state[weight]["step"], 1)
+                        self.assertEqual(optimizer.state[weight]["exp_avg"].shape, weight.shape)
+                    else:
+                        for group in matrix_groups:
+                            first, *other = group["params"]
+                            self.assertIn("momentum_buffer", optimizer.state[first])
+                            for p in other:
+                                self.assertNotIn(p, optimizer.state)
+
+    def test_short_window_at_real_1024_context_edge(self):
+        threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        self.addCleanup(torch.set_num_threads, threads)
+        tokenizer = make_tokenizer()
+        cfg = build_model_config(depth=4, aspect_ratio=12, head_dim=8, max_seq_len=1024,
+                                 window_pattern="SSSL", vocab_size=tokenizer.get_vocab_size())
+        model = make_model(cfg, active=True).eval()
+        self.assertEqual(model.window_sizes, [(256, 0)] * 3 + [(1024, 0)])
+        ids = torch.randint(cfg.vocab_size, (1, 259), generator=torch.Generator().manual_seed(101))
+        other = ids.flip(dims=(1,))
+        sdpa = nn.functional.scaled_dot_product_attention
+        calls = []
+
+        def capture(q, k, v, **kwargs):
+            calls.append((k, kwargs.get("attn_mask"), kwargs.get("is_causal", False)))
+            return sdpa(q, k, v, **kwargs)
+
+        with sdpa_kernel(SDPBackend.MATH), torch.inference_mode():
+            with patch.object(nn.functional, "scaled_dot_product_attention", side_effect=capture):
+                full = model(ids)
+            self.assertGreater((full[:, 256] - full[:, 257]).abs().max().item(), 1e-5)
+            self.assertEqual(len(calls), 4)
+            for _, mask, _ in calls[:3]:
+                for query in (256, 257, 258):
+                    actual = mask[query].nonzero().flatten().tolist()
+                    self.assertEqual(actual, list(range(query - 256, query + 1)))
+            self.assertTrue(calls[-1][2])
+
+            cache = make_cache(cfg)
+            logits_close(model(ids[:, :256], kv_cache=cache), full[:, :256])
+            for pos in (256, 257, 258):
+                calls.clear()
+                with patch.object(nn.functional, "scaled_dot_product_attention", side_effect=capture):
+                    step = model(ids[:, pos:pos+1], kv_cache=cache)
+                logits_close(step, full[:, pos:pos+1])
+                self.assertEqual(cache.get_pos(), pos + 1)
+                for slot, (k, mask, _) in enumerate(calls):
+                    start = pos - 256 if slot < 3 else 0
+                    expected = cache.k_cache[slot, :, start:pos+1].transpose(1, 2)
+                    torch.testing.assert_close(k, expected, rtol=0, atol=0)
+                    self.assertIsNone(mask)
+
+            ragged = make_cache(cfg, rows=2, ragged=True)
+            sequences, starts = (ids, other), (255, 257)
+            refs = (full, model(other))
+            for row, (seq, start) in enumerate(zip(sequences, starts)):
+                prefix = make_cache(cfg)
+                model(seq[:, :start], kv_cache=prefix)
+                ragged.prefill_rows(prefix, row, row + 1)
+            for offset in (0, 1):
+                poses = [start + offset for start in starts]
+                step_ids = torch.cat([seq[:, pos:pos+1] for seq, pos in zip(sequences, poses)])
+                calls.clear()
+                with patch.object(nn.functional, "scaled_dot_product_attention", side_effect=capture):
+                    step = model(step_ids, kv_cache=ragged)
+                self.assertEqual(ragged.cache_seqlens.tolist(), [pos + 1 for pos in poses])
+                for row, (pos, ref) in enumerate(zip(poses, refs)):
+                    logits_close(step[row:row+1], ref[:, pos:pos+1])
+                    for slot, (_, mask, _) in enumerate(calls):
+                        actual = mask[row, 0, 0].nonzero().flatten().tolist()
+                        start = max(0, pos - 256) if slot < 3 else 0
+                        self.assertEqual(actual, list(range(start, pos + 1)))
+
+        # Exercise the public D01 observer at its actual C10 acceptance length.
+        with torch.no_grad():
+            model.lm_head.weight[256:].zero_()
+        report = probe_model(model, length=259, tokenizer=tokenizer)
+        self.assertEqual(report["status"], "ok", report)
+        self.assertEqual(report["runtime"]["backend"], "math SDPA")
+        self.assertEqual(report["limits"], [])
+        self.assertEqual(report["model"]["unobserved_short_window_edges"], [])
+        self.assertTrue(all(c["ok"] for c in report["parity"]["ordinary"].values()))
+        self.assertTrue(all(c["ok"] for row in report["parity"]["ragged"] for c in row["checks"].values()))
+        self.assertTrue(all(c["ok"] for c in report["parity"]["engine"].values()))
+        # Prefill drops 1 + 2 oldest keys at queries 257 and 258. The first
+        # measured ragged queries are at positions 1 and 257: row 0 keeps
+        # keys 0–1, and row 1 keeps 1–257 (short) or 0–257 (full).
+        observations = report["counts"]
+        dense_prefill_pairs = 259 * 260 // 2
+        for phase, short_pairs, long_pairs in (
+            ("prefill", dense_prefill_pairs - 3, dense_prefill_pairs),
+            ("ragged_decode", 2 + 257, 2 + 258),
+        ):
+            attention = observations[phase]["sdpa_calls"]
+            self.assertEqual([a["logical_query_key_pairs"] for a in attention], [short_pairs] * 3 + [long_pairs])
+            self.assertTrue(all(a["matches_independent_causal_window"] for a in attention))
+        with self.assertRaisesRegex(ValueError, "259"):
+            probe_model(model, length=260, tokenizer=tokenizer)
+
+    def test_laplacian_half_heads_against_stock_attention_and_gradients(self):
+        spec = {**TINY, "laplacian_heads": 3}
+        cfg = build_model_config(**spec, vocab_size=64)
+        parser = argparse.ArgumentParser()
+        add_model_architecture_arguments(parser)
+        argv = model_architecture_argv(**spec)
+        self.assertIn("--laplacian-heads", argv)
+        self.assertEqual(build_model_config(**vars(parser.parse_args(argv)), vocab_size=64), cfg)
+        for heads in (-1, 7, True):
+            with self.subTest(heads=heads), self.assertRaisesRegex(ValueError, "query head count"):
+                build_model_config(**TINY, laplacian_heads=heads)
+        with self.assertRaisesRegex(ValueError, "matching query and KV"):
+            build_model_config(**spec, n_kv_head=2)
+
+        with patch("nanochat.gpt.COMPUTE_DTYPE", torch.float32), sdpa_kernel(SDPBackend.MATH):
+            stock = make_model(replace(cfg, laplacian_heads=0), active=True).eval()
+            model = make_model(cfg, active=True).eval()
+            model.load_state_dict(stock.state_dict(), strict=True)
+            attn, ref_attn = model.transformer.h[1].attn, stock.transformer.h[1].attn
+            attn_args = ((model.cos[:, :IDS.size(1)], model.sin[:, :IDS.size(1)]), model.window_sizes[1], None)
+            x = model.transformer.wte(IDS).detach().requires_grad_()
+            ve = model.value_embeds["1"](IDS).detach().requires_grad_()
+            ref_x, ref_ve = x.detach().requires_grad_(), ve.detach().requires_grad_()
+            actual_pre_proj, stock_pre_proj, projected_v, gate_logits = [], [], [], []
+            with ExitStack() as stack:
+                stack.enter_context(attn.c_proj.register_forward_pre_hook(lambda _m, args: actual_pre_proj.append(args[0])))
+                stack.enter_context(ref_attn.c_proj.register_forward_pre_hook(lambda _m, args: stock_pre_proj.append(args[0])))
+                stack.enter_context(ref_attn.c_v.register_forward_hook(lambda _m, _a, out: projected_v.append(out)))
+                stack.enter_context(ref_attn.ve_gate.register_forward_hook(lambda _m, _a, out: gate_logits.append(out)))
+                actual_projection = attn(x, ve, *attn_args)
+                ref_attn(ref_x, ref_ve, *attn_args)
+            shape = (1, IDS.size(1), 6, 8)
+            local_value = projected_v[0].reshape(shape) + 3 * gate_logits[0].sigmoid().unsqueeze(-1) * ref_ve.reshape(shape)
+            stock_context = stock_pre_proj[0].reshape(shape)
+            mixed = actual_pre_proj[0].reshape(shape)
+            torch.testing.assert_close(mixed[:, :, :3], (local_value - stock_context)[:, :, :3])
+            torch.testing.assert_close(mixed[:, :, 3:], stock_context[:, :, 3:], rtol=0, atol=0)
+            torch.testing.assert_close(mixed[:, :1, :3], torch.zeros_like(mixed[:, :1, :3]))
+            self.assertGreater(mixed[:, -1, :3].abs().max(), 0)
+            # A last-position Laplacian head uses both the current value and earlier values.
+            value_grad, = torch.autograd.grad(mixed[:, -1, :3].square().sum(), [ve], retain_graph=True)
+            self.assertGreater(value_grad[0, 0, :24].abs().max(), 0)
+            self.assertGreater(value_grad[0, -1, :24].abs().max(), 0)
+            self.assertEqual(int(value_grad[..., 24:].count_nonzero()), 0)
+            heads = torch.arange(6).view(1, 1, 6, 1) < 3
+            expected_mix = torch.where(heads, local_value - stock_context, stock_context)
+            reference_projection = nn.functional.linear(expected_mix.flatten(2), ref_attn.c_proj.weight)
+            torch.testing.assert_close(actual_projection, reference_projection)
+            actual = torch.autograd.grad(actual_projection.square().sum(), (x, ve, *attn.parameters()))
+            expected = torch.autograd.grad(reference_projection.square().sum(), (ref_x, ref_ve, *ref_attn.parameters()))
+            for a, b in zip(actual, expected):
+                torch.testing.assert_close(a, b, atol=2e-6, rtol=2e-5)
+
+    def test_laplacian_strict_checkpoint_and_fixed_runtime_parity(self):
+        tokenizer = make_tokenizer()
+        cfg = build_model_config(**TINY, vocab_size=tokenizer.get_vocab_size(), laplacian_heads=3)
+        model = make_model(cfg, active=True).eval()
+        with TemporaryDirectory() as tmp, sdpa_kernel(SDPBackend.MATH), torch.no_grad():
+            tokenizer_dir = Path(tmp) / "tokenizer"
+            tokenizer.save(tokenizer_dir)
+            save_checkpoint(tmp, 1, model.state_dict(), None, {"step": 1, "model_config": asdict(cfg)})
+            restored, _, _ = load_checkpoint_model(tmp, 1, torch.device("cpu"), "eval", tokenizer_dir=tokenizer_dir)
+            self.assertEqual(restored.config, cfg)
+            torch.testing.assert_close(restored(IDS), model(IDS), rtol=0, atol=0)
+            with torch.device("meta"):
+                stock = GPT(replace(cfg, laplacian_heads=0))
+            self.assertEqual(set(stock.state_dict()), set(restored.state_dict()))
+            self.assertEqual(restored.kv_bytes_per_token(), stock.kv_bytes_per_token())
+            self.assertGreater((restored(IDS[:, :2])[:, 1] - restored(IDS[:, :2])[:, 0]).abs().max(), 0)
+            # Keep free greedy sampling on ordinary tokens. The scripted path still
+            # drives the real engine through tools and both termination markers.
+            restored.lm_head.weight[256:].zero_()
+            report = probe_model(restored, length=4, tokenizer=tokenizer)
+            self.assertEqual(report["status"], "ok", report)
+            self.assertTrue(all(c["ok"] for c in report["parity"]["ordinary"].values()))
+            self.assertTrue(all(c["ok"] for row in report["parity"]["ragged"] for c in row["checks"].values()))
+            self.assertTrue(all(c["ok"] for c in report["parity"]["engine"].values()))

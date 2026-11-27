@@ -109,8 +109,9 @@ def _rank_policy_layout(rows, train_rows):
     return positions, max(1, sum(sum(mask[1:]) for _, mask, _ in ordered))
 
 
-def _rl_observations(doc):
-    from nanochat import rl
+def _rl_observations(doc, *, rl=None):
+    if rl is None:
+        from nanochat import rl
 
     mode = doc.get("mode")
     if doc.get("schema_version") != 1 or mode not in ("trajectory", "frozen_replay"):
@@ -307,10 +308,10 @@ def _rl_command(args):
 class LoopOutput:
     """Optional sparse stats returned by a loaded graph's diagnostic_loop_logits hook.
 
-    `logits` is the LM output after the configured suffix. The legacy activation
-    RMS array contains shared-block visits only. `logical_visits` also identifies
-    each executed slot and its matrix owner, with output and residual-change RMS.
-    `second_pass_delta_rms` compares the residual at cycle entry and exit.
+    `logits` is the LM output after the executed slots, including any configured
+    suffix. The legacy RMS array contains shared-block visits only. `logical_visits`
+    also identifies each executed slot and its matrix owner, with output and
+    residual-change RMS. `second_pass_delta_rms` compares cycle entry and exit.
     """
 
     logits: object
@@ -485,14 +486,17 @@ def _loop_command(args):
             "device": str(device), "example_source": source, **comparison,
             "notes": ["Finiteness covers both passes, parity covers the full two-pass prefix, and only target metrics use the shifted mask.",
                       "Logical visit RMS identifies each slot and its matrix owner; residual-change RMS includes the slot's residual scaling and input blend.",
-                      "Second-pass delta RMS compares residuals before slot 6 and after slot 9; it does not measure quality.",
-                      "On C5 the one-pass arm bypasses slots 6–9; its backout source is the residual entering slot 6 rather than the output of that slot.",
+                      "Second-pass delta RMS compares the residual entering the first repeated slot to the residual leaving the last repeated slot; it does not measure quality.",
+                      "When the one-pass arm bypasses the backout slot, its backout source is the residual entering that slot, not its output. The ablation therefore changes both depth and the residual used for backout.",
                       "Single-example timing includes diagnostic observation and cold-start effects; it is not a throughput benchmark.",
                       "The ablation uses token teacher forcing, not generation, answer extraction or program execution.",
                       _OFFICIAL_DIFFERENCE]}
 
 
 def register(subparsers):
+    from . import rl_pool
+
+    rl_pool.register(subparsers)
     rl = subparsers.add_parser("rl-probe", help="Analyze bounded fixed-RL observations and/or stock outputs")
     rl.add_argument("--observations", type=Path)
     rl.add_argument("--log", type=Path)

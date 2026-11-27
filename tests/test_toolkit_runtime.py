@@ -1,12 +1,20 @@
+import argparse
 import json
 from dataclasses import asdict
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import ModuleType
 import unittest
 from unittest.mock import patch
 
 import torch
 
 from nanochat.gpt import GPT, GPTConfig, Linear
-from scripts.diagnostics.runtime import causal_pairs, probe_model, provision_model
+from scripts.diagnostics.runtime import (
+    _independent_window_attention, _run_fa3_window, _window_cache_checks,
+    causal_pairs, fa3_kernel_identity, probe_model, provision_model,
+)
 
 
 class TinyTokenizer:
@@ -159,6 +167,100 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(report["counts"]["decode"]["sdpa_calls"][0]["k"][-2], 2)
         self.assertGreater(report["counts"]["prefill"]["shape_dense_attention_flops"],
                            report["counts"]["prefill"]["logical_attention_flops_including_current"])
+
+    def test_fa3_window_command_refuses_cpu_and_sdpa_without_loading_a_model(self):
+        args = argparse.Namespace(world_size=1)
+        with patch("torch.cuda.is_available", return_value=False), \
+                self.assertRaisesRegex(ValueError, "requires BF16 CUDA and stock FA3"):
+            _run_fa3_window(args)
+        with patch("torch.cuda.is_available", return_value=True), \
+                patch("nanochat.flash_attention.HAS_FA3", True), \
+                patch("nanochat.flash_attention.USE_FA3", False), \
+                patch("nanochat.common.COMPUTE_DTYPE", torch.bfloat16), \
+                self.assertRaisesRegex(ValueError, "SDPA is not a qualification fallback"):
+            _run_fa3_window(args)
+
+    def test_fa3_kernel_identity_binds_wrapper_and_native_bytes_not_checkout_path(self):
+        def fingerprint(root, binary, wrapper=b"stock wrapper", load_native=True):
+            package = ModuleType("fa3_kernel_identity_fixture")
+            package.__file__ = str(root / "__init__.py")
+            interface = ModuleType(package.__name__ + ".flash_attn_interface")
+            interface.__package__ = package.__name__
+            interface.__file__ = str(root / "flash_attn_interface.py")
+            native = ModuleType(package.__name__ + "._C")
+            native.__file__ = str(root / "_C.abi3.so")
+            for module, data in ((package, b"init"), (interface, wrapper), (native, binary)):
+                Path(module.__file__).write_bytes(data)
+            modules = [package, interface, native] if load_native else [package, interface]
+            with patch.dict(sys.modules, {m.__name__: m for m in modules}), \
+                    patch("nanochat.flash_attention._fa3", interface), \
+                    patch("nanochat.flash_attention.USE_FA3", True):
+                return fa3_kernel_identity()
+
+        with TemporaryDirectory() as first, TemporaryDirectory() as second:
+            a, b = Path(first), Path(second)
+            original = fingerprint(a, b"FA3 binary v1")
+            self.assertRegex(original, "^[0-9a-f]{64}$")
+            self.assertEqual(original, fingerprint(b, b"FA3 binary v1"))
+            self.assertNotEqual(original, fingerprint(a, b"FA3 binary v2"))
+            self.assertNotEqual(original, fingerprint(a, b"FA3 binary v1", wrapper=b"new wrapper"))
+            with self.assertRaisesRegex(ValueError, "compiled artifact"):
+                fingerprint(a, b"on disk but not loaded", load_native=False)
+
+    def test_fa3_window_refuses_dirty_executable_source_before_qualification(self):
+        from nanochat.gpt import build_model_config
+
+        revision = "1" * 40
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(asdict(build_model_config(window_pattern="SSSL"))))
+            args = argparse.Namespace(world_size=1, config=path)
+            with patch("torch.cuda.is_available", return_value=True), \
+                    patch("nanochat.flash_attention.HAS_FA3", True), \
+                    patch("nanochat.flash_attention.USE_FA3", True), \
+                    patch("nanochat.common.COMPUTE_DTYPE", torch.bfloat16), \
+                    patch("scripts.diagnostics.decision._official_layout"), \
+                    patch("scripts.diagnostics.runtime.source_revision", return_value=revision), \
+                    patch("scripts.experiment.source_revision", return_value=revision), \
+                    patch("scripts.experiment.subprocess.check_output", return_value=b" M scripts/base_train.py\n") as status, \
+                    patch("scripts.diagnostics.runtime.fa3_kernel_identity") as identity, \
+                    patch("scripts.diagnostics.runtime.provision_model") as provision:
+                with self.assertRaisesRegex(ValueError, "committed, clean executable source"):
+                    _run_fa3_window(args)
+            self.assertEqual(status.call_args.args[0][:3], ["git", "status", "--porcelain"])
+            identity.assert_not_called()
+            provision.assert_not_called()
+
+    def test_fa3_window_reference_uses_inclusive_edge(self):
+        # QK=0 means the output is the unweighted mean of each exact key interval.
+        q = k = torch.zeros(1, 5, 1, 1)
+        v = torch.tensor([0., 1., 2., 3., 9.]).view_as(q)
+        local = _independent_window_attention(q, k, v, causal=True, window_size=(2, 0))
+        full = _independent_window_attention(q, k, v, causal=True, window_size=(5, 0))
+        torch.testing.assert_close(local.flatten(), torch.tensor([0, 0.5, 1, 2, 14/3]))
+        torch.testing.assert_close(full.flatten(), torch.tensor([0, 0.5, 1, 1.5, 3]))
+
+    def test_fa3_window_comparison_logic_cpu_does_not_claim_native_evidence(self):
+        from torch.nn.attention import SDPBackend, sdpa_kernel
+
+        model = provision_model(config(n_kv_head=2), "cpu", 42).eval()
+        model.window_sizes[0] = (2, 0)
+        ids = torch.tensor([[1, 3, 4, 5, 6, 7], [7, 5, 6, 4, 3, 1]])
+        with patch("nanochat.flash_attention.USE_FA3", False), sdpa_kernel(SDPBackend.MATH):
+            details = _window_cache_checks(model, ids, left=2, atol=0.002, rtol=0.02)
+            self.assertEqual({phase: len(rows) for phase, rows in details.items()},
+                             {"prefill": 1, "ordinary_decode": 6, "ragged_decode": 4})
+            self.assertTrue(all(row["ok"] for rows in details.values() for row in rows))
+            original_forward = model.forward
+
+            def corrupt_ragged(ids, *, kv_cache=None):
+                logits = original_forward(ids, kv_cache=kv_cache)
+                return logits + 1 if kv_cache is not None and kv_cache.ragged else logits
+
+            with patch.object(model, "forward", corrupt_ragged):
+                details = _window_cache_checks(model, ids, left=2, atol=0.002, rtol=0.02)
+            self.assertTrue(all(row["ok"] for row in details["prefill"] + details["ordinary_decode"]))
+            self.assertTrue(all(not row["ok"] for row in details["ragged_decode"]))
 
 
 if __name__ == "__main__":
