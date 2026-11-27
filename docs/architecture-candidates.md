@@ -2,7 +2,7 @@
 
 Start with the unchanged starter graph on the locked focused recipe (C0), then compare the deeper/narrower and shallower/wider shapes (C1/C2). The 2026 open-weight releases below show why it is worth separating KV bandwidth, token mixing and depth reuse, but do not rank these candidates on greedy math and code. The closest evidence that does bear on order is the [upstream nanochat sweep at 10¹⁸ FLOPs](https://github.com/karpathy/nanochat/blob/dc54a1a3077cab11d68fac4c5d1cd5c51f5d8c7a/dev/LOG.md#L609-L625): aspect ratio 64 beat 128 on upstream validation BPB, supporting a shape comparison, not picking C1 over C2. For separate block comparisons, C3 answers a measured KV bottleneck; C4 tests task transfer despite the negative upstream result for the same FFN substitution; C5 tests depth sharing with a skeptical prior from the near-budget recurrence evidence. No candidate scores, device timings or training memory peaks have been measured for this plan.
 
-If capacity remains for one distinct mechanism after the shape comparison, prefer the **C6 depth read** to another storage or repeat-depth variant. A measured KV bottleneck instead calls for C3. **C7** answers a different question about the joint KV/FFN design and needs a four-arm study, not just another pair. These are study priorities, not course restrictions.
+If the reserve permits one additional arm at the `1.10e18` anchor, spend it on **C8**, stock d10 against the planned C0: it buys about 55% more positions rather than the single-digit differences among the other shapes. This is an anchor-only allocation probe, not another ladder. For later optional mechanism work, prefer the **C6 depth read** to another storage or repeat-depth variant unless a measured KV bottleneck calls for C3. **C7** needs a four-arm interaction study. These are study priorities, not course restrictions.
 
 ## What stays fixed
 
@@ -51,6 +51,7 @@ All candidates use the fixed vocabulary, context 1024 and `--window-pattern L`. 
 | [C5](#c5) | Shared-depth pilot | 12 × 768 | 6/6 × 128 | ReLU² 3072 | C0 + `--shared-depth`; 2 prefix + 4 shared blocks visited twice + 2 suffix |
 | [C6](#c6) | Token-conditioned mid-depth read | 12 × 768 | 6/6 × 128 | ReLU² 3072 | C0 + `--mid-depth-read`; no depth sharing or extra KV |
 | [C7](#c7) | Native KV × gated FFN interaction | 12 × 768 | 6/2 × 128 | SwiGLU 2048 | C0 + `--n-kv-head 2 --mlp-type swiglu` |
+| [C8](#c8) | Stock d10 allocation probe | 10 × 640 | 5/5 × 128 | ReLU² 2560 | `--depth 10 --aspect-ratio 64`; anchor only |
 
 ### C0
 
@@ -94,6 +95,12 @@ The [Qwen and Kimi controlled results above](#2026-open-weight-architecture-evid
 
 MiniCPM5 shows that GQA and SwiGLU coexist in a current dense model; its post-training does not say they interact positively. C7 is preferable to copying MiniCPM5's query expansion because it tests whether gating offsets narrow-package retrieval losses in focused math/code without changing Q width or buying positions. Cross C0/C3's MHA/native KV-width choice with C0/C4's ReLU²/SwiGLU choice and estimate `(C7 − C3) − (C4 − C0)` on the same IDs at matched exposure. A positive interaction means the FFN helps more (or hurts less) with the narrow package, not that C7 beats C0. An interaction near zero with a tight interval, or a negative one on the hypothesized strata, argues against that rationale. The ledger matches within each FFN pair, not across KV settings, and actual activation memory, optimizer behavior and runtime can differ. A C7/C0 pair alone cannot answer the interaction question. See the [matched-position design](experiment-plan.md#matched-position-mechanism-studies).
 
+### C8
+
+[Handout Appendix A, Table 5](../project_description_BuildYourOwnLLM.pdf) already gives d10 as an intermediate stock size. It makes a materially different allocation than wide d8 (C2) or narrow KV (C3/C7), without changing what a block does or how the engine caches it. Against C0 at the same nominal `1.10e18` PT cap, the smaller graph trades about 32% of stored parameters for **781,189,120 additional packed positions**. [Roberts et al., §4](https://arxiv.org/html/2503.10061v1#S4) find that code often favors more data than aggregate loss suggests, but use answer NLL and budgets from `6e18`, not greedy post-SFT accuracy. Conversely, [Lovelace et al.](https://arxiv.org/html/2605.01640v1) find regimes where repeated exposure makes larger capacity the better use of compute. Neither paper establishes where our locked mixture lies.
+
+Keep the larger C0 as the conservative alternative: its shorter schedule may be worthwhile if d10 mostly revisits the same code and math or loses on composition despite extra exposure. Replay actual reach from each source before interpreting the pair; an improvement in BPB alone does not support the intended downstream trade. Look for more correct Python-math and MBPP programs on the same development items, and report any arithmetic/GSM8K loss. No paired gain, or only better formatting, weakens the case for buying more positions on this recipe. C8 is a **size-versus-exposure** comparison with the same V9 SFT exposure, not a depth-only ablation or a prediction of higher scores.
+
 ## Cost model and feasibility gates
 
 For these graphs let `L` be executed depth, `d` residual/query width, `k = Hkv × h` KV width, `g = ceil(L/2)` the number of gated value tables, `T` model context, and `V = 32768`. Each executed slot contributes `2d² + 2dk` attention projection weights and `2dm` (ReLU²) or `3dm` (SwiGLU) MLP weights for FFN width `m`. Add `12gHkv` value gates, 24 smear-gate weights, the **full** `Vd` output matrix and, for C6, `d` depth-read gate weights to get executed matrix weight uses `N`. Unique parameters are `P = N + Vd + gVk + 2L + 2` before shared-depth deductions. C5 subtracts `4 × 12d²` from `P` and the distinct matrix count, not from `N`. The input/value tables are lookups, not dense matrix work, but still occupy storage, gradients and optimizer state. Neither the checkpoint parameter count nor the starter scaling count replaces executed work.
@@ -110,8 +117,11 @@ For the all-L shapes use the starter ledger convention, `Ftrain = 6N + 12LdT` pe
 | C5 | 28.312 / 56.623 / 25.166 executed | 25.166 / 150.995 | 257,950,178 | 110,100,936 | 113,246,208 | 773,851,824 |
 | C6 | 28.312 / 56.623 / 25.166 | 25.166 / 150.995 | 286,262,498 | 110,101,704 | 113,246,208 | 773,856,432 |
 | C7 | 18.874 / 56.623 / 25.166 | 25.166 / 50.332 | 176,160,962 | 100,663,464 | 113,246,208 | 717,226,992 |
+| C8 | 16.384 / 32.768 / 20.972 | 20.972 / 104.858 | 195,952,986 | 70,123,844 | 78,643,200 | 499,386,264 |
 
 At the 1.321B reference, pretraining costs **1.02242 / 0.95592 / 0.96007 / 0.94760 / 1.02242 / 1.02242 / 1.02242 / 0.94760 × 10¹⁸** in C0–C7 order. Relative to C0, C6 adds exactly **4,608 train FLOPs/position** (about `6.09e12` at this horizon), **1,536 decode FLOPs/token** and **1,536p prefill FLOPs** in the matrix ledger. Subtraction, tanh and the residual update still execute; measure their runtime. C1/C2 differ by **0.43%** in per-position cost. At a common PT cap, C1/C2/C3 can buy about **6.96%/6.49%/7.89%** more positions than C0 before whole-update rounding; C7 buys the same as C3. These are not claims of fresh exposure. Reserve SFT and any fixed RL first: the 177-update SFT coverage replay, if reproduced, costs **4.488/4.196/4.215/4.160/4.488/4.488/4.488/4.160 × 10¹⁵** before RL. Shorter SFT rows do not automatically lower the model-configured FLOPs/position.
+
+C8 would charge `659,792,008,461,680,640` PT FLOPs at that same reference exposure and `2,896,408,370,479,104` FLOPs for the 177-update SFT coverage replay. Its planned comparison instead spends the [anchor cap at different PT exposures](experiment-plan.md#anchor-only-allocation-probe), with V9 held fixed.
 
 | ID | Prefill at p=512 (GFLOPs) | Decode at c=1024 (MFLOPs/token) | BF16 KV (KiB/token/row) | One row × 1024 BF16 KV (MiB) |
 | --- | ---: | ---: | ---: | ---: |
@@ -123,12 +133,15 @@ At the 1.321B reference, pretraining costs **1.02242 / 0.95592 / 0.96007 / 0.947
 | C5 | 117.585 | 257.951 | 36 | 36 |
 | C6 | 117.585 | 257.952 | 36 | 36 |
 | C7 | 107.921 | 239.076 | 12 | 12 |
+| C8 | 75.169 | 166.462 | 25 | 25 |
 
 **Memory and hardware.** BF16 KV storage is `4Lk` bytes per token per row, apart from row metadata and the previous embedding; a 256 × 1024 slab occupies **9/10/7/3/9/9/9/3 GiB** in C0–C7 order. This is illustrative: the official ragged allocator uses `max(prompt lengths) + max(output allowances) + 1`, which can differ from model context even when each request stays within it. Prefill also has full-vocabulary logits: one 1024-token row is 64 MiB at BF16 or 128 MiB at FP32 for one `T × V` tensor, before softcap/loss intermediates. At 1024 the attention ledger term is 14.6% of C0 training FLOPs. C3/C7's 38.5% smaller stored `P` and threefold reduction in raw KV do not imply equivalent throughput gains; profile C7's FFN activations separately. Measure offline loading, synchronized train/prefill/decode, allocated and reserved peaks, and total wall time. A full released-suite dry run with the packaged evaluator is a runtime preflight, not proof of hidden timing.
 
 For a single BF16 rank, a useful state estimate is `2 × lookup elements + 4 × non-lookup elements` bytes for weights. Add same-dtype gradients, two same-dtype AdamW moments for lookup tables and unembedding, and one FP32 full-size momentum tensor for trunk matrices. This gives about **0.74/0.72/0.67/0.52/0.74/0.63 GiB of weights**, and **2.64/2.60/2.39/1.78/2.64/2.32 GiB of those training tensors**, in C0–C5 order. These are analytical component sums, excluding Muon's factored second moment, small tensors, saved activations, accumulation and communication/optimizer temporaries, compilation workspaces, fragmentation and allocator reservations. They do not predict peaks. C5 saves weight and momentum storage but still differentiates through 12 visits. Report peak allocated and reserved bytes, not only a tensor sum or the GPU's advertised capacity.
 
 At the same precision, C6 rounds to the C0 component estimates and C7 to C3; neither estimate includes C6's extra saved gate inputs or C7's different FFN activations.
+
+For C8 the rectangular 256 × 1024 KV slab is 6.25 GiB, with about 0.50 GiB of weights and 1.80 GiB of those training tensors by the same single-rank estimate. These are components, not peaks.
 
 **Admission and metadata.** Give the trainer and [`scripts.check_flops`](../scripts/check_flops.py) the same architecture flags. The trainer records those choices in `GPTConfig`; the [fixed loader](../nanochat/checkpoint_manager.py) rebuilds and loads the graph strictly. For C5, check optimizer ownership and independent logical KV slots after reload. Charging only the distinct matrices would omit `6 × 4 × 12d²` train FLOPs per position. Start with a short all-L CPU check; math SDPA counts a dense prefill square, which puts its measurement 6–9% above the causal estimate at 1024 for these candidates. Verify production layout, PT/SFT, the fixed engine and any selected resume, `--init-from` or RL path separately using [D01](diagnostic-toolbox.md#d01-compute-and-architecture-parity). Leave `--fp8` off unless the converted graph passes its own accounting and runtime checks.
 
@@ -143,7 +156,7 @@ For C6 also show equal-weight zero-gate parity, a gate gradient and one optimize
 3. **Readouts:** pair by released-subset item ID; use arithmetic carry/operation and language pattern; one vs two operations and entity selection for GSM8K-easy; numeric-program execution and semantic correctness for Python-math; interface and test success for MBPP-easy. Predeclare strata from inputs or approved diagnostic annotations; the stock solver exports normalized math fields and often already-extracted programs, so missing vs wrong number, parseability of the extracted program, token allowance and paired correctness are observable, but raw reasoning, tool use, fence errors, true truncation, and exact failure staging must not be inferred from them. Keep such analysis on the tuning side; small MBPP counts make isolated flips fragile.
 4. **Do not stack changes first.** Changing context, curriculum, post-training budget and graph together cannot discriminate loss, coverage, throughput and capability. Treat `4e9` budget-derived positions as marginal exposures to be checked, not additional unique examples. Plot each architecture at common realized ledger and, where available, common realized positions. Use the fixed SFT recipe and selection process before interpreting a pretraining proxy as a downstream advantage.
 
-Predeclare where each candidate should move accuracy, including expected nulls. These hypotheses at **matched delivered positions** guide diagnosis, not eligibility or selection. Select among feasible checkpoints by official macro score as specified in the [experiment plan](experiment-plan.md). Compare C1/C2 to each other as well as to C0; C7 is a four-arm interaction and the remaining arms compare directly with C0.
+Predeclare where each candidate should move accuracy, including expected nulls. These hypotheses guide diagnosis, not eligibility or selection. Use matched delivered positions for mechanism comparisons; C8 deliberately matches the PT cap instead. Select among feasible checkpoints by official macro score as specified in the [experiment plan](experiment-plan.md). Compare C1/C2 to each other as well as to C0; C7 is a four-arm interaction and the remaining arms compare directly with C0.
 
 | ID | Arithmetic | GSM8K-easy | Python-math | MBPP-easy |
 | --- | --- | --- | --- | --- |
@@ -154,6 +167,7 @@ Predeclare where each candidate should move accuracy, including expected nulls. 
 | C5 | Carries/borrows, not simple facts, are the plausible gain | Preferential improvement on two-step items | Preferential improvement on multistep formulas | No gain expected; shared blocks could narrow idiom coverage |
 | C6 | Small or null gain on direct operations | More correct answers when several entities or quantities must survive late depth | Better formula/condition binding at similar program validity | Better constraint or edge-case handling, not just more valid Python |
 | C7 | Interaction near zero on direct operations | Check whether the FFN specifically offsets narrow-KV losses on multi-entity items | Possible positive interaction on condition-heavy formulas | Possible positive interaction on constraints and edge cases; report syntax and correctness separately |
+| C8 | Check that less capacity does not cost routine facts | Watch for composition losses as width and depth fall | More correct numeric programs if the extra tail adds useful examples | More passing implementations, not just valid syntax, if the tail broadens Python coverage |
 
 ## Conditional or incompatible directions
 

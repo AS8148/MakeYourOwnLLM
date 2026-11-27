@@ -141,6 +141,10 @@ Set `strata_prerun_sha256` on the candidate trial in the round manifest to use t
 
 The version-1 round manifest pins `source_revision`, the development `panel_sha256`, and the preregistered `trials` (checkpoint and reference IDs/hashes, run/comparison IDs, feasibility and hashed `evidence` slots). Attach `exposure_matches` and measured spending evidence where relevant; a loop slot also pins `examples` and `examples_sha256`. See the [manifest reader](../scripts/diagnostics/decision.py) for fields for optional evidence. `after-round` only reads receipts: it ranks eligible seed-42 checkpoints by exact development macro, breaks ties by charged FLOPs and checkpoint ID, and proposes a follow-up or reports what blocks one. It does not run training. For audit, use `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` with the same launch options for each member of the selected pair; pin the freeze in the audit pairs manifest too. Do not reopen selection after audit.
 
+To ask `after-round` whether a cheap pilot justifies further spending, name the cheap rungs, anchor and graph pair in `spending.ladder` (`cheap_rung_ids`, `anchor_rung_id`, `reference_candidate`, `candidate`). Each `spending.history` entry pins the rung's development `paired-eval` receipt plus the `endpoints` for each scored seed. In each `{seed, reference, candidate}` pair, pin the runner's `result.json` as `receipt`/`receipt_sha256` and its `attempt.json` as `attempt`/`attempt_sha256`. The result identifies what completed; the attempt gives the resolved controls and schedule.
+
+The tool checks that the same controls and independently scheduled endpoints support the comparison. A missing rung, unresolved tie, or reversed direction cannot justify spending on the cheap signal. Agreement on observed development outcomes is evidence for this contrast, not proof that it will hold at a greater budget. Calibration changes the spending recommendation, not checkpoint selection.
+
 When native rows do not explain a development regression, request bounded diagnosis of selected failed IDs:
 
 ```bash

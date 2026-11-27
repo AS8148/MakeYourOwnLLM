@@ -35,6 +35,7 @@ CANDIDATES = {
     "C5": {"depth": 12, "aspect_ratio": 64, "shared_depth": True},
     "C6": {"depth": 12, "aspect_ratio": 64, "mid_depth_read": True},
     "C7": {"depth": 12, "aspect_ratio": 64, "n_kv_head": 2, "mlp_type": "swiglu"},
+    "C8": {"depth": 10, "aspect_ratio": 64},
 }
 STAGES = rl_accounting.CHECKPOINT_DIRS
 COMPLEMENT = "focused_tinygsm_complement_v9"
