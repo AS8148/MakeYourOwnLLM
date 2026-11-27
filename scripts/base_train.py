@@ -42,6 +42,7 @@ from nanochat.datapipe import fingerprints
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, find_last_step
+from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
@@ -88,6 +89,7 @@ parser.add_argument("--sample-every", type=int, default=2000, help="sample from 
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
+add_training_arguments(parser)
 args = parser.parse_args()
 user_config = vars(args).copy()  # for logging
 # -----------------------------------------------------------------------------
@@ -440,13 +442,29 @@ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_l
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
+telemetry = open_training_telemetry(
+    args, stage="base_train", start_index=step, optimizer=optimizer, device=device,
+    rank=ddp_rank, world_size=ddp_world_size, dtype=COMPUTE_DTYPE, checkpoint_tag=output_dirname,
+    loss_contract="all_next_tokens" if type(orig_model) is GPT else None,
+    resumed_from_step=args.resume_from_step if resuming else None,
+)
+consumed = None
+if args.consumed_receipts is not None:
+    from scripts.diagnostics.exposure import open_consumed_writer
+
+    consumed = open_consumed_writer(args, stage="base", rank=ddp_rank, world_size=ddp_world_size,
+                                    accumulation=grad_accum_steps, start_step=step, resolved_mixture=mixture)
+
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
+    measured = telemetry is not None and telemetry.begin(step)
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+        if measured:
+            telemetry.phase_start("validation_bpb_host")
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
@@ -462,10 +480,14 @@ while True:
             "val/bpb": val_bpb,
         })
         model.train()
+        if measured:
+            telemetry.phase_end("validation_bpb_host")
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
     if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
+        if measured:
+            telemetry.phase_start("sample_generation_host")
         model.eval()
         prompts = [
             "The capital of France is",
@@ -482,50 +504,75 @@ while True:
                 sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
             print0(tokenizer.decode(sample[0]))
         model.train()
+        if measured:
+            telemetry.phase_end("sample_generation_host")
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
-        ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,
-                                  run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
-                                  mixture=dict(mixture), init_from=args.init_from,
-                                  data={"pretrain": fingerprints([name for name, _ in mixture], "pretrain")})
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            orig_model.state_dict(), # model parameters
-            optimizer.state_dict(), # optimizer state
-            { # metadata saved as json
-                "step": step,
-                "val_bpb": val_bpb, # loss at last step
-                "model_config": model_config_kwargs,
-                "user_config": user_config, # inputs to the training script
-                "device_batch_size": args.device_batch_size,
-                "max_seq_len": args.max_seq_len,
-                "batch_size": batch_size, # sequences per step
-                "total_batch_size": total_batch_size, # tokens per step
-                "dataloader_state_dict": dataloader_state_dict,
-                "mixture": dict(mixture),
-                "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
-                "parent_ledger": parent_ledger, # compute of the parent checkpoint (needed to resume)
-                "loop_state": { # all loop state (other than step) so that we can resume training
-                    "min_val_bpb": min_val_bpb,
-                    "smooth_train_loss": smooth_train_loss,
-                    "total_training_time": total_training_time,
+        if measured:
+            telemetry.phase_start("checkpoint_host")
+        coordinated_save = consumed is not None and consumed.covers(step)
+        checkpoint_save_error = None
+        try:
+            ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,
+                                      run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
+                                      mixture=dict(mixture), init_from=args.init_from,
+                                      data={"pretrain": fingerprints([name for name, _ in mixture], "pretrain")})
+            save_checkpoint(
+                checkpoint_dir,
+                step,
+                orig_model.state_dict(), # model parameters
+                optimizer.state_dict(), # optimizer state
+                { # metadata saved as json
+                    "step": step,
+                    "val_bpb": val_bpb, # loss at last step
+                    "model_config": model_config_kwargs,
+                    "user_config": user_config, # inputs to the training script
+                    "device_batch_size": args.device_batch_size,
+                    "max_seq_len": args.max_seq_len,
+                    "batch_size": batch_size, # sequences per step
+                    "total_batch_size": total_batch_size, # tokens per step
+                    "dataloader_state_dict": dataloader_state_dict,
+                    "mixture": dict(mixture),
+                    "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
+                    "parent_ledger": parent_ledger, # compute of the parent checkpoint (needed to resume)
+                    "loop_state": { # all loop state (other than step) so that we can resume training
+                        "min_val_bpb": min_val_bpb,
+                        "smooth_train_loss": smooth_train_loss,
+                        "total_training_time": total_training_time,
+                    },
                 },
-            },
-            rank=ddp_rank,
-        )
+                rank=ddp_rank,
+            )
+        except Exception as exc:
+            if not coordinated_save:
+                raise
+            checkpoint_save_error = exc
+        if measured:
+            telemetry.phase_end("checkpoint_host")
+        if coordinated_save:
+            consumed.seal(checkpoint_dir, step, checkpoint_save_error=checkpoint_save_error)
 
     # termination conditions
     if last_step:
+        if measured:
+            telemetry.finish_terminal()
         break
 
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
+    if measured:
+        telemetry.phase_start("pre_step_synchronize_host")
     synchronize()
-    t0 = time.time()
+    if measured:
+        telemetry.phase_end("pre_step_synchronize_host")
+    t0 = time.perf_counter()
     for micro_step in range(grad_accum_steps):
+        if consumed is not None:
+            consumed.observe(x, y)
+        if measured:
+            telemetry.phase_start("forward_backward_host", event=True)
         loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
@@ -533,8 +580,16 @@ while True:
             scaler.scale(loss).backward()
         else:
             loss.backward()
+        if measured:
+            telemetry.phase_end("forward_backward_host", event=True)
+            telemetry.loss(train_loss, y)
+            telemetry.phase_start("input_prefetch_host")
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+        if measured:
+            telemetry.phase_end("input_prefetch_host")
     # step the optimizer
+    if measured:
+        telemetry.phase_start("optimizer_host", event=True)
     lrm = get_lr_multiplier(step)
     muon_momentum = get_muon_momentum(step)
     muon_weight_decay = get_weight_decay(step)
@@ -551,15 +606,26 @@ while True:
         if is_ddp_initialized():
             for v in scaler._found_inf_per_device(optimizer).values():
                 dist.all_reduce(v, op=dist.ReduceOp.MAX)
+        if measured:
+            telemetry.before_update()
         scaler.step(optimizer)
         scaler.update()
     else:
+        if measured:
+            telemetry.before_update()
         optimizer.step()
+    if measured:
+        telemetry.phase_end("optimizer_host", event=True)
+        telemetry.phase_start("end_step_synchronize_host")
     model.zero_grad(set_to_none=True)
     train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
     synchronize()
-    t1 = time.time()
+    t1 = time.perf_counter()
     dt = t1 - t0
+    if measured:
+        telemetry.phase_end("end_step_synchronize_host")
+        telemetry.finish(step_seconds=dt, charged_positions=total_batch_size, accumulation=grad_accum_steps,
+                         scaler_enabled=scaler is not None, last_microbatch_loss=train_loss_f, lr_multiplier=lrm)
     # -------------------------------------------------------------------------
 
     # logging (CPU action only)
@@ -600,6 +666,8 @@ while True:
     # state update
     first_step_of_run = (step == 0) or (resuming and step == args.resume_from_step)
     step += 1
+    if consumed is not None:
+        consumed.complete(step)
 
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
     # it spends ~500ms scanning for cycles quite frequently, just to end up cleaning up very few tiny objects each time.
@@ -610,6 +678,9 @@ while True:
         gc.disable() # nuclear intervention here: disable GC entirely except:
     elif step % 5000 == 0: # every 5000 steps...
         gc.collect() # manually collect, just to be safe for very, very long runs
+
+if telemetry is not None:
+    telemetry.close()
 
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")

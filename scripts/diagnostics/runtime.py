@@ -1,0 +1,559 @@
+"""Bounded diagnostics on the actual GPT graph; no optimizer step is taken."""
+
+from contextlib import ExitStack, redirect_stdout
+from dataclasses import asdict
+from hashlib import sha256
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+
+
+def sha256_file(path):
+    digest = sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def source_revision():
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[2],
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def causal_pairs(length, keys_including_current):
+    width = length if keys_including_current < 0 else min(length, keys_including_current)
+    return width * (width + 1) // 2 + (length - width) * width
+
+
+def _measure(model, call, *, train=False, cache_starts=None):
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.flop_counter import FlopCounterMode
+
+    projections, attention = [], []
+    reference_by_shape, pending_flags = {}, []
+    sdpa = F.scaled_dot_product_attention
+
+    def record_projection(module, args, _output):
+        x = args[0]
+        projections.append({
+            "module": names[module], "input_shape": list(x.shape),
+            "weight_shape": list(module.weight.shape), "input_gradient": x.requires_grad,
+            "weight_gradient": module.weight.requires_grad,
+        })
+
+    def record_attention(q, k, v, *args, **kwargs):
+        slot = len(attention)
+        expected = False
+        kept_pairs = None
+        if slot < len(model.window_sizes):
+            left, right = model.window_sizes[slot]
+            rows, _, queries, _ = q.shape
+            starts = (0,) * rows if cache_starts is None else tuple(cache_starts)
+            dense_keys = max(starts) + queries
+            actual_keys = k.shape[-2]
+            # Only ordinary one-token decode physically slices the left edge.
+            slice_start = (max(0, dense_keys - left - 1)
+                           if queries == 1 and rows == 1 and left >= 0 else 0)
+            if len(starts) == rows and actual_keys == dense_keys - slice_start:
+                key = (left, starts, queries, actual_keys, q.device)
+                reference = reference_by_shape.get(key)
+                if reference is None:
+                    width = left + 1 if left >= 0 else -1
+                    kept_pairs = sum(causal_pairs(start + queries, width) - causal_pairs(start, width)
+                                     for start in starts)
+                    reference = reference_by_shape[key] = [kept_pairs, None]
+                kept_pairs = reference[0]
+                mask = kwargs.get("attn_mask", args[0] if args else None)
+                causal = kwargs.get("is_causal", args[2] if len(args) > 2 else False)
+                if right not in (-1, 0):
+                    pass
+                elif mask is None and not causal:
+                    expected = kept_pairs == rows * queries * actual_keys
+                elif mask is None and slice_start == 0 and not any(starts):
+                    # All-L prefill needs no reference tensor: the independently
+                    # specified window is a subset of the implicit causal triangle.
+                    expected = kept_pairs == rows * causal_pairs(queries, actual_keys)
+                elif mask is None or mask.dtype == torch.bool:
+                    if reference[1] is None:
+                        keys = torch.arange(slice_start, dense_keys, device=q.device)
+                        positions = torch.tensor(starts, device=q.device)[:, None, None]
+                        distance = positions + torch.arange(queries, device=q.device)[None, :, None] - keys
+                        expected_mask = distance >= 0
+                        if left >= 0:
+                            expected_mask &= distance <= left
+                        reference[1] = expected_mask
+                    if mask is None:
+                        mask = (torch.arange(queries, device=q.device)[:, None] >=
+                                torch.arange(actual_keys, device=q.device))
+                    if mask.ndim == 4 and mask.shape[1] == 1:
+                        mask = mask[:, 0]
+                    pending_flags.append((slot, (mask == reference[1]).all()))
+        attention.append({"q": list(q.shape), "k": list(k.shape), "v": list(v.shape),
+                          "matches_independent_causal_window": expected, "logical_query_key_pairs": kept_pairs})
+        return sdpa(q, k, v, *args, **kwargs)
+
+    names = dict((module, name) for name, module in model.named_modules() if isinstance(module, nn.Linear))
+    with ExitStack() as stack:
+        for module in names:
+            stack.callback(module.register_forward_hook(record_projection).remove)
+        stack.enter_context(patch.object(F, "scaled_dot_product_attention", record_attention))
+        with FlopCounterMode(display=False) as counter:
+            result = call()
+    # One observer-side transfer for this phase. The unchanged SDPA/cache
+    # implementation may perform its own position reads during the model call.
+    scalars = [flag for _, flag in pending_flags]
+    if train:
+        loss, finite, absent = result
+        scalars.append(loss)
+        if finite is not None:
+            scalars.append(finite)
+    values = torch.stack(scalars).tolist() if scalars else []
+    for (slot, _), flag in zip(pending_flags, values):
+        attention[slot]["matches_independent_causal_window"] = bool(flag)
+    if train:
+        loss = values[len(pending_flags)]
+        result = {"loss": loss if math.isfinite(loss) else None,
+                  "finite_gradients": finite is not None and bool(values[-1]),
+                  "absent_gradient_parameters": absent}
+    projection_flops = sum(
+        2 * math.prod(p["input_shape"][:-1]) * math.prod(p["weight_shape"])
+        * (1 + int(train and p["input_gradient"]) + int(train and p["weight_gradient"]))
+        for p in projections
+    )
+    attention_flops = sum(
+        2 * math.prod(a["q"][:-1]) * a["k"][-2] * (a["q"][-1] + a["v"][-1])
+        * (3 if train else 1) for a in attention
+    )
+    measured = counter.get_total_flops()
+    return result, {
+        "measured_matmul_flops": measured,
+        "operator_flops": {str(op): count for op, count in counter.get_flop_counts().get("Global", {}).items()},
+        "shape_projection_flops": projection_flops, "shape_dense_attention_flops": attention_flops,
+        "unreconciled_flops": measured - projection_flops - attention_flops,
+        "projections": projections, "sdpa_calls": attention,
+    }
+
+
+def _rows_close(actual, expected, atol, rtol):
+    import torch
+
+    if actual is None or expected is None:
+        return {"ok": actual is expected, "max_abs": None, "state_present": [actual is not None, expected is not None]}
+    if actual.shape != expected.shape:
+        return {"ok": False, "max_abs": None, "shape_mismatch": [list(actual.shape), list(expected.shape)]}
+    if not bool((torch.isfinite(actual) & torch.isfinite(expected)).all()):
+        return {"ok": False, "max_abs": None, "nonfinite": True}
+    return {"ok": torch.allclose(actual, expected, atol=atol, rtol=rtol),
+            "max_abs": float((actual - expected).abs().max())}
+
+
+def _parity(model, ids, make_cache, atol, rtol):
+    import torch
+
+    n = ids.shape[1]
+    ordinary = make_cache(1)
+    expected = model(ids)
+    changed = ids.clone()
+    split = n // 2
+    changed[:, split:] = (changed[:, split:] + 1) % model.config.vocab_size
+    future = _rows_close(model(changed)[:, :split], expected[:, :split], atol, rtol)
+    # Keep only four scalars per cached position, not a second sequence of
+    # vocabulary logits. Read back the whole bounded position table once.
+    step_checks = []
+    shape_mismatches = {}
+    for i in range(n):
+        logits = model(ids[:, i:i+1], kv_cache=ordinary)
+        ref = expected[:, i:i+1]
+        position_ok = (ordinary.cache_seqlens == i+1).all()
+        if logits.shape != ref.shape:
+            shape_mismatches[i] = [list(logits.shape), list(ref.shape)]
+            step_checks.append(torch.stack((position_ok, position_ok, position_ok, position_ok)).to(torch.float32))
+            continue
+        finite = (logits.isfinite() & ref.isfinite()).all()
+        residual = (logits - ref).abs_()
+        close = (residual <= atol + rtol * ref.abs()).all()
+        step_checks.append(torch.stack((position_ok, finite, close, residual.max())))
+    prefix_checks = []
+    for i, (position_ok, finite, close, error) in enumerate(torch.stack(step_checks).tolist()):
+        if not position_ok:
+            raise ValueError(f"ordinary cache position did not advance to {i+1}")
+        if i in shape_mismatches:
+            prefix_checks.append({"ok": False, "max_abs": None, "shape_mismatch": shape_mismatches[i]})
+        elif not finite:
+            prefix_checks.append({"ok": False, "max_abs": None, "nonfinite": True})
+        else:
+            prefix_checks.append({"ok": bool(close), "max_abs": error})
+    first_mismatch = next((i for i, check in enumerate(prefix_checks, 1) if not check["ok"]), None)
+    incomplete = next((check for check in prefix_checks if check["max_abs"] is None), None)
+    all_prefixes = (dict(incomplete) if incomplete is not None else
+                    {"ok": first_mismatch is None, "max_abs": max(check["max_abs"] for check in prefix_checks)})
+    if first_mismatch is not None:
+        all_prefixes["first_mismatch_position"] = first_mismatch
+    reference = make_cache(1)
+    cached_prefill = _rows_close(model(ids, kv_cache=reference), expected, atol, rtol)
+    compare = lambda a, b: _rows_close(a, b, atol, rtol)
+    extras = {
+        "uncached_one_token": {"status": "not_observed",
+                               "reason": "stock GPT requires T>1 for uncached forward; compare the cached one-token prompt to the full-prefix first logits instead"},
+        "chunked_prefill_across_existing_prefix": {"status": "not_observed",
+                                                   "reason": "stock Engine uses one prefill then one-token continuations; chunked reuse is not a stock cache contract"},
+    }
+    checks = {
+        "causality": future,
+        "cached_prefill": cached_prefill,
+        "one_token_prompt_and_all_decode_prefixes": all_prefixes,
+        "one_token_prompt_logits": prefix_checks[0],
+        "ordinary_final_k": compare(ordinary.k_cache, reference.k_cache),
+        "ordinary_final_v": compare(ordinary.v_cache, reference.v_cache),
+        "ordinary_previous_embedding": compare(ordinary.prev_embedding, reference.prev_embedding),
+    }
+    if reference.cache_seqlens.tolist() != [n]:
+        raise ValueError("ordinary prefill cache position differs from prompt length")
+    ragged = make_cache(2, ragged=True)
+    ragged_checks = []
+    ragged_counts = None
+    for order in ((1, n-2), (n-2, 1)):
+        ragged.reset()
+        if ragged.prev_embedding is not None or ragged.cache_seqlens.tolist() != [0, 0]:
+            raise ValueError("ragged cache did not reset positions and previous embedding")
+        sequences = (ids, changed)
+        for row, length in enumerate(order):
+            individual = make_cache(1)
+            model(sequences[row][:, :length], kv_cache=individual)
+            ragged.prefill_rows(individual, row, row+1)
+        if ragged.cache_seqlens.tolist() != list(order):
+            raise ValueError("ragged cache row positions differ after prefill")
+        for offset in (1, 2):
+            positions = [length + offset for length in order]
+            x = torch.cat([seq[:, pos-1:pos] for seq, pos in zip(sequences, positions)])
+            if ragged_counts is None:
+                output, ragged_counts = _measure(model, lambda: model(x, kv_cache=ragged),
+                                                 cache_starts=[pos-1 for pos in positions])
+            else:
+                output = model(x, kv_cache=ragged)
+            if ragged.cache_seqlens.tolist() != positions:
+                raise ValueError("ragged decode did not advance both rows")
+            for row, (seq, pos) in enumerate(zip(sequences, positions)):
+                individual = make_cache(1)
+                independent = model(seq[:, :pos], kv_cache=individual)
+                row_checks = {
+                    "logits": compare(output[row:row+1, -1], independent[:, -1]),
+                    "k": compare(ragged.k_cache[:, row:row+1, :pos], individual.k_cache[:, :, :pos]),
+                    "v": compare(ragged.v_cache[:, row:row+1, :pos], individual.v_cache[:, :, :pos]),
+                    "previous_embedding": compare(None if ragged.prev_embedding is None else ragged.prev_embedding[row:row+1],
+                                                  individual.prev_embedding),
+                }
+                ragged_checks.append({"prefill_order": list(order), "row": row, "position": pos, "checks": row_checks})
+    ordinary.reset()
+    checks["ordinary_reset"] = {"ok": ordinary.prev_embedding is None and ordinary.cache_seqlens.tolist() == [0]}
+    checks["ordinary_reused_after_reset"] = compare(model(ids, kv_cache=ordinary), expected)
+    return {"ordinary": checks, "ragged": ragged_checks, "cache_shape": list(ordinary.k_cache.shape),
+            "last_ragged_positions": ragged.cache_seqlens.tolist(), "additional_model_paths": extras}, ragged_counts
+
+
+def _engine_parity(model, tokenizer, ids):
+    from nanochat import engine
+    from nanochat.compute import generation_flops
+    import torch
+
+    runner = engine.Engine(model, tokenizer)
+    special = tokenizer.encode_special
+    bos, end = tokenizer.get_bos_token_id(), special("<|assistant_end|>")
+    prompts = [[bos], [bos] + ids[0, :2].tolist()]
+    caps = [1, 2]
+
+    def generate_multi(max_tokens):
+        forward = model.forward
+        physical_rows = []
+
+        def observe(ids, *args, **kwargs):
+            cache = kwargs.get("kv_cache")
+            if cache is not None and cache.ragged:
+                physical_rows.append(ids.shape[0] * ids.shape[1])
+            return forward(ids, *args, **kwargs)
+
+        with patch.object(model, "forward", observe):
+            result, steps = runner.generate_multi(prompts, max_tokens=max_tokens, temperature=0)
+        return result, steps, physical_rows
+
+    def compare(prompts, caps):
+        expected, lengths, masks = [], [], []
+        for prompt, cap in zip(prompts, caps):
+            columns = list(runner.generate(prompt, max_tokens=cap, temperature=0))
+            expected.append([[col[0] for col, _ in columns if col[0] not in (end, bos)]])
+            lengths.append(len(columns))
+            masks.append([mask[0] for _, mask in columns])
+        actual, steps, rows = generate_multi(caps)
+        return {"ok": (actual, steps) == (expected, lengths) and rows == [len(prompts)] * max(steps),
+                "logical_columns": steps, "physical_ragged_decode_rows": sum(rows),
+                "logical_decode_rows": sum(steps),
+                "logical_generation_flops": sum(generation_flops(model, len(prompt), 1, n)
+                                                 for prompt, n in zip(prompts, steps)),
+                "streaming_forced_columns": [mask.count(0) for mask in masks],
+                "results": actual}
+
+    greedy = compare(prompts, caps)
+    # Exercise both terminal IDs and the calculator state machine with a safe constant
+    # expression. Script *selection* only; all engine forwards still execute this model.
+    py_start, py_end = special("<|python_start|>"), special("<|python_end|>")
+    output_start, output_end = special("<|output_start|>"), special("<|output_end|>")
+    expression, answer = tokenizer.encode("1+1"), tokenizer.encode("2")
+    if not expression or tokenizer.decode(expression) != "1+1" or len(expression) + len(answer) > 12:
+        return {"greedy": greedy, "scripted_tool_and_terminals": None}
+    first = [py_start, *expression, py_end, *([bos] * (len(answer) + 2)), end]
+    second = [bos]
+
+    def run_script(multi):
+        script = iter([first[0], second[0], *first[1:]] if multi else [*first, *second])
+        def choose(logits, *_args, **_kwargs):
+            return torch.full((logits.shape[0], 1), next(script), device=logits.device, dtype=torch.long)
+        with patch.object(engine, "sample_next_token", choose):
+            return (generate_multi([len(first), 2]) if multi else
+                    [list(runner.generate(p, max_tokens=cap, temperature=0))
+                     for p, cap in zip(prompts, (len(first), 2))])
+
+    streaming = run_script(False)
+    result, steps, physical_rows = run_script(True)
+    tool_tokens = [py_start, *expression, py_end, output_start, *answer, output_end]
+    expected_masks = [1] * (len(expression) + 2) + [0] * (len(answer) + 2) + [1]
+    scripted = {
+        "ok": (result == [[tool_tokens], [[]]] and steps == [len(first), 1]
+               and [col[0] for col, _ in streaming[0]] == [*tool_tokens, end]
+               and [mask[0] for _, mask in streaming[0]] == expected_masks
+               and [col[0] for col, _ in streaming[1]] == [bos]
+               and physical_rows == [len(prompts)] * max(steps)),
+        "logical_columns": steps, "forced_columns": expected_masks.count(0),
+        "physical_ragged_decode_rows": sum(physical_rows),
+    }
+    return {"greedy": greedy, "scripted_tool_and_terminals": scripted}
+
+
+def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
+    """Exercise a materialized GPT-compatible graph; preserves its training mode and .grad fields."""
+    import torch
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+    from nanochat import flash_attention
+    from nanochat.common import COMPUTE_DTYPE
+    from nanochat.compute import train_flops
+    from nanochat.engine import KVCache
+
+    cfg = model.config
+    if not 4 <= length <= min(cfg.sequence_len, 256):
+        raise ValueError("length must be in [4, min(model context, 256)]")
+    if not 0 < tolerance <= 0.05:
+        raise ValueError("FLOP tolerance must be positive and at most 0.05")
+    device = model.get_device()
+    ids = torch.randint(cfg.vocab_size, (1, length), device=device,
+                        generator=torch.Generator(device=device).manual_seed(seed))
+    width = cfg.n_embd // cfg.n_head
+    def make_cache(batch, ragged=False):
+        return KVCache(batch_size=batch, num_heads=cfg.n_kv_head, seq_len=length, head_dim=width,
+                       num_layers=cfg.n_layer, device=device, dtype=COMPUTE_DTYPE, ragged=ragged)
+    atol, rtol = (2e-5, 2e-4) if COMPUTE_DTYPE == torch.float32 else (2e-3, 2e-2)
+    saved_modes = {module: module.training for module in model.modules()}
+    params = tuple(p for p in model.parameters() if p.requires_grad)
+    context = length // 2 + 1
+    def backward():
+        loss = model(ids, ids.roll(-1, dims=1))
+        gradients = torch.autograd.grad(loss, params, allow_unused=True)
+        finite = [torch.isfinite(grad).all() for grad in gradients if grad is not None]
+        return loss.detach(), torch.stack(finite).all() if finite else None, sum(g is None for g in gradients)
+    try:
+        with patch.object(flash_attention, "USE_FA3", False), sdpa_kernel(SDPBackend.MATH):
+            model.train()
+            with torch.enable_grad():
+                training, train = _measure(model, backward, train=True)
+            model.eval()
+            with torch.inference_mode():
+                _, prefill = _measure(model, lambda: model(ids))
+                cache = make_cache(1)
+                model(ids[:, :context-1], kv_cache=cache)
+                _, decode = _measure(model, lambda: model(ids[:, context-1:context], kv_cache=cache),
+                                     cache_starts=[context-1])
+                parity, ragged = _parity(model, ids, make_cache, atol, rtol)
+                parity["engine"] = _engine_parity(model, tokenizer, ids) if tokenizer is not None else None
+    finally:
+        for module, was_training in saved_modes.items():
+            module.training = was_training
+    windows = [left for left, _ in model.window_sizes]
+    # Window distances are not the same convention as the official estimator's key counts.
+    def keys(left, plus):
+        return -1 if left < 0 else left + plus
+    qkav = 4 * cfg.n_head * width
+    prefill_course = sum(qkav * causal_pairs(length, keys(w, 0)) for w in windows)
+    decode_course = sum(qkav * (context if w < 0 else min(context, w)) for w in windows)
+    train["official_estimate_flops"] = train_flops(model, length)
+    train["short_shape_reconciled_estimate_flops"] = (train["official_estimate_flops"]
+        - 3 * qkav * length * sum(cfg.sequence_len if w < 0 else min(cfg.sequence_len, w) for w in windows)
+        + train["shape_dense_attention_flops"])
+    prefill["official_estimate_flops"] = model.estimate_prefill_flops(length)
+    prefill["short_shape_reconciled_estimate_flops"] = (prefill["official_estimate_flops"]
+        - prefill_course + prefill["shape_dense_attention_flops"])
+    decode["official_estimate_flops"] = model.estimate_decode_flops(context)
+    decode["short_shape_reconciled_estimate_flops"] = (decode["official_estimate_flops"]
+        - decode_course + decode["shape_dense_attention_flops"])
+    prefill["logical_attention_flops_including_current"] = sum(qkav * causal_pairs(length, keys(w, 1)) for w in windows)
+    decode["logical_attention_flops_including_current"] = sum(qkav * (context if w < 0 else min(context, w+1)) for w in windows)
+    counts = {"train": train, "prefill": prefill, "decode": decode, "ragged_decode": ragged}
+    for count in counts.values():
+        total = count["measured_matmul_flops"]
+        for name, estimate in (("official", "official_estimate_flops"), ("reconciled", "short_shape_reconciled_estimate_flops")):
+            if estimate in count:
+                error = (count[estimate] - total) / total if total > 0 else None
+                count[f"{name}_relative_error"] = error
+                count[f"{name}_within_tolerance"] = error is not None and abs(error) <= tolerance
+    missed_windows = sorted({w for w in windows if 0 <= w < cfg.sequence_len and w + 2 > length})
+    ordinary_ok = all(c["ok"] for c in parity["ordinary"].values())
+    ragged_ok = all(c["ok"] for row in parity["ragged"] for c in row["checks"].values())
+    engine = parity["engine"]
+    ok = (ordinary_ok and ragged_ok and training["loss"] is not None and training["finite_gradients"]
+          and all(c["unreconciled_flops"] == 0 and c["measured_matmul_flops"] > 0
+                  and len(c["sdpa_calls"]) == len(windows)
+                  and all(a["matches_independent_causal_window"] for a in c["sdpa_calls"])
+                  for c in counts.values())
+          and all(c.get("reconciled_within_tolerance", True) for c in counts.values())
+          and (engine is None or all(c is None or c["ok"] for c in engine.values())))
+    comparable_course = length == cfg.sequence_len and all(w < 0 or w >= length for w in windows)
+    if comparable_course:
+        ok &= all(c.get("official_within_tolerance", True) for c in counts.values())
+    limits = []
+    if engine is None:
+        limits.append("Engine generation not observed without a matching tokenizer")
+    elif engine["scripted_tool_and_terminals"] is None:
+        limits.append("Tokenizer did not produce the bounded, exactly round-tripped synthetic calculator expression")
+    if missed_windows:
+        limits.append("Some short-window edges are beyond the bounded probe")
+    return {
+        "status": "failed" if not ok else "partial" if limits else "ok", "limits": limits,
+        "model": {"type": f"{type(model).__module__}.{type(model).__qualname__}", "config": asdict(cfg),
+                  "windows_left_distance": windows, "unobserved_short_window_edges": missed_windows,
+                  "physical_block_modules": len(set(model.block_sources)) if hasattr(model, "block_sources") else
+                  len(model.transformer.h) if hasattr(model, "transformer") and hasattr(model.transformer, "h") else None,
+                  "block_projection_sources": list(model.block_sources) if hasattr(model, "block_sources") else None,
+                  "logical_attention_calls": len(prefill["sdpa_calls"]), "head_dim": width,
+                  "scaling_parameters": (lambda p: p["transformer_matrices"] + p["lm_head"])(model.num_scaling_params()),
+                  "parameters": sum(p.numel() for p in model.parameters()),
+                  "official_matmul_parameters": model.num_matmul_params(),
+                  "prefill_multiply_active_weight_uses_per_position": prefill["shape_projection_flops"] / (2 * length)},
+        "runtime": {"device": str(device), "dtype": str(COMPUTE_DTYPE), "torch": str(torch.__version__),
+                    "backend": "math SDPA", "seed": seed, "length": length, "decode_context": context,
+                    "flop_tolerance": tolerance, "logit_atol": atol, "logit_rtol": rtol},
+        "counts": counts, "training": training, "parity": parity,
+        "ledger_semantics": {"stage_flops_per_padded_position": model.estimate_flops(),
+            "course_budget_flops": 3 * 10**18, "direct_course_checker_shape": comparable_course,
+            "position_denominator": "global rows per update × actual stage context × completed forward/backward loop steps (including masked, padded and scaler-skipped positions)",
+            "rollout_denominator": "one prefill per prompt plus each prompt's active columns × sample rows; physical ragged work can include idle rows and dense masked keys",
+            "not_accounted_by_matmul_counter": ["elementwise ops", "embedding lookups", "memory traffic", "optimizer work"],
+            "reconciliation": "Short-shape comparison substitutes only separately recorded dense attention work for the official attention term; production ledger is unchanged. Positive window is treated as an inclusive left distance by upstream attention, while official inference estimates use it as a key count.",
+            "excluded_from_chosen_lineage": ["exploration", "data-selection FLOPs", "evaluation", "wall time"]},
+    }
+
+
+def provision_model(config, device, seed):
+    """Construct exact GPTConfig through the training initialization path, then activate cache-sensitive weights."""
+    import torch
+    from nanochat.gpt import GPT, GPTConfig
+
+    if set(config) != set(GPTConfig.__dataclass_fields__):
+        raise ValueError("config must contain exactly the resolved GPTConfig fields")
+    cfg = GPTConfig(**config)
+    fields = (cfg.sequence_len, cfg.vocab_size, cfg.n_layer, cfg.n_head, cfg.n_kv_head, cfg.n_embd)
+    if any(type(value) is not int or value <= 0 for value in fields):
+        raise ValueError("resolved GPTConfig dimensions must be positive integers")
+    device = torch.device(device)
+    cuda_devices = [device.index if device.index is not None else torch.cuda.current_device()] if device.type == "cuda" else []
+    with torch.random.fork_rng(devices=cuda_devices):
+        torch.random.default_generator.manual_seed(seed)
+        if cuda_devices:
+            torch.cuda.default_generators[cuda_devices[0]].manual_seed(seed)
+        with torch.device("meta"):
+            model = GPT(cfg)
+        model.to_empty(device=device)
+        model.init_weights()
+        with torch.no_grad():
+            # Stock fresh outputs are zero, hiding broken attention and smear cache behavior.
+            # Perturb only provisioned weights; never alter a loaded or injected model.
+            for block in model.transformer.h:
+                if hasattr(block.attn, "c_proj"):
+                    block.attn.c_proj.weight.normal_(std=0.25 / math.sqrt(cfg.n_embd))
+            model.smear_lambda.fill_(0.5)
+    return model
+
+
+def _run(args):
+    import torch
+    from nanochat.checkpoint_manager import build_model, checkpoint_dir_of
+    from nanochat.common import get_base_dir
+    from nanochat.gpt import GPTConfig
+    from nanochat.tokenizer import RustBPETokenizer
+
+    device = torch.device(args.device)
+    checkpoint = None
+    tokenizer = None
+    if args.checkpoint:
+        stage, separator, rest = args.checkpoint.partition(":")
+        tag, _, step_string = rest.rpartition(":")
+        if not separator or stage not in {"base", "sft", "rl"} or not tag or Path(tag).name != tag or tag in {".", ".."} or not step_string.isdecimal():
+            raise ValueError("checkpoint must be an explicit STAGE:TAG:STEP")
+        step = int(step_string)
+        root = Path(checkpoint_dir_of(stage, tag))
+        meta_path, model_path = root / f"meta_{step:06d}.json", root / f"model_{step:06d}.pt"
+        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+        ledger_stages = metadata.get("compute_ledger", {}).get("stages", [])
+        terminal = ledger_stages[-1] if ledger_stages else {}
+        metadata_step = metadata.get("step")
+        if stage == "rl" and "step" not in metadata and terminal.get("stage") == "rl" and terminal.get("model_tag") == tag:
+            metadata_step = terminal.get("step")
+        if type(metadata_step) is not int or metadata_step != step or set(metadata["model_config"]) != set(GPTConfig.__dataclass_fields__):
+            raise ValueError("checkpoint step/config is inconsistent or not fully resolved")
+        if args.tokenizer_dir:
+            raise ValueError("a cached checkpoint must use the fixed cache tokenizer")
+        with redirect_stdout(sys.stderr):
+            model, tokenizer, _ = build_model(root, step, device, phase="eval")
+        checkpoint = {"stage": stage, "tag": tag, "step": step, "meta_sha256": sha256_file(meta_path),
+                      "model_sha256": sha256_file(model_path),
+                      "tokenizer_sha256": sha256_file(Path(get_base_dir()) / "tokenizer/tokenizer.pkl"),
+                      "compute_ledger": metadata.get("compute_ledger"),
+                      "layout": {key: metadata.get(key) for key in ("max_seq_len", "batch_size", "device_batch_size", "total_batch_size")}}
+        origin = {"type": "official_strict_checkpoint_load"}
+    else:
+        path = Path(args.config)
+        config = json.loads(path.read_text(encoding="utf-8"))
+        with redirect_stdout(sys.stderr):
+            model = provision_model(config, device, args.seed)
+        if args.tokenizer_dir:
+            tokenizer = RustBPETokenizer.from_directory(args.tokenizer_dir)
+            if tokenizer.get_vocab_size() != model.config.vocab_size:
+                raise ValueError("tokenizer vocabulary does not match resolved model config")
+        origin = {"type": "resolved_config_provisioned_attention_and_smear_exercised",
+                  "config_sha256": sha256_file(path),
+                  "tokenizer_sha256": sha256_file(Path(args.tokenizer_dir) / "tokenizer.pkl") if tokenizer else None}
+    length = args.length if args.length is not None else min(16, model.config.sequence_len)
+    result = probe_model(model, length=length, tokenizer=tokenizer, tolerance=args.tolerance, seed=args.seed)
+    return {"schema_version": 1, "tool": "runtime", "run_id": args.run_id,
+            "source_revision": source_revision(), "scope": "measured bounded math-SDPA graph probe",
+            "checkpoint": checkpoint, "origin": origin, **result}
+
+
+def register(subparsers):
+    parser = subparsers.add_parser("runtime", help="Measure actual-graph matmuls and cache/greedy parity")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", help="Path to a JSON object containing the resolved GPTConfig fields")
+    source.add_argument("--checkpoint", help="Explicit base|sft|rl:tag:step (fixed cache tokenizer)")
+    parser.add_argument("--tokenizer-dir", help="Matching tokenizer for a provisioned graph")
+    parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
+    parser.add_argument("--length", type=int, help="Probe positions, 4..256 (default: min(16, model context))")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--tolerance", type=float, default=0.05)
+    parser.set_defaults(handler=_run)

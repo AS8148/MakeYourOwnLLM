@@ -26,12 +26,15 @@ import torch
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
+from nanochat.gpt import GPT
+from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
 from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
 from nanochat.flash_attention import HAS_FA3
 from nanochat.compute import ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
 from nanochat.inference import MeteredLM, load_solver_class
 from scripts.evaluate import run_suite, summarize
+from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
 from tasks.eval_suite import load_suite, format_summary
 from tasks.registry import build_sft_mixture, mixture_sources
 from nanochat.datapipe import fingerprints
@@ -74,6 +77,7 @@ parser.add_argument("--val-suite", type=str, default="data/val", help="validatio
 parser.add_argument("--save-every", type=int, default=-1, help="save a checkpoint every N steps (-1 = only at the end)")
 # Data mixture
 parser.add_argument("--mixture", type=str, default="gsm8k:4,mbpp:8,tinygsm:1,smoltalk:1", help="SFT mixture over built SFT sources, see tasks/registry.py")
+add_training_arguments(parser)
 args = parser.parse_args()
 user_config = vars(args).copy()
 # -----------------------------------------------------------------------------
@@ -185,137 +189,18 @@ if args.val_every != -1:
         val_items = random.Random(0).sample(val_items, args.val_max_problems)
     print0(f"Validation suite: {len(val_items)} problems from {args.val_suite}")
 GreedySolver = load_solver_class("solvers/default.py")
-# DataLoader is defined here, it emits inputs, targets : 2D tensors of shape (device_batch_size, max_seq_len)
-# A big problem is that we don't know the final num_iterations in advance. So we create
-# these two global variables and update them from within the data generator.
-last_step = False # we will toggle this to True when we reach the end of the training dataset
-approx_progress = 0.0 # will go from 0 to 1 over the course of the epoch
-current_epoch = 1 # track epoch for logging
-def sft_data_generator_bos_bestfit(split, buffer_size=100):
-    """
-    BOS-aligned dataloader for SFT with bestfit-pad packing.
+packing_state = SFTPackingState()
 
-    Each row in the batch starts with BOS (beginning of a conversation).
-    Conversations are packed using best-fit algorithm. When no conversation fits,
-    the row is padded (instead of cropping) to ensure no tokens are ever discarded.
-    Padding positions have targets masked with -1 (ignore_index for cross-entropy).
-    """
-    global last_step, approx_progress, current_epoch
-    assert split in {"train", "val"}, "split must be 'train' or 'val'"
-    dataset = train_dataset if split == "train" else val_dataset
-    dataset_size = len(dataset)
-    assert dataset_size > 0
-    row_capacity = args.max_seq_len + 1  # +1 for target at last position
-    bos_token = tokenizer.get_bos_token_id()
 
-    # Conversation buffer: list of (token_ids, loss_mask) tuples
-    conv_buffer = []
-    cursor = ddp_rank  # Each rank processes different conversations (for fetching)
-    consumed = ddp_rank  # Track actual consumption separately from buffering
-    epoch = 1
-    it = 0  # iteration counter
+def build_loader(split, dataset):
+    return sft_data_generator_bos_bestfit(
+        split, dataset, tokenizer, seq_len=args.max_seq_len, microbatch=args.device_batch_size,
+        rank=ddp_rank, world_size=ddp_world_size, accumulation=grad_accum_steps,
+        num_iterations=args.num_iterations, device=device, state=packing_state,
+    )
 
-    def refill_buffer():
-        nonlocal cursor, epoch
-        while len(conv_buffer) < buffer_size:
-            conversation = dataset[cursor]
-            # truncate to the row capacity: a longer conversation would never fit in a row, and once the buffer
-            # is full of such conversations every row would be pure padding (NaN loss, no progress)
-            ids, mask = tokenizer.render_conversation(conversation, max_tokens=row_capacity)
-            conv_buffer.append((ids, mask))
-            cursor += ddp_world_size
-            if cursor >= dataset_size:
-                cursor = cursor % dataset_size
-                epoch += 1
-                # Note: last_step is now triggered based on consumption, not fetching
 
-    while True:
-        rows = []
-        mask_rows = []
-        row_lengths = []  # Track actual content length (excluding padding) for each row
-        for _ in range(args.device_batch_size):
-            row = []
-            mask_row = []
-            padded = False
-            while len(row) < row_capacity:
-                # Ensure buffer has conversations
-                while len(conv_buffer) < buffer_size:
-                    refill_buffer()
-
-                remaining = row_capacity - len(row)
-
-                # Find largest conversation that fits entirely
-                best_idx = -1
-                best_len = 0
-                for i, (conv, _) in enumerate(conv_buffer):
-                    conv_len = len(conv)
-                    if conv_len <= remaining and conv_len > best_len:
-                        best_idx = i
-                        best_len = conv_len
-
-                if best_idx >= 0:
-                    # Found a conversation that fits - use it entirely
-                    conv, conv_mask = conv_buffer.pop(best_idx)
-                    row.extend(conv)
-                    mask_row.extend(conv_mask)
-                    consumed += ddp_world_size  # Track actual consumption
-                else:
-                    # No conversation fits - pad the remainder instead of cropping
-                    # This ensures we never discard any tokens
-                    content_len = len(row)
-                    row.extend([bos_token] * remaining)  # Pad with BOS tokens
-                    mask_row.extend([0] * remaining)
-                    padded = True
-                    break  # Row is now full (with padding)
-
-            # Track content length: full row if no padding, otherwise the length before padding
-            if padded:
-                row_lengths.append(content_len)
-            else:
-                row_lengths.append(row_capacity)
-            rows.append(row[:row_capacity])
-            mask_rows.append(mask_row[:row_capacity])
-
-        # Stopping condition to respect num_iterations, if given
-        it += 1
-        # (each yield is one micro-batch; an optimization step consumes grad_accum_steps of them)
-        if 0 < args.num_iterations * grad_accum_steps <= it and split == "train":
-            last_step = True
-
-        # Update progress tracking (based on consumed, not cursor, to account for buffering)
-        if split == "train":
-            current_epoch = epoch
-            if args.num_iterations > 0:
-                approx_progress = it / (args.num_iterations * grad_accum_steps)
-            else:
-                approx_progress = consumed / dataset_size
-            # Trigger last_step when we've consumed enough (instead of when cursor wraps)
-            if consumed >= dataset_size:
-                last_step = True
-
-        # Build tensors
-        use_cuda = device_type == "cuda"
-        batch_tensor = torch.tensor(rows, dtype=torch.long, pin_memory=use_cuda)
-        inputs = batch_tensor[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
-        targets = batch_tensor[:, 1:].to(device=device, dtype=torch.int64, non_blocking=use_cuda).contiguous()
-
-        # Apply the loss mask from render_conversation (mask=1 for assistant completions,
-        # mask=0 for user prompts, BOS, special tokens, tool outputs). mask[1:] aligns
-        # with targets (shifted by 1). Unmasked positions get -1 (ignore_index).
-        mask_tensor = torch.tensor(mask_rows, dtype=torch.int8)
-        mask_targets = mask_tensor[:, 1:].to(device=device)
-        targets[mask_targets == 0] = -1
-
-        # Mask out padding positions in targets (set to -1 = ignore_index)
-        # For each row, positions >= (content_length - 1) in targets should be masked
-        for i, content_len in enumerate(row_lengths):
-            if content_len < row_capacity:
-                targets[i, content_len-1:] = -1
-
-        yield inputs, targets
-
-train_loader = sft_data_generator_bos_bestfit("train")
-build_val_loader = lambda: sft_data_generator_bos_bestfit("val")
+train_loader = build_loader("train", train_dataset)
 progress = 0 # will go from 0 to 1 over the course of the epoch
 
 # Learning rate schedule (linear warmup, constant, linear warmdown)
@@ -344,19 +229,38 @@ smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
 step = 0
+telemetry = open_training_telemetry(
+    args, stage="sft", start_index=step, optimizer=optimizer, device=device,
+    rank=ddp_rank, world_size=ddp_world_size, dtype=COMPUTE_DTYPE,
+    checkpoint_tag=args.output_tag or args.model_tag or f"d{depth}",
+    loss_contract="cross_entropy_ignore_minus_one" if type(orig_model) is GPT else None,
+)
+consumed = None
+if args.consumed_receipts is not None:
+    from scripts.diagnostics.exposure import open_consumed_writer
+
+    consumed = open_consumed_writer(args, stage="sft", rank=ddp_rank, world_size=ddp_world_size,
+                                    accumulation=grad_accum_steps, start_step=step, resolved_mixture=args.mixture)
 while True:
     flops_so_far = num_flops_per_token * total_batch_size * step
+    measured = telemetry is not None and telemetry.begin(step)
 
     # Synchronize last_step across all ranks to avoid hangs in the distributed setting
     if ddp:
-        last_step_tensor = torch.tensor(last_step, dtype=torch.int32, device=device)
+        if measured:
+            telemetry.phase_start("stop_flag_reduce_host")
+        last_step_tensor = torch.tensor(packing_state.last_step, dtype=torch.int32, device=device)
         dist.all_reduce(last_step_tensor, op=dist.ReduceOp.MAX)
-        last_step = bool(last_step_tensor.item())
+        packing_state.last_step = bool(last_step_tensor.item())
+        if measured:
+            telemetry.phase_end("stop_flag_reduce_host")
 
     # once in a while: evaluate the val bpb (all ranks participate)
-    if last_step or (args.eval_every > 0 and step % args.eval_every == 0):
+    if packing_state.last_step or (args.eval_every > 0 and step % args.eval_every == 0):
+        if measured:
+            telemetry.phase_start("validation_bpb_host")
         model.eval()
-        val_loader = build_val_loader()
+        val_loader = build_loader("val", val_dataset)
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
         val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
@@ -369,10 +273,14 @@ while True:
             "val/bpb": val_bpb,
         })
         model.train()
+        if measured:
+            telemetry.phase_end("validation_bpb_host")
 
     # once in a while: score the model on the validation suite (all ranks participate)
     # use the original uncompiled model because the inputs keep changing shape
-    if val_items and (last_step or (args.val_every > 0 and step > 0 and step % args.val_every == 0)):
+    if val_items and (packing_state.last_step or (args.val_every > 0 and step > 0 and step % args.val_every == 0)):
+        if measured:
+            telemetry.phase_start("validation_suite_host")
         model.eval()
         lms = {"policy": MeteredLM(orig_model, tokenizer)}
         solver = GreedySolver(lms, {"num_samples": 1, "temperature": 0.0, "max_new_tokens": 512})
@@ -387,43 +295,68 @@ while True:
             **{f"val/{name}": s_["accuracy"] for name, s_ in val_summary["subsets"].items()},
         })
         model.train()
+        if measured:
+            telemetry.phase_end("validation_suite_host")
 
     # save checkpoint at the end of the run, or every save_every steps (all ranks participate so each saves its optimizer shard)
-    if last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0):
+    if packing_state.last_step or (args.save_every > 0 and step > 0 and step % args.save_every == 0):
+        if measured:
+            telemetry.phase_start("checkpoint_host")
         output_dirname = args.output_tag or args.model_tag or f"d{depth}" # e.g. d12
         checkpoint_dir = os.path.join(base_dir, "chatsft_checkpoints", output_dirname)
-        ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "sft", flops_so_far,
-                                  run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
-                                  mixture=args.mixture, parent=f"{args.source}:{args.model_tag}:{args.model_step}",
-                                  data={"sft": fingerprints(mixture_sources(args.mixture), "sft")})
-        save_checkpoint(
-            checkpoint_dir,
-            step,
-            orig_model.state_dict(),
-            optimizer.state_dict(),
-            {
-                "step": step,
-                "val_bpb": val_bpb, # loss at last step
-                "model_config": asdict(orig_model.config),
-                "user_config": user_config, # inputs to the training script
-                "max_seq_len": args.max_seq_len,
-                "device_batch_size": args.device_batch_size,
-                "batch_size": args.batch_size, # sequences per step
-                "total_batch_size": total_batch_size, # tokens per step
-                "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
-            },
-            rank=ddp_rank,
-        )
+        coordinated_save = consumed is not None and consumed.covers(step)
+        checkpoint_save_error = None
+        try:
+            ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "sft", flops_so_far,
+                                      run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
+                                      mixture=args.mixture, parent=f"{args.source}:{args.model_tag}:{args.model_step}",
+                                      data={"sft": fingerprints(mixture_sources(args.mixture), "sft")})
+            save_checkpoint(
+                checkpoint_dir,
+                step,
+                orig_model.state_dict(),
+                optimizer.state_dict(),
+                {
+                    "step": step,
+                    "val_bpb": val_bpb, # loss at last step
+                    "model_config": asdict(orig_model.config),
+                    "user_config": user_config, # inputs to the training script
+                    "max_seq_len": args.max_seq_len,
+                    "device_batch_size": args.device_batch_size,
+                    "batch_size": args.batch_size, # sequences per step
+                    "total_batch_size": total_batch_size, # tokens per step
+                    "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
+                },
+                rank=ddp_rank,
+            )
+        except Exception as exc:
+            if not coordinated_save:
+                raise
+            checkpoint_save_error = exc
+        if measured:
+            telemetry.phase_end("checkpoint_host")
+        if coordinated_save:
+            consumed.seal(checkpoint_dir, step, checkpoint_save_error=checkpoint_save_error)
 
-    if last_step:
+    if packing_state.last_step:
+        if measured:
+            telemetry.finish_terminal()
         break
 
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
+    if measured:
+        telemetry.phase_start("pre_step_synchronize_host")
     synchronize()
-    t0 = time.time()
+    if measured:
+        telemetry.phase_end("pre_step_synchronize_host")
+    t0 = time.perf_counter()
     for micro_step in range(grad_accum_steps):
+        if consumed is not None:
+            consumed.observe(x, y)
+        if measured:
+            telemetry.phase_start("forward_backward_host", event=True)
         loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
@@ -431,9 +364,17 @@ while True:
             scaler.scale(loss).backward()
         else:
             loss.backward()
+        if measured:
+            telemetry.phase_end("forward_backward_host", event=True)
+            telemetry.loss(train_loss, y)
+            telemetry.phase_start("input_prefetch_host")
         x, y = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
-        progress = min(max(progress, approx_progress), 1.0) # only increase progress monotonically (the loader prefetches, so clamp at 1)
+        if measured:
+            telemetry.phase_end("input_prefetch_host")
+        progress = min(max(progress, packing_state.approx_progress), 1.0) # only increase progress monotonically (the loader prefetches, so clamp at 1)
     # step the optimizer
+    if measured:
+        telemetry.phase_start("optimizer_host", event=True)
     lrm = get_lr_multiplier(progress)
     muon_momentum = get_muon_momentum(step)
     for group in optimizer.param_groups:
@@ -445,21 +386,35 @@ while True:
         if is_ddp_initialized():
             for v in scaler._found_inf_per_device(optimizer).values():
                 dist.all_reduce(v, op=dist.ReduceOp.MAX)
+        if measured:
+            telemetry.before_update()
         scaler.step(optimizer)
         scaler.update()
     else:
+        if measured:
+            telemetry.before_update()
         optimizer.step()
+    if measured:
+        telemetry.phase_end("optimizer_host", event=True)
+        telemetry.phase_start("end_step_synchronize_host")
     model.zero_grad(set_to_none=True)
     synchronize()
-    t1 = time.time()
+    t1 = time.perf_counter()
     dt = t1 - t0
+    if measured:
+        telemetry.phase_end("end_step_synchronize_host")
     # -------------------------------------------------------------------------
 
     # State
     step += 1
+    if consumed is not None:
+        consumed.complete(step)
 
     # logging
     train_loss_f = train_loss.item()
+    if measured:
+        telemetry.finish(step_seconds=dt, charged_positions=total_batch_size, accumulation=grad_accum_steps,
+                         scaler_enabled=scaler is not None, last_microbatch_loss=train_loss_f, lr_multiplier=lrm)
     if not math.isfinite(train_loss_f):
         raise RuntimeError(f"Non-finite training loss at step {step}: check the data (e.g. batches without any supervised token) and the learning rates")
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
@@ -470,7 +425,7 @@ while True:
     mfu = 100 * flops_per_sec / (gpu_peak_flops * ddp_world_size)
     if step > 10:
         total_training_time += dt # only count the time after the first 10 steps
-    print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.2f} | epoch: {current_epoch} | total time: {total_training_time/60:.2f}m")
+    print0(f"step {step:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.2f} | epoch: {packing_state.current_epoch} | total time: {total_training_time/60:.2f}m")
     if step % 10 == 0:
         wandb_run.log({
             "step": step,
@@ -481,7 +436,7 @@ while True:
             "train/dt": dt,
             "train/tok_per_sec": tok_per_sec,
             "train/mfu": mfu,
-            "train/epoch": current_epoch,
+            "train/epoch": packing_state.current_epoch,
         })
 
     # The garbage collector spends ~500ms scanning for cycles quite frequently.
@@ -492,6 +447,9 @@ while True:
         gc.disable() # disable GC entirely except:
     elif step % 5000 == 0: # every 5000 steps...
         gc.collect() # manually collect, just to be safe for very long runs
+
+if telemetry is not None:
+    telemetry.close()
 
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
