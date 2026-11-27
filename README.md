@@ -513,6 +513,27 @@ Physical loader replay checked the default horizon and a separately weighted
 broad-code text order reached at both horizons. These are data checks, not
 model scores.
 
+**Isolated FineMath context correction.** A deterministic check rejects a
+cumulative hits-per-game answer only when the complete explanation proves
+that it multiplied the question's hit counts by the game counts and divided
+by the sum of the two game counts. Across all 64 pinned raw FineMath shards
+(6,699,493 rows), one document matched: it reports `67.307...` where 80 hits
+after 100 games gives `0.8`. The one-shard stock rehearsal removed that
+document and matched the independently predicted order of all 687 training
+and 76 internal validation documents. Receipt SHA-256 prefixes: full raw
+census `9725e56564015097`, one-shard rehearsal `1f976416e0c23c7c`.
+
+With the pinned raw shards and tokenizer already in the cache, use the stock
+command to prepare only the candidate alias:
+
+```bash
+python -B -m scripts.prepare_data --config configs/data/finemath_context_cumulative_v2.json \
+  --only catalog_finemath_context_exact_v2 --num-workers 1
+```
+
+This candidate is not in the focused lock or default mixture. The one-shard
+rehearsal does not verify the full build or its training exposure.
+
 **Optional long-horizon FineWeb breadth.** The matched
 [`four-shard`](configs/mixtures/fineweb_long_horizon_four.json) and
 [`five-shard`](configs/mixtures/fineweb_long_horizon_five.json) mixtures use
