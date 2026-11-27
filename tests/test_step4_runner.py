@@ -51,11 +51,14 @@ class RunnerTests(unittest.TestCase):
             ("C5", 773851824, {"shared-depth": True}),
             ("C6", 773856432, {"mid-depth-read": True}),
             ("C7", 717226992, {"n-kv-head": "2", "mlp-type": "swiglu"}),
+            ("C8", 499386264, {"depth": "10", "aspect-ratio": "64", "n-kv-head": "5"}),
         )
         lock = decision.read_object(ex.ROOT / ex.LOCK)
         for candidate, unit, architecture in cases:
             with self.subTest(candidate=candidate):
                 manifest = self.manifest | {"candidate": candidate, "seed": 53}
+                if candidate == "C8":
+                    manifest["pt"] = manifest["pt"] | {"cap_flops": 1_100_000_000_000_000_000}
                 plan = render(manifest)
                 base, sft = plan["stages"]
                 self.assertEqual(plan["flops_per_position"], unit)
@@ -67,7 +70,13 @@ class RunnerTests(unittest.TestCase):
                         self.assertIn("--" + name, base["argv"])
                     else:
                         self.assertEqual(flag(base["argv"], name), expected)
-                pt_steps, remainder = divmod(250000000000000000, unit * 524288)
+                pt_steps, remainder = divmod(manifest["pt"]["cap_flops"], unit * 524288)
+                if candidate == "C8":
+                    self.assertEqual(plan["model_config"]["n_embd"], 640)
+                    self.assertEqual(plan["model_config"]["n_head"], 5)
+                    self.assertEqual(base["checkpoint_id"], f"base:{manifest['pt']['tag']}:4201")
+                    self.assertEqual(base["positions"], 2_202_533_888)
+                    self.assertEqual(base["flops"], 1_099_915_169_661_714_432)
                 self.assertEqual(plan["pt_shortfall_flops"], remainder)
                 self.assertEqual(flag(base["argv"], "num-iterations"), str(pt_steps))
                 self.assertEqual(flag(base["argv"], "seed"), "53")
