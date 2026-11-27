@@ -1,0 +1,1068 @@
+"""Stock loader tensor observations, explicit consumed receipts, and stream comparison."""
+
+from bisect import bisect_right
+from collections import Counter, defaultdict, deque
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from itertools import islice
+import json
+import math
+from pathlib import Path
+from unittest.mock import patch
+
+from .runtime import sha256_file, source_revision
+
+
+@dataclass(frozen=True)
+class Layout:
+    seq_len: int
+    microbatch: int
+    world_size: int
+    accumulation: int
+
+    def __post_init__(self):
+        if any(type(n) is not int or n <= 0 for n in asdict(self).values()):
+            raise ValueError("layout dimensions must be positive integers")
+
+    @property
+    def positions_per_step(self):
+        return self.seq_len * self.microbatch * self.world_size * self.accumulation
+
+
+def _json_bytes(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode()
+
+
+def _hash_json(obj):
+    return sha256(_json_bytes(obj)).hexdigest()
+
+
+def _sha_valid(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
+def _tensor_sha256(tensor):
+    # Include dtype and dimensions so different interpretations cannot alias. Hash
+    # the exact immediate value, before the stock PT loader reuses its X/Y storage.
+    array = tensor.numpy()
+    little_endian = array.astype(array.dtype.newbyteorder("<"), copy=False)
+    h = sha256(_json_bytes([str(tensor.dtype), list(tensor.shape)]))
+    h.update(b"\0")
+    h.update(memoryview(little_endian).cast("B"))
+    return h.hexdigest()
+
+
+def batch_digest(inputs, targets, *, stage, layout):
+    import torch
+
+    if stage not in {"base", "sft"}:
+        raise ValueError("only base and sft batch digests are supported")
+    shape = (layout.microbatch, layout.seq_len)
+    if tuple(inputs.shape) != shape or tuple(targets.shape) != shape:
+        raise ValueError(f"batch tensors must both have shape {shape}")
+    if inputs.dtype != (torch.int64 if stage == "base" else torch.int32) or targets.dtype != torch.int64:
+        raise ValueError("batch tensor dtypes differ from the stock stage layout")
+    # Active training receipts transfer each original tensor once. Shape/range
+    # validation, the effective loss mask, and hashing all use the CPU values.
+    inputs = inputs.detach().cpu().contiguous()
+    targets = targets.detach().cpu().contiguous()
+    if not bool(((inputs >= 0).all() & (targets >= (0 if stage == "base" else -1)).all())):
+        raise ValueError("invalid input token or target sentinel")
+    return {"x": _tensor_sha256(inputs), "y": _tensor_sha256(targets),
+            "mask": _tensor_sha256(targets != -1) if stage == "sft" else None}
+
+
+def _best_fit(buffer, remaining):
+    # Entries are (tokens, metadata). Stable ties select the earliest buffer entry.
+    best, shortest, best_length = None, 0, 0
+    for i, (tokens, _) in enumerate(buffer):
+        length = len(tokens)
+        if best_length < length <= remaining:
+            best, best_length = i, length
+        if length < len(buffer[shortest][0]):
+            shortest = i
+    return best, shortest
+
+
+class _Attribution:
+    def __init__(self):
+        self.sources = defaultdict(Counter)
+        self.touch = defaultdict(Counter)
+        self.complete = defaultdict(set)
+        self.partial = defaultdict(set)
+        self.fetched = sha256()
+        self.transitions = Counter()
+
+    def digest_fetch(self, source, locator, content):
+        self.fetched.update(_json_bytes([source, locator, content]))
+        self.fetched.update(b"\n")
+
+    def place(self, source, locator, complete):
+        self.touch[source][locator] += 1
+        (self.complete if complete else self.partial)[source].add(locator)
+
+    def snapshot(self, buffer):
+        pending = defaultdict(Counter)
+        for tokens, record in buffer:
+            pending[record["source"]].update(buffered_records=1, buffered_tokens=len(tokens))
+        return {
+            name: {**c, "buffered_records": pending[name]["buffered_records"],
+                   "buffered_tokens": pending[name]["buffered_tokens"],
+                   "distinct_touched_locators": len(self.touch[name]),
+                   "distinct_complete_locators": len(self.complete[name]),
+                   "distinct_partial_locators": len(self.partial[name]),
+                   "repeat_histogram": dict(sorted(Counter(self.touch[name].values()).items()))}
+            for name, c in self.sources.items()
+        }
+
+
+def _pt_batches(tokenizer, mixture, layout, rank, resume, *, buffer_size=1000, tokenizer_batch_size=128):
+    """Extend the built audit's capture/reconciliation to arbitrary observed horizons and ranks."""
+    import numpy as np
+
+    from nanochat import dataloader
+
+    bos = tokenizer.get_bos_token_id()
+    capacity = layout.seq_len + 1
+    packed = np.empty((layout.microbatch, capacity), dtype=np.int64)
+    source_fetches, captured, buffer = deque(), deque(), []
+    attribution = _Attribution()
+    initial = resume["tokens"] if resume else {}
+    counts = {name: initial.get(name, 0) for name, _ in mixture}
+    source_batches = dataloader._source_batches
+
+    def record_source(name, *args, **kwargs):
+        prev_group, offset = None, 0
+        for texts, state in source_batches(name, *args, **kwargs):
+            group = (state["epoch"], state["pq_idx"], state["rg_idx"])
+            if group != prev_group:
+                prev_group, offset = group, 0
+            source_fetches.append((name, group, offset))
+            offset += len(texts)
+            yield texts, state
+
+    class RecordingTokenizer:
+        def get_bos_token_id(self):
+            return bos
+
+        def encode(self, texts, **kwargs):
+            tokens = tokenizer.encode(texts, **kwargs)
+            name, (_, file_index, row_group), offset = source_fetches.popleft()
+            if len(tokens) != len(texts):
+                raise ValueError("PT tokenizer dropped or inserted document rows")
+            captured.append((name, tokens, file_index, row_group, offset,
+                             [sha256(text.encode()).hexdigest() for text in texts]))
+            return tokens
+
+    loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit
+    with (patch.object(dataloader, "get_dist_info", return_value=(layout.world_size > 1, rank, rank, layout.world_size)),
+          patch.object(dataloader, "_source_batches", record_source),
+          closing(loader(RecordingTokenizer(), layout.microbatch, layout.seq_len, "train", mixture,
+                         tokenizer_batch_size=tokenizer_batch_size, device="cpu", resume_state_dict=resume,
+                         buffer_size=buffer_size)) as stream):
+        for batch, (inputs, targets, state) in enumerate(stream, 1):
+            for row_index in range(layout.microbatch):
+                row = []
+                previous = None
+                while len(row) < capacity:
+                    while len(buffer) < buffer_size:
+                        if not captured:
+                            raise ValueError(f"PT batch {batch}: reconstruction needed an unobserved stock refill")
+                        name, token_lists, file_index, group, offset, content = captured.popleft()
+                        total = sum(counts.values())
+                        chosen = max(mixture, key=lambda nw: nw[1] * (total + 1) - counts[nw[0]])[0]
+                        if name != chosen:
+                            raise ValueError(f"PT batch {batch}: mixture refill differs from independent scheduler")
+                        for j, (tokens, digest) in enumerate(zip(token_lists, content, strict=True)):
+                            if not tokens or tokens[0] != bos:
+                                raise ValueError("PT document missing BOS")
+                            locator = (file_index, group, offset + j)
+                            buffer.append((tokens, {"source": name, "locator": locator}))
+                            attribution.digest_fetch(name, locator, digest)
+                            counts[name] += len(tokens)
+                            attribution.sources[name].update(fetched_records=1, fetched_tokens=len(tokens))
+                    start = len(row)
+                    remaining = capacity - start
+                    best, shortest = _best_fit(buffer, remaining)
+                    tokens, record = buffer.pop(shortest if best is None else best)
+                    name, locator = record["source"], record["locator"]
+                    take = min(remaining, len(tokens))
+                    end = start + take
+                    row.extend(tokens if take == len(tokens) else tokens[:take])
+                    attribution.place(name, locator, take == len(tokens))
+                    counts_for_source = attribution.sources[name]
+                    counts_for_source.update(placed_records=1, placed_tokens=take,
+                                             input_positions=min(end, layout.seq_len) - start,
+                                             target_positions=end - max(1, start),
+                                             bos_input_positions=int(start < layout.seq_len),
+                                             bos_target_positions=int(start > 0),
+                                             cropped_records=int(take != len(tokens)),
+                                             discarded_crop_tokens=len(tokens) - take,
+                                             terminal_row_positions=int(end == capacity))
+                    if previous is not None and previous != name:
+                        attribution.transitions[(previous, name)] += 1
+                    previous = name
+                packed[row_index] = row
+            if (not np.all(packed[:, 0] == bos) or not np.array_equal(packed[:, :-1], inputs.numpy())
+                    or not np.array_equal(packed[:, 1:], targets.numpy())):
+                raise ValueError(f"PT batch {batch}: reconstructed X/Y differs from stock tensors")
+            if captured or source_fetches or state["tokens"] != counts:
+                raise ValueError(f"PT batch {batch}: stock refills or token counters do not reconcile")
+            yield inputs, targets, state, attribution, buffer, {}
+
+
+def _tool_block_counts(ids, specials):
+    result = Counter()
+    active = None
+    for token in ids:
+        if token in (specials["python_start"], specials["output_start"]):
+            active = "tool_calls" if token == specials["python_start"] else "forced_outputs"
+        if active:
+            result[f"{active}_tokens"] += 1
+        if token in (specials["python_end"], specials["output_end"]) and active:
+            result[f"{active}_complete_blocks"] += 1
+            active = None
+    if active:
+        result[f"{active}_partial_blocks"] += 1
+    return result
+
+
+def _sft_batches(dataset, tokenizer, token_bytes, identify, layout, rank, num_iterations=-1, *, buffer_size=100):
+    import numpy as np
+
+    from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
+
+    bos = tokenizer.get_bos_token_id()
+    specials = {name: tokenizer.encode_special(f"<|{name}|>") for name in
+                ("assistant_start", "assistant_end", "python_start", "python_end", "output_start", "output_end")}
+    size, capacity = len(dataset), layout.seq_len + 1
+    packed = np.empty((layout.microbatch, capacity), dtype=np.int64)
+    masks = np.empty(packed.shape, dtype=np.bool_)
+    shifted = np.empty((layout.microbatch, layout.seq_len), dtype=np.int64)
+    captured, buffer = deque(), []
+    attribution = _Attribution()
+    packing = SFTPackingState()
+    totals = Counter()
+    cursor = rank
+
+    class RecordingTokenizer:
+        def get_bos_token_id(self):
+            return bos
+
+        def render_conversation(self, conversation, max_tokens):
+            nonlocal cursor
+            # The fixed renderer tokenizes all messages before slicing. Asking for
+            # an uncapped slice here adds no separate render call and observes truncation.
+            ids, mask = tokenizer.render_conversation(conversation, max_tokens=None)
+            if not ids or ids[0] != bos or len(ids) != len(mask) or mask[0] != 0 or any(x not in (0, 1) for x in mask):
+                raise ValueError("SFT renderer returned invalid BOS/mask")
+            source, locator = identify(cursor)
+            cursor = (cursor + layout.world_size) % size
+            shortened, shift_mask = ids[:max_tokens], mask[:max_tokens]
+            attribution.digest_fetch(source, locator, _hash_json(conversation))
+            source_counts = attribution.sources[source]
+            source_counts.update(fetched_records=1, fetched_tokens=len(shortened), rendered_full_tokens=len(ids))
+            tags = _tool_block_counts(shortened, specials)
+            tags.update(supervised_targets_cropped=sum(mask[max_tokens:]),
+                        assistant_ends_cropped=ids[max_tokens:].count(specials["assistant_end"]),
+                        assistant_ends_placed=shortened.count(specials["assistant_end"]),
+                        discarded_crop_tokens=max(0, len(ids) - max_tokens))
+            captured.append((shortened, {"source": source, "locator": locator, "mask": shift_mask, "tags": tags}))
+            return shortened, shift_mask
+
+    with closing(sft_data_generator_bos_bestfit(
+        "train", dataset, RecordingTokenizer(), seq_len=layout.seq_len, microbatch=layout.microbatch,
+        rank=rank, world_size=layout.world_size, accumulation=layout.accumulation, num_iterations=num_iterations,
+        device="cpu", state=packing, buffer_size=buffer_size,
+    )) as stream:
+        for batch, (inputs, targets) in enumerate(stream, 1):
+            for row_index in range(layout.microbatch):
+                row, mask = [], []
+                while len(row) < capacity:
+                    while len(buffer) < buffer_size:
+                        if not captured:
+                            raise ValueError(f"SFT batch {batch}: independent replay needed an unobserved stock render")
+                        buffer.append(captured.popleft())
+                    remaining = capacity - len(row)
+                    best, _ = _best_fit(buffer, remaining)
+                    if best is None:
+                        totals.update(pad_input_positions=remaining-1, pad_target_positions=remaining,
+                                      rows_with_padding=1)
+                        row.extend([bos] * remaining)
+                        mask.extend([0] * remaining)
+                        break
+                    tokens, record = buffer.pop(best)
+                    name, locator = record["source"], record["locator"]
+                    start, end = len(row), len(row) + len(tokens)
+                    row.extend(tokens)
+                    mask.extend(record["mask"])
+                    tags = record["tags"]
+                    cropped = tags["discarded_crop_tokens"] > 0
+                    attribution.place(name, locator, not cropped)
+                    counts = attribution.sources[name]
+                    valid_targets = [token for token, valid in zip(tokens, record["mask"], strict=True) if valid]
+                    counts.update(tags)
+                    counts.update(placed_records=1, cropped_records=int(cropped), placed_tokens=len(tokens),
+                                  input_positions=min(end, layout.seq_len)-start,
+                                  target_positions=end-max(start, 1), supervised_targets=len(valid_targets),
+                                  masked_real_targets=end-max(start, 1)-len(valid_targets),
+                                  conditioning_inputs=sum(not bit for bit in record["mask"][:layout.seq_len-start]),
+                                  supervised_positive_byte_positions=sum(token_bytes[token] > 0 for token in valid_targets),
+                                  supervised_bytes=sum(token_bytes[token] for token in valid_targets))
+                packed[row_index] = row
+                masks[row_index] = mask
+            shifted.fill(-1)
+            np.copyto(shifted, packed[:, 1:], where=masks[:, 1:])
+            if (not np.all(packed[:, 0] == bos) or not np.array_equal(packed[:, :-1], inputs.numpy())
+                    or not np.array_equal(shifted, targets.numpy())):
+                raise ValueError(f"SFT batch {batch}: independently shifted tokens/mask differ from stock X/Y")
+            valid = np.count_nonzero(masks[:, 1:], axis=1)
+            n_valid = int(valid.sum())
+            totals.update(loss_valid_targets=n_valid, ignored_targets=shifted.size - n_valid,
+                          empty_loss_rows=int(np.count_nonzero(valid == 0)))
+            if captured:
+                raise ValueError(f"SFT batch {batch}: stock rendered beyond independent replay")
+            yield inputs, targets, asdict(packing), attribution, buffer, dict(totals)
+
+
+def _snapshot(attribution, buffer, stage, totals, batches, layout):
+    stats = attribution.snapshot(buffer)
+    positions = batches * layout.microbatch * layout.seq_len
+    summed = Counter()
+    for name, row in stats.items():
+        if row["fetched_records"] != row.get("placed_records", 0) + row["buffered_records"]:
+            raise ValueError(f"{name}: fetched, placed and buffered records do not reconcile")
+        parked = row.get("discarded_crop_tokens", 0) if stage == "base" else 0
+        if row["fetched_tokens"] != row.get("placed_tokens", 0) + parked + row["buffered_tokens"]:
+            raise ValueError(f"{name}: fetched, placed, discarded and buffered tokens do not reconcile")
+        row["input_share_of_padded_positions"] = row.get("input_positions", 0) / positions
+        row["target_share_of_padded_positions"] = row.get("target_positions", 0) / positions
+        for key in ("input_positions", "target_positions", "supervised_targets"):
+            summed[key] += row.get(key, 0)
+    if (summed["input_positions"] + totals.get("pad_input_positions", 0) != positions or
+            summed["target_positions"] + totals.get("pad_target_positions", 0) != positions or
+            (stage == "sft" and summed["supervised_targets"] != totals["loss_valid_targets"]) or
+            (stage == "sft" and totals["loss_valid_targets"] + totals["ignored_targets"] != positions)):
+        raise ValueError("position, padding and target counts do not reconcile")
+    return {"padded_input_positions": positions, "padded_target_positions": positions,
+            "sources": stats, "fetched_content_sequence_sha256": attribution.fetched.hexdigest(),
+            "cross_source_transitions": [[a, b, n] for (a, b), n in sorted(attribution.transitions.items())],
+            **totals}
+
+
+def trace_batches(*, stage, layout, horizon, max_batches, rank_factory, milestones=(), start_batch=1, origin_step=0):
+    """Produce rank-aligned, measured emitted evidence; stage consumption is not witnessed here."""
+    endpoints = sorted(set(milestones) | {horizon})
+    if (type(horizon) is not int or horizon <= 0 or type(max_batches) is not int or max_batches <= 0
+            or not 1 <= start_batch <= max_batches or any(not 0 < m <= horizon for m in endpoints)):
+        raise ValueError("require a positive horizon/batch cap and milestones within the requested horizon")
+    limit = min(max_batches, horizon * layout.accumulation + int(stage == "sft"))
+    if start_batch > limit:
+        raise ValueError("digest window starts after the trace limit")
+    per_rank = {}
+    for rank in range(layout.world_size):
+        digests, checkpoints, first_stop = {}, {}, None
+        with closing(rank_factory(rank)) as batches:
+            for i, (inputs, targets, state, attribution, buffer, totals) in enumerate(islice(batches, limit), 1):
+                if i >= start_batch:
+                    digests[str(i + origin_step * layout.accumulation)] = batch_digest(inputs, targets, stage=stage, layout=layout)
+                if stage == "sft" and state["last_step"] and first_stop is None:
+                    first_stop = i
+                if i % layout.accumulation == 0 and i // layout.accumulation in endpoints:
+                    checkpoints[str(i // layout.accumulation + origin_step)] = _snapshot(attribution, buffer, stage, totals, i, layout)
+            if not digests:
+                raise ValueError(f"rank {rank} yielded no tensor digests in the requested window")
+        terminal = checkpoints.get(str(i // layout.accumulation + origin_step)) if i % layout.accumulation == 0 else None
+        if terminal is None:
+            terminal = _snapshot(attribution, buffer, stage, totals, i, layout)
+        per_rank[str(rank)] = {"batch_digests": digests, "batches_replayed": i, "first_stop_flag_batch": first_stop,
+                               "horizons": checkpoints, "terminal_state": state,
+                               "terminal_exposure": terminal}
+    observed = min(item["batches_replayed"] for item in per_rank.values())
+    stops = [item["first_stop_flag_batch"] for item in per_rank.values() if item["first_stop_flag_batch"] is not None]
+    predicted = ((min(stops) - 1 + layout.accumulation - 1) // layout.accumulation) if stops else None
+    trainable_steps = horizon if predicted is None else min(horizon, predicted)
+    comparable_through = origin_step * layout.accumulation + min(observed, trainable_steps * layout.accumulation)
+    projected = {str(end + origin_step): {"requested_padded_positions": end * layout.positions_per_step,
+                                          "emitted_prefix_observed": observed >= end * layout.accumulation,
+                                          "beyond_stock_stop": predicted is not None and end > predicted}
+                 for end in endpoints}
+    for endpoint, evidence in projected.items():
+        if not evidence["emitted_prefix_observed"]:
+            continue
+        totals = Counter()
+        for rank in per_rank.values():
+            snapshot = rank["horizons"][endpoint]
+            totals.update({k: v for k, v in snapshot.items() if type(v) is int})
+        evidence["observed_global_totals"] = dict(totals)
+    return {"per_rank": per_rank, "min_batches_per_rank": observed,
+            "digest_basis": "little-endian contiguous tensor bytes, dtype and shape; mask is Y != -1 for SFT",
+            "first_retained_batch": start_batch + origin_step * layout.accumulation,
+            "training_comparable_through_batch": comparable_through,
+            "stock_sft_completed_loop_steps_inferred": predicted, "horizons": projected,
+            "status": "ok" if all(row["emitted_prefix_observed"] and not row["beyond_stock_stop"] for row in projected.values()) else "partial"}
+
+
+class ConsumedReceipt:
+    """Optional opt-in boundary recorder: observe before buffer reuse, commit after each loop step."""
+
+    def __init__(self, *, stage, rank, layout, start_step, run_id, source_revision, inputs_sha256):
+        if (stage not in {"base", "sft"} or not 0 <= rank < layout.world_size or type(start_step) is not int
+                or start_step < 0 or not run_id or not source_revision or not _sha_valid(inputs_sha256)):
+            raise ValueError("invalid consumed receipt identity")
+        self.layout = layout
+        self.identity = {"schema_version": 1, "basis": "consumed", "stage": stage, "layout": asdict(layout), "rank": rank,
+                         "start_step": start_step, "run_id": run_id, "source_revision": source_revision,
+                         "inputs_sha256": inputs_sha256}
+        self._batches, self._pending = {}, []
+        self._boundary = start_step
+
+    def observe(self, inputs, targets):
+        if len(self._pending) >= self.layout.accumulation:
+            raise ValueError("uncommitted consumed microbatches exceed accumulation")
+        self._pending.append(batch_digest(inputs, targets, stage=self.identity["stage"], layout=self.layout))
+
+    def complete(self, step):
+        if step != self._boundary + 1 or len(self._pending) != self.layout.accumulation:
+            raise ValueError("completed step skips a boundary or lacks exactly one accumulation")
+        for i, digest in enumerate(self._pending, self._boundary * self.layout.accumulation + 1):
+            self._batches[str(i)] = digest
+        self._pending.clear()
+        self._boundary = step
+
+    def artifact(self, *, checkpoint_model_sha256, checkpoint_meta_sha256):
+        if not _sha_valid(checkpoint_model_sha256) or not _sha_valid(checkpoint_meta_sha256):
+            raise ValueError("receipt must bind immutable checkpoint bytes")
+        if self._pending or self._boundary == self.identity["start_step"]:
+            raise ValueError("receipt must end at a nonempty completed boundary")
+        return {**self.identity, "completed_step": self._boundary, "checkpoint_model_sha256": checkpoint_model_sha256,
+                "checkpoint_meta_sha256": checkpoint_meta_sha256, "batch_digests": self._batches.copy()}
+
+
+def verify_consumed(receipts, expected, checkpoint):
+    layout = Layout(**expected["layout"])
+    if (not checkpoint or not _sha_valid(checkpoint.get("model_sha256")) or
+            not _sha_valid(checkpoint.get("meta_sha256")) or not _sha_valid(expected.get("inputs_sha256"))):
+        raise ValueError("consumed receipts require immutable input, checkpoint metadata and model digests")
+    inferred = expected["stream"].get("stock_sft_completed_loop_steps_inferred")
+    if expected["stage"] == "sft" and inferred is not None and checkpoint["step"] > inferred:
+        raise ValueError("consumed boundary falls after the stock SFT stopping boundary inferred from the trace")
+    through = expected["stream"].get("training_comparable_through_batch")
+    if through is not None and checkpoint["step"] * layout.accumulation > through:
+        raise ValueError("consumed boundary exceeds the trace's comparable training prefix")
+    ranks = set()
+    coverage = set()
+    for receipt in receipts:
+        same = {"schema_version": 1, "basis": "consumed", "stage": expected["stage"], "layout": asdict(layout),
+                "run_id": expected["run_id"], "source_revision": expected["source_revision"],
+                "inputs_sha256": expected["inputs_sha256"], "completed_step": checkpoint["step"],
+                "checkpoint_meta_sha256": checkpoint["meta_sha256"], "checkpoint_model_sha256": checkpoint["model_sha256"]}
+        if any(receipt.get(key) != value for key, value in same.items()):
+            raise ValueError("consumed receipt identity, provenance or checkpoint boundary differs")
+        rank, start = receipt.get("rank"), receipt.get("start_step")
+        if type(rank) is not int or not 0 <= rank < layout.world_size or rank in ranks:
+            raise ValueError("invalid or duplicate consumed rank")
+        if type(start) is not int or not 0 <= start < checkpoint["step"]:
+            raise ValueError("invalid receipt start boundary")
+        ranks.add(rank)
+        coverage.add(start)
+        actual = receipt.get("batch_digests", {})
+        emitted = expected["stream"]["per_rank"][str(rank)]["batch_digests"]
+        keys = {str(i) for i in range(start * layout.accumulation + 1, checkpoint["step"] * layout.accumulation + 1)}
+        if set(actual) != keys or not keys <= emitted.keys():
+            raise ValueError(f"rank {rank}: incomplete, extra (possibly prefetched), or unobserved consumed batches")
+        for i in sorted(keys, key=int):
+            if actual[i] != emitted[i]:
+                raise ValueError(f"rank {rank} batch {i}: consumed tensor/mask digest differs from emitted trace")
+    if ranks != set(range(layout.world_size)) or len(coverage) != 1:
+        raise ValueError("consumed receipts must cover every rank and agree on the start step")
+    start = coverage.pop()
+    return {"basis": "consumed", "start_step": start, "completed_step": checkpoint["step"],
+            "padded_positions": (checkpoint["step"] - start) * layout.positions_per_step, "ranks": sorted(ranks),
+            "claim": "supplied rank boundary receipts match all covered emitted tensor/mask digests; not proof of update success or receipt origin"}
+
+
+def compare_streams(left, right, *, through_batch=None):
+    for artifact in (left, right):
+        stage = {"exposure-pt": "base", "exposure-sft": "sft"}.get(artifact.get("tool"))
+        if artifact.get("schema_version") != 1 or stage is None or artifact.get("stage") != stage:
+            raise ValueError("expected version-1 exposure artifacts with matching tool and stage")
+        if artifact.get("status") not in {"ok", "partial"}:
+            raise ValueError("cannot compare unobserved or failed exposure artifacts")
+        layout = Layout(**artifact["layout"])
+        ranks = artifact["stream"]["per_rank"]
+        if ranks.keys() != {str(i) for i in range(layout.world_size)}:
+            raise ValueError("exposure artifact rank roster differs from declared layout")
+        for item in ranks.values():
+            digests = item["batch_digests"]
+            if not digests or any(not i.isdecimal() or int(i) < 1 or str(int(i)) != i for i in digests):
+                raise ValueError("invalid batch index roster")
+            indices = sorted(map(int, digests))
+            if indices[-1] - indices[0] + 1 != len(indices):
+                raise ValueError("tensor digest index roster contains a gap")
+            for digest in digests.values():
+                if set(digest) != {"x", "y", "mask"} or not all(_sha_valid(digest[k]) for k in ("x", "y")):
+                    raise ValueError("malformed tensor digest")
+                if ((artifact["stage"] == "base" and digest["mask"] is not None) or
+                        (artifact["stage"] == "sft" and not _sha_valid(digest["mask"]))):
+                    raise ValueError("invalid mask digest for the stage")
+    if left["stage"] != right["stage"] or left["layout"] != right["layout"]:
+        return {"result": "incompatible_layout", "first_mismatch": None, "common_batches_per_rank": {}}
+    first, overlap, left_only, right_only, excluded = None, {}, {}, {}, {}
+    left_through = left["stream"].get("training_comparable_through_batch")
+    right_through = right["stream"].get("training_comparable_through_batch")
+    if through_batch is not None:
+        left_through = through_batch if left_through is None else min(through_batch, left_through)
+        right_through = through_batch if right_through is None else min(through_batch, right_through)
+    for rank, lrank in left["stream"]["per_rank"].items():
+        a, b = lrank["batch_digests"], right["stream"]["per_rank"][rank]["batch_digests"]
+        all_shared = a.keys() & b.keys()
+        trainable_a = a.keys() if left_through is None else {i for i in a if int(i) <= left_through}
+        trainable_b = b.keys() if right_through is None else {i for i in b if int(i) <= right_through}
+        shared = trainable_a & trainable_b
+        excluded[rank] = len(all_shared - shared)
+        overlap[rank], left_only[rank], right_only[rank] = len(shared), len(trainable_a - trainable_b), len(trainable_b - trainable_a)
+        for i in sorted(shared, key=int):
+            changed = [key for key in ("x", "y", "mask") if a[i][key] != b[i][key]]
+            if changed:
+                item = {"batch": int(i), "rank": int(rank), "fields": changed}
+                if first is None or (item["batch"], item["rank"]) < (first["batch"], first["rank"]):
+                    first = item
+                break
+    outcome = ("mismatch" if first else "match" if all(overlap.values()) else
+               "diagnostic_only" if any(excluded.values()) and not any(overlap.values()) else "no_overlap")
+    return {"result": outcome, "first_mismatch": first, "common_batches_per_rank": overlap,
+            "left_only_batches_per_rank": left_only, "right_only_batches_per_rank": right_only,
+            "common_diagnostic_only_batches_excluded_per_rank": excluded,
+            "inputs_identical": left.get("inputs_sha256") == right.get("inputs_sha256") and _sha_valid(left.get("inputs_sha256"))}
+
+
+def _load_json(path):
+    with open(path, encoding="utf-8") as handle:
+        return json.load(handle)
+
+def _load_json_with_sha256(path):
+    raw = Path(path).read_bytes()
+    digest = sha256(raw).hexdigest()
+    text = raw.decode("utf-8")
+    del raw
+    return json.loads(text), digest
+
+
+
+def _checkpoint(meta_path):
+    path = Path(meta_path)
+    meta, digest = _load_json_with_sha256(path)
+    step = meta.get("step")
+    if type(step) is not int or step < 0 or path.name != f"meta_{step:06d}.json":
+        raise ValueError("metadata must be explicit meta_STEP.json and identify that step")
+    model = path.with_name(f"model_{step:06d}.pt")
+    siblings = sorted(p.name for p in path.parent.glob(f"optim_{step:06d}_rank*.pt"))
+    return meta, {"step": step, "meta_sha256": digest,
+                  "model_sha256": sha256_file(model) if model.is_file() else None,
+                  "optimizer_shards_present": siblings}
+
+
+def _layout_check(meta, exposure):
+    layout = Layout(**exposure["layout"])
+    expected = {"max_seq_len": layout.seq_len, "device_batch_size": layout.microbatch,
+                "batch_size": layout.microbatch * layout.world_size * layout.accumulation,
+                "total_batch_size": layout.positions_per_step}
+    checks = {key: {"trace": value, "checkpoint": meta.get(key),
+                    "matches": (meta[key] == value) if key in meta else None} for key, value in expected.items()}
+    stages = meta.get("compute_ledger", {}).get("stages", [])
+    last = stages[-1] if stages else {}
+    stage_name = "base_train" if exposure["stage"] == "base" else "sft"
+    checks["stage"] = {"trace": stage_name, "checkpoint": last.get("stage"),
+                       "matches": (last["stage"] == stage_name) if last else None}
+    kind = "pretrain" if exposure["stage"] == "base" else "sft"
+    ledger_fingerprints = last.get("data", {}).get(kind)
+    fingerprints = {k: v["fingerprint"] for k, v in exposure["inputs"]["sources"].items()}
+    checks["source_fingerprints"] = {"trace": fingerprints, "checkpoint": ledger_fingerprints,
+                                     "matches": ledger_fingerprints == fingerprints if ledger_fingerprints else None}
+    checkpoint_mixture = meta.get("mixture") if kind == "pretrain" else meta.get("user_config", {}).get("mixture")
+    trace_mixture = dict(exposure["inputs"]["mixture"]) if kind == "pretrain" else exposure["inputs"]["mixture"]
+    # JSON object order is part of PT scheduling ties; check the order as well.
+    mixture_matches = (list(trace_mixture.items()) == list(checkpoint_mixture.items()) if kind == "pretrain"
+                       and isinstance(checkpoint_mixture, dict) else trace_mixture == checkpoint_mixture)
+    checks["mixture"] = {"trace": trace_mixture, "checkpoint": checkpoint_mixture,
+                         "matches": mixture_matches if checkpoint_mixture is not None else None}
+    if kind == "sft":
+        cap = meta.get("user_config", {}).get("num_iterations")
+        traced_cap = exposure.get("stock_sft_num_iterations")
+        checks["sft_num_iterations"] = {"trace": traced_cap, "checkpoint": cap,
+                                        "matches": traced_cap == cap if cap is not None and traced_cap is not None else None}
+    return checks
+
+
+def _read_inputs(stage, names, mixture):
+    from nanochat.common import get_base_dir
+    from nanochat.datapipe import source_root
+    from nanochat.dataset import list_parquet_files
+
+    kind = "pretrain" if stage == "base" else "sft"
+    tok = Path(get_base_dir()) / "tokenizer"
+    sources = {}
+    for name in dict.fromkeys(names):
+        root = Path(source_root(name, kind))
+        manifest = root / "manifest.json"
+        declared, manifest_digest = _load_json_with_sha256(manifest)
+        if not _sha_valid(declared.get("fingerprint")):
+            raise ValueError(f"{name}: built manifest fingerprint is invalid")
+        train = [Path(p) for p in list_parquet_files(name, "train")] if stage == "base" else [root / "train.jsonl"]
+        if not train:
+            raise ValueError(f"{name}: missing training payload")
+        sources[name] = {"manifest_sha256": manifest_digest, "fingerprint": declared["fingerprint"],
+                         "ordered_train_files": [{"path": p.relative_to(root).as_posix(), "bytes": p.stat().st_size} for p in train]}
+    return {"mixture": mixture, "tokenizer_sha256": sha256_file(tok / "tokenizer.pkl"),
+            "token_bytes_sha256": sha256_file(tok / "token_bytes.pt"), "sources": sources,
+            "payload_scope": "manifest byte digests, declared fingerprints and file roster/byte sizes; observed fetched document content separately hashed; no full-payload audit"}
+
+
+class _ConsumedWriter:
+    def __init__(self, directory, receipt, stop_step, names, mixture):
+        self.directory = directory
+        self.receipt = receipt
+        self.stop_step = stop_step
+        self.names = names
+        self.mixture = mixture
+
+    def observe(self, inputs, targets):
+        if self.receipt._boundary < self.stop_step:
+            self.receipt.observe(inputs, targets)
+
+    def complete(self, step):
+        if step <= self.stop_step:
+            self.receipt.complete(step)
+
+    def covers(self, step):
+        return self.receipt.identity["start_step"] < step <= self.stop_step
+
+    def seal(self, checkpoint_dir, step, *, checkpoint_save_error=None):
+        if not self.covers(step):
+            if checkpoint_save_error is not None:
+                raise checkpoint_save_error
+            return
+
+        import torch.distributed as dist
+
+        identity = self.receipt.identity
+        stage, rank = identity["stage"], identity["rank"]
+        world = self.receipt.layout.world_size
+        if world > 1 and (not dist.is_initialized() or dist.get_rank() != rank or dist.get_world_size() != world):
+            raise ValueError("consumed receipt rank does not match the training process group")
+
+        def gather(local):
+            if world == 1:
+                return [local]
+            outcomes = [None] * world
+            dist.all_gather_object(outcomes, local)
+            return outcomes
+
+        def check_errors(errors):
+            failures = [f"rank {i}: {error}" for i, error in enumerate(errors) if error is not None]
+            if failures:
+                raise ValueError("; ".join(failures))
+
+        binding = None
+        if checkpoint_save_error is not None:
+            error = f"checkpoint save for step {step} in {checkpoint_dir}: {checkpoint_save_error}"
+        else:
+            error = None
+            try:
+                if step != self.receipt._boundary or self.receipt._pending:
+                    raise ValueError("checkpoint step is not the recorder's completed accumulation boundary")
+                digest = _hash_json(_read_inputs(stage, self.names, self.mixture))
+                if digest != identity["inputs_sha256"]:
+                    raise ValueError("input descriptor changed since the consumed recorder was opened")
+                if rank == 0:
+                    _, info = _checkpoint(Path(checkpoint_dir) / f"meta_{step:06d}.json")
+                    if info["model_sha256"] is None:
+                        raise ValueError("saved checkpoint model file is missing")
+                    binding = info["model_sha256"], info["meta_sha256"]
+            except Exception as exc:
+                error = f"consumed receipt binding for step {step}: {exc}"
+
+        # Publish rank-zero hashes in the same collective as the rank-local save
+        # and input-validation outcomes. No rank writes a receipt after a failed save.
+        outcomes = gather((error, binding))
+        check_errors(item[0] for item in outcomes)
+        model_hash, meta_hash = outcomes[0][1]
+        path = self.directory / f"consumed_{stage}_{step:06d}_rank{rank}.json"
+        error = None
+        try:
+            artifact = self.receipt.artifact(checkpoint_model_sha256=model_hash, checkpoint_meta_sha256=meta_hash)
+            with path.open("x", encoding="utf-8") as output:
+                json.dump(artifact, output, indent=2, sort_keys=True, allow_nan=False)
+                output.write("\n")
+        except Exception as exc:
+            error = f"writing consumed receipt {path}: {exc}"
+        # Even a successful local write must wait for other ranks' outcomes
+        # before the trainer is allowed to enter its next collective.
+        check_errors(gather(error))
+
+
+def open_consumed_writer(args, *, stage, rank, world_size, accumulation, start_step, resolved_mixture):
+    """Opt in to exact rank-local X/Y capture before prefetch and seal after saves."""
+    if not args.consumed_receipts:
+        return None
+    if not args.diagnostics_run_id or not args.diagnostics_run_id.strip():
+        raise ValueError("--consumed-receipts requires --diagnostics-run-id")
+    if type(args.consumed_max_steps) is not int or args.consumed_max_steps <= 0:
+        raise ValueError("--consumed-max-steps must be a positive integer")
+    if stage == "sft":
+        from tasks.registry import mixture_sources
+
+        names = mixture_sources(resolved_mixture)
+    elif stage == "base":
+        names = [name for name, _ in resolved_mixture]
+    else:
+        raise ValueError("only pretraining and SFT support consumed receipts")
+    layout = Layout(args.max_seq_len, args.device_batch_size, world_size, accumulation)
+    revision = source_revision()
+    digest = _hash_json(_read_inputs(stage, names, resolved_mixture))
+    receipt = ConsumedReceipt(stage=stage, rank=rank, layout=layout, start_step=start_step,
+                              run_id=args.diagnostics_run_id, source_revision=revision, inputs_sha256=digest)
+    directory = Path(args.consumed_receipts)
+    directory.mkdir(parents=True, exist_ok=True)
+    return _ConsumedWriter(directory, receipt, start_step + args.consumed_max_steps, names, resolved_mixture)
+
+
+def _sft_roster(mixture):
+    from tasks.registry import TaskView, build_sft_mixture, mixture_sources
+
+    aliases, sizes = [], []
+    for part in mixture.split(","):
+        part = part.strip()
+        name, _, suffix = part.rpartition(":")
+        try:
+            weight = float(suffix)
+        except ValueError:
+            name, weight = part, 1.0
+        name = name or part
+        if not math.isfinite(weight) or weight < 0:
+            raise ValueError("SFT mixture weights must be finite and nonnegative")
+        full = int(weight)
+        if full:
+            aliases.extend([name] * full)
+            sizes.extend([None] * full)
+        if weight > full:
+            aliases.append(name)
+            sizes.append(weight - full)
+    dataset, _, description = build_sft_mixture(mixture)
+    if len(aliases) != len(dataset.tasks) or any((fraction is not None) != isinstance(task, TaskView)
+                                                 for fraction, task in zip(sizes, dataset.tasks)):
+        raise ValueError("SFT roster component mapping differs from stock mixture")
+    def identify(index):
+        position = int(dataset.order[index])
+        component = bisect_right(dataset.starts, position) - 1
+        return aliases[component], position - int(dataset.starts[component])
+    roster = [{"source": name, "rows": len(task), "fractional_weight": fraction}
+              for name, task, fraction in zip(aliases, dataset.tasks, sizes, strict=True)]
+    return dataset, mixture_sources(mixture), identify, {"nominal_occurrences": len(dataset), "components_in_order": roster,
+                                        "order_seed": 42, "description": description}
+
+
+def _run_exposure(args):
+    import torch
+    from nanochat.tokenizer import get_token_bytes, get_tokenizer
+
+    stage = args.stage
+    layout = Layout(args.seq_len, args.microbatch, args.world_size, args.accumulation)
+    tokenizer = get_tokenizer()
+    origin, resume, checkpoint = 0, None, None
+    roster = None
+    if stage == "base":
+        from nanochat.dataset import load_mixture
+
+        mixture = load_mixture(args.mixture)
+        if any(not name or not math.isfinite(weight) or weight <= 0 for name, weight in mixture):
+            raise ValueError("resolved PT mixture must be finite and positive")
+        inputs = _read_inputs(stage, [name for name, _ in mixture], mixture)
+        if args.resume_meta:
+            meta, checkpoint = _checkpoint(args.resume_meta)
+            origin = checkpoint["step"]
+            resume = meta["dataloader_state_dict"]
+            layout_checks = _layout_check(meta, {"layout": asdict(layout), "stage": stage, "inputs": inputs})
+            if any(check["matches"] is False for check in layout_checks.values()):
+                raise ValueError("resume metadata disagrees with requested layout, stage, or mixture")
+        def make(rank):
+            return _pt_batches(tokenizer, mixture, layout, rank, resume)
+        unknown = ["upstream original ID across duplicate physical rows or source aliases", "unfetched payload bytes"]
+    else:
+        if args.num_iterations != -1 and args.num_iterations <= 0:
+            raise ValueError("--num-iterations must be -1 (stock uncapped) or a positive training cap")
+        dataset, aliases, identify, roster = _sft_roster(args.mixture)
+        if len(dataset) < layout.world_size:
+            raise ValueError("SFT roster is smaller than rank count; stock cursor would exceed the roster")
+        inputs = _read_inputs(stage, aliases, args.mixture)
+        token_bytes = get_token_bytes().tolist()
+        if len(token_bytes) != tokenizer.get_vocab_size() or any(type(n) is not int or n < 0 for n in token_bytes):
+            raise ValueError("token-byte map does not match tokenizer vocabulary")
+        def make(rank):
+            return _sft_batches(dataset, tokenizer, token_bytes, identify, layout, rank, args.num_iterations)
+        unknown = ["independent complete-checked corpus IDs across aliases", "greedy output lengths or stop reasons"]
+    stream = trace_batches(stage=stage, layout=layout, horizon=args.horizon, max_batches=args.max_batches,
+                           rank_factory=make, milestones=args.milestone, start_batch=args.start_batch, origin_step=origin)
+    return {"schema_version": 1, "tool": args.command, "run_id": args.run_id,
+            "source_revision": source_revision(), "stage": stage, "scope": "measured emitted stock CPU loader prefix",
+            "status": stream.pop("status"), "basis": "emitted", "layout": asdict(layout), "inputs": inputs,
+            "inputs_sha256": _hash_json(inputs), "runtime": {"device": "cpu", "torch": str(torch.__version__)},
+            "resume": {"basis": "stock_approximate", "checkpoint": checkpoint, "state": resume} if resume else None,
+            "stock_sft_num_iterations": args.num_iterations if stage == "sft" else None,
+            "roster": roster, "stream": stream, "horizons": stream["horizons"], "consumed_boundary": None,
+            "identity_scope": "SFT source + source row index; PT source + file/index/row-group + rank-local row offset; cross-rank distinct counts not pooled",
+            "not_observed": ["optimizer-consumed streams", "successful weight updates", "full horizons beyond measured prefix", *unknown]}
+
+
+def _run_replay(args):
+    left, left_digest = _load_json_with_sha256(args.left)
+    if Path(args.right) == Path(args.left):
+        right, right_digest = left, left_digest
+    else:
+        right, right_digest = _load_json_with_sha256(args.right)
+    comparison = compare_streams(left, right)
+    resume = right.get("resume") or left.get("resume")
+    approximate = bool(resume and resume.get("basis") == "stock_approximate")
+    checkpoint, consumed, checks = None, None, None
+    if args.checkpoint_meta:
+        meta, checkpoint = _checkpoint(args.checkpoint_meta)
+        checks = _layout_check(meta, right)
+        checks["model_file"] = {"matches": checkpoint["model_sha256"] is not None}
+        if not approximate:
+            required = checkpoint["step"] * right["layout"]["accumulation"]
+            stream = right["stream"]
+            available = stream["training_comparable_through_batch"]
+            stop = stream["stock_sft_completed_loop_steps_inferred"]
+            matches = False if stop is not None and checkpoint["step"] > stop else True if available >= required else None
+            checks["checkpoint_horizon"] = {"required_batches_per_rank": required, "comparable_through_batch": available,
+                                            "matches": matches}
+        layout = Layout(**right["layout"])
+        names = set(checkpoint["optimizer_shards_present"])
+        wanted = {f"optim_{checkpoint['step']:06d}_rank{rank}.pt" for rank in range(layout.world_size)}
+        checks["optimizer_shard_roster"] = {"matches": names == wanted, "missing": sorted(wanted - names), "extra": sorted(names - wanted),
+                                            "scope": "presence only; optimizer tensor/state equality not observed"}
+        if approximate:
+            checks["resume_anchor"] = {"matches": resume["checkpoint"]["meta_sha256"] == checkpoint["meta_sha256"],
+                                       "scope": "saved rank-zero cursor/counters; pending prefetched tensors, document buffer and exact RNG/scaler state not restored"}
+        if args.consumed_receipt:
+            consumed = verify_consumed([_load_json(path) for path in args.consumed_receipt], right, checkpoint)
+    elif args.consumed_receipt:
+        raise ValueError("--consumed-receipt requires --checkpoint-meta")
+    result = comparison["result"]
+    unexpected = ((args.expect == "match" and result == "mismatch" and not approximate)
+                  or (args.expect == "difference" and result == "match"))
+    if result == "incompatible_layout" or unexpected:
+        status = "failed"
+    elif checks and any(check["matches"] is False for check in checks.values()):
+        status = "failed"
+    elif result in ("no_overlap", "diagnostic_only"):
+        status = "not_observed"
+    elif (approximate or checks and (consumed is None or any(check["matches"] is None for check in checks.values()))
+          or any(comparison["left_only_batches_per_rank"].values())
+          or any(comparison["right_only_batches_per_rank"].values())
+          or left["status"] == "partial" or right["status"] == "partial"):
+        status = "partial"
+    else:
+        status = "ok"
+    return {"schema_version": 1, "tool": "replay", "run_id": args.run_id, "source_revision": source_revision(),
+            "scope": "measured emitted stream comparison; optional consumed receipt verification", "status": status,
+            "checkpoint": checkpoint, "checkpoint_layout": checks, "comparison": comparison,
+            "artifacts": {"left_sha256": left_digest, "right_sha256": right_digest},
+            "expected_comparison": args.expect,
+            "consumed_boundary": consumed,
+            "resume_contract": "approximate stock PT cursor; matching sampled batches would not prove exact continuation" if approximate else None,
+            "not_observed": ["weights/logit reload parity (use runtime)", "next optimizer update parity", "exact training continuation"]}
+
+
+_SOURCE_ENDPOINT_COUNTS = (
+    "placed_records", "cropped_records", "input_positions", "target_positions",
+    "supervised_targets", "supervised_positive_byte_positions", "distinct_touched_locators",
+    "distinct_complete_locators", "distinct_partial_locators",
+)
+_MASK_ENDPOINT_COUNTS = ("loss_valid_targets", "ignored_targets", "pad_target_positions")
+
+
+def _endpoint_snapshot(artifact, step):
+    """Aggregate additive counts without pretending rank-local IDs are globally unique."""
+    layout = Layout(**artifact["layout"])
+    stream = artifact["stream"]
+    if (artifact.get("resume") or step <= 0 or stream.get("training_comparable_through_batch", 0) < step * layout.accumulation):
+        return None
+    rank_snapshots = [rank["horizons"].get(str(step)) for rank in stream["per_rank"].values()]
+    if not all(snapshot is not None for snapshot in rank_snapshots):
+        return None
+    totals, sources, repeats = Counter(), defaultdict(Counter), defaultdict(Counter)
+    for snapshot in rank_snapshots:
+        expected = step * layout.seq_len * layout.microbatch * layout.accumulation
+        if snapshot["padded_target_positions"] != expected or snapshot["padded_input_positions"] != expected:
+            raise ValueError("exposure milestone positions do not match the checkpoint layout")
+        totals["padded_positions"] += expected
+        if artifact["stage"] == "sft":
+            for k in _MASK_ENDPOINT_COUNTS:
+                totals[k] += snapshot.get(k, 0)
+        for source, row in snapshot["sources"].items():
+            sources[source].update({k: row.get(k, 0) for k in _SOURCE_ENDPOINT_COUNTS})
+            repeats[source].update({int(n): count for n, count in row["repeat_histogram"].items()})
+    for source, counts in sources.items():
+        histogram = repeats[source]
+        if sum(n * count for n, count in histogram.items()) != counts["placed_records"]:
+            raise ValueError("placement count does not reconcile with rank-local repeat histogram")
+        counts["repeat_placements"] = sum((n - 1) * count for n, count in histogram.items())
+    return {"totals": dict(totals), "sources": {source: {**counts, "repeat_histogram_rank_local": dict(sorted(repeats[source].items()))}
+                                                for source, counts in sources.items()},
+            "identity_scope": "additive sums of rank-local distinct counts and repeat histograms; not global distinct IDs"}
+
+
+def _matched_arm(artifact, meta_path, receipt_paths):
+    meta, checkpoint = _checkpoint(meta_path)
+    if checkpoint["model_sha256"] is None:
+        raise ValueError("matched exposure requires both checkpoint model files")
+    checks = _layout_check(meta, artifact)
+    if any(check["matches"] is False for check in checks.values()):
+        raise ValueError("checkpoint stage, mixture, source pins or layout disagree with the exposure trace")
+    layout = Layout(**artifact["layout"])
+    step = checkpoint["step"]
+    terminal = meta["compute_ledger"]["stages"][-1]
+    tokens = step * layout.positions_per_step
+    flops = terminal.get("flops")
+    if (step <= 0 or terminal.get("step") != step or terminal.get("tokens") != tokens
+            or type(flops) not in (float, int) or not math.isfinite(flops) or flops <= 0):
+        raise ValueError("checkpoint terminal stage must bind finite realized FLOPs and exact charged positions at its declared step")
+    stop = artifact["stream"]["stock_sft_completed_loop_steps_inferred"]
+    if stop is not None and step > stop:
+        raise ValueError("checkpoint is beyond the observed stock SFT stopping boundary")
+    consumed = (verify_consumed([_load_json(p) for p in receipt_paths], artifact, checkpoint)
+                if receipt_paths else None)
+    snapshot = _endpoint_snapshot(artifact, step)
+    exact = consumed is not None and consumed["start_step"] == 0
+    tag = terminal.get("model_tag")
+    stage = artifact["stage"]
+    ident = (f"{stage}:{tag}:{step}" if isinstance(tag, str) and tag and
+             not any(c.isspace() or c in ":/\\" for c in tag) else None)
+    return {"checkpoint": {**checkpoint, "stage": stage, "tag": tag}, "checkpoint_id": ident,
+            "source_revision": artifact["source_revision"], "inputs_sha256": artifact["inputs_sha256"],
+            "layout": artifact["layout"], "checkpoint_layout_checks": checks,
+            "layout_bound": all(c["matches"] is True for c in checks.values()),
+            "charged_positions": tokens, "stage_flops": flops, "endpoint": snapshot,
+            "endpoint_scope": ("not_observed" if snapshot is None else "matched_to_consumed_receipts" if exact
+                               else "emitted_checkpoint_layout"), "consumed_boundary": consumed}
+
+
+def _rate_delta(left_count, right_count, left_denominator, right_denominator):
+    left = left_count / left_denominator if left_denominator else None
+    right = right_count / right_denominator if right_denominator else None
+    # Length-only expectation extrapolates the left rate, not outcome or source ID.
+    expected = None if left is None else left * (right_denominator - left_denominator)
+    change = right_count - left_count
+    return {"left_count": left_count, "right_count": right_count, "left_rate": left, "right_rate": right,
+            "rate_delta": right - left if left is not None and right is not None else None,
+            "count_delta": change, "expected_count_delta_at_left_rate": expected,
+            "count_delta_beyond_left_rate": change - expected if expected is not None else None}
+
+
+def _endpoint_delta(left, right):
+    if left is None or right is None:
+        return None
+    a, b = left["totals"]["padded_positions"], right["totals"]["padded_positions"]
+    mask = {key: _rate_delta(left["totals"][key], right["totals"][key], a, b)
+            for key in left["totals"].keys() & right["totals"].keys() if key in _MASK_ENDPOINT_COUNTS}
+    sources = {}
+    for name in sorted(left["sources"].keys() | right["sources"].keys()):
+        l, r = left["sources"].get(name, {}), right["sources"].get(name, {})
+        sources[name] = {
+            "target_share": _rate_delta(l.get("target_positions", 0), r.get("target_positions", 0), a, b),
+            "repeat_placement_share": _rate_delta(l.get("repeat_placements", 0), r.get("repeat_placements", 0),
+                                                 l.get("placed_records", 0), r.get("placed_records", 0)),
+            "rank_local_coverage_delta": {k: r.get(k, 0) - l.get(k, 0) for k in _SOURCE_ENDPOINT_COUNTS if k.startswith("distinct_")},
+        }
+    return {"padded_positions_delta": b - a, "sft_masks": mask, "sources": sources}
+
+
+def _run_exposure_match(args):
+    if not (0 <= args.flop_relative_tolerance < 1 and 0 < args.minimum_share_shift <= 1):
+        raise ValueError("FLOP relative tolerance must be in [0, 1); minimum share shift must be in (0, 1]")
+    left, left_hash = _load_json_with_sha256(args.left)
+    right, right_hash = _load_json_with_sha256(args.right)
+    if left["stage"] != right["stage"]:
+        raise ValueError("matched-FLOP exposure needs two endpoints of the same stage")
+    l = _matched_arm(left, args.left_checkpoint_meta, args.left_consumed_receipt)
+    r = _matched_arm(right, args.right_checkpoint_meta, args.right_consumed_receipt)
+    common_step = min(l["checkpoint"]["step"], r["checkpoint"]["step"]) if l["layout"] == r["layout"] else None
+    through_batch = None if common_step is None else common_step * l["layout"]["accumulation"]
+    comparison = compare_streams(left, right, through_batch=through_batch)
+    common_complete = (through_batch is not None and len(comparison["common_batches_per_rank"]) == l["layout"]["world_size"]
+                       and all(n == through_batch for n in comparison["common_batches_per_rank"].values()))
+    exact = all(arm["endpoint_scope"] == "matched_to_consumed_receipts" and arm["layout_bound"] for arm in (l, r))
+    common = {"completed_step": common_step, "complete": common_complete, "comparison": comparison,
+              "scope": ("not_observed" if comparison["result"] in {"incompatible_layout", "no_overlap", "diagnostic_only"}
+                        else "matched_to_consumed_receipts" if exact and common_complete else "emitted_tensors")}
+    extensions = {}
+    for name, artifact, arm in (("left", left, l), ("right", right, r)):
+        prefix_snapshot = None if common_step is None else _endpoint_snapshot(artifact, common_step)
+        extensions[name] = _endpoint_delta(prefix_snapshot, arm["endpoint"])
+    delta = _endpoint_delta(l["endpoint"], r["endpoint"])
+    shifts = {}
+    if delta is not None:
+        for name, source in delta["sources"].items():
+            for metric in ("target_share", "repeat_placement_share"):
+                change = source[metric]["rate_delta"]
+                if change is not None and abs(change) >= args.minimum_share_shift:
+                    shifts[f"{name}:{metric}"] = change
+        for name, row in delta["sft_masks"].items():
+            change = row["rate_delta"]
+            if change is not None and abs(change) >= args.minimum_share_shift:
+                shifts[name] = change
+    gap = abs(l["stage_flops"] - r["stage_flops"]) / max(l["stage_flops"], r["stage_flops"])
+    matched = gap <= args.flop_relative_tolerance
+    recommendation = None
+    if comparison["result"] == "mismatch":
+        recommendation = ("localize_consumed_prefix_divergence" if common["scope"] == "matched_to_consumed_receipts"
+                          else "localize_emitted_prefix_divergence")
+    elif matched and shifts:
+        recommendation = ("matched_position_contrast" if exact and common_complete and comparison["result"] == "match"
+                          else "verify_consumed_before_follow_up")
+    return {"schema_version": 1, "tool": "exposure-match", "run_id": args.run_id, "source_revision": source_revision(),
+            "scope": "checkpoint-bound stage FLOPs, measured emitted exposure, optional exact consumed digest receipts",
+            "status": "ok" if matched and exact and common_complete and delta is not None else "partial",
+            "stage": left["stage"], "arms": {"left": l, "right": r},
+            "endpoint_evidence_scope": "matched_to_consumed_receipts" if exact else "emitted_or_unobserved",
+            "artifacts": {"left_sha256": left_hash, "right_sha256": right_hash},
+            "matched_flops": {"left_flops": l["stage_flops"], "right_flops": r["stage_flops"],
+                              "relative_gap": gap, "tolerance": args.flop_relative_tolerance, "within_tolerance": matched},
+            "shared_prefix": common, "endpoint_delta": delta, "extensions_from_shared_prefix": extensions,
+            "follow_up": {"recommendation": recommendation, "minimum_share_shift": args.minimum_share_shift, "observed_shifts": shifts,
+                          "scope": "exposure contrast only; no performance effect or exact continuation is established"}}
+
+
+def register(subparsers):
+    for command, stage in (("exposure-pt", "base"), ("exposure-sft", "sft")):
+        parser = subparsers.add_parser(command, help="Observe actual stock loader tensors and exposure")
+        parser.add_argument("--mixture", required=True)
+        for field in ("seq-len", "microbatch", "world-size", "accumulation", "horizon"):
+            parser.add_argument(f"--{field}", type=int, required=True)
+        parser.add_argument("--milestone", type=int, action="append", default=[], help="Additional relative completed-loop step to summarize")
+        parser.add_argument("--max-batches", type=int, default=8, help="Maximum actual microbatches per rank (default: 8)")
+        parser.add_argument("--start-batch", type=int, default=1, help="Discard earlier per-batch digests, not earlier loader work")
+        if stage == "base":
+            parser.add_argument("--resume-meta", help="Start from the checkpoint's stock approximate fetch cursor")
+        else:
+            parser.add_argument("--num-iterations", type=int, default=-1,
+                                help="Actual SFT trainer stop cap, distinct from the observation horizon (-1 = one pass)")
+        parser.set_defaults(handler=_run_exposure, command=command, stage=stage)
+    parser = subparsers.add_parser("replay", help="Compare rank-aligned exposure digests and optionally validate a checkpoint boundary")
+    parser.add_argument("--left", required=True)
+    parser.add_argument("--right", required=True)
+    parser.add_argument("--checkpoint-meta", help="Explicit meta_STEP.json with sibling model and optimizer shards")
+    parser.add_argument("--consumed-receipt", action="append", default=[], help="Rank-local exact receipt JSON; repeat for every rank")
+    parser.add_argument("--expect", choices=("match", "difference", "either"), default="match")
+    parser.set_defaults(handler=_run_replay)
+    parser = subparsers.add_parser("exposure-match", help="Compare checkpoint-bound matched-FLOP exposure endpoints and shared prefix")
+    for arm in ("left", "right"):
+        parser.add_argument(f"--{arm}", required=True, help="Emitted exposure receipt for this arm")
+        parser.add_argument(f"--{arm}-checkpoint-meta", required=True)
+        parser.add_argument(f"--{arm}-consumed-receipt", action="append", default=[], help="Repeat for each rank")
+    parser.add_argument("--flop-relative-tolerance", type=float, default=0.0, help="Predeclared stage FLOP gap / max arm FLOPs")
+    parser.add_argument("--minimum-share-shift", type=float, default=0.01, help="Material rate change for exposure follow-up")
+    parser.set_defaults(handler=_run_exposure_match)
