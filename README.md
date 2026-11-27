@@ -536,6 +536,23 @@ confirmed that one new Web document contained a verified equality and
 reached the inputs in full. This comparison measures document exposure;
 we have not compared model scores for these mixtures.
 
+Two independent, stratified quality samples covered 64 fifth-shard raw
+documents and 64 built append documents. A separate scan of all 1,038,229
+appended documents found four metadata-only media revision pages and one
+missing-page shell under strict whole-document rules; 218 cue-only
+lookalikes did not match. At 2,642,411,520 targets, one of the five was
+delivered whole, one was fetched but not delivered whole, and three were
+unreached. The samples were not a factual accuracy audit. Receipt SHA-256
+prefixes: physical acceptance `f8f11eff9d2e90f4`, shell census
+`99f7fefc7c5774a7`.
+
+These findings do not support a broad Web filter or a new subset for a
+specific task. The separate evidence for worked FineMath and checked
+CodeParrot examples does not extend to this Web append. Changing which
+documents stock preparation selects can reorder the append and change
+what the loader reaches, so the measured exposure applies only to this
+build. FineWeb5 remains an optional breadth source.
+
 On a machine with sufficient space for the additional raw shard, stock
 outputs and builder spill, acquire and verify the pinned raw files using the
 stock catalog API, then build only the optional alias. From the repo root:
@@ -1051,6 +1068,9 @@ Checklist:
 ---
 
 ## 12. Ideas to get you started
+
+For planning, see the [architecture candidates](docs/architecture-candidates.md),
+[diagnostic toolbox](docs/diagnostic-toolbox.md), and [experiment plan](docs/experiment-plan.md).
 
 * **Where is the compute-optimal model for *this* objective?** Chinchilla-style iso-FLOP curves on validation
   *accuracy* rather than loss. Downstream accuracy may favor over-training a smaller model.
