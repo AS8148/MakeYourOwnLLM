@@ -134,8 +134,8 @@ def prepare(args):
                             annotations_sha256=args.annotations_sha256, items=items)
 
 
-def load(base, slot, panel, revision):
-    """Read each pinned JSON artifact exactly once, retaining only the declared contrast's memberships."""
+def load(base, slot, panel, revision, *, tables=None):
+    """Read pinned plan/table bytes, retaining only the declared contrast's memberships."""
     path = base / slot["manifest"]
     plan_pin = slot.get("manifest_sha256")
     plan = _pinned_object(path, plan_pin)
@@ -162,7 +162,12 @@ def load(base, slot, panel, revision):
             for pair in pairs) and len({pair["seed"] for pair in pairs}) == len(pairs), "invalid predeclared strata pairs")
     strata_slot = plan["strata"]
     strata_pin = strata_slot.get("receipt_sha256")
-    strata = _pinned_object(path.parent / strata_slot["receipt"], strata_pin)
+    table_key = ((path.parent / strata_slot["receipt"]).resolve(), strata_pin)
+    if tables is None:
+        tables = {}
+    if table_key not in tables:
+        tables[table_key] = _pinned_object(*table_key)
+    strata = tables[table_key]
     require(all(strata.get(k) == v for k, v in bound.items()) and strata.get("tool") == "item-strata"
             and strata.get("status") == "ok" and strata.get("renderer_sources_sha256") == _renderer_pins()
             and strata.get("tokenizer_sha256") == _focused_tokenizer_sha256()
@@ -194,16 +199,40 @@ def load(base, slot, panel, revision):
 def launch_binding(args, panel, revision, ident, snapshot):
     manifest = getattr(args, "strata_prerun", None)
     pin = getattr(args, "strata_prerun_sha256", None)
+    plural = getattr(args, "strata_preruns", None) or []
     require((manifest is None) == (pin is None), "strata prerun requires both manifest and SHA-256")
-    if manifest is None:
+    require(manifest is None or not plural, "use either singular or repeatable strata prerun pins")
+    slots = plural or ([(manifest, pin)] if manifest is not None else [])
+    if not slots:
         return {}
     require(args.panel == "development", "item strata are development only")
-    plan, binding, _ = load(Path(), {"manifest": manifest, "manifest_sha256": pin}, panel, revision)
-    require(any(ident in (pair["candidate"], pair["reference"]) for pair in plan["pairs"]),
-            "official launch checkpoint was not declared in the strata prerun")
-    require(snapshot["tokenizer"]["sha256"] == binding["tokenizer_sha256"], "strata tokenizer differs from the launch")
-    length = official.read_object(Path(snapshot["metadata"]["path"])).get("model_config", {}).get("sequence_len")
-    return {"strata_binding": binding, "model_context_tokens": length if count(length) and length > 0 else None}
+    bindings, contrast_ids, tables = {}, set(), {}
+    for path, pin in slots:
+        require(digest(pin) and pin not in bindings, "duplicate or invalid strata prerun SHA-256")
+        plan, binding, _ = load(Path(), {"manifest": path, "manifest_sha256": pin}, panel, revision, tables=tables)
+        require(plan["contrast_id"] not in contrast_ids, "duplicate strata contrast ID on one official launch")
+        require(any(ident in (pair["candidate"], pair["reference"]) for pair in plan["pairs"]),
+                "official launch checkpoint was not declared in the strata prerun")
+        require(snapshot["tokenizer"]["sha256"] == binding["tokenizer_sha256"], "strata tokenizer differs from the launch")
+        contrast_ids.add(plan["contrast_id"])
+        bindings[pin] = binding
+    metadata = _pinned_object(Path(snapshot["metadata"]["path"]), snapshot["metadata"]["sha256"])
+    length = (metadata.get("model_config") or {}).get("sequence_len")
+    fields = {"model_context_tokens": length if count(length) and length > 0 else None}
+    if len(bindings) == 1:
+        return dict(fields, strata_binding=next(iter(bindings.values())))
+    return dict(fields, strata_bindings=bindings)
+
+
+def matches_launch(arm, binding):
+    plural = arm.get("strata_bindings")
+    singular = arm.get("strata_binding")
+    if plural is not None and (singular is not None or not isinstance(plural, dict)):
+        return False
+    observed = singular if plural is None else plural.get(binding["manifest_sha256"])
+    context = arm.get("model_context_tokens")
+    return (observed == binding and arm["source_and_tokenizer"]["tokenizer_sha256"] == binding["tokenizer_sha256"]
+            and (context is None or count(context) and context > 0))
 
 
 def compare_seed(members, arms, rows, seed, slots, base):

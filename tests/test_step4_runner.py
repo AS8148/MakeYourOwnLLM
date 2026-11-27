@@ -41,6 +41,38 @@ class RunnerTests(unittest.TestCase):
         self.manifest.update(source_revision=REVISION, cache_dir=str(self.tmp / "model cache"),
                              evidence_dir=str(self.tmp / "evidence space; no shell"))
 
+    def test_primary_and_deliberate_solo_manifests_capture_exact_endpoints(self):
+        first, second, solo = (render(decision.read_object(EXAMPLE.with_name(f"step4-{name}.json")))
+                               for name in ("c0", "c1", "c0-solo"))
+        for plan, other, pt_steps in ((first, second, 616), (second, first, 659)):
+            pt, sft = plan["stages"]
+            self.assertTrue(plan["selection_bound"])
+            self.assertEqual(plan["reference_checkpoint_id"], other["stages"][1]["checkpoint_id"])
+            self.assertEqual(sft["parent"], pt["checkpoint_id"])
+            self.assertEqual((pt["positions"], sft["positions"]), (pt_steps * 524288, 127 * 32768))
+            for stage, steps in ((pt, pt_steps), (sft, 127)):
+                kind = stage["checkpoint_id"].split(":")[0]
+                self.assertEqual(flag(stage["argv"], "consumed-max-steps"), str(steps))
+                self.assertEqual(flag(stage["argv"], "consumed-receipts"), str(Path(plan["evidence_dir"]) / f"{kind}-consumed"))
+        self.assertNotIn("reference_checkpoint_id", solo)
+        self.assertEqual(solo["stages"], first["stages"])
+        self.assertEqual(solo["planned_lineage_flops"], first["planned_lineage_flops"])
+
+    def test_timing_only_opt_out_has_no_tensor_capture(self):
+        for stage in render(self.manifest | {"selection_bound": False})["stages"]:
+            self.assertNotIn("--consumed-receipts", stage["argv"])
+            self.assertNotIn("--consumed-max-steps", stage["argv"])
+        implicit = {k: v for k, v in self.manifest.items() if k != "selection_bound"}
+        compared = render(implicit)
+        self.assertTrue(compared["selection_bound"])
+        self.assertEqual(flag(compared["stages"][0]["argv"], "consumed-max-steps"), "616")
+        del implicit["reference_checkpoint_id"]
+        self.assertFalse(render(implicit)["selection_bound"])
+        with self.assertRaisesRegex(ValueError, "selection_bound must be a boolean"):
+            render(self.manifest | {"selection_bound": 1})
+        with self.assertRaisesRegex(ValueError, "equal to planned steps"):
+            render(self.manifest | {"pt": self.manifest["pt"] | {"observe": {"consumed_max_steps": 615}}})
+
     def test_real_model_estimates_and_commands(self):
         cases = (
             ("C0", 773851824, {"depth": "12", "aspect-ratio": "64"}),
@@ -409,6 +441,36 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             render(evaluation)
 
+    def test_development_passes_all_strata_pins_without_rescoring(self):
+        checkpoint = self._pinned_checkpoint()
+        suite = self.tmp / "development"
+        suite.mkdir()
+        panel, bodies = decision.build_partitions(ex.ROOT / ex.RELEASED)
+        for name, body in bodies["development"].items():
+            (suite / name).write_bytes(body)
+        evaluation = {k: self.manifest[k] for k in (*ex.COMMON, "source_revision", "layout")}
+        slots = []
+        for name in ("c5-c0", "c9-c5"):
+            path = self.tmp / name
+            slots.append({"path": str(path), "sha256": write_json(path, {"contrast": name})})
+        evaluation.update(action="evaluate", checkpoint=checkpoint, strata_preruns=slots,
+                          development={"path": str(suite), "panel_sha256": panel["panels"]["development"]["panel_sha256"]})
+        argv = render(evaluation)["commands"]["official"]
+        self.assertEqual(argv[-6:], ["--strata-preruns", slots[0]["path"], slots[0]["sha256"],
+                                     "--strata-preruns", slots[1]["path"], slots[1]["sha256"]])
+        with self.assertRaisesRegex(ValueError, "not both"):
+            render(evaluation | {"strata_prerun": slots[0]})
+        Path(slots[1]["path"]).write_text("{}")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            render(evaluation)
+        # A deliberately preregistered solo run must not acquire a post hoc reference.
+        result = Path(checkpoint["result"]["path"])
+        checkpoint["result"]["sha256"] = write_json(result, decision.read_object(result) | {"selection_bound": True})
+        del evaluation["strata_preruns"]
+        with self.assertRaisesRegex(ValueError, "keep the completed branch's preregistered reference"):
+            render(evaluation | {"reference_checkpoint_id": "sft:post_hoc:127"})
+        self.assertNotIn("reference_checkpoint_id", render(evaluation))
+
     def test_extra_sft_and_stock_rl_keep_same_pinned_parent(self):
         checkpoint = self._pinned_checkpoint()
         follow = {k: self.manifest[k] for k in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
@@ -444,6 +506,149 @@ class RunnerTests(unittest.TestCase):
         follow["rl"]["data_fingerprints"]["mbpp"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "each active official prepared stream"):
             render(follow)
+
+    def _rl_priced_sft(self):
+        parent = self._pinned_checkpoint()
+        context = render(self.manifest)
+        cap = 823 * 773851824 * 32768 + 9
+        lineage = context["planned_lineage_flops"] + cap
+        terminal = dict(checkpoint_id="rl:fixed_probe:3", checkpoint_sha256="c" * 64, metadata_sha256="d" * 64)
+        result = {k: context[k] for k in ("schema_version", "source_revision", "cache_dir", "lock_sha256", "candidate",
+                                           "seed", "model_config", "layout")}
+        result.update(action="rl", run_id="fixed_probe", scope="completed_explicit_experiment_launch", sft_v9_max_copies=2,
+                      checkpoints=[terminal | {"lineage_flops": lineage, "rl_manifest_sha256": "e" * 64}])
+        accounting = terminal | dict(
+            schema_version=1, tool="rl-accounting", status="ok", scope="observed_fixed_rl_full_stream",
+            selected_checkpoint_is_terminal=True, terminal_checkpoint_id=terminal["checkpoint_id"],
+            run_id=result["run_id"], source_revision=REVISION, world_size=1, tokenizer_sha256=context["tokenizer_sha256"],
+            manifest_sha256="e" * 64, flops=cap, rollout_flops=cap - 32, policy_gradient_flops=32,
+            lineage_flops_using_inherited_ledger=lineage, parent={k: parent[k] for k in ex.CHECKPOINT_BINDING},
+        )
+        follow = {k: self.manifest[k] for k in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
+        follow.update(action="sft", parent=parent, reference_checkpoint_id=parent["checkpoint_id"],
+                      selection_bound=True, run_id="extra_v9", sft=dict(tag="extra_v9", recipe="v9",
+                         device_batch_size=2, load_optimizer=1))
+        return follow, result, accounting
+
+    def _pin_rl_cost(self, follow, result, accounting, *, stem="fixture"):
+        path = self.tmp / f"{stem}-reconciled-rl.json"
+        result["rl_accounting"] = {"path": str(path), "sha256": write_json(path, accounting)}
+        path = self.tmp / f"{stem}-completed-rl.json"
+        follow["sft"]["rl_cost"] = {"path": str(path), "sha256": write_json(path, result)}
+        return follow
+
+    def test_rl_cost_is_exact_digest_pinned_and_cannot_cross_siblings(self):
+        follow, result, accounting = self._rl_priced_sft()
+        plan = render(self._pin_rl_cost(follow, result, accounting))
+        (stage,) = plan["stages"]
+        self.assertEqual(flag(stage["argv"], "num-iterations"), "823")
+        self.assertEqual(flag(stage["argv"], "consumed-max-steps"), "823")
+        self.assertEqual(stage["shortfall_flops"], 9)
+        self.assertEqual(plan["rl_cost"]["flops"], accounting["flops"])
+        self.assertEqual(plan["rl_cost"]["parent"], accounting["parent"])
+        with self.assertRaisesRegex(ValueError, "successful pinned V9 replay"):
+            ex.execute(plan, follow, "a" * 64, None, None)
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            render(follow | {"sft": follow["sft"] | {"cap_flops": accounting["flops"]}})
+        for key in ex.CHECKPOINT_BINDING:
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "exact same SFT parent"):
+                render(self._pin_rl_cost(follow, result, accounting | {"parent": accounting["parent"] | {key: "different"}}))
+        with self.assertRaisesRegex(ValueError, "reconciled terminal"):
+            render(self._pin_rl_cost(follow, result, accounting | {"status": "partial"}))
+        with self.assertRaisesRegex(ValueError, "incremental and inherited"):
+            render(self._pin_rl_cost(follow, result, accounting | {"flops": accounting["flops"] + 1}))
+        self._pin_rl_cost(follow, result, accounting)
+        Path(result["rl_accounting"]["path"]).write_text("{}")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            render(follow)
+
+    def _write_v9_replay_fixture(self, plan, argv, *, covered):
+        (stage,) = plan["stages"]
+        layout = {"seq_len": 1024, "microbatch": 2, "world_size": 1, "accumulation": 16}
+        steps = stage["user_config"]["num_iterations"]
+        stop = steps if covered else 127
+        batches = stop * layout["accumulation"]
+        write_json(Path(flag(argv, "output")), {
+            "schema_version": 1, "tool": "exposure-sft", "stage": "sft", "basis": "emitted", "resume": None,
+            "status": "ok" if covered else "partial", "layout": layout, "stock_sft_num_iterations": steps,
+            "run_id": plan["run_id"], "source_revision": REVISION,
+            "stream": {"stock_sft_completed_loop_steps_inferred": stop, "min_batches_per_rank": batches + 1,
+                       "training_comparable_through_batch": batches},
+            "inputs": {"mixture": flag(argv, "mixture"), "tokenizer_sha256": plan["tokenizer_sha256"],
+                       "token_bytes_sha256": plan["token_bytes_sha256"],
+                       "sources": {k: {"fingerprint": v} for k, v in stage["data"]["sft"].items()}},
+        })
+        return 0.25
+
+    def test_rl_cost_replay_requires_clean_source_at_capture_and_publication(self):
+        follow, result, accounting = self._rl_priced_sft()
+        plan = render(self._pin_rl_cost(follow, result, accounting))
+        dirty = b" M scripts/diagnostics/exposure.py\n"
+        with patch.object(ex, "source_revision", return_value=REVISION), \
+                patch.object(ex, "_tokenizer"), patch.object(ex.subprocess, "check_output", return_value=dirty), \
+                patch.object(ex, "_run") as run:
+            directory = self.tmp / "blocked-before-start"
+            with self.assertRaisesRegex(ValueError, "committed, clean executable source tree"):
+                ex._plan_rl_sft_replay(plan, follow, directory)
+            run.assert_not_called()
+            self.assertFalse(directory.exists())
+        for covered in (True, False):
+            with self.subTest(covered=covered), patch.object(ex, "source_revision", return_value=REVISION), \
+                    patch.object(ex, "_tokenizer"), \
+                    patch.object(ex.subprocess, "check_output", side_effect=[b"", dirty]) as status, \
+                    patch.object(ex, "_run", side_effect=lambda root, env, argv, log:
+                                 self._write_v9_replay_fixture(plan, argv, covered=covered)) as run:
+                directory = self.tmp / f"blocked-before-publication-{covered}"
+                with self.assertRaisesRegex(ValueError, "committed, clean executable source tree"):
+                    ex._plan_rl_sft_replay(plan, follow, directory)
+                self.assertEqual(status.call_count, 2)
+                self.assertEqual(run.call_count, 1 if covered else 2)
+                self.assertEqual(list(directory.iterdir()), [])
+
+    def test_rl_cost_replay_stops_at_first_feasible_copy_or_reports_infeasible(self):
+        follow, result, accounting = self._rl_priced_sft()
+        plan = render(self._pin_rl_cost(follow, result, accounting))
+        (stage,) = plan["stages"]
+        self.assertEqual(plan["v9_replay"], {"max_copies": 2})
+        v9 = stage["user_config"]["mixture"]
+        layout = {"seq_len": 1024, "microbatch": 2, "world_size": 1, "accumulation": 16}
+        sized = 823 * layout["accumulation"]
+        mixtures = []
+
+        def generate(root, env, argv, log):
+            self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
+            self.assertEqual(env["NANOCHAT_BASE_DIR"], plan["cache_dir"])
+            self.assertIn("exposure-sft", argv)
+            self.assertEqual(flag(argv, "max-batches"), str(sized + 1))
+            self.assertEqual(log, Path(flag(argv, "output")).with_suffix(".log"))
+            mixture = flag(argv, "mixture")
+            mixtures.append(mixture)
+            return self._write_v9_replay_fixture(plan, argv, covered=mixture == v9 + "," + v9)
+
+        with patch.object(ex, "source_revision", return_value=REVISION), patch.object(ex, "_tokenizer"), \
+                patch.object(ex.subprocess, "check_output", return_value=b""), patch.object(ex, "_run", side_effect=generate):
+            final = ex._plan_rl_sft_replay(plan, follow, self.tmp / "replays")
+            self.assertEqual(mixtures, [v9, v9 + "," + v9])
+            resolved = render(final)
+            self.assertEqual(resolved["v9_replay"]["copies"], 2)
+            self.assertEqual(resolved["stages"][0]["user_config"]["mixture"], mixtures[-1])
+            self.assertEqual(resolved["stages"][0]["shortfall_flops"], 9)
+            summary = decision.read_object(self.tmp / "replays" / "replay-plan.json")
+            self.assertEqual(summary["selected_copies"], 2)
+            self.assertEqual([attempt["elapsed_seconds"] for attempt in summary["attempts"]], [0.25, 0.25])
+            self.assertEqual(summary["attempts"][-1]["min_emitted_batches_per_rank"], sized + 1)
+            bounded = self._pin_rl_cost(deepcopy(follow), result | {"sft_v9_max_copies": 1}, accounting, stem="short")
+            with self.assertRaisesRegex(ValueError, "selected V9 replay exceeds the preregistered"):
+                render(bounded | {"sft": bounded["sft"] | {"v9_replay": final["sft"]["v9_replay"]}})
+            mixtures.clear()
+            with self.assertRaisesRegex(ValueError, "infeasible.*within 1 copies"):
+                ex._plan_rl_sft_replay(render(bounded), bounded, self.tmp / "exhausted")
+            self.assertEqual(mixtures, [v9])
+            self.assertEqual(decision.read_object(self.tmp / "exhausted" / "replay-plan.json")["status"], "infeasible")
+        pinned = final["sft"]["v9_replay"]["receipt"]
+        Path(pinned["path"]).write_text("{}")
+        with self.assertRaisesRegex(ValueError, "digest mismatch"):
+            render(final)
 
     def test_base_parent_sft_receipt_can_feed_stock_rl(self):
         checkpoint = self._pinned_checkpoint(kind="base")

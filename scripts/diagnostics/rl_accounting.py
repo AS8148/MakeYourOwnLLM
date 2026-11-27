@@ -1,8 +1,9 @@
 """Opt-in, trusted-local accounting for unchanged scripts.chat_rl.
 
 Capture reads the stock module's accounting lines and the problem-stream and
-checkpoint-save return boundaries. It writes geometry and IDs, not token contents,
-with one buffered JSONL record per completed rank step. It does not hook rewards
+checkpoint-save return boundaries. It writes geometry, problem IDs, shifted mask
+counts, centered advantages and Python learning rates, not token contents.
+It buffers one JSONL record per completed rank step and does not hook rewards
 or change inputs, and observation does not synchronize the device.
 Input/periodic checkpoint hashes and Python tracing/I/O are observational overhead;
 this is not a throughput benchmark. Seal only after every rank has exited.
@@ -17,6 +18,7 @@ from contextlib import ExitStack, redirect_stdout
 from fractions import Fraction
 from functools import lru_cache
 import hashlib
+from itertools import islice
 import json
 import math
 import os
@@ -45,7 +47,10 @@ CHECKPOINT_DIRS = {"base": "base_checkpoints", "sft": "chatsft_checkpoints", "rl
 PROBLEMS, SAMPLES, TRAIN_ROWS, MAX_NEW = 16, 16, 32, 256
 CAP = 3 * 10**18
 MAX_RECORD = 16 * 1024
-FORMAT = "fixed-chat-rl-rank-v2"
+FORMAT = "fixed-chat-rl-rank-v3"
+CREDIT_SCOPE = "observed_fixed_rl_selected_prefix"
+CREDIT_FIELDS = ("updates", "positive_lr_updates", "valid_targets", "nonzero_credit_targets",
+                 "positive_lr_nonzero_credit_updates", "positive_lr_nonzero_credit_targets")
 ISOLATION = {"scope": "operator_attested_external_isolation", "network_disabled": True,
              "isolated_from_host_and_secrets": True, "pinned_inputs_immutable": True, "verified_by_tool": False}
 PREFLIGHT_SCOPE = "all_built_rl_prompt_extrema_and_meta_graph"
@@ -325,8 +330,8 @@ class _RankWriter:
         _require(len(line) < MAX_RECORD, "RL accounting record exceeds its compact format")
         self.handle.write(line + b"\n")
 
-    def step(self, step, domain, problem_ids, batch_digest, prompts, decode, rows, batches, debit, done, flops):
-        self.write([step, domain, problem_ids, batch_digest, prompts, decode, rows, batches, debit, done, flops])
+    def step(self, step, domain, problem_ids, batch_digest, prompts, decode, rows, batches, debit, done, flops, credit):
+        self.write([step, domain, problem_ids, batch_digest, prompts, decode, rows, batches, debit, done, flops, credit])
 
     def save(self, step, binding):
         self.write(["save", step, binding])
@@ -351,6 +356,8 @@ def _trace_lines(source):
             anchors["rows"] = node.lineno
         elif ast.unparse(node.value.func) == "wandb_run.log":
             anchors["step"] = node.lineno
+        elif ast.unparse(node.value.func) == "optimizer.step":
+            anchors["lr"] = node.lineno
     for node in ast.walk(loop):
         if isinstance(node, ast.AugAssign) and ast.unparse(node.value) == "train_flops(model, inputs.numel())":
             anchors["batch"] = node.lineno
@@ -359,7 +366,7 @@ def _trace_lines(source):
             anchors["load"] = node.lineno
         if isinstance(node, ast.Expr) and ast.unparse(node.value) == "pool.shutdown()":
             anchors["saved"] = node.lineno
-    _require(anchors.keys() == {"load", "start", "generation", "rows", "batch", "step", "saved"},
+    _require(anchors.keys() == {"load", "start", "generation", "rows", "batch", "lr", "step", "saved"},
              "fixed RL accounting anchors changed")
     return {line: name for name, line in anchors.items()}
 
@@ -448,17 +455,27 @@ class _Observer:
             self.decode = values["decode_steps"]
             self.problem_ids = [problem["id"] for problem in values["problems"]]
         elif kind == "rows":
-            self.rows = [len(tokens) for tokens, _, _ in values["rows"]]
+            self.rows, self.valid_targets, self.scaled_advantages = [], [], []
+            for tokens, mask, advantage in values["rows"]:
+                self.rows.append(len(tokens))
+                self.valid_targets.append(sum(islice(mask, 1, None)))
+                scaled = advantage * SAMPLES
+                _require(int(scaled) == scaled, "stock binary-reward advantage is not on the expected grid")
+                self.scaled_advantages.append(int(scaled))
             self.batches = []
         elif kind == "batch":
             self.batches.append(values["inputs"].numel())
+        elif kind == "lr":
+            # CPU Python group scalars immediately before the actual stock update.
+            self.rates = [[group["initial_lr"], group["lr"]] for group in values["optimizer"].param_groups]
         elif kind == "step":
             _require(values["step"] == self.step + 1, "stock RL step counter is discontinuous")
             self.step += 1
             self.writer.step(self.step, values["domain"], self.problem_ids, self.batch_digest,
                              self.prompts, self.decode, self.rows, self.batches, values["num_tokens"],
                              [values["done"][d] for d in DOMAINS],
-                             [values["flops"]["rollouts"], values["flops"]["policy_gradient"]])
+                             [values["flops"]["rollouts"], values["flops"]["policy_gradient"]],
+                             [self.valid_targets, self.scaled_advantages, values["num_valid"], self.rates])
         elif kind == "saved":
             self.saved = values["step"] == self.step
         return self.observe
@@ -638,9 +655,9 @@ def _step(reader, step, domain, done, model, unit, local, world, extrema):
 
     record = reader.read()
     rank = reader.rank
-    _require(isinstance(record, list) and len(record) == 11 and type(record[0]) is int and record[:2] == [step, domain],
+    _require(isinstance(record, list) and len(record) == 12 and type(record[0]) is int and record[:2] == [step, domain],
              f"RL step/rank/domain sequence mismatch at step {step}, rank {rank}")
-    _, _, ids, batch_digest, prompts, decode, rows, batches, debit, cumulative, flops = record
+    _, _, ids, batch_digest, prompts, decode, rows, batches, debit, cumulative, flops, credit = record
     groups = PROBLEMS // world
     _require(isinstance(ids, list) and len(ids) == groups and _digest(batch_digest)
              and all(isinstance(i, str) and re.fullmatch(r"(gsm8k|tinygsm|mbpp)/(0|[1-9][0-9]*)", i)
@@ -649,6 +666,11 @@ def _step(reader, step, domain, done, model, unit, local, world, extrema):
     _require(len(prompts) == len(decode) == groups and len(rows) == groups * SAMPLES
              and all(_int(n, 1) for n in prompts) and all(_int(n, 1) for n in rows)
              and all(_int(n, 1) and n <= MAX_NEW for n in decode), f"invalid RL prompt/decode/row geometry at step {step}, rank {rank}")
+    valid, advantages, denominator, rates = credit
+    _require(len(valid) == len(advantages) == len(rows) and _int(denominator, 1)
+             and all(_int(v) for v in valid) and denominator == max(1, sum(valid)),
+             "RL shifted policy target count disagrees with stock denominator")
+    _require(all(type(a) is int for a in advantages), "invalid RL centered advantage units")
     roll = 0
     for i, (prompt, calls) in enumerate(zip(prompts, decode)):
         source, index = ids[i].split("/")
@@ -657,6 +679,13 @@ def _step(reader, step, domain, done, model, unit, local, world, extrema):
                  "observed RL prompt falls outside its pinned all-built source extrema")
         group = rows[i * SAMPLES:(i + 1) * SAMPLES]
         _require(min(group) > prompt and max(group) == prompt + calls, "RL training row lengths disagree with decode duration")
+        lo, hi = i * SAMPLES, (i + 1) * SAMPLES
+        _require(all(v <= length - prompt for v, length in zip(valid[lo:hi], group, strict=True)),
+                 "RL valid target count includes the prompt or exceeds the policy row")
+        centered = advantages[lo:hi]
+        positives = sum(a > 0 for a in centered)
+        wanted = {SAMPLES - positives: positives, -positives: SAMPLES - positives} if positives else {0: SAMPLES}
+        _require(all(centered.count(a) == n for a, n in wanted.items()), "RL observed advantages are not centered binary rewards")
         charge = _generation_flops(model, {"prompt_tokens": prompt, "samples": SAMPLES, "decode_steps": calls})
         roll += charge
         local[0] += charge  # replay the stock binary64 ledger accumulation separately
@@ -672,7 +701,8 @@ def _step(reader, step, domain, done, model, unit, local, world, extrema):
              and all(_number(n) and int(n) == n and n <= 2**53 for n in cumulative)
              and all(cumulative[i] == done[d] for i, d in enumerate(DOMAINS) if d != domain),
              "RL cumulative debit is invalid or changed the wrong domain")
-    return debit, cumulative[DOMAINS.index(domain)], roll, sum(batches), ids, batch_digest
+    return (debit, cumulative[DOMAINS.index(domain)], roll, sum(batches), ids, batch_digest,
+            sum(valid), sum(v for v, a in zip(valid, advantages, strict=True) if a), rates)
 
 
 def _rounded_matches(observed, rank_values):
@@ -755,6 +785,8 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
     _require(set(path.parent.glob("rank-*.jsonl")) == set(rank_paths), "missing or unexpected RL rank streams")
     done = dict.fromkeys(DOMAINS, 0)
     budget = launch["budget"]
+    credit_domains = {d: dict.fromkeys(CREDIT_FIELDS, 0) for d in DOMAINS}
+    initial_rates = None
     rollout = padded = 0
     selected = None
     locals_by_rank = [[0.0, 0.0] for _ in pins]
@@ -767,10 +799,16 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
             domain = _expected_domain(done, budget)
             _require(domain is not None, "RL stream exceeds the scheduled token budgets")
             total, global_debit, global_digest = 0, None, None
+            valid = nonzero = 0
+            rates = None
             problem_sequence = [None] * PROBLEMS
             for reader, local in zip(readers, locals_by_rank, strict=True):
-                debit, observed, rank_roll, rank_padded, ids, batch_digest = _step(
+                (debit, observed, rank_roll, rank_padded, ids, batch_digest, rank_valid, rank_credit, rank_rates) = _step(
                     reader, step, domain, done, model, unit, local, world, proof["extrema"])
+                _require(rates is None or rank_rates == rates, "RL observed optimizer rates disagree across ranks")
+                rates = rank_rates
+                valid += rank_valid
+                nonzero += rank_credit
                 _require(global_digest is None or batch_digest == global_digest, "RL problem order disagrees across ranks")
                 global_digest = batch_digest
                 problem_sequence[reader.rank::world] = ids
@@ -782,6 +820,22 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
             _require(_sha(_encode(problem_sequence)) == global_digest, "RL problem order does not match the actual pre-shard batch")
             _require(global_debit == done[domain] + total, "RL all-reduced debit differs from exact sum of rank debits")
             done[domain] += total
+            _require(isinstance(rates, list) and rates and all(isinstance(pair, list) and len(pair) == 2
+                     and all(_number(x) for x in pair) for pair in rates), "invalid observed RL optimizer rates")
+            initial = [pair[0] for pair in rates]
+            _require(any(initial) and initial_rates in (None, initial), "RL initial optimizer rates changed across updates")
+            initial_rates = initial
+            multiplier = 1.0 - min(1.0, (float(done["math"]) + float(done["code"])) / (budget["math"] + budget["code"]))
+            _require(all(actual == start * multiplier for start, actual in rates),
+                     "observed RL rate differs from the fixed post-debit schedule")
+            positive = any(actual > 0 for _, actual in rates)
+            counts = credit_domains[domain]
+            counts["updates"] += 1
+            counts["positive_lr_updates"] += positive
+            counts["valid_targets"] += valid
+            counts["nonzero_credit_targets"] += nonzero
+            counts["positive_lr_nonzero_credit_updates"] += positive and nonzero > 0
+            counts["positive_lr_nonzero_credit_targets"] += nonzero if positive else 0
             if step % launch.get("save_every", 100) == 0 or step == terminal_steps:
                 boundary = _verify_save(readers, step, f"rl:{tag}:{step}", done, locals_by_rank)
                 if step == terminal_steps:
@@ -789,7 +843,7 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
                 if step == steps:
                     _require(boundary == [checkpoint_id, checkpoint_sha256, metadata_sha256, *_stock_charge(final)],
                              "RL selected checkpoint/metadata bind differs from observed stock save")
-                    selected = rollout, padded, dict(done)
+                    selected = rollout, padded, dict(done), {d: dict(counts) for d, counts in credit_domains.items()}
         for reader, pin in zip(readers, pins, strict=True):
             final_bind = terminal if reader.rank == 0 else None
             _require(reader.read() == ["end", terminal_steps, final_bind] and not reader.handle.read(1),
@@ -801,12 +855,14 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
     terminal_lineage_flops = inherited + rollout + padded * unit
     _require(terminal_lineage_flops <= CAP and terminal_lineage_flops <= bound["upper_lineage_flops"],
              "independent terminal RL charge with inherited ledger exceeds strict cap or conservative bound")
-    rollout, padded, done = selected
+    rollout, padded, done, selected_credit = selected
     policy = padded * unit
     exact_lineage_flops = inherited + rollout + policy
     return {"status": "ok", "scope": "observed_fixed_rl_full_stream", "flops": rollout + policy,
             "rollout_flops": rollout, "policy_gradient_flops": policy, "padded_positions": padded,
+            "trajectory_credit": {"scope": CREDIT_SCOPE, "domains": selected_credit},
             "lineage_flops_using_inherited_ledger": exact_lineage_flops, "stock_stage_flops": final["flops"],
+            "ledger": final,
             "domain_overshoot_tokens": {d: max(0, done[d] - budget[d]) for d in DOMAINS},
             "remaining_budget_tokens": {d: max(0, budget[d] - done[d]) for d in DOMAINS},
             "terminal_checkpoint_id": terminal[0], "terminal_steps": terminal_steps,
@@ -846,6 +902,8 @@ def _audit(args):
                         domain_tokens={d: int(final[f"{d}_tokens"]) for d in DOMAINS},
                         stock_rollout_flops=final["rollout_flops"], stock_stage_flops=final["flops"],
                         stock_lineage_flops=ledger["train_flops"], stock_lineage_within_cap=ledger["train_flops"] <= CAP,
+                        ledger=final,
+                        trajectory_credit={"scope": "not_observed", "domains": None},
                         full_stream="not_observed", padded_positions=None, independent_flops=None)
     _require(all((args.manifest_sha256, args.parent_checkpoint, args.parent_metadata, args.estimator)),
              "a full stream audit requires --manifest-sha256, --parent-checkpoint, --parent-metadata and --estimator")

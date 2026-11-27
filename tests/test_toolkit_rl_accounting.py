@@ -12,7 +12,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 
-from scripts.diagnostics import release, rl_accounting as accounting
+from scripts.diagnostics import decision, probes, release, rl_accounting as accounting
 
 
 class FullRLAccountingTest(unittest.TestCase):
@@ -136,6 +136,8 @@ class FullRLAccountingTest(unittest.TestCase):
                 else:
                     domain = "code"
                 domains[domain] += self.debit
+                multiplier = 1.0 - min(1.0, sum(domains.values()) / sum(self.budget.values()))
+                optimizer = NS(param_groups=[{"initial_lr": rate, "lr": rate * multiplier} for rate in (0.01, 0.005)])
                 sources = ("gsm8k",) if domain == "math" else ("tinygsm", "mbpp")
                 problems = [{"id": f"{sources[i % len(sources)]}/{step * 16 + i}"} for i in range(16)]
                 for rank, observer in enumerate(observers):
@@ -143,10 +145,19 @@ class FullRLAccountingTest(unittest.TestCase):
                     observer.dispatch(batch_frame, "call", None)(batch_frame, "return", problems)
                     emit(observer, "generation", prompts=[range(n) for n in prompts], decode_steps=decode,
                          problems=problems[rank::self.WORLD])
-                    emit(observer, "rows", rows=[(range(n), None, None) for n in rows])
+                    rows_with_masks = []
+                    for i, n in enumerate(rows):
+                        # Both ranks have supervised targets; only rank one gets centered credit.
+                        valid = 1 + int(rank == 1 and n - prompts[i // 16] > 1)
+                        mask = [0] * (n - valid) + [1] * valid
+                        advantage = ((15 if i % 16 == 0 else -1) / 16) if rank == 1 else 0.0
+                        rows_with_masks.append((range(n), mask, advantage))
+                    emit(observer, "rows", rows=rows_with_masks)
                     for n in padded:
                         emit(observer, "batch", inputs=NS(numel=lambda n=n: n))
+                    emit(observer, "lr", optimizer=optimizer)
                     emit(observer, "step", step=step, domain=domain, num_tokens=sum(rows), done=domains,
+                         num_valid=sum(sum(mask[1:]) for _, mask, _ in rows_with_masks),
                          flops={"rollouts": float(rank_rollout[rank] * step), "policy_gradient": float(rank_policy[rank] * step)})
                 if step % self.SAVE_EVERY == 0 or step == self.STEPS:
                     stage = {"stage": "rl", "model_tag": "candidate", "step": step, "uid": f"{step:032x}", "run": "dummy",
@@ -164,6 +175,7 @@ class FullRLAccountingTest(unittest.TestCase):
                     for observer in observers:
                         observer.dispatch(save_frame, "call", None)(save_frame, "return", None)
             self.stage, self.final_meta, self.final_pin = self.saves[self.STEPS]
+            self.terminal_domain = domain
             for observer in observers:
                 emit(observer, "saved", step=self.STEPS)
                 self.assertTrue(observer.saved)
@@ -192,8 +204,8 @@ class FullRLAccountingTest(unittest.TestCase):
         if reseal:
             self.reseal()
 
-    def release_proof(self, step, *, full_stream=True):
-        stage, meta, binding = self.saves[step]
+    def estimator(self, step):
+        _, _, binding = self.saves[step]
         runtime = self.base / "runtime.json"
         runtime.write_bytes(accounting._encode({
             "schema_version": 1, "tool": "runtime", "status": "ok", "source_revision": self.launch["source_revision"],
@@ -204,6 +216,11 @@ class FullRLAccountingTest(unittest.TestCase):
                                  "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
             "runtime": {"length": 8},
         }))
+        return runtime
+
+    def release_proof(self, step, *, full_stream=True):
+        stage, meta, binding = self.saves[step]
+        runtime = self.estimator(step)
         descriptor = {"estimator": {"receipt": runtime.name, "receipt_sha256": accounting.sha256_file(runtime)},
                       "rl_accounting": {"manifest": str(self.manifest.relative_to(self.base)),
                                         "manifest_sha256": accounting.sha256_file(self.manifest)}}
@@ -228,6 +245,81 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertIs(type(proof["flops"]), int)
         self.assertIsNone(self.release_proof(self.STEPS, full_stream=False))
 
+    def credit_probe(self, receipt, *, sha=None):
+        path = self.base / "verified.json"
+        path.write_bytes(accounting._encode(receipt))
+        return probes._rl_command(NS(accounting=path, accounting_sha256=sha or accounting.sha256_file(path),
+                                     run_id=self.launch["run_id"], observations=None, log=None, metadata=None))
+
+    def audit_receipt(self):
+        return accounting._audit(NS(command="rl-accounting", run_id=self.launch["run_id"],
+                                       checkpoint=self.final_model, metadata=self.final_meta_path,
+                                       manifest=self.manifest, manifest_sha256=accounting.sha256_file(self.manifest),
+                                       parent_checkpoint=self.parent_model, parent_metadata=self.parent_meta_path,
+                                       estimator=self.estimator(self.STEPS)))
+
+    def test_pinned_d06_accounting_credit_needs_no_tokens_and_excludes_zero_lr(self):
+        receipt = self.audit_receipt()
+        probe = self.credit_probe(receipt)
+        self.assertEqual((probe["scope"], probe["status"]), (accounting.CREDIT_SCOPE, "ok"))
+        self.assertEqual(probe["steps"], [])
+        domains = probe["domains"]
+        self.assertEqual(sum(row["updates"] for row in domains.values()), self.STEPS)
+        self.assertEqual(sum(row["positive_lr_updates"] for row in domains.values()), self.STEPS - 1)
+        self.assertEqual(sum(row["positive_lr_nonzero_credit_updates"] for row in domains.values()), self.STEPS - 1)
+        rank_one_prompts, _, rank_one_rows, _ = self.rank_geometry[1]
+        per_step_credit = sum(1 + (n - rank_one_prompts[i // 16] > 1) for i, n in enumerate(rank_one_rows))
+        self.assertEqual(sum(row["nonzero_credit_targets"] for row in domains.values()), self.STEPS * per_step_credit)
+        self.assertEqual(sum(row["valid_targets"] for row in domains.values()),
+                         self.STEPS * (len(self.rank_geometry[0][2]) + per_step_credit))
+        self.assertEqual(sum(row["positive_lr_nonzero_credit_targets"] for row in domains.values()),
+                         (self.STEPS - 1) * per_step_credit)
+        with self.assertRaisesRegex(ValueError, "accounting digest"):
+            self.credit_probe(receipt, sha="0" * 64)
+        del receipt["trajectory_credit"]
+        self.assertEqual(self.credit_probe(receipt)["trajectory_credit"], "not_observed")
+
+    def test_verified_credit_binds_exact_ledger_and_metadata_in_round_consumer(self):
+        # Keep the real capture/reducer path; give math zero centered advantage.
+        def zero_math_advantages(records):
+            for row in records:
+                if row[1] == "math":
+                    row[11][1] = [0] * len(row[11][1])
+
+        for rank in range(self.WORLD):
+            self.change_rank(zero_math_advantages, rank=rank)
+        receipt = self.audit_receipt()
+        probe = self.credit_probe(receipt)
+        self.assertEqual(probe["ledger"], self.stage)
+        runtime = {"schema_version": 1, "tool": "runtime", "status": "ok", "run_id": self.launch["run_id"],
+                   "source_revision": self.launch["source_revision"],
+                   "checkpoint": {"stage": "rl", "tag": "candidate", "step": self.STEPS,
+                                  "model_sha256": self.final_pin[1], "meta_sha256": self.final_pin[2],
+                                  "compute_ledger": self.final_meta["compute_ledger"]}}
+        trial = {"checkpoint_id": self.final_id, "checkpoint_sha256": self.final_pin[1], "run_id": self.launch["run_id"],
+                 "feasibility": {"legal": True, "reproducible": True, "selected_path_admitted": True}, "evidence": {}}
+
+        def reduce_round(current):
+            for item in (current, runtime):
+                path = self.base / f"{item['tool']}.json"
+                path.write_bytes(accounting._encode(item))
+                trial["evidence"][item["tool"]] = {"receipt": path.name, "receipt_sha256": accounting.sha256_file(path)}
+            result, _ = decision._trial(self.base, trial, self.launch["source_revision"], {}, set(), {})
+            return result
+
+        record = reduce_round(probe)
+        self.assertNotIn("rl_ledger_binding", record["missing_evidence"])
+        self.assertIn("math_no_positive_lr_credit_intersection", record["findings"])
+        self.assertNotIn("code_no_positive_lr_credit_intersection", record["findings"])
+        with self.assertRaisesRegex(ValueError, "D06 metadata hash differs from D01"):
+            reduce_round(dict(probe, metadata_sha256="0" * 64))
+        with self.assertRaisesRegex(ValueError, "D06 fixed RL ledger differs"):
+            reduce_round(dict(probe, ledger=dict(probe["ledger"], uid="f" * 32)))
+        with self.assertRaisesRegex(ValueError, "selected ledger does not match"):
+            self.credit_probe(dict(receipt, ledger=dict(receipt["ledger"], math_tokens=0)))
+        self.assertNotIn("math_no_positive_lr_credit_intersection",
+                         reduce_round(dict(probe, scope="derived_from_observed_trajectory_prefix"))["findings"])
+
     def test_release_prices_actual_intermediate_save_in_finished_run(self):
         proof = self.release_proof(self.SAVE_EVERY)
         self.assertFalse(proof["selected_checkpoint_is_terminal"])
@@ -235,6 +327,12 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertEqual(proof["terminal_checkpoint_id"], self.final_id)
         self.assertEqual(proof["flops"], (self.rollout + self.policy) * self.SAVE_EVERY // self.STEPS)
         self.assertGreater(sum(proof["remaining_budget_tokens"].values()), 0)
+        chosen = proof["trajectory_credit"]["domains"]
+        terminal = self.verify()["trajectory_credit"]["domains"]
+        for domain in ("math", "code"):
+            self.assertEqual(chosen[domain]["updates"], terminal[domain]["updates"] - (domain == self.terminal_domain))
+            self.assertEqual(chosen[domain]["positive_lr_updates"], terminal[domain]["positive_lr_updates"])
+        self.assertLess(chosen[self.terminal_domain]["nonzero_credit_targets"], terminal[self.terminal_domain]["nonzero_credit_targets"])
         self.change_rank(lambda rows: rows.__delitem__(-2))
         with self.assertRaisesRegex(ValueError, "stock RL save boundary"):
             self.release_proof(self.SAVE_EVERY)
@@ -247,6 +345,7 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertEqual((receipt["status"], receipt["full_stream"]), ("partial", "not_observed"))
         self.assertIsNone(receipt["padded_positions"])
         self.assertIsNone(receipt["independent_flops"])
+        self.assertEqual(self.credit_probe(receipt)["trajectory_credit"], "not_observed")
 
     def test_same_id_with_wrong_parent_weights_or_ledger_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "parent checkpoint/metadata bind"):
@@ -313,6 +412,26 @@ class FullRLAccountingTest(unittest.TestCase):
         self.change_rank(lambda rows: (rows[33][7].__setitem__(0, rows[33][7][0] - 32),
                                       rows[33].__setitem__(8, rows[33][8] + 1)))
         with self.assertRaisesRegex(ValueError, "unpadded rank token debit"):
+            self.verify()
+
+    def test_resealed_rank_credit_must_match_masks_and_centered_advantages(self):
+        self.change_rank(lambda rows: rows[33][11].__setitem__(2, 1))
+        with self.assertRaisesRegex(ValueError, "shifted policy target count"):
+            self.verify()
+        self.change_rank(lambda rows: (rows[33][11].__setitem__(2, sum(rows[33][11][0])),
+                                      rows[33][11][1].__setitem__(0, 1)))
+        with self.assertRaisesRegex(ValueError, "not centered binary rewards"):
+            self.verify()
+
+    def test_optimizer_rates_must_match_every_rank_and_post_debit_schedule(self):
+        def wrong_rates(rows):
+            rows[33][11][3][0][1] = 0
+
+        self.change_rank(wrong_rates)
+        with self.assertRaisesRegex(ValueError, "rates disagree across ranks"):
+            self.verify()
+        self.change_rank(wrong_rates, rank=1)
+        with self.assertRaisesRegex(ValueError, "rate differs from the fixed post-debit schedule"):
             self.verify()
 
     def test_wrong_digest_or_source_revision_cannot_be_accepted(self):

@@ -28,9 +28,12 @@ class DecisionTests(unittest.TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
-        self.released = self.root / "released"
-        self.released.mkdir()
-        self.counts = dict(zip(d.SUBSETS, (4, 5, 6, 7)))
+        self._fixture_panels(self.root, (4, 5, 6, 7))
+
+    def _fixture_panels(self, directory, subset_sizes):
+        self.released = directory / "released"
+        self.released.mkdir(parents=True)
+        self.counts = dict(zip(d.SUBSETS, subset_sizes, strict=True))
         for family in ("math", "code"):
             path = self.released / f"{family}_val.jsonl"
             with path.open("wb") as stream:
@@ -46,7 +49,7 @@ class DecisionTests(unittest.TestCase):
             replacement = patch.object(d, attribute, value)
             replacement.start()
             self.addCleanup(replacement.stop)
-        self.partitions = self.root / "partitions"
+        self.partitions = directory / "partitions"
         d._partition(SimpleNamespace(released=self.released, write=self.partitions, verify=None, run_id="freeze"))
         self.manifest = self.partitions / "manifest.json"
         self.panel = d.read_object(self.manifest)["panels"]["development"]
@@ -356,7 +359,25 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(d._failure(dict(code, family="math", extracted="3")), "wrong_extracted_number")
         self.assertEqual(d._failure(dict(code, over_allowance=True)), "over_allowance")
 
-    def _round(self, receipt, arms, override=None, extra=None, strata_pin=None, training_world_size=1):
+    def _round_origin(self, arm, ref, **overrides):
+        from scripts.diagnostics.release import SEAL_SHA256
+
+        run = arm["run_id"]
+        stage = arm["checkpoint_id"].split(":", 1)[0]
+        pin = {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")}
+        origin = {"schema_version": 1, "scope": "completed_explicit_experiment_launch",
+                  "action": "rl" if stage == "rl" else "train", "run_id": run, "source_revision": REVISION,
+                  "lock_sha256": SEAL_SHA256, "seed": 42, "checkpoints": [pin],
+                  "manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
+        if stage != "rl":
+            origin["selection_bound"] = True
+        if ref:
+            origin["reference_checkpoint_id"] = ref["checkpoint_id"]
+        path = write_json(self.root / f"{run}-result.json", origin | overrides)
+        return {"receipt": str(path), "receipt_sha256": d.sha256(path)}
+
+    def _round(self, receipt, arms, override=None, extra=None, strata_pin=None, training_world_size=1,
+               replay_options=None, origin_overrides=None):
         from scripts.diagnostics.telemetry import _telemetry_command
 
         def slot(path, doc):
@@ -393,7 +414,8 @@ class DecisionTests(unittest.TestCase):
                                          "model_sha256": candidate["checkpoint_sha256"],
                                          "meta_sha256": candidate["metadata_sha256"], "compute_ledger": ledger}
                 elif tool == "replay":
-                    doc, observed = self._make_replay(candidate, world_size=training_world_size)
+                    doc, observed = self._make_replay(candidate, world_size=training_world_size,
+                                                      **(replay_options or {}).get(run, {}))
                 elif tool == "exposure-pt":
                     doc = observed if stage == "base" else doc | {"stage": "base", "inputs": {"sources": {
                         key: {"fingerprint": fingerprint} for key, fingerprint in ledger["stages"][0]["data"]["pretrain"].items()
@@ -408,14 +430,40 @@ class DecisionTests(unittest.TestCase):
                          "reference_checkpoint_sha256": ref["checkpoint_sha256"] if ref else None,
                          "comparison_run_id": "comparison", "evidence": evidence,
                          "feasibility": {"legal": True, "reproducible": True, "selected_path_admitted": True}})
+            changes = (origin_overrides or {}).get(run, {})
+            if changes is not None:
+                rows[-1]["origin"] = self._round_origin(candidate, ref, **changes)
             if strata_pin is not None:
                 rows[-1]["strata_prerun_sha256"] = strata_pin
         config = write_json(self.root / "round.json", {"schema_version": 1, "source_revision": REVISION,
             "panel_sha256": self.panel["panel_sha256"], "trials": rows, **(extra or {})})
         return d._after_round(SimpleNamespace(round=config, released=self.released, run_id="round"))
 
-    def _make_replay(self, ancestor, *, world_size=1):
-        from scripts.diagnostics.exposure import _run_replay
+    @staticmethod
+    def _native_rank_capture(layout, stage, rank, step, run, inputs_sha, model_sha, meta_sha, *, start=0, change=False):
+        import torch
+        from scripts.diagnostics.exposure import ConsumedReceipt
+
+        capture = ConsumedReceipt(stage=stage, rank=rank, layout=layout, start_step=start,
+                                  run_id=run, source_revision=REVISION, inputs_sha256=inputs_sha)
+        input_dtype = torch.int64 if stage == "base" else torch.int32
+        shape = (layout.microbatch, layout.seq_len)
+        for update in range(start + 1, step + 1):
+            for microbatch in range(layout.accumulation):
+                token = update * layout.accumulation + microbatch + rank
+                x = torch.full(shape, token, dtype=input_dtype)
+                y = torch.full(shape, token + 1, dtype=torch.int64)
+                if stage == "sft":
+                    y[0, 0] = -1
+                if change and update == 1 and microbatch == 0:
+                    y[0, 0] = token + 2
+                capture.observe(x, y)
+            capture.complete(update)
+        return capture.artifact(checkpoint_model_sha256=model_sha, checkpoint_meta_sha256=meta_sha)
+
+    def _make_replay(self, ancestor, *, world_size=1, divergence=False, capture_from=0, capture=True):
+        from dataclasses import asdict
+        from scripts.diagnostics.exposure import Layout, _run_replay
 
         folder = Path(ancestor["checkpoint"]).parent
         run = ancestor["run_id"]
@@ -430,38 +478,43 @@ class DecisionTests(unittest.TestCase):
         micro = saved["device_batch_size"]
         accumulation = saved["batch_size"] // (micro * world_size)
         batches = step * accumulation
-        layout = {"seq_len": saved["max_seq_len"], "microbatch": micro, "world_size": world_size,
-                  "accumulation": accumulation}
+        layout = Layout(saved["max_seq_len"], micro, world_size, accumulation)
         inputs = {"mixture": [["fineweb", 1]] if stage == "base" else "v9:1",
                   "sources": {key: {"fingerprint": fp} for key, fp in data.items()}}
-        batch_digests = {str(i): {"x": str(i) * 64, "y": str(i + 1) * 64, "mask": None if stage == "base" else "b" * 64}
-                         for i in range(1, batches + 1)}
         bytes_digest = d.digest_json(inputs)
+
+        def observed(rank, **options):
+            return self._native_rank_capture(layout, stage, rank, step, run, bytes_digest,
+                                             model_hash, ancestor["metadata_sha256"], **options)
         artifact = {
             "schema_version": 1, "scope": "measured emitted stock CPU loader prefix", "status": "ok",
             "tool": "exposure-pt" if stage == "base" else "exposure-sft", "stage": stage,
             "run_id": run, "source_revision": REVISION, "stock_sft_num_iterations": step if stage == "sft" else None,
-            "layout": layout, "inputs": inputs, "inputs_sha256": bytes_digest,
+            "layout": asdict(layout), "inputs": inputs, "inputs_sha256": bytes_digest,
             "stream": {"min_batches_per_rank": batches, "training_comparable_through_batch": batches,
                        "stock_sft_completed_loop_steps_inferred": None,
-                       "per_rank": {str(rank): {"batch_digests": batch_digests} for rank in range(world_size)}},
+                       "per_rank": {str(rank): {"batch_digests": observed(rank)["batch_digests"]} for rank in range(world_size)}},
         }
         trace = write_json(folder / "trace.json", artifact)
-        consumed = [write_json(folder / f"consumed-rank{rank}.json", {
-            "schema_version": 1, "basis": "consumed", "stage": stage, "layout": layout, "run_id": run,
-            "source_revision": REVISION, "inputs_sha256": bytes_digest, "completed_step": step,
-            "checkpoint_meta_sha256": ancestor["metadata_sha256"], "checkpoint_model_sha256": model_hash,
-            "rank": rank, "start_step": 0, "batch_digests": batch_digests,
-        }) for rank in range(world_size)]
+        left = trace
+        if divergence:
+            other = dict(artifact, stream=dict(artifact["stream"], per_rank={
+                str(rank): {"batch_digests": observed(rank, change=rank == 0)["batch_digests"]}
+                for rank in range(world_size)}))
+            left = write_json(folder / "alternate-emitted.json", other)
+        consumed = ([write_json(folder / f"consumed-rank{rank}.json", observed(rank, start=capture_from))
+                     for rank in range(world_size)] if capture else [])
         with patch("scripts.diagnostics.exposure.source_revision", return_value=REVISION):
-            result = _run_replay(SimpleNamespace(left=trace, right=trace, checkpoint_meta=metadata,
-                                                 consumed_receipt=consumed, run_id=run, expect="match"))
-        self.assertEqual(result["status"], "ok")
+            result = _run_replay(SimpleNamespace(left=left, right=trace, checkpoint_meta=metadata,
+                                                 consumed_receipt=consumed, run_id=run, expect="difference" if divergence else "match"))
+        self.assertEqual(result["status"], "ok" if capture else "partial")
         return result, artifact
 
     def test_spending_calibrates_only_from_bound_completed_ladder_without_changing_freeze(self):
+        from scripts.diagnostics.exposure import Layout
         from scripts.diagnostics.release import SEAL_SHA256
 
+        self._fixture_panels(self.root / "ladder-fixture", (40, 5, 6, 7))
         training_layout = {"device": "cuda", "dtype": "bfloat16", "backend": "PyTorch SDPA", "world_size": 2}
         observed_training = {"device_type": "cuda", "dtype": "torch.bfloat16", "backend": "PyTorch SDPA", "world_size": 2,
                              "device": "fixture dual GPU", "torch_version": "fixture", "batch_size": 256}
@@ -469,72 +522,98 @@ class DecisionTests(unittest.TestCase):
         def compare_round(receipt, arms, **extra):
             return self._round(receipt, arms, extra=extra, training_world_size=training_layout["world_size"])
 
-        def rung(name, index, cap, direction, *, variant="shared"):
-            ends, slots = {}, {"seed": 42}
-            for role, recipe, cost in (("reference", "C0", 20), ("candidate", "C1", 24)):
-                tag = f"{name}-{direction}-{variant}-{recipe}"
-                model_config = {"n_layer": cost, "sequence_len": 8}
-                pt_steps = cap // cost
-                flops = (pt_steps + 2) * cost
-                parent_id = f"base:{tag}-pt:{pt_steps}"
-                sft_data = {"sft": {"v9": "a" * 64}}
-                different_lr = role == "candidate" and variant == "lr"
-                micro = 2 if role == "candidate" and variant == "sft_layout" else 1
-                sft_accumulation = 2 // micro
-                metadata = self._base_meta(tag, flops)
-                pt_data = metadata["compute_ledger"]["stages"][0]["data"]
-                pt = metadata["compute_ledger"]["stages"][0]
-                pt.update(model_tag=f"{tag}-pt", step=pt_steps, flops=pt_steps * cost)
-                metadata["compute_ledger"]["stages"].append(
-                    {"stage": "sft", "model_tag": tag, "step": 2, "flops": 2 * cost, "data": sft_data,
-                     "tokens": 64, "parent": parent_id, "mixture": "v9:1"})
-                metadata.update(model_config=model_config, batch_size=4, device_batch_size=micro, total_batch_size=32,
-                                user_config={"mixture": "v9:1", "num_iterations": 2,
-                                             "batch_size": 4, "device_batch_size": micro})
-                correct_role = "candidate" if direction > 0 else "reference" if direction < 0 else None
-                ends[role] = arm = self._arm(tag, lambda s, j: role == correct_role and s == "math/arithmetic",
-                                             stage="sft", metadata=metadata)
-                stages = [
-                    {"checkpoint_id": parent_id, "positions": pt_steps * 32, "flops": pt_steps * cost,
-                     "accumulation": 2, "data": pt_data, "parent": None,
-                     "user_config": {"matrix_lr": .01 if different_lr else .02,
-                                     "weight_decay": .28 if role == "reference" else .31,
-                                     "batch_size": 4, "device_batch_size": 1,
-                                     "model_tag": f"{tag}-pt", "num_iterations": pt_steps, "seed": 42}},
-                    {"checkpoint_id": arm["checkpoint_id"], "positions": 64, "flops": 2 * cost,
-                     "accumulation": sft_accumulation, "data": sft_data, "parent": parent_id,
-                     "user_config": {"source": "base", "model_tag": f"{tag}-pt", "model_step": pt_steps, "output_tag": tag,
-                                     "num_iterations": 2, "batch_size": 4, "device_batch_size": micro, "mixture": "v9:1"}},
-                ]
-                fields = {"schema_version": 1, "action": "train", "source_revision": REVISION, "lock_sha256": SEAL_SHA256,
-                          "run_id": tag, "cache_dir": str(self.root), "candidate": recipe, "seed": 42,
-                          "layout": training_layout,
-                          "model_config": model_config}
-                launch = d.read_object(Path(arm["launch"]["receipt"]))
-                plan = dict(fields, scope="resolved_plan_not_execution_evidence", stages=stages, effective_pt_cap_flops=cap,
-                            planned_lineage_flops=flops, **{f"{key}_sha256": launch["before"][key]["sha256"]
-                                                           for key in ("tokenizer", "token_bytes")})
-                pins = {"manifest_sha256": d.digest_json(plan), "approval_sha256": "e" * 64}
-                result = dict(fields, **pins, scope="completed_explicit_experiment_launch", runtime_layout=observed_training, checkpoints=[
-                    {"checkpoint_id": parent_id, "lineage_flops": pt_steps * cost, "metadata_sha256": "f" * 64,
-                     "checkpoint_sha256": d.digest_json(parent_id)},
-                    {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")} | {"lineage_flops": flops},
-                ])
-                folder = Path(arm["checkpoint"]).parent
-                result_path = write_json(folder / "result.json", result)
-                attempt_path = write_json(folder / "attempt.json", dict(pins, scope="attempt_not_completion_evidence", plan=plan))
-                slots[role] = {"receipt": str(result_path), "receipt_sha256": d.sha256(result_path),
-                               "attempt": str(attempt_path), "attempt_sha256": d.sha256(attempt_path)}
-            receipt = self._pair([{"seed": 42, **ends}], contrast_id="shape", rung_id=name)
+        def rung(name, index, cap, direction, *, variant="shared", seeds=(42,)):
+            def build_pair(seed):
+                ends, slots = {}, {"seed": seed}
+                for role, recipe, price in (("reference", "C0", 5), ("candidate", "C1", 6)):
+                    tag = f"{name}-{direction}-{variant}-{recipe}-{seed}"
+                    model_config = {"n_layer": price, "sequence_len": 8}
+                    cost = price * 32
+                    pt_steps = cap // cost
+                    flops = (pt_steps + 2) * cost
+                    parent_id = f"base:{tag}-pt:{pt_steps}"
+                    sft_data = {"sft": {"v9": "a" * 64}}
+                    different_lr = role == "candidate" and variant == "lr"
+                    micro = 2 if role == "candidate" and variant == "sft_layout" else 1
+                    sft_accumulation = 2 // micro
+                    metadata = self._base_meta(tag, flops)
+                    pt_data = metadata["compute_ledger"]["stages"][0]["data"]
+                    pt = metadata["compute_ledger"]["stages"][0]
+                    pt.update(model_tag=f"{tag}-pt", step=pt_steps, flops=pt_steps * cost, tokens=pt_steps * 32)
+                    metadata["compute_ledger"]["stages"].append(
+                        {"stage": "sft", "model_tag": tag, "step": 2, "flops": 2 * cost, "data": sft_data,
+                         "tokens": 64, "parent": parent_id, "mixture": "v9:1"})
+                    metadata.update(model_config=model_config, batch_size=4, device_batch_size=micro, total_batch_size=32,
+                                    user_config={"mixture": "v9:1", "num_iterations": 2,
+                                                 "batch_size": 4, "device_batch_size": micro})
+                    correct_role = "candidate" if direction > 0 else "reference" if direction < 0 else None
+                    ends[role] = arm = self._arm(
+                        tag, lambda s, j: role == correct_role and s == "math/arithmetic" and (variant != "noisy" or j == 0),
+                        stage="sft", metadata=metadata)
+                    stages = [
+                        {"checkpoint_id": parent_id, "positions": pt_steps * 32, "flops": pt_steps * cost,
+                         "accumulation": 2, "data": pt_data, "parent": None,
+                         "user_config": {"matrix_lr": .01 if different_lr else .02,
+                                         "weight_decay": .28 if role == "reference" else .31,
+                                         "batch_size": 4, "device_batch_size": 1,
+                                         "model_tag": f"{tag}-pt", "num_iterations": pt_steps, "seed": seed}},
+                        {"checkpoint_id": arm["checkpoint_id"], "positions": 64, "flops": 2 * cost,
+                         "accumulation": sft_accumulation, "data": sft_data, "parent": parent_id,
+                         "user_config": {"source": "base", "model_tag": f"{tag}-pt", "model_step": pt_steps, "output_tag": tag,
+                                         "num_iterations": 2, "batch_size": 4, "device_batch_size": micro, "mixture": "v9:1"}},
+                    ]
+                    fields = {"schema_version": 1, "action": "train", "source_revision": REVISION, "lock_sha256": SEAL_SHA256,
+                              "run_id": tag, "cache_dir": str(self.root), "candidate": recipe, "seed": seed,
+                              "layout": training_layout, "model_config": model_config}
+                    launch = d.read_object(Path(arm["launch"]["receipt"]))
+                    plan = dict(fields, scope="resolved_plan_not_execution_evidence", stages=stages, effective_pt_cap_flops=cap,
+                                flops_per_position=price, planned_lineage_flops=flops,
+                                **{f"{key}_sha256": launch["before"][key]["sha256"] for key in ("tokenizer", "token_bytes")})
+                    pins = {"manifest_sha256": d.digest_json(plan), "approval_sha256": "e" * 64}
+                    folder = Path(arm["checkpoint"]).parent
+                    pt_folder = folder / "parent"
+                    pt_folder.mkdir()
+                    pt_weights = pt_folder / f"model_{pt_steps:06d}.pt"
+                    pt_weights.write_bytes(parent_id.encode())
+                    pt_meta = write_json(pt_folder / f"meta_{pt_steps:06d}.json",
+                                         {"step": pt_steps, "compute_ledger": {"train_flops": pt["flops"], "stages": [pt]}})
+                    checkpoints = [
+                        {"checkpoint_id": parent_id, "lineage_flops": pt_steps * cost,
+                         "metadata_sha256": d.sha256(pt_meta), "checkpoint_sha256": d.sha256(pt_weights)},
+                        {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")} | {"lineage_flops": flops},
+                    ]
+                    for kind, ck, stage in zip(("base", "sft"), checkpoints, stages):
+                        layout = Layout(8, stage["user_config"]["device_batch_size"], 2, stage["accumulation"])
+                        step = stage["user_config"]["num_iterations"]
+                        ck["consumed_receipts"] = []
+                        for rank in range(layout.world_size):
+                            changed_arm = seed == 137 and role == "candidate" and kind == "sft" and rank == 1
+                            capture = self._native_rank_capture(layout, kind, rank, step, tag, d.digest_json(stage["data"]),
+                                                                ck["checkpoint_sha256"], ck["metadata_sha256"],
+                                                                change=changed_arm and variant == "mismatch")
+                            path = write_json(folder / f"consumed_{kind}_{step:06d}_rank{rank}.json", capture)
+                            ck["consumed_receipts"].append({"path": str(path), "sha256": d.sha256(path)})
+                            if changed_arm and variant == "missing":
+                                path.unlink()  # The completed result retains the pin, but this archived file is absent.
+                    result = dict(fields, **pins, scope="completed_explicit_experiment_launch",
+                                  runtime_layout=observed_training, checkpoints=checkpoints)
+                    result_path = write_json(folder / "result.json", result)
+                    attempt_path = write_json(folder / "attempt.json", dict(pins, scope="attempt_not_completion_evidence", plan=plan))
+                    slots[role] = {"receipt": str(result_path), "receipt_sha256": d.sha256(result_path),
+                                   "attempt": str(attempt_path), "attempt_sha256": d.sha256(attempt_path)}
+                return ends, slots
+
+            pairs = {seed: build_pair(seed) for seed in seeds}
+            receipt = self._pair([{"seed": seed, **pairs[seed][0]} for seed in seeds], contrast_id="shape", rung_id=name)
             path = write_json(self.root / f"ladder-{name}-{direction}-{variant}.json", receipt)
             return ({"rung_id": name, "rung_index": index, "receipt": str(path), "receipt_sha256": d.sha256(path),
-                     "endpoints": [slots]}, receipt, ends)
+                     "endpoints": [slots for _, slots in pairs.values()]}, receipt, pairs[42][0])
 
-        cheap, _, _ = rung("cheap", 0, 100, 1)
-        middle, _, _ = rung("middle", 1, 200, 1)
-        anchor, receipt, ends = rung("anchor", 2, 400, 1)
-        reversed_middle, _, _ = rung("middle", 1, 200, -1)
-        tied_middle, _, _ = rung("middle", 1, 200, 0)
+        cheap, _, _ = rung("cheap", 0, 800, 1)
+        middle, _, _ = rung("middle", 1, 1600, 1)
+        anchor, receipt, ends = rung("anchor", 2, 3200, 1)
+        reversed_middle, _, _ = rung("middle", 1, 1600, -1)
+        tied_middle, _, _ = rung("middle", 1, 1600, 0)
         arms = [(ends["candidate"], ends["reference"]), (ends["reference"], ends["candidate"])]
         spending = {
             "contrast_id": "shape", "planned_seeds": [42, 137],
@@ -562,12 +641,87 @@ class DecisionTests(unittest.TestCase):
                     self.assertEqual(latest["receipt_sha256"], anchor["receipt_sha256"])
                     self.assertEqual(latest["endpoints"][42]["candidate"]["training_layout"], observed_training)
                     self.assertEqual(receipt["seeds"][0]["candidate"]["layout"]["world_size"], 1)
+                    exposure = report["spending_evidence"]["history"][0]["consumed_exposures"][42]
+                    self.assertEqual(exposure["base"]["common_prefix"]["result"], "match")
+                    self.assertEqual(exposure["base"]["charge_delta"], -32)
+                    self.assertEqual(exposure["base"]["positions_after_common_prefix"], {"reference": 32, "candidate": 0})
+                    self.assertEqual(exposure["sft"]["common_prefix"]["result"], "match")
+                    self.assertEqual(exposure["sft"]["position_delta"], 0)
+                    self.assertEqual(exposure["sft"]["charge_delta"], 64)
+                    self.assertEqual(exposure["sft"]["arms"]["candidate"]["realized_charge"], 384)
+                    self.assertEqual(exposure["sft"]["arms"]["candidate"]["expected_charge"], 384)
+        noisy_cheap, early_receipt, _ = rung("cheap", 0, 800, 1, variant="noisy")
+        noisy_middle, noisy_receipt, _ = rung("middle", 1, 1600, 1, variant="noisy")
+        repeated_anchor, _, _ = rung("anchor", 2, 3200, 1, variant="replicated", seeds=(42, 137))
+        noisy = noisy_receipt["comparison"]["macro"]
+        self.assertGreater(noisy["delta"], 0)
+        self.assertLess(noisy["delta"], .01)
+        self.assertLessEqual(noisy["item_interval_95"][0], 0)
+        self.assertEqual(early_receipt["comparison"]["macro"]["item_interval_95"], noisy["item_interval_95"])
+        promotion = dict(spending, next_rung={"rung_id": "higher", "seeds": [42, 137]},
+                         quotes=[*spending["quotes"],
+                                 {"contrast_id": "shape", "rung_id": "higher", "seeds": [42, 137],
+                                  "gpu_hours": 4, "calendar_hours": 8}])
+        for history, status, branch in (
+            ([cheap, noisy_middle, repeated_anchor], "directional_only", "no_preregistered_replication_remaining"),
+            ([cheap, noisy_middle, anchor], "directional_only", "matched_replication"),
+            ([noisy_cheap, middle, repeated_anchor], "supported", "consider_matched_higher_rung"),
+        ):
+            with self.subTest(uncertainty=status, branch=branch):
+                report = compare_round(receipt, arms, spending=dict(promotion, history=history))
+                self.assertEqual(report["selected_checkpoint"], ends["candidate"]["checkpoint_id"])
+                self.assertEqual(report["audit_reference"], ends["reference"]["checkpoint_id"])
+                self.assertEqual(report["next_experiment"]["branch"], branch)
+                calibration = report["spending_evidence"]["calibration"]
+                self.assertEqual(calibration["status"], status)
+                self.assertEqual(calibration["direction"], "candidate_gain")
+                self.assertEqual(set(calibration["calibration_pair_item_intervals_95"]), {"middle", "anchor"})
+                self.assertEqual(calibration["unresolved_rung_ids"], ["middle"] if status == "directional_only" else [])
+                if branch == "matched_replication":
+                    self.assertEqual(report["next_experiment"]["proposal"]["rung_id"], "anchor")
+                elif branch == "consider_matched_higher_rung":
+                    self.assertEqual(report["next_experiment"]["proposal"]["rung_id"], "higher")
+                else:
+                    self.assertNotIn("proposal", report["next_experiment"])
+        more_seeds = dict(promotion, planned_seeds=[42, 137, 271], history=[cheap, noisy_middle, repeated_anchor],
+                          quotes=[*promotion["quotes"],
+                                  {"contrast_id": "shape", "rung_id": "anchor", "seeds": [271],
+                                   "gpu_hours": 3, "calendar_hours": 5}])
+        unresolved = compare_round(receipt, arms, spending=more_seeds)
+        self.assertEqual(unresolved["next_experiment"]["branch"], "spending_unresolved")
+        self.assertNotIn("proposal", unresolved["next_experiment"])
+        nonadjacent = compare_round(receipt, arms, spending=dict(
+            promotion, history=[cheap, middle, dict(repeated_anchor, rung_index=3)]))
+        self.assertEqual(nonadjacent["next_experiment"]["branch"], "no_preregistered_replication_remaining")
+        self.assertEqual(nonadjacent["spending_evidence"]["calibration"]["reasons"], ["last_cheap_and_anchor_not_adjacent"])
+        for variant, status, key in (("missing", "missing", "missing_exposure"),
+                                     ("mismatch", "unresolved", "nonmatching_exposure")):
+            with self.subTest(extra_seed_exposure=variant):
+                repeated_anchor, _, _ = rung("anchor", 2, 3200, 1, variant=variant, seeds=(42, 137))
+                report = compare_round(receipt, arms, spending=dict(spending, history=[cheap, middle, repeated_anchor]))
+                self.assertEqual(report["selected_checkpoint"], ends["candidate"]["checkpoint_id"])
+                self.assertEqual(report["next_experiment"]["branch"], "spending_unresolved")
+                evidence = report["spending_evidence"]
+                self.assertEqual(evidence["calibration"]["status"], status)
+                self.assertEqual(evidence["calibration"][key], {"anchor": {137: ["sft"]}})
+                common = evidence["history"][-1]["consumed_exposures"][137]["sft"]["common_prefix"]
+                if variant == "mismatch":
+                    self.assertEqual(common["first_mismatch"], {"batch": 1, "rank": 1, "fields": ["y", "mask"]})
+                else:
+                    self.assertEqual(common["result"], "missing_capture")
         wrong = dict(anchor, endpoints=[dict(anchor["endpoints"][0], candidate=middle["endpoints"][0]["candidate"])])
         with self.assertRaisesRegex(ValueError, "realized lineage differs from the scored terminal checkpoint"):
             compare_round(receipt, arms, spending=dict(spending, history=[cheap, middle, wrong]))
         pair = anchor["endpoints"][0]
         endpoint = pair["candidate"]
         completed = d.read_object(Path(endpoint["receipt"]))
+        attempt = d.read_object(Path(endpoint["attempt"]))
+        attempt["plan"]["flops_per_position"] += 1
+        unpriced = write_json(self.root / "altered-pricing-attempt.json", attempt)
+        wrong_charge = dict(anchor, endpoints=[dict(pair, candidate=dict(
+            endpoint, attempt=str(unpriced), attempt_sha256=d.sha256(unpriced)))])
+        with self.assertRaisesRegex(ValueError, "stage charge differ from the resolved pricing"):
+            compare_round(receipt, arms, spending=dict(spending, history=[cheap, middle, wrong_charge]))
 
         def anchor_with_layout(**changes):
             alternate = write_json(self.root / "alternate-training-layout.json",
@@ -585,9 +739,9 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(unmatched["selected_checkpoint"], ends["candidate"]["checkpoint_id"])
         for variant, reason in (("lr", "pt_nominal_controls_differ"), ("sft_layout", "sft_readout_controls_differ")):
             with self.subTest(mismatched_control=variant):
-                varied_cheap, _, _ = rung("cheap", 0, 100, 1, variant=variant)
-                varied_middle, _, _ = rung("middle", 1, 200, 1, variant=variant)
-                varied_anchor, varied_receipt, varied_ends = rung("anchor", 2, 400, 1, variant=variant)
+                varied_cheap, _, _ = rung("cheap", 0, 800, 1, variant=variant)
+                varied_middle, _, _ = rung("middle", 1, 1600, 1, variant=variant)
+                varied_anchor, varied_receipt, varied_ends = rung("anchor", 2, 3200, 1, variant=variant)
                 varied_arms = [(varied_ends["candidate"], varied_ends["reference"]),
                                (varied_ends["reference"], varied_ends["candidate"])]
                 baseline = compare_round(varied_receipt, varied_arms)
@@ -595,7 +749,8 @@ class DecisionTests(unittest.TestCase):
                                        spending=dict(spending, history=[varied_cheap, varied_middle, varied_anchor]))
                 calibration = varied["spending_evidence"]["calibration"]
                 self.assertEqual(calibration["status"], "unresolved")
-                self.assertEqual(calibration["reasons"], [reason])
+                reasons = [reason] if variant == "lr" else [reason, "unmatched_consumed_stage_exposure"]
+                self.assertEqual(calibration["reasons"], reasons)
                 self.assertEqual(varied["next_experiment"]["branch"], "spending_unresolved")
                 self.assertNotIn("quote", varied["next_experiment"])
                 self.assertNotIn("proposal", varied["next_experiment"])
@@ -614,7 +769,7 @@ class DecisionTests(unittest.TestCase):
                           "seed_deltas": {42: .05}, "macro_delta": .05, "item_interval_95": [.02, .1]}
                 spending = {
                     "contrast_id": "model", "planned_seeds": [42, 137], "history": [latest],
-                    "calibration": {"status": "supported"},
+                    "calibration": {"status": "supported", "direction": "candidate_gain"},
                     "quotes": [
                         {"rung_id": "anchor", "seeds": [137], "gpu_hours": repeat_cost, "calendar_hours": 1},
                         {"rung_id": "higher", "seeds": [42, 137], "gpu_hours": higher_cost, "calendar_hours": 1},
@@ -629,6 +784,11 @@ class DecisionTests(unittest.TestCase):
                 result = d._spend_next(spending)
                 self.assertEqual(result["proposal"]["rung_id"], "higher")
                 self.assertEqual(result["branch"], "consider_matched_higher_rung" if higher_cost <= 4 else "matched_bundle_unaffordable")
+
+    def test_adjacent_material_losses_stop_further_spending(self):
+        history = [{"rung_index": index, "item_interval_95": [-.05, -.02]} for index in (1, 2)]
+        report = d._spend_next({"calibration": {"status": "directional_only"}, "history": history})
+        self.assertEqual(report["branch"], "stop_further_spending")
 
     def test_item_typed_assertion_and_format_observations_route_differently(self):
         a = self._arm("model", lambda subset, i: subset.startswith("math/"))
@@ -785,6 +945,7 @@ class DecisionTests(unittest.TestCase):
         trial = {"checkpoint_id": child["checkpoint_id"], "checkpoint_sha256": child["checkpoint_sha256"], "run_id": "child",
                  "reference_checkpoint_id": parent["checkpoint_id"], "reference_checkpoint_sha256": parent["checkpoint_sha256"],
                  "comparison_run_id": "comparison", "evidence": slots,
+                 "origin": self._round_origin(child, parent),
                  "feasibility": {"legal": True, "reproducible": True, "selected_path_admitted": True}}
         config = {"schema_version": 1, "source_revision": REVISION, "panel_sha256": self.panel["panel_sha256"], "trials": [trial]}
         path = write_json(self.root / "round.json", config)
@@ -827,6 +988,53 @@ class DecisionTests(unittest.TestCase):
         self.assertIn("runtime_failure", report["trials"][0]["exclusions"])
         self.assertEqual(report["next_experiment"]["branch"], "parity_failure")
 
+    def test_selection_needs_matching_fresh_consumed_replay_even_when_diagnostic_is_ok(self):
+        arm = self._arm("a", lambda s, j: True)
+        receipt = self._pair([{"seed": 42, "reference": None, "candidate": arm}])
+        for options in ({"divergence": True}, {"capture_from": 1}, {"capture": False}):
+            with self.subTest(options=options):
+                report = self._round(receipt, [(arm, None)], replay_options={"a": options})
+                self.assertIsNone(report["selected_checkpoint"])
+                self.assertEqual(report["eligible_order"], [])
+                trial = report["trials"][0]
+                self.assertEqual(trial["macro"], 1)
+                if options.get("divergence"):
+                    self.assertIn("fresh_consumed_replay_mismatch", trial["exclusions"])
+                    self.assertEqual(trial["replay_first_mismatch"], {"batch": 1, "rank": 0, "fields": ["y"]})
+                    self.assertEqual(report["next_experiment"]["branch"], "exposure_divergence")
+                else:
+                    self.assertIn("fresh_consumed_replay_match", trial["missing_evidence"])
+                    self.assertEqual(report["next_experiment"]["branch"], "parity_unresolved")
+
+    def test_legacy_replay_fresh_flag_without_an_exact_checkpoint_bound_does_not_freeze(self):
+        arm = self._arm("a", lambda s, j: True)
+        receipt = self._pair([{"seed": 42, "reference": None, "candidate": arm}])
+        for bound in (None, 1, 3):
+            with self.subTest(bound=bound):
+                def override(_run, tool, doc):
+                    if tool == "replay":
+                        self.assertTrue(doc["fresh_consumed_comparison"])
+                        self.assertEqual(doc["comparison"]["checkpoint_bounded_through_batch"], 2)
+                        if bound is None:
+                            doc["comparison"].pop("checkpoint_bounded_through_batch")
+                        else:
+                            doc["comparison"]["checkpoint_bounded_through_batch"] = bound
+
+                report = self._round(receipt, [(arm, None)], override=override)
+                self.assertIsNone(report["selected_checkpoint"])
+                self.assertIn("fresh_consumed_replay_match", report["trials"][0]["missing_evidence"])
+                self.assertEqual(report["next_experiment"]["branch"], "parity_unresolved")
+
+    def test_exact_development_ties_use_realized_flops_then_checkpoint_id(self):
+        a = self._arm("a", lambda s, j: False, metadata=self._base_meta("a", 101))
+        b = self._arm("b", lambda s, j: False)
+        c = self._arm("c", lambda s, j: False)
+        for other in (a, c):
+            with self.subTest(other=other["checkpoint_id"]):
+                receipt = self._pair([{"seed": 42, "reference": other, "candidate": b}])
+                report = self._round(receipt, [(other, b), (b, other)])
+                self.assertEqual(report["eligible_order"], [b["checkpoint_id"], other["checkpoint_id"]])
+
     def test_singleton_has_no_audit_reference_and_receipt_mismatch_refused(self):
         arm = self._arm("a", lambda s, j: False)
         receipt = self._pair([{"seed": 42, "reference": None, "candidate": arm}])
@@ -837,6 +1045,40 @@ class DecisionTests(unittest.TestCase):
         mismatch = lambda run, tool, doc: doc.update(source_revision="other") if tool == "replay" else None
         with self.assertRaisesRegex(ValueError, "source revision mismatch"):
             self._round(receipt, [(arm, None)], mismatch)
+
+    def test_score_rows_cannot_be_relabelled_as_another_seed_or_reference(self):
+        arm = self._arm("winner", lambda s, j: True)
+        original = self._arm("original", lambda s, j: False)
+        alternate = self._arm("alternate", lambda s, j: False)
+        solo = self._pair([{"seed": 42, "reference": None, "candidate": arm}])
+        paired = self._pair([{"seed": 42, "reference": original, "candidate": arm}])
+        reused = self._pair([{"seed": 42, "reference": alternate, "candidate": arm}])
+        solo_result = self._round(solo, [(arm, None)])
+        self.assertEqual(solo_result["selected_checkpoint"], arm["checkpoint_id"])
+        self.assertIsNone(solo_result["audit_reference"])
+        reciprocal = self._round(paired, [(arm, original), (original, arm)])
+        self.assertEqual(reciprocal["selected_checkpoint"], arm["checkpoint_id"])
+        self.assertEqual(reciprocal["audit_reference"], original["checkpoint_id"])
+        self.assertTrue(d.digest(reciprocal["trials"][0]["origin_receipt_sha256"]))
+
+        for original_reference in (None, original["checkpoint_id"]):
+            with self.subTest(original_reference=original_reference), self.assertRaisesRegex(
+                ValueError, "trial reference differs from the completed runner's preregistered reference"
+            ):
+                self._round(reused, [(arm, alternate)], origin_overrides={
+                    arm["run_id"]: {"reference_checkpoint_id": original_reference},
+                })
+        failures = (
+            (None, "requires an origin pin"),
+            ({"seed": 137}, "actual seed 42"),
+            ({"selection_bound": False}, "does not bind a preregistered reference decision"),
+            ({"lock_sha256": "0" * 64}, "active lock"),
+            ({"checkpoints": [{"checkpoint_id": arm["checkpoint_id"], "checkpoint_sha256": arm["checkpoint_sha256"],
+                               "metadata_sha256": "0" * 64}]}, "scored checkpoint and metadata binding"),
+        )
+        for change, message in failures:
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, message):
+                self._round(solo, [(arm, None)], origin_overrides={arm["run_id"]: change})
 
     def test_cli_emits_one_json_receipt_and_clean_input_error(self):
         from scripts.diagnostics.__main__ import main

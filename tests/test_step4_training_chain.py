@@ -86,6 +86,7 @@ def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer):
     with torch.device("meta"):
         flops_per_position = GPT(config).estimate_flops()
     plan = dict(action="train", run_id=RUN_ID, seed=SEED, model_config=asdict(config),
+                selection_bound=True,
                 cache_dir=str(base), evidence_dir=str(evidence), source_revision=experiment.source_revision(),
                 layout=dict(device="cpu", dtype="float32", backend="PyTorch SDPA", world_size=1),
                 flops_per_position=flops_per_position,
@@ -97,14 +98,14 @@ def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer):
         plan, "base", tag=PT_TAG, steps=PT_STEPS, **layout, architecture=model_architecture_argv(**architecture),
         flags=dict(model_tag=PT_TAG, seed=SEED, mixture=f"{PT_SOURCE}:1", warmup_steps=0,
                    eval_every=PT_STEPS, eval_tokens=CONTEXT, sample_every=-1, **matrix_policy),
-        data={"pretrain": pins["pretrain"]}, observe={"consumed_max_steps": PT_STEPS},
+        data={"pretrain": pins["pretrain"]},
     )
     sft = experiment._training_stage(
         plan, "sft", tag=SFT_TAG, steps=SFT_STEPS, **layout, parent=pt["checkpoint_id"],
         flags=dict(source="base", model_tag=PT_TAG, model_step=PT_STEPS, output_tag=SFT_TAG,
                    mixture=f"{SFT_SOURCE}:1", max_seq_len=CONTEXT, load_optimizer=int(matrix_optimizer == "muon"),
                    matrix_lr=0.02, val_every=-1, eval_every=-1, eval_tokens=CONTEXT, final_lr_frac=0.25),
-        data={"sft": pins["sft"]}, observe={"consumed_max_steps": SFT_STEPS},
+        data={"sft": pins["sft"]},
     )
     return plan | {"stages": [pt, sft]}
 
@@ -133,6 +134,7 @@ class Step4TrainingChainTest(unittest.TestCase):
         self._diagnostic(left, command, *trace_args)
         emitted = self._diagnostic(right, command, *trace_args)
         consumed_path = evidence / f"{kind}-consumed" / f"consumed_{kind}_{steps:06d}_rank0.json"
+        self.assertEqual(record["consumed_receipts"], [{"path": str(consumed_path), "sha256": _digest(consumed_path)}])
         replay = self._diagnostic(evidence / f"{kind}-replay.json", "replay", "--left", left, "--right", right,
                                   "--checkpoint-meta", meta_path, "--consumed-receipt", consumed_path)
         positions = batches * CONTEXT

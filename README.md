@@ -467,6 +467,9 @@ verified raw cache files, link `raw` and `task_data` into a new cache and run th
 same order; passage through the stock builder still requires the catalog
 listings. To regenerate only the sidecar from already verified CodeParrot and
 tokenizer files without downloads, add `--offline` to the election command.
+Relative `NANOCHAT_BASE_DIR` paths are interpreted from the working directory.
+If a path includes a symlink followed by `..`, the selectors follow the same
+filesystem traversal as the stock builder and read from the same cache.
 The election also excludes an exact CodeParrot original when Python rejects its
 indentation and a narrowly routed valid mate independently matches its
 non-margin lines and significant tokens. Four broad-training originals meet
