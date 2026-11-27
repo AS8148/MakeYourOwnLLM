@@ -11,6 +11,9 @@ The pinned seal is a content attestation, not a cryptographic identity or remote
 attestation of a hostile runner. Stock checkpoint metadata alone is partial.
 Full-stream receipts independently count the official FLOP estimate, not hardware
 instructions (for example, idle rows inside generate_multi are not billed per prompt).
+New captures require a committed observer. A historical v3 seal can be verified
+against its original commit's observer blob; a digest from uncommitted observer
+bytes is unconfirmed and is not accepted as full-stream evidence.
 """
 
 import ast
@@ -41,6 +44,7 @@ COURSE_FILES = ("scripts/chat_rl.py", "nanochat/rl.py", "nanochat/engine.py", "n
 PROJECT_FILES = ("nanochat/checkpoint_manager.py", "nanochat/common.py", "nanochat/flash_attention.py",
                  "tasks/registry.py", "tasks/customjson.py")
 EDITABLE_MODEL = "nanochat/gpt.py"
+OBSERVER = "scripts/diagnostics/rl_accounting.py"
 DOMAINS = ("math", "code")
 SOURCES = {"math": ("gsm8k",), "code": ("tinygsm", "mbpp")}
 CHECKPOINT_DIRS = {"base": "base_checkpoints", "sft": "chatsft_checkpoints", "rl": "chatrl_checkpoints"}
@@ -98,15 +102,20 @@ def _encode(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def _object(path, *, expected_sha256=None):
+def _snapshot(path, *, expected_sha256=None, artifact="RL accounting"):
     with Path(path).open("rb") as handle:
         raw = handle.read((1 << 20) + 1)
     _require(len(raw) <= 1 << 20, f"oversized RL accounting object: {path}")
+    actual_sha256 = _sha(raw)
     if expected_sha256 is not None:
-        _require(_digest(expected_sha256) and _sha(raw) == expected_sha256, f"RL accounting SHA-256 pin mismatch: {path}")
+        _require(_digest(expected_sha256) and actual_sha256 == expected_sha256, f"{artifact} SHA-256 pin mismatch: {path}")
     value = _json(raw)
     _require(isinstance(value, dict), f"expected JSON object: {path}")
-    return value
+    return value, actual_sha256
+
+
+def _object(path, *, expected_sha256=None):
+    return _snapshot(path, expected_sha256=expected_sha256)[0]
 
 
 def _sha(raw):
@@ -134,18 +143,24 @@ def _launch(launch):
     return launch
 
 
+def _committed_sha256(root, revision, name):
+    try:
+        contents = subprocess.check_output(["git", "show", f"{revision}:{name}"], cwd=root, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"cannot resolve RL source at project revision: {name}") from exc
+    return _sha(contents)
+
+
 @lru_cache(maxsize=4)
 def _committed_sources(root, revision):
     """Pin the actual recorded project commit, independently of course validity."""
     _require(re.fullmatch(r"[0-9a-f]{40,64}", revision), "invalid RL project source revision")
-    pins = {}
-    for name in (*COURSE_FILES, *PROJECT_FILES, EDITABLE_MODEL):
-        try:
-            contents = subprocess.check_output(["git", "show", f"{revision}:{name}"], cwd=root, stderr=subprocess.DEVNULL)
-        except subprocess.CalledProcessError as exc:
-            raise ValueError(f"cannot resolve RL source at project revision: {name}") from exc
-        pins[name] = _sha(contents)
-    return pins
+    return {name: _committed_sha256(root, revision, name) for name in (*COURSE_FILES, *PROJECT_FILES, EDITABLE_MODEL)}
+
+
+@lru_cache(maxsize=4)
+def _committed_observer(root, revision):
+    return _committed_sha256(root, revision, OBSERVER)
 
 
 def _origin(launch, *, capture=False):
@@ -155,13 +170,15 @@ def _origin(launch, *, capture=False):
     project = _committed_sources(ROOT, revision)
     _require(all(project[name] == pin for name, pin in course.items()),
              "recorded RL project revision modifies protected course source")
+    observer = _committed_observer(ROOT, revision)
     if capture:
         _require(source_revision() == revision, "RL launch revision is not the running checkout HEAD")
         for name in (*PROJECT_FILES, EDITABLE_MODEL):
             _require(sha256_file(ROOT / name) == project[name], f"uncommitted RL project source: {name}")
+        _require(sha256_file(__file__) == observer, "RL observer must match the committed launch revision; dirty observer is unconfirmed")
     return {"launch": launch, "course_revision": COURSE_REVISION, "course_sources": course,
             "project_sources": {name: project[name] for name in PROJECT_FILES},
-            "editable_model_sha256": project[EDITABLE_MODEL], "observer_sha256": sha256_file(__file__)}
+            "editable_model_sha256": project[EDITABLE_MODEL], "observer_sha256": observer}
 
 
 def _paths(base, identity):
@@ -417,9 +434,9 @@ class _Observer:
         if self.rank == 0:
             identity = f"rl:{self.origin['launch']['output_tag']}:{step}"
             model, meta = _paths(self.base, identity)
-            meta_raw = meta.read_bytes()
-            _, stage = _ledger(_json(meta_raw), identity)
-            binding = [identity, sha256_file(model), _sha(meta_raw), *_stock_charge(stage)]
+            metadata, meta_sha256 = _snapshot(meta)
+            _, stage = _ledger(metadata, identity)
+            binding = [identity, sha256_file(model), meta_sha256, *_stock_charge(stage)]
         self.writer.save(step, binding)
         self.pending_save = None
         return binding[:3] if binding else None
@@ -738,19 +755,19 @@ def _verify_save(readers, step, identity, done, locals_by_rank):
     return binding
 
 
-def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_sha256, metadata_sha256, metadata,
+def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoint_id, checkpoint_sha256, metadata_sha256, metadata,
                    parent_checkpoint_sha256, parent_metadata_sha256, parent_metadata, model, world_size=None):
     """Re-reduce a sealed stock rank stream; callers pin the manifest and checkpoint files independently."""
     path = Path(manifest_path)
-    with path.open("rb") as handle:
-        manifest_raw = handle.read((1 << 20) + 1)
-    _require(len(manifest_raw) <= 1 << 20, "oversized RL accounting seal")
-    manifest = _json(manifest_raw)
+    _require(_digest(manifest_sha256), "invalid RL manifest SHA-256 pin")
+    manifest, manifest_sha256 = _snapshot(path, expected_sha256=manifest_sha256, artifact="RL manifest")
     _require(manifest["schema_version"] == 1 and manifest["format"] == FORMAT, "invalid RL stream seal")
     origin = manifest["origin"]
     launch = _launch(origin["launch"])
     _require(launch["source_revision"] == source_revision, "RL source revision or observer provenance mismatch")
     core = _origin(launch)
+    _require(origin.get("observer_sha256") == core["observer_sha256"],
+             "RL observer provenance mismatch at launch revision; dirty observer is unconfirmed")
     _require(all(origin.get(key) == value for key, value in core.items()), "RL source revision or observer provenance mismatch")
     _require(origin["isolation"] == ISOLATION and _digest(origin["preflight_sha256"]),
              "missing declared isolated RL capture or preflight pin")
@@ -873,7 +890,7 @@ def verify_lineage(manifest_path, *, source_revision, checkpoint_id, checkpoint_
             "preflight_sha256": origin["preflight_sha256"],
             "tokenizer_sha256": launch["tokenizer_sha256"],
             "flops_per_padded_position": unit, "domain_tokens": done, "steps": steps, "world_size": world,
-            "manifest_sha256": _sha(manifest_raw), "run_id": launch["run_id"],
+            "manifest_sha256": manifest_sha256, "run_id": launch["run_id"],
             "source_revision": source_revision, "checkpoint_id": checkpoint_id,
             "course_revision": core["course_revision"], "course_sources": core["course_sources"],
             "editable_model_sha256": core["editable_model_sha256"],
@@ -884,19 +901,19 @@ def _receipt(args, status, scope, **fields):
     return {"schema_version": 1, "tool": args.command, "run_id": args.run_id, "status": status, "scope": scope, **fields}
 
 
-def _file_pair(model, meta, identity):
+def _checkpoint_hash(model, meta, identity):
     _, _, step = _id(identity)
     _require(model.name == f"model_{step:06d}.pt" and meta.name == f"meta_{step:06d}.json"
              and model.resolve().parent == meta.resolve().parent, "RL checkpoint file pair does not match its endpoint step")
-    return sha256_file(model), sha256_file(meta)
+    return sha256_file(model)
 
 
 def _audit(args):
-    meta = _object(args.metadata)
+    meta, meta_sha = _snapshot(args.metadata)
     final = meta["compute_ledger"]["stages"][-1]
     identity = f"rl:{final['model_tag']}:{final['step']}"
     ledger, final = _ledger(meta, identity)
-    model_sha, meta_sha = _file_pair(args.checkpoint, args.metadata, identity)
+    model_sha = _checkpoint_hash(args.checkpoint, args.metadata, identity)
     if args.manifest is None:
         _require(not any((args.manifest_sha256, args.parent_checkpoint, args.parent_metadata, args.estimator)),
                  "parent and estimator bindings require --manifest")
@@ -910,7 +927,8 @@ def _audit(args):
                         full_stream="not_observed", padded_positions=None, independent_flops=None)
     _require(all((args.manifest_sha256, args.parent_checkpoint, args.parent_metadata, args.estimator)),
              "a full stream audit requires --manifest-sha256, --parent-checkpoint, --parent-metadata and --estimator")
-    parent_sha, parent_meta_sha = _file_pair(args.parent_checkpoint, args.parent_metadata, final["parent"])
+    parent_meta, parent_meta_sha = _snapshot(args.parent_metadata)
+    parent_sha = _checkpoint_hash(args.parent_checkpoint, args.parent_metadata, final["parent"])
     estimate = _object(args.estimator)
     pin = estimate["checkpoint"]
     _require(estimate["schema_version"] == 1 and estimate["tool"] == "runtime" and estimate["status"] in {"ok", "partial"}
@@ -923,12 +941,12 @@ def _audit(args):
              and unit * estimate["runtime"]["length"] == train["official_estimate_flops"]
              and train["reconciled_within_tolerance"] is True and train["unreconciled_flops"] == 0,
              "runtime graph estimator does not reconcile with RL policy cost")
-    proof = verify_lineage(args.manifest, source_revision=estimate["source_revision"], checkpoint_id=identity,
+    proof = verify_lineage(args.manifest, manifest_sha256=args.manifest_sha256,
+                           source_revision=estimate["source_revision"], checkpoint_id=identity,
                            checkpoint_sha256=model_sha, metadata_sha256=meta_sha, metadata=meta,
                            parent_checkpoint_sha256=parent_sha, parent_metadata_sha256=parent_meta_sha,
-                           parent_metadata=_object(args.parent_metadata), model=estimate["model"])
-    _require(proof["run_id"] == args.run_id and proof["manifest_sha256"] == args.manifest_sha256,
-             "RL audit run ID or pinned manifest digest mismatch")
+                           parent_metadata=parent_meta, model=estimate["model"])
+    _require(proof["run_id"] == args.run_id, "RL audit run ID mismatch")
     return {"schema_version": 1, "tool": args.command, **proof}
 
 

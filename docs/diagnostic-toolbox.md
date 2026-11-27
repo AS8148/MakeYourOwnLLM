@@ -89,6 +89,8 @@ python -m scripts.diagnostics --run-id "$COMPARISON" --output "$EVIDENCE/exposur
 
 Repeat each consumed-receipt flag for all ranks. For first-rung C0/C1 PT, `--flop-relative-tolerance 0.00025` covers the roughly 0.0225% relative gap from whole-update rounding; check the shared tensor prefix separately. V9 has a roughly 6.50% relative charge gap despite common SFT exposure. Report `matched_flops.within_tolerance: false` at zero tolerance without treating it as a replay failure: exact common exposure has `shared_prefix.scope: "matched_to_consumed_receipts"`, `shared_prefix.complete: true`, `shared_prefix.comparison.result: "match"`, and `endpoint_delta.padded_positions_delta: 0`. Unmatched layouts cannot certify a common tensor prefix; emitted-only endpoints remain partial. These counts do not establish score effects or generation fit.
 
+The tool recommends a position-matched follow-up only when the input descriptors and consumed prefix match, the endpoints consumed different numbers of positions, and their FLOP gap is within the declared tolerance. Investigate a verified prefix mismatch first.
+
 ## D03 Stability and systems telemetry
 
 For existing stdout, use `telemetry --stage base_train --log FILE` or `--stage sft`. Native loss is an EMA of last-microbatch means, the reported LR is rounded, and successful/overflow updates are not known from those logs.
@@ -261,7 +263,9 @@ Use the accounting run ID and exact receipt digest. The selected prefix reports 
 
 ## D07 Packaging and reporting
 
-Follow the [sealed build order](../README.md#focused-math-and-python-corpus) and [final execution plan](experiment-plan.md#5-final-spend-execution-and-evidence). Before packaging, capture the frozen checkpoint on the full released suite with the D05 `official-eval` command using `--panel full --suite data/val --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"`. The command checks the frozen weights and metadata hashes. If the plan's compliance fallback is needed, also supply `--compliance-failure "$COMPLIANCE_FAILURE" --compliance-failure-sha256 "$COMPLIANCE_FAILURE_SHA256"`. Use the accepted frozen checkpoint for the package:
+Follow the [sealed build order](../README.md#focused-math-and-python-corpus) and [final execution plan](experiment-plan.md#5-final-spend-execution-and-evidence). Before packaging, capture the frozen checkpoint on the full released suite with the D05 `official-eval` command using `--panel full --suite data/val --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"`. The command checks the frozen weights and metadata hashes.
+
+To use the preregistered compliance fallback, pass `--compliance-failure "$COMPLIANCE_FAILURE" --compliance-failure-sha256 "$COMPLIANCE_FAILURE_SHA256"`. The receipt must bind the frozen winner's exact weights and metadata and have scope `verified_pinned_release_compliance_violation`. Missing or malformed evidence and older ambiguous failure receipts do not qualify. Package the accepted frozen checkpoint:
 
 ```bash
 python -m scripts.make_submission --model "$FROZEN_MODEL" --runner "$FROZEN_RUNNER" \

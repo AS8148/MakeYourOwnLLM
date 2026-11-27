@@ -134,9 +134,6 @@ else:
     else:
         print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
     print0("WARNING: Training will be less efficient without FA3")
-    if args.window_pattern != "L":
-        print0(f"WARNING: SDPA has no support for sliding window attention (window_pattern='{args.window_pattern}'). Your GPU utilization will be terrible.")
-        print0("WARNING: Recommend using --window-pattern L for full context attention without alternating sliding window patterns.")
     print0("!" * 80)
 
 # -----------------------------------------------------------------------------
@@ -208,6 +205,10 @@ else:
             raise ValueError("--seed does not match the resumed checkpoint")
         if args.seed is None:
             args.seed = saved_seed
+
+if not using_fa3 and "S" in model_config.window_pattern.upper():
+    print0(f"WARNING: PyTorch SDPA honors the resolved sliding window pattern "
+           f"{model_config.window_pattern!r} with a mask, but may still compute masked attention pairs.")
 
 # Only an exact resume inherits any optimizer settings. Initialization from
 # checkpoint weights deliberately uses the fresh-run optimizer contract.
@@ -372,7 +373,6 @@ param_counts = model.num_scaling_params()
 print0(f"Parameter counts:")
 for key, value in param_counts.items():
     print0(f"{key:24s}: {value:,}")
-num_params = param_counts['total']
 print0(f"Matrix weights: {model.num_stored_matmul_params():,} stored, {model.num_matmul_params():,} executed uses/position")
 num_flops_per_token = model.estimate_flops()
 print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
@@ -380,19 +380,19 @@ print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 # 1) Use scaling laws to determine the compute-optimal training horizon in tokens (it sets the default batch size and the
 # weight decay below; the actual training length is --num-iterations). Compute-optimal models have ~12 tokens per
 # scaling parameter (nanochat's measured ratio), so the optimal horizon is 12 * Params.
-def get_scaling_params(m):
-    # As for which params to use exactly, transformer matrices + lm_head gives cleanest scaling laws (see dev/LOG.md Jan 27, 2026)
-    params_counts = m.num_scaling_params()
-    scaling_params = params_counts['transformer_matrices'] + params_counts['lm_head']
-    return scaling_params
-num_scaling_params = get_scaling_params(model)
+# Transformer matrices + lm_head give the cleanest scaling laws (see dev/LOG.md Jan 27, 2026).
+def get_scaling_params(counts):
+    return counts['transformer_matrices'] + counts['lm_head']
+
+
+num_scaling_params = get_scaling_params(param_counts)
 ratio_for_scaling = 12 # the data:param ratio used for these extrapolations
 target_tokens = int(ratio_for_scaling * num_scaling_params) # optimal tokens for the model we are about to train
 
 # Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
 with torch.device("meta"):
     d12_ref = GPT(build_scaling_reference_config(model_config, aspect_ratio=args.aspect_ratio))
-D_REF = ratio_for_scaling * get_scaling_params(d12_ref) # compute-optimal d12 training horizon in tokens (measured empirically)
+D_REF = ratio_for_scaling * get_scaling_params(d12_ref.num_scaling_params()) # compute-optimal d12 training horizon in tokens (measured empirically)
 B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empirically)
 
 # 2) Now that we have the token horizon, we can calculate the optimal batch size

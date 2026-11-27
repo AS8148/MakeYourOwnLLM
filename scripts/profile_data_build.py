@@ -12,29 +12,42 @@ import argparse
 import json
 import os
 from pathlib import Path
+import stat
 import time
 
 import psutil
 
 
-def file_bytes(path):
-    if path.is_dir():
-        return sum(file_bytes(entry) for entry in path.iterdir() if not entry.is_symlink())
+def _directory_bytes(path):
+    total = 0
     try:
-        return path.stat().st_size
-    except FileNotFoundError:
+        with os.scandir(path) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        total += _directory_bytes(entry.path)
+                    else:
+                        total += entry.stat(follow_symlinks=False).st_size
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+    except (FileNotFoundError, NotADirectoryError):
+        # A spill directory can disappear while its siblings are still present.
+        pass
+    return total
+
+
+def file_bytes(path):
+    try:
+        info = path.stat()
+    except (FileNotFoundError, NotADirectoryError):
         return 0
+    return _directory_bytes(path) if stat.S_ISDIR(info.st_mode) else info.st_size
 
 
 def sample_bytes(paths):
-    total = 0
-    for path in paths:
-        try:
-            total += file_bytes(path)
-        except FileNotFoundError:
-            # The builder can remove a spill directory while it is being sampled.
-            pass
-    return total
+    return sum(map(file_bytes, paths))
 
 
 def tree_rss(root):

@@ -110,7 +110,8 @@ def elect(paths):
         for row, text in enumerate(_docs(paths[index])):
             if row in rows:
                 normal, exact = rows[row]
-                assert sha256(text.encode()).digest() == exact
+                if sha256(text.encode()).digest() != exact:
+                    raise ValueError(f'CodeParrot raw shard changed during election at {paths[index]}:{row}')
                 entry = dict(index=index, row=row, exact_sha256=exact.hex())
                 try:
                     syntax = _typed_ast(text)
@@ -172,7 +173,8 @@ def build(lock_path, *, acquire=True, workers=4):
     spec = {'registry': 'codeparrot', 'num_shards': len(pins)}
     if acquire:
         parts, _ = prepare_data.pretrain_parts('codeparrot', spec, workers)
-        assert [info['url'] for info, _ in parts] == [pin['url'] for pin in pins]
+        if [info['url'] for info, _ in parts] != [pin['url'] for pin in pins]:
+            raise ValueError('Acquired CodeParrot URL order does not match the release lock')
     raw = base / 'raw/codeparrot--codeparrot-clean/default/train'
     paths = [raw / f'{i:05d}.parquet' for i in range(len(pins))]
     for path, pin in zip(paths, pins, strict=True):

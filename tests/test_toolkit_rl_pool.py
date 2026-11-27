@@ -56,17 +56,14 @@ class FrozenPoolTest(unittest.TestCase):
         def make_problem(source, index, conversation):
             return {"source": source, "id": f"{source}/{index}", "conversation": conversation}
 
-        def fingerprints(names, kind):
-            self.assertEqual(kind, "rl")
-            return {name: self.launch()["data_fingerprints"][name] for name in names}
-
         def manifest(name, kind):
             self.assertEqual(kind, "rl")
-            return {"spec": rl.PROBLEM_SOURCES[name], "decontamination": {"exclude": "synthetic"}}
+            return {"spec": rl.PROBLEM_SOURCES[name], "decontamination": {"exclude": "synthetic"},
+                    "fingerprint": self.launch()["data_fingerprints"][name]}
 
         with patch.object(rl, "make_problem", side_effect=make_problem), \
              patch.object(rl, "excluded_problems", return_value=frozenset()):
-            return rl_pool._draw(launch, rl, build, fingerprints, manifest, lambda _: "synthetic")
+            return rl_pool._draw(launch, rl, build, manifest, lambda _: "synthetic")
 
     def test_roster_uses_exact_stock_domain_seed_order_and_checks_mismatch(self):
         import random
@@ -81,6 +78,10 @@ class FrozenPoolTest(unittest.TestCase):
         self.assertEqual(attempts, {"math": 1, "code": 1})
         with self.assertRaisesRegex(ValueError, "first eligible draws differ"):
             self.draw(self.launch(expected_roster=roster | {"code": ["tinygsm/different"]}))
+        wrong = self.launch()
+        wrong["data_fingerprints"]["mbpp"] = "0" * 64
+        with self.assertRaisesRegex(ValueError, "fingerprint differs"):
+            self.draw(wrong)
         code = self.launch(groups_per_domain={"math": 0, "code": 1})
         del code["data_fingerprints"]["gsm8k"]
         _, roster, _ = self.draw(code)

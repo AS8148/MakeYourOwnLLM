@@ -188,7 +188,8 @@ if args.val_every != -1:
     if 0 < args.val_max_problems < len(val_items):
         val_items = random.Random(0).sample(val_items, args.val_max_problems)
     print0(f"Validation suite: {len(val_items)} problems from {args.val_suite}")
-GreedySolver = load_solver_class("solvers/default.py")
+    if val_items:
+        GreedySolver = load_solver_class("solvers/default.py")
 packing_state = SFTPackingState()
 
 

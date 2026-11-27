@@ -43,14 +43,11 @@ def sft_data_generator_bos_bestfit(
     while True:
         rows = []
         mask_rows = []
-        row_lengths = []
         for _ in range(microbatch):
             row = []
             mask_row = []
-            padded = False
             while len(row) < row_capacity:
-                while len(conv_buffer) < buffer_size:
-                    refill_buffer()
+                refill_buffer()
                 remaining = row_capacity - len(row)
                 best_idx = -1
                 best_len = 0
@@ -65,14 +62,11 @@ def sft_data_generator_bos_bestfit(
                     mask_row.extend(conv_mask)
                     consumed += world_size
                 else:
-                    content_len = len(row)
                     row.extend([bos_token] * remaining)
                     mask_row.extend([0] * remaining)
-                    padded = True
                     break
-            row_lengths.append(content_len if padded else row_capacity)
-            rows.append(row[:row_capacity])
-            mask_rows.append(mask_row[:row_capacity])
+            rows.append(row)
+            mask_rows.append(mask_row)
 
         it += 1
         if 0 < num_iterations * accumulation <= it and split == "train":
@@ -87,10 +81,9 @@ def sft_data_generator_bos_bestfit(
         batch_tensor = torch.tensor(rows, dtype=torch.long, pin_memory=use_cuda)
         inputs = batch_tensor[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
         targets = batch_tensor[:, 1:].to(device=device, dtype=torch.int64, non_blocking=use_cuda).contiguous()
-        mask_tensor = torch.tensor(mask_rows, dtype=torch.int8)
-        mask_targets = mask_tensor[:, 1:].to(device=device)
-        targets[mask_targets == 0] = -1
-        for i, content_len in enumerate(row_lengths):
-            if content_len < row_capacity:
-                targets[i, content_len-1:] = -1
+        # Shift the mask with the targets: its first padding zero already
+        # masks the transition from the last real token to the first pad.
+        mask_tensor = torch.tensor(mask_rows, dtype=torch.int8, pin_memory=use_cuda)
+        mask_targets = mask_tensor[:, 1:].to(device=device, non_blocking=use_cuda)
+        targets.masked_fill_(mask_targets == 0, -1)
         yield inputs, targets

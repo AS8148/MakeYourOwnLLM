@@ -148,6 +148,24 @@ class TrainingTelemetryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "distinct telemetry launches"):
             telemetry._telemetry_command(args)
 
+    def test_rejects_nonmeasured_rows_and_conflicting_terminal_boundaries(self):
+        recorder = self._open()
+        self.addCleanup(recorder.close)
+        recorder.begin(0)
+        self._finish(recorder)
+        recorder.begin(1)
+        recorder.finish_terminal()
+        recorder.close()
+        step, terminal = self._read()
+        args = argparse.Namespace(metrics=[self.path], log=None, stage=None, run_id="r")
+        for bad, error in (([dict(step, scope="derived")], "measured step or terminal"),
+                           ([dict(step, record_type="unknown")], "measured step or terminal"),
+                           ([step, dict(terminal, loop_index=0)], "terminal boundary"),
+                           ([step, terminal, terminal], "terminal boundary")):
+            self.path.write_text("".join(json.dumps(row) + "\n" for row in bad))
+            with self.assertRaisesRegex(ValueError, error):
+                telemetry._telemetry_command(args)
+
     def test_native_sft_stdout_index_and_timing_units(self):
         self.path.write_text("step 00011 (20.00%) | loss: 2.000000 | lrm: 1.00 | dt: 100.00ms | tok/sec: 5,000 | mfu: 0\n"
                              "step 00012 (20.00%) | loss: 2.000000 | lrm: 1.00 | dt: 50.00ms | tok/sec: 10,000 | mfu: 0\n")

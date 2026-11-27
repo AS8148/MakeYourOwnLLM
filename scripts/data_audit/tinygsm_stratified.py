@@ -1,4 +1,4 @@
-"""Frozen exclusive TinyGSM V21 coverage strata, applied after V20 eligibility."""
+"""Frozen exclusive TinyGSM V21 coverage strata within V20 eligibility."""
 
 import re
 
@@ -25,7 +25,7 @@ def _stratum(document):
 
 
 def _keep(document, record, parent, stratum):
-    return parent(document, record) and _stratum(document) == stratum and not has_trip_cost_defect(document)
+    return _stratum(document) == stratum and parent(document, record) and not has_trip_cost_defect(document)
 
 
 def keep_averages_percent_v21(document, record):

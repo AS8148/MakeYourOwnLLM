@@ -245,6 +245,22 @@ class DiagnosisTests(unittest.TestCase):
         _, mismatch = diagnosis._meter_match([row], ["1"], meter, rows)
         self.assertIn("flops", mismatch["fields"])
 
+    def test_exact_score_evidence_distinguishes_correct_answer_from_over_allowance(self):
+        item = dict(self.math, answer="42")
+        row = dict(self.math, output="42", extracted="42", tokens=decision.ALLOWANCE + 1,
+                   correct=False, over_allowance=True)
+        key = item["id"]
+        trace = {"official_row": row, "evidence": {"syntax": {}}}
+        lm = SimpleNamespace(flops=0, tokens=row["tokens"], flops_by_key={key: row["flops"]},
+                             tokens_by_key={}, reset=lambda: None)
+        native = {key: ("42", diagnosis._missing("fixture"), diagnosis._observed(calls=[]), 31, 3, 2)}
+        with patch.object(diagnosis, "_native_capture", return_value=(["42"], native)):
+            diagnosis._replay_batches(lm, None, [item], 1, {0: {key}}, {key: trace},
+                                      {decision._key(row): row}, False)
+        self.assertEqual(trace["parity"], "exact")
+        self.assertEqual(trace["evidence"]["score"],
+                         diagnosis._observed(kind="exact", correct=False, extracted="42", correct_before_allowance=True))
+
     def test_generation_only_routes_truncated_code_and_preserves_other_batch_drift(self):
         good, bad, companion = self.code, self.rows[256], self.rows[257]
         good.update(output="def f():\n    return 1", extracted="def f():\n    return 1")

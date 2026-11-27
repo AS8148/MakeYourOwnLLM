@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 from copy import deepcopy
 import hashlib
 import json
@@ -7,12 +8,25 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from scripts.diagnostics import release as r
+from scripts.diagnostics import decision, release as r
 
 
 def write_json(path, data):
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
+
+
+def replace_after_binary_read(path, replacement):
+    original_open = Path.open
+
+    @contextmanager
+    def open_and_replace(candidate, mode="r", *args, **kwargs):
+        with original_open(candidate, mode, *args, **kwargs) as stream:
+            yield stream
+        if candidate == path and mode == "rb" and replacement.exists():
+            replacement.replace(path)
+
+    return patch.object(Path, "open", open_and_replace)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -89,6 +103,49 @@ class ReleaseTests(unittest.TestCase):
         return r._release(SimpleNamespace(package=self.root, manifest=self.manifest, seal=self.seal_path,
                                           released=self.base / "unused", run_id="frozen"))
 
+    def _command(self):
+        write_json(self.manifest, self.config)
+        return r._release_command(SimpleNamespace(package=self.root, manifest=self.manifest, seal=self.seal_path,
+                                                  released=self.base / "unused", run_id="frozen"))
+
+    def test_bad_auxiliary_evidence_cannot_turn_a_valid_package_into_a_compliance_failure(self):
+        self.config["parity_rule"] = "typo"
+        with self.assertRaisesRegex(ValueError, "preregister a release evaluation parity rule"):
+            self._command()
+        self.config["parity_rule"] = "exact_item_outcomes"
+        wall = write_json(self.base / "wall.json", {})
+        self.config["wall_time"] = {"receipt": str(wall), "receipt_sha256": "0" * 64}
+        with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
+            self._command()
+
+    def test_only_actual_frozen_package_violations_can_authorize_fallback(self):
+        fallback = "base:fallback:2"
+        self.freeze["compliance_fallback_checkpoint"] = fallback
+        self.freeze["eligible_order"].append(fallback)
+        self.freeze["trials"].append({"checkpoint_id": fallback, "checkpoint_sha256": "1" * 64,
+                                      "checkpoint_metadata_sha256": "2" * 64, "eligible": True})
+        self._pin_freeze()
+        (self.policy / "unexpected.pt").touch()
+        result = self._command()
+        self.assertEqual((result["scope"], result["status"]), (r._COMPLIANCE_SCOPE, "failed"))
+        self.assertEqual(result["failed_check"], "unexpected or missing policy entry")
+        failure_path = write_json(self.base / "failure.json", result)
+        self.config["compliance_failure"] = {"receipt": str(failure_path), "receipt_sha256": r.sha256(failure_path)}
+        bound = r._freeze(self.base, self.config, fallback, "1" * 64, "2" * 64, self.development_panel)
+        self.assertEqual(bound["compliance_failure_sha256"], r.sha256(failure_path))
+        write_json(failure_path, dict(result, scope="contradicted_pinned_release_attempt"))
+        self.config["compliance_failure"]["receipt_sha256"] = r.sha256(failure_path)
+        with self.assertRaisesRegex(ValueError, "fallback lacks a bound, failed winner compliance receipt"):
+            r._freeze(self.base, self.config, fallback, "1" * 64, "2" * 64, self.development_panel)
+        replacement = write_json(self.base / "replacement-failure.json", result)
+        with replace_after_binary_read(failure_path, replacement), \
+                self.assertRaisesRegex(ValueError, "fallback lacks a bound, failed winner compliance receipt"):
+            r._freeze(self.base, self.config, fallback, "1" * 64, "2" * 64, self.development_panel)
+        self.assertFalse(replacement.exists())
+        self.model_path.write_bytes(b"other model with the same claimed pins")
+        with self.assertRaisesRegex(ValueError, "package digest mismatch"):
+            self._command()
+
     def test_static_package_reconciles_cost_and_reports_unknown_runtime(self):
         result = self._audit()
         self.assertEqual(result["status"], "partial")
@@ -104,6 +161,43 @@ class ReleaseTests(unittest.TestCase):
         self._pin_freeze()
         with self.assertRaisesRegex(ValueError, "does not contain the frozen development winner"):
             self._audit()
+
+    def test_freeze_selection_is_read_from_the_verified_bytes(self):
+        replacement = write_json(self.base / "replacement-freeze.json", self.freeze)
+        self.freeze["selected_checkpoint"] = "base:other:4"
+        self._pin_freeze()
+        with replace_after_binary_read(self.freeze_path, replacement), \
+                self.assertRaisesRegex(ValueError, "does not contain the frozen development winner"):
+            self._audit()
+        self.assertFalse(replacement.exists())
+
+    def test_package_json_preserves_strict_duplicate_and_nonfinite_checks(self):
+        submission = self.root / "submission.json"
+        card = self.root / "data_card.json"
+        for path, prefix, error in ((submission, '"models": {},', "duplicate JSON object key"),
+                                    (card, '"extra": NaN,', "invalid JSON number NaN")):
+            with self.subTest(path=path):
+                original = path.read_text(encoding="utf-8")
+                path.write_text("{" + prefix + original[1:], encoding="utf-8")
+                self.config["files"] = self._pins()
+                receipt = self._command()
+                self.assertEqual((receipt["scope"], receipt["status"]), (r._COMPLIANCE_SCOPE, "failed"))
+                self.assertIn(error, receipt["failed_check"])
+                path.write_text(original, encoding="utf-8")
+
+    def test_runner_header_comes_from_the_bytes_under_its_hash(self):
+        runner = self.root / "experiment.sh"
+        replacement = self.base / "replacement.sh"
+        replacement.write_bytes(b"not a shebang\n")
+        with replace_after_binary_read(runner, replacement):
+            self.assertEqual(self._command()["status"], "partial")
+        self.assertFalse(replacement.exists())
+        with self.assertRaisesRegex(ValueError, "package digest mismatch: experiment.sh"):
+            self._command()
+        self.config["files"] = self._pins()
+        receipt = self._command()
+        self.assertEqual((receipt["scope"], receipt["status"]), (r._COMPLIANCE_SCOPE, "failed"))
+        self.assertEqual(receipt["failed_check"], "runner lacks its interpreter line")
 
     def test_ledger_cost_must_match_checkpoint_graph_estimator(self):
         model_sha, meta_sha = r.sha256(self.model_path), r.sha256(self.meta_path)
@@ -145,7 +239,7 @@ class ReleaseTests(unittest.TestCase):
             self._audit()
 
     def test_source_manifest_mismatch_and_warning_fail_even_when_repinned(self):
-        observed = r.read_object(self.sources_path)
+        observed = decision.read_object(self.sources_path)
         observed["problems"].append("warning")
         write_json(self.sources_path, observed)
         self.config["files"] = self._pins()
@@ -180,6 +274,16 @@ class ReleaseTests(unittest.TestCase):
         receipt = self._audit()
         self.assertTrue(receipt["reproduced"]["semantic_ledger_matches"])
         self.assertFalse(receipt["reproduced"]["official_parity_checked"])
+        replacement = runner_log.with_name("replacement.log")
+        runner_log.rename(replacement)
+        runner_log.touch()
+        fresh_config = self.config["fresh_reproduction"]
+        fresh_config["runner_log_sha256"] = r.sha256(runner_log)
+        with replace_after_binary_read(runner_log, replacement), \
+                self.assertRaisesRegex(ValueError, "fresh runner receipt does not bind"):
+            self._audit()
+        self.assertFalse(replacement.exists())
+        fresh_config["runner_log_sha256"] = r.sha256(runner_log)
         recreated["uid"] = "a" * 32
         write_json(fresh_meta, reproduced)
         fresh_stage["metadata_sha256"] = r.sha256(fresh_meta)
@@ -211,7 +315,7 @@ class ReleaseTests(unittest.TestCase):
     def test_local_runtime_does_not_claim_a100_qualification(self):
         layout = {"batch_size": 256, "world_size": 1, "device": "CPU", "dtype": "float32", "backend": "math"}
         evaluation = {"rows_sha256": "b" * 64, "summary_sha256": "c" * 64, "layout": layout,
-                      "evaluation_seconds_rounded": 9}
+                      "evaluation_seconds_rounded": 9, "process_elapsed_seconds": None}
         log = self.base / "environment.log"
         log.write_text("isolated CPU test fixture\n", encoding="utf-8")
         record = write_json(self.base / "runtime.json", {"source_revision": "rev", "checkpoint_sha256": "a" * 64,
@@ -293,6 +397,66 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "official item outcomes differ"):
                 self._audit()
 
+    def _a100_evaluation(self, seconds):
+        panel, _, evaluation = self._full_evaluation_fixture()
+        package_eval = evaluation("packaged", str(self.policy), "A100 80GB", True, 15)
+        launch = package_eval["launch"]
+        launch_path = Path(launch["receipt"])
+        write_json(launch_path, dict(decision.read_object(launch_path), process_elapsed_seconds=seconds))
+        launch["receipt_sha256"] = r.sha256(launch_path)
+        self.config["package_evaluation"] = package_eval
+        environment = self.base / "environment.log"
+        environment.write_text("offline A100 runtime fixture\n", encoding="utf-8")
+        runtime = write_json(self.base / "runtime.json", {
+            "scope": "measured", "source_revision": "rev", "run_id": "frozen",
+            "network_off": True, "external_caches_absent": True, "secrets_absent": True,
+            "device_memory_bytes": 80 << 30, "peak_reserved_bytes": 10 << 30,
+            "environment_log": str(environment), "environment_log_sha256": r.sha256(environment),
+            **{key: package_eval[key] for key in ("checkpoint_sha256", "rows_sha256", "summary_sha256", "layout")},
+        })
+        self.config["runtime"] = {"receipt": str(runtime), "receipt_sha256": r.sha256(runtime)}
+        return panel, package_eval, launch_path
+
+    def test_measured_a100_public_workload_over_limit_is_an_explicit_compliance_failure(self):
+        panel, _, _ = self._a100_evaluation(7200)
+        with patch.object(r, "build_partitions", return_value=({"panels": {
+                "full": panel, "development": {"panel_sha256": self.development_panel}}}, {})):
+            result = self._command()
+        self.assertEqual((result["scope"], result["status"]), (r._COMPLIANCE_SCOPE, "failed"))
+        self.assertFalse(result["runtime"]["a100_qualification"]["public_workload_under_two_hours"])
+        self.assertIn("two hours", result["failed_check"])
+
+    def test_a100_timing_from_a_replaced_launch_receipt_cannot_authorize_fallback(self):
+        panel, _, launch_path = self._a100_evaluation(7190)
+        replacement = write_json(self.base / "replacement-launch.json",
+                                 dict(decision.read_object(launch_path), process_elapsed_seconds=7210))
+        with (patch.object(r, "build_partitions", return_value=({"panels": {
+                "full": panel, "development": {"panel_sha256": self.development_panel}}}, {})),
+              replace_after_binary_read(launch_path, replacement)):
+            result = self._command()
+        self.assertFalse(replacement.exists())
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["runtime"]["process_elapsed_seconds"], 7190)
+        self.assertTrue(result["runtime"]["a100_qualification"]["public_workload_under_two_hours"])
+
+    def test_official_outputs_are_consumed_from_their_verified_snapshots(self):
+        panel, package_eval, launch_path = self._a100_evaluation(7190)
+        stdout = Path(decision.read_object(launch_path)["stdout"])
+        for path, content in ((Path(package_eval["summary"]), b"{}"), (Path(package_eval["rows"]), b"{}\n"),
+                              (stdout, b"Evaluation time: 7201s\n")):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                replacement = self.base / "replacement-output"
+                replacement.write_bytes(content)
+                with (patch.object(r, "build_partitions", return_value=({"panels": {
+                        "full": panel, "development": {"panel_sha256": self.development_panel}}}, {})),
+                      replace_after_binary_read(path, replacement)):
+                    result = self._command()
+                self.assertFalse(replacement.exists())
+                self.assertEqual(result["package_evaluation"]["evaluation_seconds_rounded"], 17)
+                self.assertTrue(result["runtime"]["a100_qualification"]["public_workload_under_two_hours"])
+                path.write_bytes(original)
+
     def test_fresh_reproduction_authorizes_both_weight_cases_and_rejects_wrong_lineage(self):
         from scripts.diagnostics import decision as d
 
@@ -316,7 +480,8 @@ class ReleaseTests(unittest.TestCase):
                         selected = fixture_eval("selected-fallback", self.ident, "CPU", True, 0)
                         self.config["selected_evaluation"] = selected
                     failure = write_json(self.base / f"{label}-failure.json", {
-                        "tool": "release-audit", "status": "failed", "source_revision": "rev",
+                        "schema_version": 1, "tool": "release-audit", "status": "failed", "source_revision": "rev",
+                        "scope": r._COMPLIANCE_SCOPE, "failed_check": "synthetic package violation",
                         "checkpoint_id": winner["checkpoint_id"], "checkpoint_sha256": winner["checkpoint_sha256"],
                         "metadata_sha256": winner["checkpoint_metadata_sha256"] if label == "fallback" else "3" * 64,
                         "freeze_sha256": self.config["freeze"]["receipt_sha256"],

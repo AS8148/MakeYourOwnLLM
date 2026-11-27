@@ -359,6 +359,11 @@ def _calculate(body, params, args):
 
 
 def check_examples(fn, xs):
+    checked = _check_examples_with_calculator(fn, xs)
+    return checked[1] if checked is not None else None
+
+
+def _check_examples_with_calculator(fn, xs):
     if not distinct(xs) or any(name != fn.name for name, _, _ in xs):
         return None
     try:
@@ -368,8 +373,8 @@ def check_examples(fn, xs):
         return None
     agreements = [compare_type(out, expected) for (_, out), (_, _, expected) in zip(observed, xs, strict=True)]
     if not all(agreements):
-        return False, sum(agreements), len(agreements)
-    return True, len({(repr(i), repr(o)) for _, i, o in xs}), len({line for line, _ in observed})
+        return calculate, (False, sum(agreements), len(agreements))
+    return calculate, (True, len({(repr(i), repr(o)) for _, i, o in xs}), len({line for line, _ in observed}))
 
 
 def documented_examples(source):

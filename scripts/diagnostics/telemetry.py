@@ -288,8 +288,12 @@ def _telemetry_command(args):
                 digest.update(line)
                 if args.metrics and line.strip():
                     row = json.loads(line)
-                    if row.get("schema_version") != 1 or row.get("tool") != "telemetry" or not row.get("launch_id"):
-                        raise ValueError(f"Not a v1 training telemetry receipt with a launch ID: {path}")
+                    if (row.get("schema_version") != 1 or row.get("tool") != "telemetry"
+                            or row.get("scope") != "measured" or not row.get("launch_id")
+                            or row.get("record_type") not in {"step", "terminal"}
+                            or type(row.get("loop_index")) is not int or row["loop_index"] < 0
+                            or row.get("status") not in {"ok", "partial"}):
+                        raise ValueError(f"Not a v1 measured step or terminal telemetry record: {path}")
                     if row.get("run_id_is_explicit") is True and row["run_id"] != args.run_id:
                         raise ValueError(f"Measured telemetry run ID does not match --run-id: {path}")
                     observed = (row["stage"], row["source_revision"], row["run_id"], row["checkpoint_tag"], row["launch_id"])
@@ -310,6 +314,8 @@ def _telemetry_command(args):
     rows.sort(key=lambda row: row["loop_index"])
     if len({row["loop_index"] for row in rows}) != len(rows):
         raise ValueError("Duplicate telemetry loop index; analyze separate launches separately")
+    if len(terminal) > 1 or (terminal and rows and terminal[0]["loop_index"] <= rows[-1]["loop_index"]):
+        raise ValueError("Telemetry terminal boundary must be unique and follow all sampled attempts")
     timing = {}
     counts = None if not args.metrics else {
         "sampled_attempts": len(rows),
@@ -341,7 +347,7 @@ def _telemetry_command(args):
                         "loss_nats_per_target": nats / targets if targets else None}
     return {"schema_version": 1, "tool": "telemetry", "run_id": args.run_id,
             "status": ("not_observed" if not (rows or terminal) else
-                       "ok" if args.metrics and rows and all(r["status"] == "ok" for r in rows) else "partial"),
+                       "ok" if args.metrics and rows and all(r["status"] == "ok" for r in rows + terminal) else "partial"),
             "scope": "measured" if args.metrics else "derived", "stage": stage, "source_revision": revision,
             "timing": timing, "steps": rows, "terminal": terminal, "sources": sources, "update_counts": counts,
             "first_sampled_adjacent_lr_decrease_loop_index": first_lr_decrease,

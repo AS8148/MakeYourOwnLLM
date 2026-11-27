@@ -216,8 +216,10 @@ _CASES = {prompt:(name,arity,_body(module),shape(args,body)) for prompt,(name,ar
 
 
 def full_contradiction(document):
-    if previously := mbpp_contradiction(document):
-        return previously
+    return mbpp_contradiction(document) or _additional_contradiction(document)
+
+
+def _additional_contradiction(document):
     user, response = (m['content'] for m in document['messages'])
     text, marker, fixture = user.partition(_MARKER)
     if (not marker or not (q:=re.fullmatch(r'Write a (?:python )?function to (.+)\.',text,re.I))
@@ -240,4 +242,4 @@ def full_contradiction(document):
 
 
 def keep_reference(document,record):
-    return keep_mbpp(document,record) and full_contradiction(document) is None
+    return keep_mbpp(document,record) and _additional_contradiction(document) is None

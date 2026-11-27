@@ -401,10 +401,12 @@ def recipe_closure_claim(question: str) -> EventClaim | QuantityClaim | None:
     if not raw.endswith(('. ', ', ', '; ')):
         return None
     facts, ask = raw[:-2], q[boundary.start():-1]
+    tried = set()
     for splitter in _SPLITS:
-        parts = splitter.split(facts)
-        if not 1 <= len(parts) <= 2:
+        parts = tuple(splitter.split(facts))
+        if not 1 <= len(parts) <= 2 or parts in tried:
             continue
+        tried.add(parts)
         for reducer in (_conversion, _ratio, _scale, _shortfall, _tool, _capacity):
             try:
                 claim = reducer(parts, ask)

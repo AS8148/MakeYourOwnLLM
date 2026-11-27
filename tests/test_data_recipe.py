@@ -70,6 +70,43 @@ class TestRecipeRawPrefixes(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'token bytes SHA-256 mismatch'):
                 _exposure(SimpleNamespace(base_dir=base), {}, {}, tokenizer_pin, byte_pin, {}, [], [])
 
+    def test_exposure_rejects_duplicate_output_declarations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            tokenizer = base / 'tokenizer'
+            tokenizer.mkdir()
+            (tokenizer / 'tokenizer.pkl').touch()
+            (tokenizer / 'token_bytes.pt').touch()
+            digest = hashlib.sha256(b'').hexdigest()
+            root = base / 'data' / 'sft' / 'fixture'
+            root.mkdir(parents=True)
+            (root / 'train.jsonl').touch()
+            spec = {'registry': 'gsm8k'}
+            output = {'file': 'train.jsonl', 'bytes': 0, 'content_sha256': digest}
+            (root / 'manifest.json').write_text(json.dumps({
+                'name': 'fixture', 'kind': 'sft', 'spec': spec, 'fingerprint': digest,
+                'pipeline_version': PIPELINE_VERSION,
+                'decontamination': {'suites': [], 'ngram': NGRAM, 'ngram_short': NGRAM_SHORT},
+                'outputs': [output, output],
+            }))
+            with self.assertRaisesRegex(ValueError, 'duplicate output file entries'):
+                _exposure(SimpleNamespace(base_dir=base), {('sft', 'fixture'): spec}, {},
+                          digest, digest, {('sft', 'fixture'): digest}, [], [])
+
+    def test_election_rejects_acquired_urls_in_the_wrong_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / 'lock.json'
+            pins = [{'url': f'{self.stem}{i}.parquet', 'sha256': f'{i:064x}'} for i in range(2)]
+            lock_path.write_text(json.dumps({
+                'raw_inputs': {'pretrain': {'codeparrot': pins}},
+                'codeparrot_election_sha256': '0' * 64,
+            }))
+            parts = [({'url': pin['url']}, None) for pin in reversed(pins)]
+            with (patch.object(election, 'get_base_dir', return_value=tmp),
+                  patch.object(election.prepare_data, 'pretrain_parts', return_value=(parts, None))):
+                with self.assertRaisesRegex(ValueError, 'Acquired CodeParrot URL order'):
+                    election.build(lock_path)
+
     def test_codeparrot_election_pin_across_producer_recipe_and_consumer(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

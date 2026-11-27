@@ -122,6 +122,7 @@ class ExposureTests(unittest.TestCase):
         self.assertEqual(sample["pad_target_positions"], 3)
         self.assertEqual(sample["loss_valid_targets"], 2)
         self.assertEqual(sample["sources"]["example"]["supervised_positive_byte_positions"], 1)
+        self.assertEqual(sample["sources"]["example"]["conditioning_inputs"], 4)
         self.assertIsNone(padded["stock_sft_completed_loop_steps_inferred"])
         self.assertEqual(padded["training_comparable_through_batch"], 1)
         self.assertFalse(padded["horizons"]["1"]["beyond_stock_stop"])
@@ -147,6 +148,7 @@ class ExposureTests(unittest.TestCase):
         self.assertEqual(counts["supervised_targets_cropped"], 2)
         self.assertEqual(counts["assistant_ends_cropped"], 1)
         self.assertEqual(counts["supervised_bytes"], 12)
+        self.assertEqual(counts["conditioning_inputs"], 4)
         self.assertEqual(counts["cropped_records"], 1)
 
         stock = sft_packing.sft_data_generator_bos_bestfit
@@ -193,6 +195,7 @@ class ExposureTests(unittest.TestCase):
             meta = save("meta_000001.json", {
                 "step": 1, "max_seq_len": layout.seq_len, "device_batch_size": layout.microbatch,
                 "batch_size": layout.microbatch * layout.world_size * layout.accumulation,
+                "world_size": layout.world_size,
                 "total_batch_size": layout.positions_per_step, "mixture": dict(inputs["mixture"]),
                 "compute_ledger": {"stages": [
                     {"stage": "base_train", "data": {"pretrain": {"example": "b" * 64}}}]},
@@ -241,6 +244,14 @@ class ExposureTests(unittest.TestCase):
             self.assertTrue(different["fresh_consumed_comparison"])  # Full observation, not a parity pass.
             self.assertEqual(different["comparison"]["result"], "mismatch")
             self.assertEqual(different["comparison"]["first_mismatch"], {"batch": 2, "rank": 1, "fields": ["y"]})
+
+            wrong_world = json.loads(meta.read_text(encoding="utf-8")) | {"world_size": 1}
+            save(meta.name, wrong_world)
+            mismatched = _run_replay(SimpleNamespace(**(vars(args) | {"left": right, "consumed_receipt": [],
+                                                                      "expect": "match"})))
+            self.assertEqual(mismatched["status"], "failed")
+            self.assertEqual(mismatched["checkpoint_layout"]["world_size"],
+                             {"trace": 2, "checkpoint": 1, "matches": False})
 
     def test_comparison_counts_offset_and_diagnostic_ranges_and_breaks_mismatch_ties_by_rank(self):
         layout = asdict(Layout(4, 1, 2, 1))
@@ -300,7 +311,7 @@ class ExposureTests(unittest.TestCase):
                                "per_rank": {str(i): {"batch_digests": r["batch_digests"].copy()}
                                             for i, r in enumerate(receipts)}}}
         exposure, receipts = json.loads(json.dumps([exposure, receipts], allow_nan=False))
-        verified = verify_consumed(receipts, exposure, checkpoint)
+        verified = verify_consumed(iter(receipts), exposure, checkpoint)
         self.assertEqual((verified["basis"], verified["padded_positions"]), ("consumed", 12))
         with self.assertRaisesRegex(ValueError, "cover every rank"):
             verify_consumed(receipts[:1], exposure, checkpoint)
@@ -473,14 +484,14 @@ class ExposureTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            def arm(tag, step, roster=dataset, *, flops=2400):
+            def arm(tag, step, roster=dataset, *, flops=2400, descriptor=inputs_sha):
                 directory = root / tag
                 directory.mkdir()
                 stream = trace_batches(stage="sft", layout=layout, horizon=step, max_batches=step,
                                        rank_factory=lambda rank: make(rank, roster), milestones=[1])
                 artifact = {"schema_version": 1, "tool": "exposure-sft", "stage": "sft", "basis": "emitted",
                             "status": stream.pop("status"), "layout": asdict(layout), "run_id": tag,
-                            "source_revision": "test-revision", "inputs_sha256": inputs_sha,
+                            "source_revision": "test-revision", "inputs_sha256": descriptor,
                             "stock_sft_num_iterations": -1, "stream": stream,
                             "inputs": {"mixture": "example", "sources": {"example": {"fingerprint": fingerprint}}}}
                 trace = directory / "exposure.json"
@@ -495,7 +506,7 @@ class ExposureTests(unittest.TestCase):
                 metadata_bytes = json.dumps(meta).encode()
                 meta_path.write_bytes(metadata_bytes)
                 consumed = ConsumedReceipt(stage="sft", rank=0, layout=layout, start_step=0, run_id=tag,
-                                           source_revision="test-revision", inputs_sha256=inputs_sha)
+                                           source_revision="test-revision", inputs_sha256=descriptor)
                 with closing(make(0, roster)) as batches:
                     for i, (x, y, *_rest) in enumerate(islice(batches, step), 1):
                         consumed.observe(x, y)
@@ -536,6 +547,17 @@ class ExposureTests(unittest.TestCase):
             self.assertEqual(uneven["endpoint_delta"]["padded_positions_delta"], 0)
             self.assertEqual(uneven["endpoint_delta"]["sft_masks"]["loss_valid_targets"]["count_delta"], 0)
             self.assertIsNone(uneven["follow_up"]["recommendation"])
+            for tag, options in (("different-charge", {"flops": 2556}),
+                                 ("different-inputs", {"descriptor": "e" * 64})):
+                with self.subTest(reason=tag):
+                    path, metadata, capture = arm(tag, 3, **options)
+                    unqualified = _run_exposure_match(SimpleNamespace(**(vars(args) | {
+                        "right": path, "right_checkpoint_meta": metadata, "right_consumed_receipt": [capture]})))
+                    self.assertEqual(unqualified["status"], "ok")
+                    self.assertEqual(unqualified["shared_prefix"]["comparison"]["result"], "match")
+                    self.assertEqual(unqualified["endpoint_delta"]["padded_positions_delta"], 16)
+                    self.assertTrue(unqualified["follow_up"]["observed_shifts"])
+                    self.assertIsNone(unqualified["follow_up"]["recommendation"])
 
             changed = {**short, "ids": [0, 11, 13, 1, 40, 2]}
             args.right, args.right_checkpoint_meta, rr = arm("changed", 3, [changed, *dataset[1:]])

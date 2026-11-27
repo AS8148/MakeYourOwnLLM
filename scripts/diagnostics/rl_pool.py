@@ -80,13 +80,13 @@ def _take(stream, size):
     return problems, attempts
 
 
-def _draw(launch, rl, build_task, fingerprints, read_manifest, exclude_signature):
+def _draw(launch, rl, build_task, read_manifest, exclude_signature):
     domains = [d for d in accounting.DOMAINS if launch["groups_per_domain"][d]]
     names = [name for d in domains for name in rl.SOURCES[d]]
-    observed = fingerprints(names, "rl")
-    accounting._require(observed == launch["data_fingerprints"], "stock RL source fingerprints differ from the frozen pool launch")
     for name in names:
         manifest = read_manifest(name, "rl")
+        accounting._require(manifest is not None and manifest["fingerprint"] == launch["data_fingerprints"][name],
+                            f"stock RL source fingerprint differs from the frozen pool launch: {name}")
         accounting._require(manifest["spec"] == rl.PROBLEM_SOURCES[name]
                             and manifest["decontamination"].get("exclude") == exclude_signature(rl.excluded_problems(name)),
                             f"frozen pool requires the unchanged RL source spec and exclude list: {name}")
@@ -144,15 +144,14 @@ def _execute(args, launch, provenance):
         from nanochat.checkpoint_manager import load_model
         from nanochat.common import COMPUTE_DTYPE
         from nanochat.compute import generation_flops
-        from nanochat.datapipe import exclude_signature, fingerprints, read_manifest
+        from nanochat.datapipe import exclude_signature, read_manifest
         from nanochat.engine import Engine
         from tasks.registry import build_task
 
         stage, tag, step = accounting._id(launch["parent_checkpoint_id"])
         device = torch.device(launch["device_type"])
         model, tokenizer, _ = load_model(stage, device, phase="eval", model_tag=tag, step=step)
-        model.eval()
-        selected, roster, attempts = _draw(launch, rl, build_task, fingerprints, read_manifest, exclude_signature)
+        selected, roster, attempts = _draw(launch, rl, build_task, read_manifest, exclude_signature)
         rows = _sample(selected, model, tokenizer, Engine(model, tokenizer), rl, generation_flops, torch.no_grad)
         mode, replay = _rl_observations(rows, rl=rl)
     accounting._require(_provenance(launch) == provenance, "frozen RL pool sources changed during observation")

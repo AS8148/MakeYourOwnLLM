@@ -154,6 +154,35 @@ class CandidateModelsTest(unittest.TestCase):
             build_model_config(depth=4, mid_depth_read=True)
         self.assertTrue(build_model_config(depth=5, mid_depth_read=True).mid_depth_read)
 
+    def test_budget_flags_keep_exact_steps_and_declared_budgets(self):
+        steps = 2**53 + 1  # a float round trip cannot preserve this integer
+        plan = {"models": {"toy": TINY}, "train": [
+            {"model": "toy", "stage": "pretraining", "steps": steps, "batch_size": 3},
+            {"model": "toy", "stage": "sft", "steps": steps, "batch_size": 3},
+            {"model": "toy", "stage": "rl", "math_tokens": 12345, "code_tokens": 123456},
+        ], "data": [{"source": "selection", "flops": 12345678}]}
+        report = cost(plan)
+        pt, sft, rl, data = training_flags(plan, report)
+        for stage in (pt, sft):
+            self.assertIn(f"--num-iterations {steps} --batch-size 3", stage[1])
+        self.assertTrue(rl[1].endswith("--math-tokens 12345 --code-tokens 123456"))
+        self.assertEqual(json.loads("{" + data[1] + "}"), {"data_flops": 12345678})
+
+    def test_budget_flags_round_down_and_do_not_start_empty_stage(self):
+        plan = {"models": {"toy": TINY}, "train": [
+            {"model": "toy", "stage": "pretraining", "fill": True, "batch_size": 3},
+            {"model": "toy", "stage": "pretraining", "steps": 1, "batch_size": 3},
+        ]}
+        with torch.device("meta"):
+            flops_per_step = GPT(build_model_config(**TINY)).estimate_flops() * 3 * TINY["max_seq_len"]
+        fill, first = training_flags(plan, cost(plan, budget=2 * flops_per_step - 1))
+        self.assertNotIn("--num-iterations", fill[1])
+        self.assertIn("--depth 12", first[1])
+        self.assertNotIn("--init-from", first[1])
+        fill, continuation = training_flags(plan, cost(plan, budget=3 * flops_per_step - 1))
+        self.assertIn("--num-iterations 1", fill[1])
+        self.assertIn("--init-from", continuation[1])
+
     def test_full_cycle_cli_config_and_plan(self):
         spec = {**TINY, "full_depth_cycle": True}
         parser = argparse.ArgumentParser()

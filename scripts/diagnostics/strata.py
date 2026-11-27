@@ -162,6 +162,8 @@ def load(base, slot, panel, revision, *, tables=None):
             and official.checkpoint_id(pair.get("reference")) and official.checkpoint_id(pair.get("candidate"))
             and pair["reference"] != pair["candidate"] and set(pair) == {"seed", "reference", "candidate"}
             for pair in pairs) and len({pair["seed"] for pair in pairs}) == len(pairs), "invalid predeclared strata pairs")
+    checkpoints = {pair[role] for pair in pairs for role in ("reference", "candidate")}
+    require(len(checkpoints) == 2 * len(pairs), "strata checkpoint IDs cannot be reused across declared seeds")
     strata_slot = plan["strata"]
     strata_pin = strata_slot.get("receipt_sha256")
     table_key = ((path.parent / strata_slot["receipt"]).resolve(), strata_pin)
@@ -331,7 +333,7 @@ def next_evidence(trial, paired, seed_row):
     if pin is None:
         return None
     require(digest(pin), "after-round strata prerun requires a SHA-256 pin")
-    evidence = (paired or {}).get("item_strata") or {}
+    evidence = paired.get("item_strata") if paired else None
     if not evidence:
         return {"status": "not_observed", "manifest_sha256": pin}
     require(evidence["binding"]["manifest_sha256"] == pin,
@@ -340,7 +342,7 @@ def next_evidence(trial, paired, seed_row):
     if seed_row["candidate"]["checkpoint_id"] != trial["checkpoint_id"]:
         return None
     tier = evidence["candidate_loss_tier"]
-    seed = next((s for s in evidence["seeds"] if s["seed"] == 42), None)
+    seed = next((s for s in evidence["seeds"] if s["seed"] == seed_row["seed"]), None)
     require(seed is not None, "after-round strata evidence lacks the declared seed-42 paired rows")
     targets = seed["cells"][tier]["regression_targets"] if tier is not None else []
     return {"status": evidence["status"], "manifest_sha256": pin, "contrast": evidence["contrast"],

@@ -13,6 +13,7 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from scripts import profile_data_build
 from scripts.data_audit import built, pretrain, recipe
 from scripts.data_audit.gsm8k_filters import (
     keep_broad_arithmetic_v2,
@@ -474,6 +475,46 @@ class RawRepeatReportTests(unittest.TestCase):
         self.assertEqual(no_review["counts"], shard["counts"])
         self.assertEqual(no_review["review_samples"], [])
         self.assertEqual(no_review["targeted_samples"], {})
+
+    def test_non_string_raw_schema_is_not_complete(self):
+        with TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            config = base / "config.json"
+            config.write_text('{"pretrain":{"fineweb":{"registry":"fineweb","num_shards":1}}}', encoding="utf-8")
+            raw = base / "raw" / "HuggingFaceFW--fineweb" / "sample-10BT" / "train"
+            raw.mkdir(parents=True)
+            pq.write_table(pa.table({"text": [1, 2]}), raw / "00000.parquet")
+            report = pretrain.audit(Namespace(config=config, base_dir=base, scratch_dir=base, sources=None,
+                                             sample_size=0, seed=1337, max_seq_len=1024, scan_workers=1))
+
+        self.assertIn("Expected string", report["errors"][0])
+        self.assertEqual(report["sources"]["fineweb"]["status"], "partial")
+        shard = report["registries"]["fineweb"]["shards"][0]
+        self.assertEqual(shard["status"], "invalid_schema")
+        self.assertEqual(shard["counts"]["non_string_text"], 2)
+        self.assertEqual(report["exact_repeats"]["status"], "partial")
+
+
+class ProfileScratchTests(unittest.TestCase):
+    def test_disappearing_directory_preserves_other_scratch_bytes(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            vanished = root / "vanished"
+            vanished.mkdir()
+            live = root / "live"
+            live.mkdir()
+            payload = live / "part"
+            payload.write_bytes(b"content")
+            (root / "link").symlink_to(payload)
+            scandir = os.scandir
+
+            def scan(path):
+                if Path(path) == vanished:
+                    raise FileNotFoundError(path)
+                return scandir(path)
+
+            with patch.object(profile_data_build.os, "scandir", side_effect=scan):
+                self.assertEqual(profile_data_build.sample_bytes([root]), 7)
 
 
 class RecipePinTests(unittest.TestCase):

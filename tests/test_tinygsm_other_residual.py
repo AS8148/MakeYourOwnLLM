@@ -9,6 +9,7 @@ from scripts.data_audit.tinygsm_other_money import money_claim
 from scripts.data_audit.tinygsm_other_residual import other_evidence, refine_other
 from scripts.data_audit.tinygsm_other_travel import travel_claim
 from scripts.data_audit.tinygsm_other_units import unit_claim
+from scripts.data_audit.tinygsm_static_numeric import numeric_return
 from scripts.data_audit.tinygsm_static_other import NonNumericReturn, extended_numeric_return
 from tasks.eval_suite import render_python_math_question
 
@@ -172,6 +173,16 @@ class OtherContracts(unittest.TestCase):
         self.assertEqual(evidence(q, *loops)[1], 'agreed')
         self.assertIsNone(extended_numeric_return(program(*loops, 'range = 5')))
         self.assertIsNone(extended_numeric_return(program(*[line.replace('11', '1000000') for line in loops])))
+
+    def test_extended_reader_retains_distinct_source_scope(self):
+        ordinary = program('return 3 + 4')
+        expected = numeric_return(ordinary)
+        self.assertEqual(expected.actual, 7)
+        self.assertEqual(extended_numeric_return(ordinary), expected)
+
+        unicode_comment = program('# café', 'return 3 + 4')
+        self.assertIsNone(numeric_return(unicode_comment))
+        self.assertEqual(extended_numeric_return(unicode_comment), expected)
 
     def test_actual_delivery_is_checked(self):
         q = 'The perimeter of a square is 32 cm. What is the area of the square?'

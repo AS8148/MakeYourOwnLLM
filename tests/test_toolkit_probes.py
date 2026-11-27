@@ -38,13 +38,13 @@ class FixedRLProbeTest(unittest.TestCase):
         self.assertEqual(stats["policy_masked_tool_output_tokens"], 3)
         self.assertEqual(stats["debit_tokens"], 54)
         self.assertEqual(stats["synthetic_assistant_end_tokens"], 16)
-        self.assertEqual(probes._rank_policy_layout(rows, rl.TRAIN_ROWS), (112, 19))
-        self.assertEqual(probes._rank_policy_layout([([9], [0], 0)], 32), (0, 1))
+        layout = probes._rank_policy_layout([len(tokens) for tokens, _, _ in rows], stats["valid_targets"], rl.TRAIN_ROWS)
+        self.assertEqual(layout, (112, 19))
+        self.assertEqual(probes._rank_policy_layout([1], 0, 32), (0, 1))
 
     def test_sorting_uses_rank_local_microbatch_width_not_global_max(self):
         lengths = [5] * 16 + [3] * 32
-        rows = [([0] * size, [0] + [1] * (size - 1), i - 20) for i, size in enumerate(lengths)]
-        self.assertEqual(probes._rank_policy_layout(rows, 32), (128, 128))
+        self.assertEqual(probes._rank_policy_layout(lengths, 128, 32), (128, 128))
 
     def test_reward_equals_credit_zero_even_for_all_correct(self):
         from nanochat import rl
@@ -109,9 +109,16 @@ class FixedRLProbeTest(unittest.TestCase):
         self.assertEqual(summary["code"]["positive_lr_nonzero_credit_updates"], 0)
         ledger = {"step": 2, "math_tokens": 864, "code_tokens": 864,
                   "rollout_flops": 6400, "policy_gradient_flops": sum(r["policy_gradient_flops"] for r in receipts[:2])}
-        self.assertEqual(probes._check_rl_sources(receipts, [], ledger), [])
+        native_first = {"step": 1, "domain": "math", "mean_reward_rounded": 1.0,
+                        "domain_cumulative_tokens_rounded": {"math": 864, "code": 0},
+                        "domain_budget_rounded": doc["budget"].copy()}
+        self.assertEqual(probes._check_rl_sources(receipts, [native_first], ledger, doc["budget"]), [])
+        native_first["domain_budget_rounded"]["code"] *= 2
+        self.assertEqual(probes._check_rl_sources(receipts, [native_first], ledger, doc["budget"]),
+                         ["Trajectory budgets do not reconcile with the rounded native log"])
         ledger["code_tokens"] = 863
-        self.assertEqual(probes._check_rl_sources(receipts, [], ledger), ["code tokens at checkpoint do not reconcile"])
+        self.assertEqual(probes._check_rl_sources(receipts, [], ledger, doc["budget"]),
+                         ["code tokens at checkpoint do not reconcile"])
         doc["steps"][0]["groups"][0]["rewards"] = [1] + [0] * 15
         mode, receipts = probes._rl_observations(doc)
         self.assertEqual(probes._domain_summary(receipts, [], mode)["math"]["positive_lr_nonzero_credit_updates"], 1)

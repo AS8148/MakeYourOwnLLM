@@ -46,6 +46,21 @@ class TestTinyGSMSourceProofs(unittest.TestCase):
         code = 'a=100\nb=1e309*a\nc=a+b\nwhile c<250:\n    a=c\n    b=1e309*a\n    c=a+b\nv=c-250\nreturn v'
         self.assertEqual(self.status(q, code), 'unresolved_reference')
 
+    def test_recurrence_overshoot_and_threshold_tie(self):
+        question = (
+            'Yesterday, Ada and Bob baked 100 cakes for a bake sale. Today, they aim to bake 40% of the remaining cakes. '
+            'If they want to bake a total of {goal} cakes for the sale, how many cakes do they need to bake today?'
+        )
+        program = (
+            'a = 100\nb = 0.4 * a\nc = a + b\nwhile c < {goal}:\n'
+            '    a = c\n    b = 0.4 * a\n    c = a + b\nv = c - {goal}\nreturn v'
+        )
+        for goal, expected in ((250, ('wrong', '122/5')), (196, ('unresolved_reference', None))):
+            with self.subTest(goal=goal):
+                self.assertEqual(
+                    evidence(question.format(goal=goal), response(program.format(goal=goal)))[1:], expected,
+                )
+
     def test_local_binding_and_live_arithmetic(self):
         self.assertEqual(self.status(SEATS,'x = min(217, 218)\nmin = 0\nreturn x'), 'unresolved_reference')
         self.assertEqual(self.status(SEATS,'x = 2 * 3\nx = 217\nreturn x'), 'literal_agreement')

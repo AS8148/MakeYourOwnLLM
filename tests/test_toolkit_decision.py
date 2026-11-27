@@ -138,6 +138,8 @@ class DecisionTests(unittest.TestCase):
             args.freeze_sha256 = d.sha256(args.freeze)
             if full_authorization == "fallback":
                 args.compliance_failure = write_json(directory / "failure.json", {
+                    "schema_version": 1, "scope": "verified_pinned_release_compliance_violation",
+                    "failed_check": "synthetic measured violation",
                     "tool": "release-audit", "status": "failed", "source_revision": REVISION,
                     "checkpoint_id": winner["checkpoint_id"], "checkpoint_sha256": winner["checkpoint_sha256"],
                     "metadata_sha256": winner["checkpoint_metadata_sha256"], "freeze_sha256": args.freeze_sha256,
@@ -350,11 +352,32 @@ class DecisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate item"):
             d.read_official_rows(rows, self.panel)
 
+    def test_paired_archive_hashes_the_same_launch_and_output_bytes_it_decodes(self):
+        entry = self._arm("arm", lambda s, j: False)
+        launch = Path(entry["launch"]["receipt"])
+        summary, rows = (Path(entry[field]) for field in ("summary", "rows"))
+        arms = [{"seed": 42, "reference": None, "candidate": entry}]
+
+        with patch.object(d, "sha256", wraps=d.sha256) as hash_file:
+            self.assertEqual(self._pair(arms)["status"], "ok")
+        hashed_separately = {call.args[0] for call in hash_file.call_args_list}
+        self.assertTrue({launch, summary, rows}.isdisjoint(hashed_separately))
+
+        for path in (launch, summary, rows):
+            with self.subTest(path=path):
+                saved = path.read_bytes()
+                path.write_bytes(saved.rstrip(b"\n") + b" \n")
+                with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
+                    self._pair(arms)
+                path.write_bytes(saved)
+
     def test_observable_failures_do_not_execute_or_guess_termination(self):
         code = {"family": "code", "correct": False, "over_allowance": False, "extracted": "raise RuntimeError('do not execute')"}
         self.assertEqual(d._failure(code), "other_boolean_failure")
         self.assertEqual(d._failure(dict(code, extracted="def bad(")), "syntactically_invalid_extracted_program")
         self.assertEqual(d._failure(dict(code, extracted="\n")), "empty_extracted_program")
+        with patch.object(d, "_output_state", return_value="standalone_syntax_inconclusive"):
+            self.assertEqual(d._failure(code), "standalone_syntax_inconclusive")
         self.assertEqual(d._failure(dict(code, family="math", extracted=None)), "missing_extracted_number")
         self.assertEqual(d._failure(dict(code, family="math", extracted="3")), "wrong_extracted_number")
         self.assertEqual(d._failure(dict(code, over_allowance=True)), "over_allowance")
@@ -390,21 +413,34 @@ class DecisionTests(unittest.TestCase):
             checkpoint = candidate["checkpoint_id"]
             stage, checkpoint_tag, raw_step = checkpoint.split(":")
             step = int(raw_step)
-            ledger = d.read_object(Path(candidate["metadata"]))["compute_ledger"]
+            metadata = d.read_object(Path(candidate["metadata"]))
+            ledger = metadata["compute_ledger"]
             evidence = {"paired-eval": paired_slot}
             tools = ["runtime", "replay", "exposure-pt", "telemetry"]
             if stage == "sft":
                 tools.append("exposure-sft")
             for tool in tools:
                 if tool == "telemetry":
-                    metrics = write_json(self.root / f"{run}-metrics.jsonl", {
-                        "schema_version": 1, "tool": "telemetry", "launch_id": run, "run_id": run,
+                    metrics = self.root / f"{run}-metrics.jsonl"
+                    identity = {
+                        "schema_version": 1, "tool": "telemetry", "scope": "measured",
+                        "launch_id": run, "run_id": run, "run_id_is_explicit": True, "source_revision": REVISION,
                         "stage": "base_train" if stage == "base" else stage, "checkpoint_tag": checkpoint_tag,
-                        "source_revision": REVISION,
-                        "record_type": "step", "loop_index": step - 1, "completed_updates": step, "status": "ok",
-                        "optimizer_step_called": True, "overflow": False, "timing": {"step_wall": 1},
-                        "charged_positions": 32, "loss_nats_sum": 64, "valid_targets": 32,
-                    })
+                        "initial_loop_index": 0, "resumed_from_step": None, "world_size": training_world_size,
+                        "device_batch_size": metadata["device_batch_size"], "sequence_length": metadata["max_seq_len"],
+                    }
+                    boundary = dict(attempted_updates=step, attempted_updates_since_launch=step,
+                                    completed_updates=step, completed_updates_since_launch=step)
+                    positions = metadata["total_batch_size"]
+                    accumulation = metadata["batch_size"] // (metadata["device_batch_size"] * training_world_size)
+                    measured_step = dict(
+                        identity, **boundary, record_type="step", loop_index=step - 1, status="ok",
+                        optimizer_step_called=True, optimizer_call_state="executed", scaler_enabled=False, overflow=False,
+                        timing={"step_wall": 1.0}, charged_positions=positions, accumulation=accumulation,
+                        loss_nats_sum=2 * positions, valid_targets=positions, lr_multiplier=1.0,
+                    )
+                    terminal = dict(identity, **boundary, record_type="terminal", loop_index=step, status="ok", timing={})
+                    metrics.write_text("".join(json.dumps(r) + "\n" for r in (measured_step, terminal)), encoding="utf-8")
                     doc = _telemetry_command(SimpleNamespace(metrics=[metrics], log=None, stage=None, run_id=run))
                 else:
                     doc = {"tool": tool, "schema_version": 1, "scope": "measured", "status": "ok", "run_id": run,
@@ -827,6 +863,10 @@ class DecisionTests(unittest.TestCase):
             report = self._round(receipt, [(a, b), (b, a)])
             self.assertEqual(report["next_experiment"]["branch"], branch)
             self.assertEqual(report["selected_checkpoint"], a["checkpoint_id"])
+        partial = self._round(dict(receipt, status="partial"), [(a, b), (b, a)],
+                              extra={"diagnose_checkpoint": a["checkpoint_id"]})
+        self.assertEqual(partial["trials"][0]["typed_regression_counts"], {})
+        self.assertEqual(partial["next_experiment"]["branch"], "missing_evidence")
 
     def test_mixed_loop_target_flips_route_despite_equal_aggregate_accuracy(self):
         import torch
@@ -903,18 +943,30 @@ class DecisionTests(unittest.TestCase):
         receipt = {"tool": "exposure-match", "schema_version": 1, "status": "ok", "stage": "base", "run_id": "match",
                    "source_revision": REVISION, "arms": endpoints, "endpoint_evidence_scope": "matched_to_consumed_receipts",
                    "matched_flops": {"within_tolerance": True}, "shared_prefix": {"complete": True,
-                       "comparison": {"result": "match"}, "scope": "matched_to_consumed_receipts"},
+                       "comparison": {"result": "match", "inputs_identical": True}, "scope": "matched_to_consumed_receipts"},
                    "endpoint_delta": {"padded_positions_delta": 8, "sft_masks": {}, "sources": {
                        "web": {"repeat_placement_share": {"expected_count_delta_at_left_rate": 1, "count_delta_beyond_left_rate": 3}}}},
                    "extensions_from_shared_prefix": {}, "follow_up": {"recommendation": "matched_position_contrast"}}
         path = self.root / "matched.json"
-        for current, branch in ((receipt, "matched_position_contrast"),
-                                (dict(receipt, endpoint_evidence_scope="emitted_or_unobserved"), "matched_exposure_unresolved")):
+        cases = (
+            (receipt, "matched_position_contrast"),
+            (dict(receipt, matched_flops={"within_tolerance": False}), "spending_unresolved"),
+            (dict(receipt, shared_prefix=receipt["shared_prefix"] | {
+                 "comparison": {"result": "match", "inputs_identical": False}}), "spending_unresolved"),
+            (dict(receipt, endpoint_evidence_scope="emitted_or_unobserved"), "matched_exposure_unresolved"),
+        )
+        matches = []
+        for current, branch in cases:
             write_json(path, current)
             match = d._matched_exposures(self.root, [{"run_id": "match", "receipt": str(path),
                                          "receipt_sha256": d.sha256(path)}], records, REVISION, {})
             self.assertEqual(match[0]["endpoint_delta"]["padded_positions_delta"], 8)
             self.assertEqual(d._next_experiment(records, None, records[1], match)["branch"], branch)
+            matches.extend(match)
+        divergence = dict(matches[0], follow_up="localize_consumed_prefix_divergence", receipt_sha256="e" * 64)
+        recommendation = d._next_experiment(records, None, records[1], [matches[-1], *matches[:1], divergence])
+        self.assertEqual(recommendation["branch"], "matched_exposure_divergence")
+        self.assertEqual(recommendation["exposure_receipt_sha256"], divergence["receipt_sha256"])
 
     def test_native_fixed_rl_metadata_can_freeze_using_parent_replay(self):
         from scripts.diagnostics.probes import _rl_command
@@ -1029,11 +1081,24 @@ class DecisionTests(unittest.TestCase):
         a = self._arm("a", lambda s, j: False, metadata=self._base_meta("a", 101))
         b = self._arm("b", lambda s, j: False)
         c = self._arm("c", lambda s, j: False)
+
+        def without_runtime_metadata(arm):
+            def override(run_id, tool, doc):
+                if run_id == arm["run_id"] and tool == "runtime":
+                    doc["checkpoint"].pop("meta_sha256")
+            return override
+
         for other in (a, c):
             with self.subTest(other=other["checkpoint_id"]):
                 receipt = self._pair([{"seed": 42, "reference": other, "candidate": b}])
                 report = self._round(receipt, [(other, b), (b, other)])
                 self.assertEqual(report["eligible_order"], [b["checkpoint_id"], other["checkpoint_id"]])
+                lower = self._round(receipt, [(other, b), (b, other)], without_runtime_metadata(other))
+                self.assertEqual(lower["selected_checkpoint"], b["checkpoint_id"])
+                self.assertEqual(lower["next_experiment"]["branch"], "parity_unresolved")
+                higher = self._round(receipt, [(other, b), (b, other)], without_runtime_metadata(b))
+                self.assertIsNone(higher["selected_checkpoint"])
+                self.assertEqual(higher["best_verified_checkpoint"], other["checkpoint_id"])
 
     def test_singleton_has_no_audit_reference_and_receipt_mismatch_refused(self):
         arm = self._arm("a", lambda s, j: False)

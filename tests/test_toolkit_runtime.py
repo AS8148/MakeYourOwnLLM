@@ -12,8 +12,8 @@ import torch
 
 from nanochat.gpt import GPT, GPTConfig, Linear
 from scripts.diagnostics.runtime import (
-    _independent_window_attention, _run_fa3_window, _window_cache_checks,
-    causal_pairs, fa3_kernel_identity, probe_model, provision_model,
+    _independent_window_attention, _run, _run_fa3_window, _window_cache_checks,
+    causal_pairs, fa3_kernel_identity, probe_model, provision_model, sha256_file,
 )
 
 
@@ -167,6 +167,51 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(report["counts"]["decode"]["sdpa_calls"][0]["k"][-2], 2)
         self.assertGreater(report["counts"]["prefill"]["shape_dense_attention_flops"],
                            report["counts"]["prefill"]["logical_attention_flops_including_current"])
+
+    def test_checkpoint_receipt_binds_loaded_inputs_and_rejects_replacement(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model_path = root / "model_000007.pt"
+            meta_path = root / "meta_000007.json"
+            tokenizer_path = root / "tokenizer" / "tokenizer.pkl"
+            model_path.write_bytes(b"fixture weights")
+            meta_path.write_text(json.dumps({"step": 7, "model_config": config()}))
+            tokenizer_path.parent.mkdir()
+            tokenizer_path.write_bytes(b"fixture tokenizer")
+            args = argparse.Namespace(checkpoint="base:fixture:7", tokenizer_dir=None, device="cpu",
+                                      length=4, tolerance=0.05, seed=42, run_id="fixture")
+            with (patch("nanochat.checkpoint_manager.checkpoint_dir_of", return_value=root),
+                  patch("nanochat.common.get_base_dir", return_value=root),
+                  patch("nanochat.checkpoint_manager.build_model", return_value=(object(), object(), {})) as load,
+                  patch("scripts.diagnostics.runtime.probe_model", return_value={"status": "ok"}) as probe):
+                result = _run(args)["checkpoint"]
+                self.assertEqual([result[key] for key in ("model_sha256", "meta_sha256", "tokenizer_sha256")],
+                                 [sha256_file(path) for path in (model_path, meta_path, tokenizer_path)])
+                probe.reset_mock()
+
+                def replace_during_load(*args, **kwargs):
+                    model_path.write_bytes(b"replacement weights")
+                    return object(), object(), {}
+
+                load.side_effect = replace_during_load
+                with self.assertRaisesRegex(ValueError, "changed while sealing"):
+                    _run(args)
+                probe.assert_not_called()
+
+    def test_cli_rejects_existing_output_before_running_a_probe(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from scripts.diagnostics.__main__ import main
+
+        with TemporaryDirectory() as tmp:
+            output_path = Path(tmp) / "existing.json"
+            output_path.write_text("old receipt")
+            with patch("scripts.diagnostics.runtime._run") as run, redirect_stderr(StringIO()) as stderr:
+                code = main(["--run-id", "fixture", "--output", str(output_path), "runtime", "--config", "unused"])
+            self.assertEqual(code, 2)
+            self.assertIn("output already exists", stderr.getvalue())
+            self.assertEqual(output_path.read_text(), "old receipt")
+            run.assert_not_called()
 
     def test_fa3_window_command_refuses_cpu_and_sdpa_without_loading_a_model(self):
         args = argparse.Namespace(world_size=1)

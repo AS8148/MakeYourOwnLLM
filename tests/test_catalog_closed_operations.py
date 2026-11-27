@@ -1,5 +1,7 @@
 import unittest
 
+from approved_mbpp_full_contracts import full_contradiction
+from approved_mbpp_remaining_normal import normal_contradiction
 from v28_magicoder_closed import closed_magicoder_contract, keep_closed_magicoder
 from v28_magicoder_complement import keep_remaining_magicoder
 from v28_metamath_closed import math_contract
@@ -64,15 +66,37 @@ def has_city(text, city, term):
 
 
 class ClosedOperations(unittest.TestCase):
-    def test_checked_math_claims_bind_to_roles_and_units(self):
-        self.assertEqual(math_contract(conversation(MARKERS, MARKERS_ANSWER)), ('replenishment_by_fixed_pack', (20, 4)))
-        for prompt, answer in (
-            (MARKERS.replace('where each box contains', 'with'), MARKERS_ANSWER),
-            (MARKERS, MARKERS_ANSWER.replace('24 - 4', '4 - 24')),
-            (MARKERS, MARKERS_ANSWER.replace('4 new boxes.', '4 new pens.', 1)),
-            (MARKERS, MARKERS_ANSWER.replace('The answer is: 4', 'The answer is: 5')),
+    def test_mbpp_contradiction_lookups_include_earlier_gates(self):
+        for intent, reference, fixture, full_tag, normal_tag in (
+            ('accept the strings which contains all vowels',
+             'def f(x):\n    if len(set(x).intersection("AEIOUaeiou")) >= 5:\n'
+             "        return 'accepted'\n    else:\n        return 'not accepted'",
+             "assert f('aeiou') == 'accepted'", 'vowel_categories', 'vowel_categories'),
+            ('check if the triangle is valid or not',
+             'def f(a,b,c):\n    total=a+b+c\n    if total == 180:\n'
+             '        return True\n    else:\n        return False',
+             'assert f(60,60,60) == True', 'admits_zero_angle', 'admits_zero_angle'),
+            ('left rotate the string',
+             'def f(s,d):\n    result=s[d:]+s[0:d]\n    return result',
+             "assert f('abcd',2) == 'cdab'", None, 'rotation_does_not_wrap_distance'),
         ):
-            self.assertIsNone(math_contract(conversation(prompt, answer)))
+            with self.subTest(intent=intent):
+                record = conversation(f'Write a function to {intent}.\nYour code should pass this test:\n{fixture}',
+                                      f'```python\n{reference}\n```')
+                self.assertEqual(full_contradiction(record), full_tag)
+                self.assertEqual(normal_contradiction(record), normal_tag)
+
+    def test_checked_math_equations_units_conclusion_and_labels(self):
+        self.assertEqual(math_contract(conversation(MARKERS, MARKERS_ANSWER)), ('replenishment_by_fixed_pack', (20, 4)))
+        for change, prompt, answer in (
+            ('ambiguous pack size', MARKERS.replace('where each box contains', 'with'), MARKERS_ANSWER),
+            ('reversed subtraction', MARKERS, MARKERS_ANSWER.replace('24 - 4', '4 - 24')),
+            ('wrong unit', MARKERS, MARKERS_ANSWER.replace('4 new boxes.', '4 new pens.', 1)),
+            ('wrong conclusion subject', MARKERS, MARKERS_ANSWER.replace('Therefore, Mr. Mason', 'Therefore, Mr. Smith')),
+            ('disagreeing final labels', MARKERS, MARKERS_ANSWER.replace('The answer is: 4', 'The answer is: 5')),
+        ):
+            with self.subTest(change=change):
+                self.assertIsNone(math_contract(conversation(prompt, answer)))
 
     def test_closed_calendar_requires_all_residue_classes(self):
         positive = conversation(CALENDAR, CALENDAR_ANSWER)
@@ -83,6 +107,8 @@ class ClosedOperations(unittest.TestCase):
         self.assertIsNone(closed_magicoder_contract(wrong))  # both displayed examples still agree
         self.assertFalse(keep_closed_magicoder(wrong, wrong))
         self.assertTrue(keep_remaining_magicoder(wrong, wrong))
+        extra_leap_year = conversation(CALENDAR, CALENDAR_ANSWER.replace('\n```', ' or y % 400 == 201\n```'))
+        self.assertIsNone(closed_magicoder_contract(extra_leap_year))
         nonperiodic = conversation(CALENDAR, CALENDAR_ANSWER.replace('return ', 'return y > 0 and '))
         self.assertIsNone(closed_magicoder_contract(nonperiodic))
 

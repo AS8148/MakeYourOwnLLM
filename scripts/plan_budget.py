@@ -18,8 +18,8 @@ Examples (run from starter_kit/):
     python -m scripts.plan_budget --plan configs/plans/example.json  # several stages or data sources
     python -m scripts.plan_budget --depth 16 --print-plan > my_plan.json   # start a plan file from the flags
 
-Every report ends with the flags of base_train / chat_sft / chat_rl (and the data_flops values) that give each stage
-its planned compute: --num-iterations and --batch-size (sequences). Copy them into your experiment runner.
+Every report ends with training flags and data_flops values. Explicit step counts carry through;
+token targets and remaining FLOPs buy whole optimizer steps, rounded down.
 
 Training FLOPs are estimate_flops() * tokens (~ 6*N per token plus attention, N = matmul params). SFT counts
 every row of every batch (padding included): steps * batch_size * sequence length. RL (a fixed pipeline, nanochat/rl.py) is planned
@@ -148,31 +148,39 @@ def cost(plan, budget=TOTAL_BUDGET_FLOPS):
 
 
 def training_flags(plan, report):
-    """(label, command, note) for every stage: the flags that give each stage exactly its planned compute."""
+    """(label, command, note) for each stage projected by the report."""
     lines, started = [], set()
     for stage, flops in report["stage_flops"]:
         name, kind = stage["model"], stage.get("stage", "pretraining")
         model = report["models"][name]
-        per_token = model.estimate_flops()
-        if kind == "sft":
-            batch = stage.get("batch_size", SFT_BATCH_SIZE)
-            steps = round(flops / (per_token * batch * model.config.sequence_len))
-            lines.append((f"{name} sft", f"python -m scripts.chat_sft --num-iterations {steps} --batch-size {batch}",
-                          f"{batch} sequences of {model.config.sequence_len} tokens per step, padding included; "
-                          f"SFT stops earlier if the mixture runs out"))
-        elif kind == "rl":
+        if kind == "rl":
             lines.append((f"{name} rl", f"python -m scripts.chat_rl --model-tag <tag of the SFT model> --math-tokens "
-                          f"{stage.get('math_tokens', 0):.3g} --code-tokens {stage.get('code_tokens', 0):.3g}",
+                          f"{stage.get('math_tokens', 0)} --code-tokens {stage.get('code_tokens', 0)}",
                           f"the fixed RL pipeline; its exact cost is in the ledger (~{rl.COST_PER_TOKEN:g} x training FLOPs per token)"))
+            continue
+        spec = plan["models"][name]
+        batch = stage.get("batch_size")
+        if batch is None:
+            batch = SFT_BATCH_SIZE if kind == "sft" or "steps" in stage else default_batch_size(model, spec)
+        seq_len = model.config.sequence_len
+        positions_per_step = batch * seq_len
+        if "steps" in stage and not stage.get("fill"):
+            steps = stage["steps"]
         else:
-            spec = plan["models"][name]
-            batch = stage.get("batch_size")
-            if batch is None:
-                batch = SFT_BATCH_SIZE if "steps" in stage else default_batch_size(model, spec)
+            steps = int(flops // train_flops(model, positions_per_step))
+        label = f"{name} {kind}"
+        if steps <= 0:
+            lines.append((label, "# no training command", "the stage has no whole optimizer step"))
+            continue
+        if kind == "sft":
+            lines.append((label, f"python -m scripts.chat_sft --num-iterations {steps} --batch-size {batch}",
+                          f"{batch} sequences of {seq_len} tokens per step, padding included; "
+                          "SFT stops earlier if the mixture runs out"))
+        else:
             seed = f" --seed {stage['seed']}" if stage.get("seed") is not None else ""
-            steps = max(1, int(flops / per_token // (batch * model.config.sequence_len)))
-            note = (f"{steps} steps x {batch} x {model.config.sequence_len} tokens = {steps * batch * model.config.sequence_len:.3g} "
-                    f"tokens ({steps * batch * model.config.sequence_len / scaling_params(model):.1f} tokens/param)")
+            positions = steps * positions_per_step
+            note = (f"{steps} steps x {batch} x {seq_len} tokens = {positions:.3g} "
+                    f"tokens ({positions / scaling_params(model):.1f} tokens/param)")
             if name in started:
                 init = "--init-from <tag of the previous stage>"
             else:
@@ -180,10 +188,9 @@ def training_flags(plan, report):
                 init = " ".join(arch)
                 started.add(name)
             command = f"python -m scripts.base_train {init} --num-iterations {steps} --batch-size {batch}{seed}"
-            lines.append((f"{name} {kind}", command, note))
-    for source in plan.get("data", []):
-        flops = source["flops"] if "flops" in source else 2 * source["params"] * source["tokens"]
-        lines.append((f"data", f'"data_flops": {flops:.3g}', f"declared in the data config entry of: {source.get('source', 'data')} (not in B)"))
+            lines.append((label, command, note))
+    for _, source, _, flops in report["data_rows"]:
+        lines.append(("data", f'"data_flops": {flops}', f"declared in the data config entry of: {source} (not in B)"))
     return lines
 
 

@@ -49,46 +49,50 @@ def _token_ids(tokens, *, min_length, max_length):
 def _group_stats(group, special, rl):
     prompt, completions, rewards, columns = (group[key] for key in ("prompt", "completions", "rewards", "decode_steps"))
     _token_ids(prompt, min_length=1, max_length=8192)
+    prompt_len = len(prompt)
     if len(completions) != rl.NUM_SAMPLES or len(rewards) != rl.NUM_SAMPLES or any(
         type(r) not in (int, float) or r not in (0, 1) for r in rewards
     ):
         raise ValueError("Expected the fixed number of samples and binary rewards per problem")
     if type(columns) is not int or not 1 <= columns <= rl.MAX_NEW_TOKENS:
         raise ValueError("Invalid generate_multi decode_steps")
+    lengths = []
     for completion in completions:
         _token_ids(completion, min_length=0, max_length=columns)
+        lengths.append(len(completion))
         if special["assistant_end"] in completion or prompt[0] in completion:  # fixed rendering starts with BOS
             raise ValueError("generate_multi excludes terminal tokens")
     # Every active row either returns the current token (including forced calculator
     # tokens) or drops its single terminating token. The cap can stop unfinished rows.
-    if columns != min(rl.MAX_NEW_TOKENS, max(map(len, completions)) + 1):
+    if columns != min(rl.MAX_NEW_TOKENS, max(lengths) + 1):
         raise ValueError("Decode columns are inconsistent with the longest returned completion")
     rows = rl.training_rows(prompt, completions, rewards, special)
     advantages = [a for _, _, a in rows]
     reward_count = sum(rewards)
     if sum(advantages) != 0 or any(a != r - reward_count / rl.NUM_SAMPLES for a, r in zip(advantages, rewards)):
         raise ValueError("Observed rows do not have fixed group centering")
-    n_returned = sum(map(len, completions))
-    n_at_cap = sum(len(c) == rl.MAX_NEW_TOKENS for c in completions)
-    # Use the fixed shifted-mask path, not a text-level parser. These are policy-mask exclusions,
-    # not independently captured engine forced flags / termination reasons.
-    n_tool_masked = sum(len(c) - sum(mask[len(prompt):len(prompt) + len(c)])
-                        for c, (_, mask, _) in zip(completions, rows))
-    n_synthetic_supervised = sum(mask[-1] for c, (_, mask, _) in zip(completions, rows)
-                                 if len(c) < rl.MAX_NEW_TOKENS)
+    n_returned = sum(lengths)
+    n_at_cap = lengths.count(rl.MAX_NEW_TOKENS)
+    # Stock prompt positions are all masked, and the prompt is nonempty.
+    # Count only the returned and synthetic continuation suffix.
+    valid = [sum(mask[prompt_len:]) for _, mask, _ in rows]
+    n_synthetic_supervised = sum(mask[-1] for length, (_, mask, _) in zip(lengths, rows)
+                                 if length < rl.MAX_NEW_TOKENS)
+    valid_total = sum(valid)
+    n_tool_masked = n_returned + n_synthetic_supervised - valid_total
     stats = {
         "id": group["id"], "source": group["source"], "rank": group["rank"],
         "reward_count": reward_count, "samples": len(rewards),
         "reward_class": "all_wrong" if reward_count == 0 else "all_correct" if reward_count == len(rewards) else "mixed",
         "mean_abs_advantage": sum(map(abs, advantages)) / len(advantages),
-        "prompt_tokens": len(prompt), "returned_completion_tokens": n_returned,
-        "completion_length_histogram": dict(sorted(Counter(map(len, completions)).items())),
+        "prompt_tokens": prompt_len, "returned_completion_tokens": n_returned,
+        "completion_length_histogram": dict(sorted(Counter(lengths).items())),
         "at_completion_cap": n_at_cap, "synthetic_assistant_end_tokens": len(rewards) - n_at_cap,
         "synthetic_supervised_end_targets": n_synthetic_supervised,
         "policy_masked_tool_output_tokens": n_tool_masked, "decode_steps": columns,
         "logical_decode_row_columns": len(rewards) * columns,
-        "valid_targets": sum(sum(mask[1:]) for _, mask, _ in rows),
-        "nonzero_credit_targets": sum(sum(mask[1:]) for _, mask, a in rows if a != 0),
+        "valid_targets": valid_total,
+        "nonzero_credit_targets": sum(n for n, a in zip(valid, advantages) if a != 0),
         "debit_tokens": sum(len(tokens) for tokens, _, _ in rows),
         "generation_flops": (_number(group["generation_flops"], "generation_flops") if "generation_flops" in group else None),
     }
@@ -101,12 +105,13 @@ def _group_stats(group, special, rl):
     return rows, stats
 
 
-def _rank_policy_layout(rows, train_rows):
-    # Stable length sort is applied to entire tuples, preserving mask/advantage association.
-    ordered = sorted(rows, key=lambda row: len(row[0]))
-    positions = sum(len(ordered[i:i + train_rows]) * (len(ordered[min(len(ordered), i + train_rows) - 1][0]) - 1)
-                    for i in range(0, len(ordered), train_rows))
-    return positions, max(1, sum(sum(mask[1:]) for _, mask, _ in ordered))
+def _rank_policy_layout(lengths, valid_targets, train_rows):
+    # Stock sorts by row length before padding each rank-local microbatch.
+    lengths.sort()
+    size = len(lengths)
+    positions = sum(min(train_rows, size - i) * (lengths[min(size, i + train_rows) - 1] - 1)
+                    for i in range(0, size, train_rows))
+    return positions, max(1, valid_targets)
 
 
 def _rl_observations(doc, *, rl=None):
@@ -149,7 +154,8 @@ def _rl_observations(doc, *, rl=None):
         if exact and (index != previous + 1 or domain != rl.next_domain(done, budget)):
             raise ValueError("Trajectory must start at step one and follow the fixed domain schedule")
         previous = index
-        rank_rows = defaultdict(list)
+        rank_lengths = defaultdict(list)
+        rank_targets = Counter()
         observed = []
         for group in groups:
             rank = group["rank"]
@@ -158,14 +164,16 @@ def _rl_observations(doc, *, rl=None):
             if not isinstance(group.get("id"), str) or not group["id"]:
                 raise ValueError("Each observed problem group needs an ID")
             rows, stats = _group_stats(group, special, rl)
-            rank_rows[rank].extend(rows)
+            rank_lengths[rank].extend(len(tokens) for tokens, _, _ in rows)
+            rank_targets[rank] += stats["valid_targets"]
             observed.append(stats)
         expected_rows = rl.PROBLEMS_PER_STEP // world_size * rl.NUM_SAMPLES
-        if any(len(rows) > expected_rows for rows in rank_rows.values()):
+        if any(len(lengths) > expected_rows for lengths in rank_lengths.values()):
             raise ValueError("Too many observed problem groups on one rank")
-        if exact and (len(rank_rows) != world_size or any(len(rows) != expected_rows for rows in rank_rows.values())):
+        if exact and (len(rank_lengths) != world_size or any(len(lengths) != expected_rows for lengths in rank_lengths.values())):
             raise ValueError("Trajectory steps require every problem group on every rank")
-        layout = {rank: _rank_policy_layout(rows, rl.TRAIN_ROWS) for rank, rows in rank_rows.items()}
+        layout = {rank: _rank_policy_layout(lengths, rank_targets[rank], rl.TRAIN_ROWS)
+                  for rank, lengths in rank_lengths.items()}
         padded_positions = sum(positions for positions, _ in layout.values())
         debit = sum(g["debit_tokens"] for g in observed)
         lr_multiplier = None
@@ -221,8 +229,11 @@ def _read_rl_log(path):
     return rows, {"path": str(path), "sha256": digest.hexdigest()}
 
 
-def _check_rl_sources(steps, native, ledger):
+def _check_rl_sources(steps, native, ledger, budget):
     issues = []
+    rounded_budget = {domain: float(f"{budget[domain]:.3g}") for domain in _DOMAINS}
+    if any(row["domain_budget_rounded"] != rounded_budget for row in native):
+        issues.append("Trajectory budgets do not reconcile with the rounded native log")
     indexed = {s["step"]: s for s in native}
     for step in steps:
         logged = indexed.get(step["step"])
@@ -347,7 +358,7 @@ def _rl_command(args):
         entry = entries[-1]
         ledger = {key: entry[key] for key in ("step", "flops", "rollout_flops", "math_tokens", "code_tokens", "model_tag", "parent")}
         ledger["policy_gradient_flops"] = ledger["flops"] - ledger["rollout_flops"]
-    issues = _check_rl_sources(steps, native, ledger) if mode == "trajectory" else []
+    issues = _check_rl_sources(steps, native, ledger, doc["budget"]) if mode == "trajectory" else []
     status = ("failed" if issues else "ok" if steps and all(
         s["generation_flops"] is not None and s["policy_gradient_flops"] is not None
         and {"generation", "reward", "policy"} <= (s["timing_seconds"] or {}).keys() for s in steps
@@ -500,18 +511,13 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
             "two_pass_stock_parity": parity, "absolute_tolerance": tolerance}
 
 
-def _file_identity(path):
-    stat = path.stat()
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
-
-
 def _loop_command(args):
     import torch
     from nanochat import flash_attention
     from nanochat.checkpoint_manager import build_model, checkpoint_dir_of
     from nanochat.gpt import GPT
 
-    from .runtime import sha256_file, source_revision
+    from .runtime import _input_identities, sha256_file, source_revision
 
     parts = args.model.split(":")
     if (len(parts) != 3 or parts[0] not in {"base", "sft", "rl"} or parts[1] in {"", ".", ".."}
@@ -523,10 +529,10 @@ def _loop_command(args):
     step = int(raw_step)
     root = Path(checkpoint_dir_of(stage, tag)).resolve(strict=True)
     paths = {"model_sha256": root / f"model_{step:06d}.pt", "meta_sha256": root / f"meta_{step:06d}.json"}
-    identities = {name: _file_identity(path) for name, path in paths.items()}
+    identities = _input_identities(paths)
     digests = {name: sha256_file(path) for name, path in paths.items()}
     model, _, metadata = build_model(root, step, device, phase="eval")
-    if any(_file_identity(path) != identities[name] for name, path in paths.items()):
+    if _input_identities(paths) != identities:
         raise ValueError("Checkpoint files changed while sealing the loaded graph")
     recorded_step = metadata.get("step")
     if stage == "rl" and recorded_step is None:
