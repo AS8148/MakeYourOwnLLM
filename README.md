@@ -513,26 +513,46 @@ Physical loader replay checked the default horizon and a separately weighted
 broad-code text order reached at both horizons. These are data checks, not
 model scores.
 
-**Isolated FineMath context correction.** A deterministic check rejects a
-cumulative hits-per-game answer only when the complete explanation proves
-that it multiplied the question's hit counts by the game counts and divided
-by the sum of the two game counts. Across all 64 pinned raw FineMath shards
-(6,699,493 rows), one document matched: it reports `67.307...` where 80 hits
-after 100 games gives `0.8`. The one-shard stock rehearsal removed that
-document and matched the independently predicted order of all 687 training
-and 76 internal validation documents. Receipt SHA-256 prefixes: full raw
-census `9725e56564015097`, one-shard rehearsal `1f976416e0c23c7c`.
+**FineMath context correction.** A deterministic check rejects a cumulative
+hits-per-game answer only when the complete explanation proves that it
+multiplied the hit counts by the game counts and divided by the sum of the
+two game counts. One document matched across all 64 pinned FineMath shards
+(6,699,493 rows): it reports `67.307...` where 80 hits after 100 games gives
+`0.8` (raw census `9725e56564015097`).
 
 With the pinned raw shards and tokenizer already in the cache, use the stock
-command to prepare only the candidate alias:
+command to prepare only the corrected context alias:
 
 ```bash
-python -B -m scripts.prepare_data --config configs/data/finemath_context_cumulative_v2.json \
+python -B -m scripts.prepare_data --config configs/data/focused.json \
   --only catalog_finemath_context_exact_v2 --num-workers 1
 ```
 
-This candidate is not in the focused lock or default mixture. The one-shard
-rehearsal does not verify the full build or its training exposure.
+The default-seed `1337` build was rejected: one training document contained
+510 bytes from the previous shard's spill (receipt `e07f35dc61a2e379`).
+Stock preparation keeps a buffered reader open across spill truncation. A
+synthetic check reproduced the stale read on native Linux storage and the
+external drive. Seed `1342` was the first to pass all 63 spill boundaries
+at the measured byte lengths (receipt `4c96c4ee42801a16`). This check does
+not establish safety with a different survivor set or reader buffer.
+
+Two clean stock builds reproduced the same fingerprint
+`db5125798f5bb03af8c5074738bd9816b46675c339e2b72f9410072861283d4a`
+and byte-identical outputs. The train and internal-validation union lost
+only the erroneous document; 66 documents moved each way between the
+splits. The released evaluation files, tokenizer and mixture weights
+were unchanged. The focused length replay at 1,321,205,760 targets found
+26,182 distinct complete context documents, down from 26,188, and 2,262
+more context targets. The real stock loader matched the independent
+token replay through 4,194,304 targets; the first batch that differed
+from the old recipe ended at 2,154,496. Receipt SHA-256 prefixes: replica
+`7869a55c4083e1c0`, focused length replay `33efcb38b6b834c5`, focused stock
+check `1991ca00b13bc805`.
+
+For rollback, use repository revision `dcfcd11784` with its original
+focused lock (`7b939d494c570b18`) and the retained
+`catalog_finemath_context_exact_nine` artifact. The rejected `1337` build
+is not a rollback artifact.
 
 **Optional long-horizon FineWeb breadth.** The matched
 [`four-shard`](configs/mixtures/fineweb_long_horizon_four.json) and
@@ -543,11 +563,28 @@ validation unchanged. It contains 5,220,589 training documents and 2,000
 validation documents, with fingerprint
 `d40d885a4567a1ec490a41bd15c1584831e7e9cd8cfeeaf4aaf6edf8838e6df8`.
 
-The stock loader produced identical tensors for the first 4,194,304 targets.
-A replay using token lengths from the built datasets gave the same exposure
-counts through 1,981,808,640 packed targets. In a separate stock packer check
-around the boundary, the first tensor difference ended at target
-2,519,221,248, when the fifth shard entered the buffer.
+**Current, corrected context alias.** The optional length replays agreed
+through 1,981,808,640 packed targets. At 2,642,411,520 targets, the five-shard
+mixture reached 2,432,705 distinct complete Web documents versus 2,320,771
+for four shards, a gain of 111,934. Repeated Web fetches fell from 204,352
+to zero. The checked FineWeb calculation still reached the five-shard
+inputs whole. Receipt SHA-256 prefixes: four `50c1d666011ec0e5`, five
+`91e5fa57681c81ae`.
+
+A real five-shard stock check with the corrected context alias matched the
+independent token replay through 4,259,840 targets. Against the old context
+alias in that mixture, the first changed batch ended at 4,206,592. The
+four-shard counterpart uses the same weights and verified identical Web
+bytes in all 66 refill windows used by this check; its tensors were not
+run separately. Stock check receipt: `4eb1517f57a608f8`. There is no new
+late tensor-seam measurement or model-score comparison.
+
+**Historical, previous context alias.** The stock loader produced identical
+tensors for the first 4,194,304 targets. A length replay gave the same
+exposure counts through 1,981,808,640 packed targets. In a separate stock
+packer check around the boundary, the first tensor difference ended at
+2,519,221,248, when the fifth shard entered the buffer. The exposure joins
+in the quality audits below use this historical recipe and mask.
 
 At 2,642,411,520 targets, the length replay found 111,924 more distinct
 complete Web documents, zero repeated Web fetches (down from 204,352), and
@@ -663,8 +700,8 @@ same-spec manifest. Before using the five-shard mixture, check that its
 manifest has the fingerprint above and lists the five pinned URLs in order.
 The optional alias, the other selected pretraining sources, and the fixed
 tokenizer must be available under the same `NANOCHAT_BASE_DIR`. Do not mix
-both Web aliases or train a new tokenizer. The core lock and default mixture
-are unchanged.
+both Web aliases or train a new tokenizer. Building the optional Web alias
+does not change the focused lock or default mixture.
 
 Read the SFT expression from the lock and pass it as `--mixture "$SFT_MIXTURE"`:
 

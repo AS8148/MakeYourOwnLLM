@@ -14,7 +14,7 @@ from .decision import (
     read_official_rows, require, sha256, text, validate_official,
 )
 
-SEAL_SHA256 = "7b939d494c570b183afee3106b6586bb1f570aae6d889cab4cc7c1885bc97aee"
+SEAL_SHA256 = "8e6c15d0a8934d0bba7cb4211daf96379a3668f42d610aa73be68019fe4c727c"
 TOP_FILES = {"submission.json", "data_manifest.json", "data_card.json", "experiment.sh"}
 TOKENIZER = {"tokenizer.pkl": "tokenizer_sha256", "token_bytes.pt": "token_bytes_sha256"}
 RUNNER_PATH = "runs/experiment.sh"
