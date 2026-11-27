@@ -604,6 +604,7 @@ def _arm(base, entry, panel, revision):
         "layout": entry["layout"], "run_id": entry["run_id"], "counts": counts, "macro": float(macro(counts)),
         "audit_freeze_sha256": launch.get("freeze_sha256"),
         "strata_binding": launch.get("strata_binding"), "model_context_tokens": launch.get("model_context_tokens"),
+        **({"strata_bindings": launch["strata_bindings"]} if "strata_bindings" in launch else {}),
         "lineage_flops": flops, "meter": summary["summary"]["inference_tokens_per_problem"],
     }, rows)
 
@@ -787,11 +788,8 @@ def _paired(args):
         pairs.append((a, b))
         if args.panel == "development":
             if stratified is not None:
-                require(all(arm["strata_binding"] == strata_binding and
-                            arm["source_and_tokenizer"]["tokenizer_sha256"] == strata_binding["tokenizer_sha256"] and
-                            (arm["model_context_tokens"] is None
-                             or count(arm["model_context_tokens"]) and arm["model_context_tokens"] > 0)
-                            for arm in (ref, candidate)), "official launch did not bind this strata prerun and tokenizer")
+                require(all(strata.matches_launch(arm, strata_binding) for arm in (ref, candidate)),
+                        "official launch did not bind this strata prerun and tokenizer")
                 report, seed_transitions = strata.compare_seed(stratum_members, (ref, candidate), (a, b), pair["seed"],
                                                                (reference, pair["candidate"]), args.pairs.parent)
                 stratum_seeds.append(report)
@@ -832,16 +830,20 @@ def _paired(args):
                     diagnoses=diagnosis, diagnosis_status=diagnosis_status, item_strata=strata_report)
 
 
+def _pinned_receipt(path, pin):
+    payload = path.read_bytes()
+    require(digest(pin) and hashlib.sha256(payload).hexdigest() == pin, f"receipt digest mismatch: {path}")
+    doc = _decode(payload)
+    require(isinstance(doc, dict), f"{path}: expected a JSON receipt object")
+    return doc
+
+
 def _cached_receipt(base, slot, cache):
     path = (base / slot["receipt"]).resolve()
     pin = slot["receipt_sha256"]
     key = path, pin
     if key not in cache:
-        payload = path.read_bytes()
-        require(digest(pin) and hashlib.sha256(payload).hexdigest() == pin, f"receipt digest mismatch: {path}")
-        doc = _decode(payload)
-        require(isinstance(doc, dict), f"{path}: expected a JSON receipt object")
-        cache[key] = doc
+        cache[key] = _pinned_receipt(path, pin)
     return cache[key]
 
 
@@ -940,8 +942,40 @@ def _loop_evidence(base, slot, probe, checkpoint):
                          "wrong_to_correct_targets", "correct_to_wrong_targets")} for x in examples]}
 
 
+def _trial_origin(base, trial, arm, stage, revision, cache):
+    """Bind a selection-facing score to the completed runner's seed and reference."""
+    from .release import SEAL_SHA256
+
+    slot = trial.get("origin")
+    require(isinstance(slot, dict) and set(slot) == {"receipt", "receipt_sha256"},
+            "scored trial requires an origin pin for the completed runner result")
+    result = _cached_receipt(base, slot, cache)
+    action = result.get("action")
+    valid_stages = {"train": ("base", "sft"), "sft": ("sft",), "rl": ("rl",)}
+    require(result.get("schema_version") == 1
+            and result.get("scope") == "completed_explicit_experiment_launch"
+            and stage in valid_stages.get(action, ())
+            and result.get("run_id") == trial["run_id"] and result.get("source_revision") == revision
+            and result.get("lock_sha256") == SEAL_SHA256
+            and all(digest(result.get(k)) for k in ("manifest_sha256", "approval_sha256")),
+            "trial origin does not bind a completed runner launch in this run, revision and active lock")
+    require(type(result.get("seed")) is int and result["seed"] == 42,
+            "trial origin must have actual seed 42")
+    pins = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
+    require(sum(all(ck.get(k) == arm[k] for k in pins) for ck in result["checkpoints"]) == 1,
+            "trial origin lacks the scored checkpoint and metadata binding")
+    reference = result.get("reference_checkpoint_id")
+    require((action == "train" and result.get("selection_bound") is True)
+            or (action in ("sft", "rl") and checkpoint_id(reference)),
+            "trial origin does not bind a preregistered reference decision")
+    require(trial.get("reference_checkpoint_id") == reference,
+            "trial reference differs from the completed runner's preregistered reference")
+    return slot["receipt_sha256"]
+
+
 def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
     from .strata import next_evidence as strata_evidence
+    from .rl_accounting import CREDIT_SCOPE
 
     ident = trial.get("checkpoint_id")
     checkpoint_sha = trial.get("checkpoint_sha256")
@@ -1038,14 +1072,27 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
         rl = receipts.get("rl-probe") or {}
         final = ledger_stages[-1] if ledger_stages else {}
         d01_metadata = (receipts.get("runtime", {}).get("checkpoint") or {}).get("meta_sha256")
-        d06_metadata = rl.get("sources", {}).get("metadata", {}).get("sha256")
+        legacy_metadata = rl.get("sources", {}).get("metadata", {}).get("sha256")
+        native_metadata = rl.get("metadata_sha256")
+        require(native_metadata is None or (digest(native_metadata) and legacy_metadata in (None, native_metadata)),
+                "D06 metadata hash is invalid or inconsistent")
+        d06_metadata = native_metadata if native_metadata is not None else legacy_metadata
         if d06_metadata is not None and d01_metadata is not None:
             require(d06_metadata == d01_metadata, "D06 metadata hash differs from D01")
         rl_entry = rl.get("ledger")
+        accounting_source = rl.get("sources", {}).get("accounting")
         if rl_entry and final:
-            keys = ("step", "flops", "rollout_flops", "math_tokens", "code_tokens", "model_tag", "parent")
-            require(all(rl_entry.get(k) == final.get(k) for k in keys), "D06 fixed RL ledger differs from D01")
-        if not (rl_entry and final and (rl.get("checkpoint_sha256") or (d01_metadata and d06_metadata))):
+            if accounting_source:
+                require(rl_entry == final, "D06 fixed RL ledger differs from D01")
+            else:
+                keys = ("step", "flops", "rollout_flops", "math_tokens", "code_tokens", "model_tag", "parent")
+                require(all(rl_entry.get(k) == final.get(k) for k in keys), "D06 fixed RL ledger differs from D01")
+        if accounting_source or rl.get("scope") == CREDIT_SCOPE:
+            selected_binding = (digest(d01_metadata) and digest(native_metadata) and digest(rl.get("checkpoint_sha256"))
+                                and rl.get("checkpoint_id") == ident)
+        else:
+            selected_binding = rl.get("checkpoint_sha256") or (d01_metadata and d06_metadata)
+        if not (rl_entry and final and selected_binding):
             missing.append("rl_ledger_binding")
     missing.extend(sorted(required - receipts.keys()))
     feasibility = trial["feasibility"]
@@ -1061,7 +1108,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
         if (observed.get("checkpoint") or {}).get("model_sha256") is None:
             missing.append(f"{tool}_checkpoint_binding")
     paired = receipts.get("paired-eval")
-    score = flops = None
+    score = flops = origin_sha = None
     if paired:
         require(paired.get("panel") == "development" and paired.get("panel_sha256") == panel["panel_sha256"],
                 "after-round accepts only the frozen development scores")
@@ -1077,14 +1124,18 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
                 and (ref["checkpoint_sha256"] if ref else None) == reference_sha, "D05 paired checkpoint mismatch")
         metadata_sha = arm.get("metadata_sha256")
         require(digest(metadata_sha), "D05 launch receipt lacks checkpoint metadata binding")
+        origin_sha = _trial_origin(base, trial, arm, stage, source_revision, cache)
         if runtime_checkpoint.get("meta_sha256") is None:
             missing.append("runtime_metadata_binding")
         else:
             require(runtime_checkpoint["meta_sha256"] == metadata_sha, "D01 metadata differs from the official evaluator launch")
         if "replay" in receipts:
             replay_ck = receipts["replay"].get("checkpoint") or {}
-            if stage != "rl" and replay_ck.get("meta_sha256") is not None:
-                require(replay_ck["meta_sha256"] == metadata_sha, "D04 metadata differs from the official evaluator launch")
+            if stage != "rl":
+                if replay_ck.get("meta_sha256") is None:
+                    missing.append("replay_checkpoint_binding")
+                else:
+                    require(replay_ck["meta_sha256"] == metadata_sha, "D04 metadata differs from the official evaluator launch")
             if stage == "rl" and ref and evidence["replay"]["checkpoint_id"] == ref["checkpoint_id"]:
                 require(replay_ck.get("model_sha256") == ref["checkpoint_sha256"]
                         and replay_ck.get("meta_sha256") == ref["metadata_sha256"], "D04 ancestor differs from the scored parent control")
@@ -1119,9 +1170,15 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
             missing.append("release-audit")
     if any(point.get("overflow") is True for point in receipts.get("telemetry", {}).get("steps", [])):
         findings.append("observed_update_overflow")
-    if stage == "rl" and receipts.get("rl-probe", {}).get("scope") == "derived_from_observed_trajectory_prefix":
-        for domain, obs in receipts.get("rl-probe", {}).get("domains", {}).items():
-            if (obs.get("updates") or 0) > 0 and obs.get("positive_lr_nonzero_credit_updates") == 0:
+    rl = receipts.get("rl-probe") or {}
+    verified_credit = (rl.get("scope") == CREDIT_SCOPE and rl.get("trajectory_credit") == "observed"
+                       and digest((rl.get("sources", {}).get("accounting") or {}).get("sha256"))
+                       and rl.get("source_revision") == source_revision
+                       and rl.get("status") == "ok" and "rl_ledger_binding" not in missing)
+    if stage == "rl" and verified_credit:
+        for domain, obs in rl.get("domains", {}).items():
+            updates, intersection = obs.get("updates"), obs.get("positive_lr_nonzero_credit_updates")
+            if type(updates) is int and updates > 0 and type(intersection) is int and intersection == 0:
                 findings.append(f"{domain}_no_positive_lr_credit_intersection")
     seed_transitions = row.get("failure_transitions") if paired else None
     if seed_transitions:
@@ -1142,9 +1199,28 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
             findings.append("more_malformed_extracted_code")
         if parseable_regressions > 0:
             findings.append("more_parseable_code_boolean_failures")
-    replay_comparison = receipts.get("replay", {}).get("comparison") or {}
+    replay = receipts.get("replay") or {}
+    replay_comparison = replay.get("comparison") or {}
+    consumed = replay.get("consumed_boundary") or {}
+    horizon = (replay.get("checkpoint_layout") or {}).get("checkpoint_horizon") or {}
+    through = replay_comparison.get("checkpoint_bounded_through_batch")
+    completed, ranks = consumed.get("completed_step"), consumed.get("ranks")
+    fresh_comparison = (replay.get("fresh_consumed_comparison") is True and replay.get("resume_contract") is None
+                        and replay_comparison.get("inputs_identical") is True and consumed.get("basis") == "consumed"
+                        and consumed.get("start_step") == 0
+                        and count(completed) and completed > 0 and completed == (replay.get("checkpoint") or {}).get("step")
+                        and count(through) and through >= completed and through % completed == 0
+                        and horizon.get("matches") is True and through == horizon.get("required_batches_per_rank")
+                        and isinstance(ranks, list) and ranks and ranks == list(range(len(ranks)))
+                        and replay_comparison.get("common_batches_per_rank") == {str(rank): through for rank in ranks}
+                        and (stage == "rl" or replay["run_id"] == trial["run_id"]))
     if replay_comparison.get("result") == "mismatch":
         findings.append("observed_emitted_tensor_divergence")
+        if fresh_comparison:
+            exclusions.append("fresh_consumed_replay_mismatch")
+    if replay and not (fresh_comparison and replay_comparison.get("result") == "match"):
+        if "fresh_consumed_replay_mismatch" not in exclusions:
+            missing.append("fresh_consumed_replay_match")
     if stage == "rl" and receipts.get("rl-probe", {}).get("status") == "failed":
         exclusions.append("rl_accounting_mismatch")
     lineage_pins = {}
@@ -1167,7 +1243,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
     # Telemetry/credit/release qualification drive claims and spending; absence is not an automatic score veto.
     selection_needs = {"legal", "reproducible", "selected_path_admitted", "runtime", "replay",
                        "runtime_checkpoint_binding", "runtime_metadata_binding", "replay_checkpoint_binding", "replay_lineage_binding",
-                       "rl_ledger_binding", "paired-eval"}
+                       "fresh_consumed_replay_match", "rl_ledger_binding", "paired-eval"}
     return {
         "checkpoint_id": ident, "checkpoint_sha256": checkpoint_sha, "macro": float(score) if score is not None else None,
         "lineage_flops": flops, "missing_evidence": sorted(set(missing)), "exclusions": sorted(set(exclusions)),
@@ -1177,6 +1253,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
         "item_strata": item_strata,
         "typed_regression_counts": diagnosed_regressions,
         "receipt_sha256": {tool: value["receipt_sha256"] for tool, value in sorted(evidence.items())},
+        "origin_receipt_sha256": origin_sha,
         "checkpoint_layout": arm["layout"] if paired else None,
         "checkpoint_metadata_sha256": arm["metadata_sha256"] if paired else None,
         "source_and_tokenizer": arm["source_and_tokenizer"] if paired else None,
@@ -1187,6 +1264,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
 
 _RECORDER_FLAGS = {"diagnostics_run_id", "telemetry", "telemetry_start", "telemetry_steps",
                    "consumed_receipts", "consumed_max_steps"}
+_MATERIAL_MACRO_DELTA = .01
 
 
 def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
@@ -1230,16 +1308,38 @@ def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
             and pt_ck["lineage_flops"] == pt["flops"]
             and pt["flops"] + sft["flops"] == scored["lineage_flops"] == plan["planned_lineage_flops"],
             "spending endpoint checkpoint or realized lineage differs from the scored terminal checkpoint")
-    require(all(stage["user_config"].get("num_iterations") == int(ck["checkpoint_id"].rsplit(":", 1)[1])
-                for stage, ck in zip(stages, checkpoints)) and pt["user_config"].get("seed") == seed,
-            "calibration schedule does not end at the scored runner checkpoint")
+    from .exposure import Layout
+
+    per_position = plan.get("flops_per_position")
+    require(count(per_position) and per_position > 0 and pt["user_config"].get("seed") == seed,
+            "calibration needs resolved per-position pricing and its declared seed")
+    stage_bindings = {}
+    for kind, stage, ck in zip(("base", "sft"), stages, checkpoints):
+        flags = stage["user_config"]
+        step = int(ck["checkpoint_id"].rsplit(":", 1)[1])
+        layout = Layout(plan["model_config"]["sequence_len"], flags["device_batch_size"],
+                        planned_layout["world_size"], stage["accumulation"])
+        require(step > 0 and flags.get("num_iterations") == step
+                and flags["batch_size"] == layout.microbatch * layout.world_size * layout.accumulation
+                and stage["positions"] == step * layout.positions_per_step
+                and stage["flops"] == stage["positions"] * per_position,
+                "calibration schedule positions or stage charge differ from the resolved pricing")
+        stage_bindings[kind] = {"layout": layout, "run_id": result["run_id"], "step": step,
+                                "pins": ck.get("consumed_receipts", []), "positions": stage["positions"],
+                                "expected_charge": stage["positions"] * per_position,
+                                "realized_charge": ck["lineage_flops"] - (pt_ck["lineage_flops"] if kind == "sft" else 0),
+                                "checkpoint_id": ck["checkpoint_id"], "model_sha256": ck["checkpoint_sha256"],
+                                "meta_sha256": ck["metadata_sha256"]}
     cap = plan.get("effective_pt_cap_flops")
-    require(cap is None or count(cap) and cap >= pt["flops"], "invalid resolved PT cap in calibration endpoint")
+    pt_update_charge = stage_bindings["base"]["layout"].positions_per_step * per_position
+    require(cap is None or count(cap) and pt["flops"] <= cap < pt["flops"] + pt_update_charge,
+            "calibration PT endpoint is not the largest whole update within the resolved cap")
     return {
         "checkpoint_id": scored["checkpoint_id"], "checkpoint_sha256": scored["checkpoint_sha256"],
         "metadata_sha256": scored["metadata_sha256"], "pt_checkpoint_id": pt_ck["checkpoint_id"],
         "pt_checkpoint_sha256": pt_ck["checkpoint_sha256"], "pt_cap_flops": cap, "pt_flops": pt["flops"],
-        "pt_positions": pt["positions"], "sft_positions": sft["positions"], "lineage_flops": scored["lineage_flops"],
+        "pt_positions": pt["positions"], "sft_positions": sft["positions"], "sft_flops": sft["flops"],
+        "lineage_flops": scored["lineage_flops"], "stage_bindings": stage_bindings,
         "receipt_sha256": slot["receipt_sha256"], "attempt_sha256": slot["attempt_sha256"],
         "training_layout": training_layout,
         "protocol": [arm["layout"], arm["source_and_tokenizer"]],
@@ -1254,7 +1354,44 @@ def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
     }
 
 
-def _spending_calibration(ladder, history, exposures):
+def _spending_pair_exposure(base, pair, revision):
+    """Compare the native stage captures pinned by each completed runner launch."""
+    from .exposure import _compare_fresh_captures, _consumed_capture
+
+    reports = {}
+    for kind in ("base", "sft"):
+        captures, layouts, arms = {}, {}, {}
+        for role, endpoint in pair.items():
+            stage = endpoint["stage_bindings"][kind]
+            layout, pins = stage["layout"], stage["pins"]
+            layouts[role] = layout
+            require(isinstance(pins, list) and len(pins) <= layout.world_size, "invalid runner consumed rank pins")
+            try:
+                # Unlike small JSON reports, don't retain all batch digests across ladder rungs in the cache.
+                captures[role] = _consumed_capture(
+                    (_pinned_receipt(base / pin["path"], pin["sha256"]) for pin in pins),
+                    layout=layout, stage=kind, run_id=stage["run_id"], revision=revision, checkpoint=stage,
+                ) if len(pins) == layout.world_size else None
+            except FileNotFoundError:
+                captures[role] = None
+            arms[role] = {k: stage[k] for k in ("checkpoint_id", "positions", "expected_charge", "realized_charge")}
+            arms[role]["consumed_boundary"] = captures[role][0] if captures[role] is not None else None
+            arms[role]["consumed_receipt_sha256"] = [pin["sha256"] for pin in pins]
+        reference, candidate = arms["reference"], arms["candidate"]
+        comparison = (_compare_fresh_captures(captures["reference"], captures["candidate"],
+                                              layouts["reference"], layouts["candidate"])
+                      if all(capture is not None for capture in captures.values()) else {"result": "missing_capture"})
+        common_positions = comparison.get("padded_positions")
+        reports[kind] = {"arms": arms, "common_prefix": comparison,
+                         "charge_delta": candidate["realized_charge"] - reference["realized_charge"],
+                         "position_delta": candidate["positions"] - reference["positions"],
+                         "positions_after_common_prefix": ({role: arm["positions"] - common_positions for role, arm in arms.items()}
+                                                          if common_positions is not None else None),
+                         "scope": "runner_consumed_tensor_and_mask_digests_not_source_attribution_or_successful_updates"}
+    return reports
+
+
+def _spending_calibration(ladder, history):
     reasons = []
     if ladder is None:
         return {"status": "missing", "reasons": ["ladder_not_declared"]}
@@ -1276,20 +1413,20 @@ def _spending_calibration(ladder, history, exposures):
     seen_ids, seen_weights = set(), set()
     reference = history[0]["endpoints"][42]["reference"]
     shape_and_decay = {role: endpoint["shape_and_decay"] for role, endpoint in history[0]["endpoints"][42].items()}
-    exposure_by_pair = {}
-    for exposure in exposures:
-        key = frozenset(arm["trial"] for arm in exposure["endpoints"].values())
-        exposure_by_pair.setdefault(key, []).append(exposure)
+    missing_exposure = {}
+    nonmatching_exposure = {}
     last_cap = None
     previous_pt = {}
     for rung in history:
         rung_caps = set()
         seed_42 = rung["endpoints"][42]
-        for pair in rung["endpoints"].values():
-            bound_pair = frozenset(arm["checkpoint_id"] for arm in pair.values())
-            if any(exposure["status"] != "ok" or exposure["follow_up"] is not None
-                   for exposure in exposure_by_pair.get(bound_pair, ())):
-                reasons.append("matched_exposure_requires_follow_up")
+        for seed, pair in rung["endpoints"].items():
+            for stage, exposure in rung["consumed_exposures"][seed].items():
+                result = exposure["common_prefix"]["result"]
+                if result == "missing_capture":
+                    missing_exposure.setdefault(rung["rung_id"], {}).setdefault(seed, []).append(stage)
+                elif result != "match" or (stage == "sft" and exposure["position_delta"] != 0):
+                    nonmatching_exposure.setdefault(rung["rung_id"], {}).setdefault(seed, []).append(stage)
             for role, arm in pair.items():
                 if arm["sft_controls"] != reference["sft_controls"]:
                     reasons.append("sft_readout_controls_differ")
@@ -1319,22 +1456,40 @@ def _spending_calibration(ladder, history, exposures):
             if last_cap is not None and cap <= last_cap:
                 reasons.append("pt_cap_not_increasing")
             last_cap = cap
+    if missing_exposure:
+        reasons.append("missing_consumed_stage_exposure")
+    if nonmatching_exposure:
+        reasons.append("unmatched_consumed_stage_exposure")
     if reasons:
-        return {"status": "unresolved", "reasons": sorted(set(reasons))}
+        return {"status": "missing" if missing_exposure and not nonmatching_exposure and len(reasons) == 1 else "unresolved",
+                "reasons": sorted(set(reasons)), "missing_exposure": missing_exposure,
+                "nonmatching_exposure": nonmatching_exposure}
     deltas = [rung["seed_deltas"][42] for rung in history]
     if min(deltas) < 0 < max(deltas):
         return {"status": "reversed", "reasons": ["seed_42_direction_reversed"]}
     if any(delta == 0 for delta in deltas):
         return {"status": "unresolved", "reasons": ["seed_42_direction_unresolved"]}
-    return {"status": "supported", "reasons": [], "seed": 42,
-            "direction": "candidate_gain" if deltas[0] > 0 else "candidate_loss",
+    gain = deltas[0] > 0
+    last_cheap, anchor = history[len(declared) - 2:len(declared)]
+    adjacent = anchor["rung_index"] == last_cheap["rung_index"] + 1
+    intervals = {r["rung_id"]: r["item_interval_95"] for r in (last_cheap, anchor)}
+    weak = [rung_id for rung_id, (low, high) in intervals.items()
+            if (low if gain else -high) <= _MATERIAL_MACRO_DELTA]
+    if not adjacent:
+        reasons.append("last_cheap_and_anchor_not_adjacent")
+    if weak:
+        reasons.append("material_effect_not_resolved_on_adjacent_calibration_pair")
+    return {"status": "directional_only" if reasons else "supported", "reasons": reasons, "seed": 42,
+            "direction": "candidate_gain" if gain else "candidate_loss",
+            "calibration_pair_item_intervals_95": intervals, "unresolved_rung_ids": weak,
+            "material_macro_delta": _MATERIAL_MACRO_DELTA,
             "scope": "same_direction_on_bound_development_ladder_not_a_transfer_guarantee",
             "limitations": "Matched nominal PT flags do not establish equal effective rates or decay across shapes. "
-                           "Matched readout settings do not imply identical consumed masks or packed PT positions; "
-                           "optional matched exposure evidence is checked when supplied."}
+                           "Exact common PT exposure and exact terminal SFT exposure are verified from runner captures. "
+                           "A longer PT arm may still differ in coverage or repeats; stage charges are not compared for equality."}
 
 
-def _spending(base, config, panel, revision, cache, exposures):
+def _spending(base, config, panel, revision, cache):
     if config is None:
         return None
     planned = config["planned_seeds"]
@@ -1384,24 +1539,26 @@ def _spending(base, config, panel, revision, cache, exposures):
                 and len(completed) == len(receipt["seeds"]) and -1 <= low <= high <= 1
                 and macro_effect["delta"] == sum(completed.values()) / len(completed),
                 "invalid paired spending interval or training-seed evidence")
-        endpoints = {}
+        endpoints, consumed_exposures = {}, {}
         if ladder is not None:
             for pair in slot.get("endpoints", []):
                 seed = pair["seed"]
                 require(type(seed) is int and seed in seed_rows and seed not in endpoints,
                         "invalid spending endpoint seed binding")
-                endpoints[seed] = {
+                bound_pair = {
                     role: _spending_endpoint(base, pair[role], seed_rows[seed][role], seed, ladder[recipe], revision, cache)
                     for role, recipe in (("reference", "reference_candidate"), ("candidate", "candidate"))
                 }
+                endpoints[seed] = bound_pair
+                consumed_exposures[seed] = _spending_pair_exposure(base, bound_pair, revision)
         history.append({"rung_id": rung_id, "rung_index": index, "seed_deltas": completed,
                         "macro_delta": macro_effect["delta"], "item_interval_95": [low, high],
-                        "receipt_sha256": slot["receipt_sha256"], "endpoints": endpoints})
-    calibration = _spending_calibration(ladder, history, exposures)
+                        "receipt_sha256": slot["receipt_sha256"], "endpoints": endpoints, "consumed_exposures": consumed_exposures})
+    calibration = _spending_calibration(ladder, history)
     for rung in history:
         for pair in rung["endpoints"].values():
             for arm in pair.values():
-                for private in ("protocol", "shape_and_decay", "pt_controls", "sft_controls"):
+                for private in ("protocol", "shape_and_decay", "pt_controls", "sft_controls", "stage_bindings"):
                     del arm[private]
     reserve = config.get("reserve")
     if reserve is not None:
@@ -1437,25 +1594,30 @@ def _spend_next(spending):
     if calibration["status"] == "reversed":
         return {"branch": "spending_ladder_reversed", "action": "Do not spend on the cheap signal. Localize the development "
                 "direction reversal by subset and inspect matched exposure before another rung."}
-    if calibration["status"] != "supported":
+    if calibration["status"] not in {"supported", "directional_only"}:
         return {"branch": "spending_unresolved", "action": "Resolve the named cheap-to-anchor calibration evidence before "
                 "buying another rung; a single completed result cannot establish transfer."}
     latest = spending["history"][-1]
     two = spending["history"][-2:]
     if len(two) == 2 and two[1]["rung_index"] == two[0]["rung_index"] + 1 and all(
-            r["item_interval_95"][1] < -.01 for r in two):
+            r["item_interval_95"][1] < -_MATERIAL_MACRO_DELTA for r in two):
         return {"branch": "stop_further_spending", "action": "Both adjacent calibrated rungs rule out a loss smaller than one macro point; do not buy another rung for this contrast."}
-    replicated = sum(v > 0 for v in latest["seed_deltas"].values()) >= 2 and latest["item_interval_95"][0] > 0
-    if replicated and latest["macro_delta"] >= .01:
+    replicated_gain = (sum(v > 0 for v in latest["seed_deltas"].values()) >= 2
+                       and latest["item_interval_95"][0] > 0 and latest["macro_delta"] >= _MATERIAL_MACRO_DELTA)
+    if replicated_gain and calibration["status"] == "supported" and calibration["direction"] == "candidate_gain":
         proposed = spending["next_rung"]
         if proposed is None:
             return {"branch": "spending_unresolved", "action": "Preregister and price the next independently scheduled matched-FLOP rung."}
         branch = "consider_matched_higher_rung"
-        action = "A replicated, material gain supports the specifically priced, independently scheduled matched rung."
+        action = "The resolved cheap-to-anchor comparison and a replicated, material gain support the specifically priced matched rung."
     else:
         left = [seed for seed in spending["planned_seeds"] if seed not in latest["seed_deltas"]]
         if not left:
             return {"branch": "no_preregistered_replication_remaining", "action": "Report completed seed spread and conditional item uncertainty; do not run an unregistered replicate or inspect audit results."}
+        if (replicated_gain and calibration["status"] == "directional_only"
+                and latest["rung_id"] not in calibration["unresolved_rung_ids"]):
+            return {"branch": "spending_unresolved", "action": "The latest gain does not resolve the weak cheap-to-anchor "
+                    "comparison. More seeds at this rung cannot fill that gap; report both intervals without promoting."}
         proposed = {"rung_id": latest["rung_id"], "seeds": left[:1]}
         branch = "matched_replication"
         action = "Run this preregistered seed at the same rung with the same layout and controls; item resampling is not seed replication."
@@ -1501,8 +1663,7 @@ def _matched_exposures(base, slots, records, revision, cache):
         direct = receipt["endpoint_evidence_scope"] == "matched_to_consumed_receipts"
         common = receipt["shared_prefix"]
         follow_up = receipt["follow_up"]
-        exact = (direct and common["scope"] == "matched_to_consumed_receipts" and common["complete"]
-                 and receipt["matched_flops"].get("within_tolerance") is True and receipt["status"] == "ok")
+        exact = direct and common["scope"] == "matched_to_consumed_receipts" and common["complete"] and receipt["status"] == "ok"
         if exact:
             require(all(a["endpoint"]["totals"]["padded_positions"] == a["padded_positions"] for a in endpoints.values())
                     and receipt["endpoint_delta"]["padded_positions_delta"]
@@ -1519,6 +1680,7 @@ def _matched_exposures(base, slots, records, revision, cache):
         reports.append({"receipt_sha256": slot["receipt_sha256"], "stage": receipt["stage"], "endpoints": endpoints,
                         "status": "ok" if exact else "not_observed", "shared_prefix": common,
                         "endpoint_delta": receipt["endpoint_delta"], "extensions_from_shared_prefix": receipt["extensions_from_shared_prefix"],
+                        "matched_flops": receipt["matched_flops"],
                         "follow_up": recommended, "evidence_scope": receipt["endpoint_evidence_scope"]})
     return reports
 
@@ -1529,13 +1691,14 @@ def _next_experiment(records, spending, focus, exposures=()):
     exclusions = {flag for trial in records for flag in trial["exclusions"]}
     if exclusions.intersection({"runtime_failure", "exposure-pt_failure", "exposure-sft_failure", "replay_failure", "rl_accounting_mismatch"}):
         return {"branch": "parity_failure", "action": "Reproduce the mismatching graph, pinned inputs or completed boundary on a bounded matched run before changing a recipe."}
+    if ("fresh_consumed_replay_mismatch" in exclusions or "observed_emitted_tensor_divergence" in findings
+            or (focus is None and any("observed_emitted_tensor_divergence" in trial["findings"] for trial in records))):
+        return {"branch": "exposure_divergence", "action": "Locate the first changed emitted input/target digest at the shared horizon; compare source ordering, packing and masks on the matched layouts before attributing a score change to the graph."}
     if missing.intersection({"runtime", "replay", "exposure-pt", "exposure-sft",
-                             "runtime_checkpoint_binding", "replay_checkpoint_binding"}):
+                             "runtime_checkpoint_binding", "replay_checkpoint_binding", "fresh_consumed_replay_match"}):
         return {"branch": "parity_unresolved", "action": "Collect the missing strict reload, frozen stream and actual-layout exposure receipts before attributing a difference to the recipe."}
     if "observed_update_overflow" in findings:
         return {"branch": "update_instability", "action": "Confirm group/target/scaler evidence on the matched boundary; if persistent, pair matrix LR 0.01 versus 0.02 at the same calibrated rung."}
-    if "observed_emitted_tensor_divergence" in findings:
-        return {"branch": "exposure_divergence", "action": "Locate the first changed emitted input/target digest at the shared horizon; compare source ordering, packing and masks on the matched layouts before attributing a score change to the graph."}
     for exposure in exposures:
         relevant = focus and any(arm["trial"] == focus["checkpoint_id"] for arm in exposure["endpoints"].values())
         if not relevant:
@@ -1618,7 +1781,7 @@ def _after_round(args):
                       key=lambda pair: (-pair[1], pair[0]["lineage_flops"], pair[0]["checkpoint_id"]))
     records = [r for r, _ in result]
     exposures = _matched_exposures(args.round.parent, config.get("exposure_matches", []), records, config["source_revision"], cache)
-    spending = _spending(args.round.parent, config.get("spending"), panel, config["source_revision"], cache, exposures)
+    spending = _spending(args.round.parent, config.get("spending"), panel, config["source_revision"], cache)
     provisional = eligible[0][0] if eligible else None
     unresolved = any(r["eligible"] is False and (s is None or not eligible or s >= eligible[0][1]) for r, s in result)
     eligible_ids = [r["checkpoint_id"] for r, _ in eligible]
@@ -1709,6 +1872,8 @@ def register(subparsers):
     official.add_argument("--execute", action="store_true", help="actually run the fixed evaluator; no scoring without this flag")
     official.add_argument("--strata-prerun", type=Path, help="attested pre-outcome item-strata plan for this development arm")
     official.add_argument("--strata-prerun-sha256")
+    official.add_argument("--strata-preruns", action="append", nargs=2, metavar=("MANIFEST", "SHA256"),
+                          help="repeat a pinned pre-outcome item-strata plan on this development launch")
     official.set_defaults(handler=_capture_eval)
     official.add_argument("--isolated-offline", action="store_true",
                           help="attest external network-off, host/secrets isolation; the evaluator does not verify isolation")

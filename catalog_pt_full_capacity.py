@@ -35,7 +35,8 @@ def _cache_root():
     configured = os.environ.get("NANOCHAT_BASE_DIR")
     if not configured:
         return get_base_dir()
-    return configured if os.path.isabs(configured) else os.path.abspath(configured)
+    # Preserve symlink/.. traversal while keying relative caches by the working directory.
+    return configured if os.path.isabs(configured) else os.path.join(os.getcwd(), configured)
 
 
 @lru_cache(maxsize=1)

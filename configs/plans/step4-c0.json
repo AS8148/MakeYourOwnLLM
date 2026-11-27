@@ -4,9 +4,11 @@
   "action": "train",
   "cache_dir": "/tmp/cs433-focused-cache",
   "evidence_dir": "runs/step4-c0-p025-s42",
-  "lock_sha256": "8e6c15d0a8934d0bba7cb4211daf96379a3668f42d610aa73be68019fe4c727c",
+  "lock_sha256": "bfb8727243a04e64b477efe67b9a4095cdcbf62f9bb2297dff4f914e3c25d4d4",
   "candidate": "C0",
   "seed": 42,
+  "selection_bound": true,
+  "reference_checkpoint_id": "sft:c1_p025_s42_v9:127",
   "layout": {
     "device": "cuda",
     "dtype": "bfloat16",

@@ -12,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from time import perf_counter
 from unittest.mock import patch
 
@@ -48,11 +49,12 @@ SOURCE_PATHS = ("scripts", "nanochat", "tasks", "solvers", "catalog_pt_code_elec
 OFFLINE = {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
 COMMON = ("schema_version", "run_id", "action", "cache_dir", "evidence_dir", "lock_sha256")
 LINEAGE = ("candidate", "seed", "layout", "lineage_cap_flops")
+CHECKPOINT_BINDING = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
 ACTION_FIELDS = {
     "prepare": (("workers", "prepare_rl"), ()),
-    "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id",)),
-    "sft": ((*LINEAGE, "parent", "sft", "reference_checkpoint_id"), ()),
-    "evaluate": (("layout", "checkpoint", "development"), ("reference_checkpoint_id", "strata_prerun")),
+    "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id", "selection_bound")),
+    "sft": ((*LINEAGE, "parent", "sft", "reference_checkpoint_id"), ("selection_bound",)),
+    "evaluate": (("layout", "checkpoint", "development"), ("reference_checkpoint_id", "strata_prerun", "strata_preruns")),
     "rl": ((*LINEAGE, "parent", "rl", "reference_checkpoint_id"), ()),
 }
 APPROVAL_CHECKS = {
@@ -240,10 +242,12 @@ def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data
             flags |= dict(diagnostics_run_id=plan["run_id"])
             flags |= dict(telemetry=str(evidence / f"{stage}-metrics.jsonl"), telemetry_start=start, telemetry_steps=length)
         if "consumed_max_steps" in observe:
-            limit = _int(observe["consumed_max_steps"], "consumed_max_steps")
-            require(limit == steps, "terminal consumed receipt requires consumed_max_steps equal to planned steps")
-            flags |= dict(consumed_receipts=str(evidence / f"{stage}-consumed"),
-                          diagnostics_run_id=plan["run_id"], consumed_max_steps=limit)
+            require(_int(observe["consumed_max_steps"], "consumed_max_steps") == steps,
+                    "terminal consumed receipt requires consumed_max_steps equal to planned steps")
+    if plan.get("selection_bound") or (observe is not None and "consumed_max_steps" in observe):
+        evidence = Path(plan["evidence_dir"])
+        flags |= dict(consumed_receipts=str(evidence / f"{stage}-consumed"),
+                      diagnostics_run_id=plan["run_id"], consumed_max_steps=steps)
     return {
         "checkpoint_id": f"{stage}:{tag}:{steps}", "parent": parent, "positions": positions,
         "flops": positions * plan["flops_per_position"], "accumulation": accumulation, "data": data,
@@ -256,15 +260,18 @@ def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data
     }
 
 
-def _sft(plan, options, lock, parent):
+def _sft(plan, options, lock, parent, *, priced_cap=None, v9_copies=1):
     _fields(options, ("tag", "recipe", "device_batch_size", "load_optimizer"),
-            ("steps", "cap_flops", "complement_train_count", "mixture", "init_lr_frac", "observe"))
+            ("steps", "cap_flops", "rl_cost", "v9_replay", "complement_train_count", "mixture", "init_lr_frac", "observe"))
     tag, micro = _tag(options["tag"]), options["device_batch_size"]
     source, parent_tag, parent_step = _identity(parent)
-    require(("steps" in options) != ("cap_flops" in options), "SFT needs exactly one of steps or cap_flops")
-    if "cap_flops" in options:
+    require(len(options.keys() & {"steps", "cap_flops", "rl_cost"}) == 1,
+            "SFT needs exactly one of steps, cap_flops or a pinned rl_cost")
+    require(("rl_cost" in options) == (priced_cap is not None) and ("v9_replay" not in options or priced_cap is not None),
+            "rl_cost and v9_replay are only allowed for an RL-priced extra SFT fork")
+    if "steps" not in options:
         require(source == "sft", "initial SFT must specify its exposure in exact steps")
-        cap = _int(options["cap_flops"], "incremental SFT cap_flops")
+        cap = priced_cap if priced_cap is not None else _int(options["cap_flops"], "incremental SFT cap_flops")
         require(cap <= CAP, "incremental SFT cap exceeds strict course cap")
         steps, shortfall = divmod(cap, plan["flops_per_position"] * 32 * 1024)
         _int(steps, "affordable SFT steps")
@@ -276,6 +283,9 @@ def _sft(plan, options, lock, parent):
     require(type(init_lr_frac) in (int, float) and 0 < init_lr_frac <= 1, "sft.init_lr_frac must be a finite number in (0, 1]")
     accumulation = _accumulation(32, micro, plan["layout"]["world_size"], 2)
     mixture, sources = _sft_recipe(options, lock)
+    if priced_cap is not None:
+        require(options["recipe"] == "v9", "RL-priced extra SFT uses the locked V9 recipe")
+        mixture = ",".join([mixture] * v9_copies)
     require(source in ("base", "sft") and tag != parent_tag, "SFT needs a distinct output tag and an explicit base/SFT parent")
     flags = dict(source=source, model_tag=parent_tag, model_step=parent_step, output_tag=tag, mixture=mixture,
                  max_seq_len=1024, matrix_lr=0.02, load_optimizer=load, init_lr_frac=float(init_lr_frac), warmup_ratio=0.0,
@@ -384,7 +394,81 @@ def _checkpoint(root, base, slot, revision):
                    "candidate": result["candidate"], "seed": result["seed"], "layout": result["layout"],
                    "model_config": meta["model_config"], "result_sha256": slot["result"]["sha256"],
                    "originating_run_id": _tag(result["run_id"]), "reference_checkpoint_id": result.get("reference_checkpoint_id"),
+                   "selection_bound": result.get("selection_bound", False),
                    "optimizer_sha256": record.get("optimizer_sha256"), "matrix_optimizer": meta.get("matrix_optimizer", "muon")}
+
+
+def _rl_sft_cost(plan, root, slot):
+    result_path, result_pin = _pin(root, slot)
+    result = decision.read_object(result_path)
+    require(result.get("schema_version") == 1 and result.get("action") == "rl"
+            and result.get("scope") == "completed_explicit_experiment_launch"
+            and all(result.get(k) == plan[k] for k in ("source_revision", "cache_dir", "lock_sha256",
+                                                       "candidate", "seed", "model_config", "layout")),
+            "SFT cost requires a completed RL sibling in this checkout, cache, lock and layout")
+    records = result["checkpoints"]
+    require(isinstance(records, list) and len(records) == 1, "completed RL launch must name one terminal checkpoint")
+    record = records[0]
+    identity = record["checkpoint_id"]
+    require(_identity(identity)[0] == "rl" and all(decision.digest(record[k]) for k in CHECKPOINT_BINDING[1:]),
+            "RL result lacks a valid terminal checkpoint binding")
+    path, pin = _pin(root, result["rl_accounting"])
+    limit = _int(result.get("sft_v9_max_copies"), "preregistered RL sft_v9_max_copies")
+    ledger = decision.read_object(path)
+    parent = plan["parent"]
+    expected_parent = {k: parent[k] for k in CHECKPOINT_BINDING}
+    require(ledger.get("parent") == expected_parent,
+            "RL charge must come from the exact same SFT parent weights and metadata")
+    require(ledger.get("schema_version") == 1 and ledger.get("tool") == "rl-accounting"
+            and ledger.get("status") == "ok" and ledger.get("scope") == "observed_fixed_rl_full_stream"
+            and ledger.get("selected_checkpoint_is_terminal") is True and ledger.get("terminal_checkpoint_id") == identity
+            and all(ledger.get(k) == record[k] for k in CHECKPOINT_BINDING)
+            and all(ledger.get(k) == result[k] for k in ("run_id", "source_revision"))
+            and ledger.get("world_size") == plan["layout"]["world_size"]
+            and ledger.get("tokenizer_sha256") == plan["tokenizer_sha256"]
+            and decision.digest(record.get("rl_manifest_sha256"))
+            and ledger.get("manifest_sha256") == record["rl_manifest_sha256"],
+            "RL charge requires the reconciled terminal runner accounting receipt")
+    flops = _int(ledger["flops"], "reconciled RL stage FLOPs")
+    lineage = parent["lineage_flops"] + flops
+    require(flops == _int(ledger["rollout_flops"], "RL rollout FLOPs") + _int(ledger["policy_gradient_flops"], "RL policy FLOPs")
+            and lineage == ledger["lineage_flops_using_inherited_ledger"] == record["lineage_flops"]
+            and lineage <= plan["lineage_cap_flops"], "RL incremental and inherited charges do not reconcile within the plan cap")
+    return {"flops": flops, "rl_checkpoint_id": identity, "parent": expected_parent, "sft_v9_max_copies": limit,
+            "result": {"path": str(result_path), "sha256": result_pin},
+            "accounting": {"path": str(path), "sha256": pin}}
+
+
+def _v9_replay_layout(plan, stage):
+    return {"seq_len": plan["model_config"]["sequence_len"], "microbatch": stage["user_config"]["device_batch_size"],
+            "world_size": plan["layout"]["world_size"], "accumulation": stage["accumulation"]}
+
+
+def _v9_replay_covers(replay, plan, stage, mixture):
+    layout = _v9_replay_layout(plan, stage)
+    steps = stage["user_config"]["num_iterations"]
+    stream, inputs = replay["stream"], replay["inputs"]
+    require(replay.get("schema_version") == 1 and replay.get("tool") == "exposure-sft"
+            and replay.get("stage") == "sft" and replay.get("basis") == "emitted" and replay.get("resume") is None
+            and all(replay.get(k) == plan[k] for k in ("run_id", "source_revision"))
+            and replay.get("layout") == layout and replay.get("stock_sft_num_iterations") == steps
+            and inputs.get("mixture") == mixture
+            and all(inputs.get(k) == plan[k] for k in ("tokenizer_sha256", "token_bytes_sha256"))
+            and {k: v["fingerprint"] for k, v in inputs["sources"].items()} == stage["data"]["sft"],
+            "V9 replay does not bind the exact locked mixture, run, layout and paid step cap")
+    return (replay["status"] == "ok" and stream["stock_sft_completed_loop_steps_inferred"] == steps
+            and stream["training_comparable_through_batch"] == steps * layout["accumulation"])
+
+
+def _v9_replay(plan, stage, options, root, *, limit, copies):
+    if not options:
+        return {"max_copies": limit}
+    path, pin = _pin(root, options["receipt"])
+    require(_disjoint(path, Path(plan["evidence_dir"])) and _disjoint(path, Path(plan["cache_dir"])),
+            "V9 replay receipt must stay outside the cache and launch evidence directory")
+    require(_v9_replay_covers(decision.read_object(path), plan, stage, stage["user_config"]["mixture"]),
+            "V9 replay does not reach the exact paid endpoint")
+    return {"max_copies": limit, "copies": copies, "receipt": {"path": str(path), "sha256": pin}}
 
 
 def _needs_fa3_window(plan):
@@ -446,7 +530,9 @@ def _prepare(plan, manifest, root, evidence):
 
 
 def _rl(plan, options, lock, parent, evidence):
-    _fields(options, ("tag", "math_tokens", "code_tokens", "data_fingerprints"))
+    _fields(options, ("tag", "math_tokens", "code_tokens", "data_fingerprints"), ("sft_v9_max_copies",))
+    if "sft_v9_max_copies" in options:
+        plan["sft_v9_max_copies"] = _int(options["sft_v9_max_copies"], "preregistered RL sft_v9_max_copies")
     budget = {domain: _int(options[f"{domain}_tokens"], f"{domain}_tokens", 0) for domain in rl_accounting.DOMAINS}
     require(0 < sum(budget.values()) < 2**53, "RL needs a positive combined integer budget below 2**53")
     require(_identity(parent["checkpoint_id"])[0] == "sft", "fixed RL requires an explicit SFT parent")
@@ -505,6 +591,10 @@ def resolve(manifest, *, root=ROOT, revision=None):
         _prepare(plan, manifest, root, evidence)
         return plan
     plan["layout"] = _layout(manifest["layout"])
+    if action in ("train", "sft"):
+        selection_bound = manifest.get("selection_bound", "reference_checkpoint_id" in manifest)
+        require(type(selection_bound) is bool, "selection_bound must be a boolean")
+        plan["selection_bound"] = selection_bound
     if "reference_checkpoint_id" in manifest:
         _identity(manifest["reference_checkpoint_id"])
         plan["reference_checkpoint_id"] = manifest["reference_checkpoint_id"]
@@ -513,21 +603,30 @@ def resolve(manifest, *, root=ROOT, revision=None):
         checkpoint = _checkpoint(root, base, manifest["checkpoint"], revision)
         require(plan["run_id"] == checkpoint["originating_run_id"],
                 "evaluation run_id must be the originating checkpoint's run_id; use a separate evidence directory")
-        if checkpoint["reference_checkpoint_id"] is not None:
+        if checkpoint["selection_bound"] or checkpoint["reference_checkpoint_id"] is not None:
             require(plan.get("reference_checkpoint_id") == checkpoint["reference_checkpoint_id"],
                     "evaluation must keep the completed branch's preregistered reference")
         require(plan.get("reference_checkpoint_id") != checkpoint["checkpoint_id"], "development comparison cannot reference itself")
         plan.update(checkpoint=checkpoint, development=dict(path=str(suite), panel_sha256=panel["panel_sha256"]),
                     candidate=checkpoint["candidate"], seed=checkpoint["seed"], model_config=checkpoint["model_config"])
         strata = {}
+        strata_args = []
+        require(not {"strata_prerun", "strata_preruns"} <= manifest.keys(), "use one strata prerun pin form, not both")
         if "strata_prerun" in manifest:
             path, pin = _pin(root, manifest["strata_prerun"])
             strata = {"strata_prerun": str(path), "strata_prerun_sha256": pin}
-        plan["commands"] = {"official": _diagnostic(plan, "official-eval", output=evidence / "official.json",
+        if "strata_preruns" in manifest:
+            slots = manifest["strata_preruns"]
+            require(isinstance(slots, list) and slots, "strata_preruns must be a nonempty list of pins")
+            for slot in slots:
+                path, pin = _pin(root, slot)
+                strata_args.extend(("--strata-preruns", str(path), pin))
+        command = _diagnostic(plan, "official-eval", output=evidence / "official.json",
             model=checkpoint["checkpoint_id"], expect_checkpoint_sha256=checkpoint["checkpoint_sha256"],
             panel="development", released=root / RELEASED, suite=suite, summary=evidence / "summary.json",
             rows=evidence / "rows.jsonl", stdout=evidence / "official.log", device_type=plan["layout"]["device"],
-            world_size=plan["layout"]["world_size"], **strata)}
+            world_size=plan["layout"]["world_size"], **strata)
+        plan["commands"] = {"official": command + strata_args}
         return plan
     candidate, seed = manifest["candidate"], manifest["seed"]
     require(isinstance(candidate, str) and candidate in CANDIDATES, "unknown architecture candidate")
@@ -546,7 +645,20 @@ def resolve(manifest, *, root=ROOT, revision=None):
         if action == "rl":
             _rl(plan, manifest["rl"], lock, parent, evidence)
             return plan
-        stage = _sft(plan, manifest["sft"], lock, parent["checkpoint_id"])
+        options = manifest["sft"]
+        if "rl_cost" in options:
+            require(plan["selection_bound"] and _identity(parent["checkpoint_id"])[0] == "sft"
+                    and parent["layout"] == plan["layout"] and plan["reference_checkpoint_id"] == parent["checkpoint_id"],
+                    "RL-priced SFT must capture the matched-layout fork and name its exact no-intervention SFT parent as reference")
+            plan["rl_cost"] = _rl_sft_cost(plan, root, options["rl_cost"])
+            limit = plan["rl_cost"]["sft_v9_max_copies"]
+            replay = _fields(options["v9_replay"], ("copies", "receipt")) if "v9_replay" in options else {}
+            copies = _int(replay.get("copies", 1), "selected V9 replay copies")
+            require(copies <= limit, "selected V9 replay exceeds the preregistered copy bound")
+            stage = _sft(plan, options, lock, parent["checkpoint_id"], priced_cap=plan["rl_cost"]["flops"], v9_copies=copies)
+            plan["v9_replay"] = _v9_replay(plan, stage, replay, root, limit=limit, copies=copies)
+        else:
+            stage = _sft(plan, options, lock, parent["checkpoint_id"])
         require(not stage["user_config"]["load_optimizer"] or parent["matrix_optimizer"] == "muon",
                 "SFT requires a fresh optimizer when starting from AdamW PT")
         require(not stage["user_config"]["load_optimizer"] or parent["layout"] == plan["layout"],
@@ -562,6 +674,8 @@ def resolve(manifest, *, root=ROOT, revision=None):
 def _authorize(plan, manifest_sha, approval, approval_sha, *, allow_downloads, isolated_offline):
     action = plan["action"]
     require(plan["source_revision_pinned"], "execution requires an explicit source_revision in the manifest")
+    if "v9_replay" in plan:
+        require("receipt" in plan["v9_replay"], "RL-priced SFT execution requires a successful pinned V9 replay")
     require(bool(allow_downloads) == (action == "prepare"), "only fresh prepare requires --allow-downloads")
     require(bool(isolated_offline) == (action in ("evaluate", "rl")), "evaluation and RL require --isolated-offline; it is not a sandbox")
     native_window = _needs_fa3_window(plan)
@@ -907,7 +1021,8 @@ def _rl_action(plan, root, env, base, evidence, times):
     exact = _int(proof["lineage_flops_using_inherited_ledger"], "observed RL lineage FLOPs")
     require(exact <= upper and proof["selected_checkpoint_is_terminal"] and proof["preflight_sha256"] == preflight_pin
             and proof["manifest_sha256"] == seal["manifest_sha256"], "RL realized ledger exceeds reserve or differs from the stock seal")
-    _write(evidence / "rl-accounting.json", {"schema_version": 1, "tool": "rl-accounting", **proof})
+    _write(evidence / "rl-accounting.json", {"schema_version": 1, "tool": "rl-accounting", **proof,
+                                            "parent": {k: parent[k] for k in CHECKPOINT_BINDING}})
     return record | {"lineage_flops": exact, "rl_manifest_sha256": proof["manifest_sha256"]}
 
 
@@ -968,18 +1083,76 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
         result["official_eval"] = _evaluate_action(plan, root, env, evidence, actual_layout, times)
     if action == "rl":
         result["checkpoints"] = [_rl_action(plan, root, env, base, evidence, times)]
+        accounting = evidence / "rl-accounting.json"
+        result["rl_accounting"] = {"path": str(accounting), "sha256": sha256(accounting)}
     _source_gate(root, plan["source_revision"])
     _tokenizer(plan, base)
     result.update({k: plan[k] for k in ("candidate", "seed", "layout", "model_config", "reference_checkpoint_id") if k in plan})
+    result.update({k: plan[k] for k in ("selection_bound", "rl_cost", "v9_replay", "sft_v9_max_copies") if k in plan})
     result.update(runtime_layout=actual_layout, phase_elapsed_seconds=times, elapsed_seconds=perf_counter() - started)
     _write(evidence / "result.json", result)
     return result
 
 
+def _plan_rl_sft_replay(plan, manifest, directory, *, root=ROOT):
+    replay = plan.get("v9_replay")
+    require(replay is not None and "receipt" not in replay and plan["source_revision_pinned"],
+            "V9 replay planning requires an RL-priced draft with explicit source_revision and no selected replay")
+    directory = _path(root, str(directory))
+    base, evidence = (Path(plan[k]) for k in ("cache_dir", "evidence_dir"))
+    require(_disjoint(directory, base) and _disjoint(directory, evidence)
+            and all(_disjoint(directory, root / name) for name in (*SOURCE_PATHS, ".git", "configs", "data")),
+            "V9 replay needs a fresh directory outside the cache, evidence and inputs")
+    _source_gate(root, plan["source_revision"])
+    _recipe(root, plan["lock_sha256"])
+    _tokenizer(plan, base)
+    directory.mkdir(parents=True)
+    (stage,) = plan["stages"]
+    v9 = stage["user_config"]["mixture"]
+    steps = stage["user_config"]["num_iterations"]
+    layout = _v9_replay_layout(plan, stage)
+    env = _environment(plan) | {"CUDA_VISIBLE_DEVICES": ""}
+    summary = {"run_id": plan["run_id"], "paid_steps": steps, "max_copies": replay["max_copies"], "attempts": []}
+    # An emitted receipt alone can be pinned by a later launch. Keep receipts
+    # private until the post-capture source and lock checks have passed.
+    chosen = None
+    with TemporaryDirectory(dir=directory, prefix=".pending-") as staging:
+        staging = Path(staging)
+        for copies in range(1, replay["max_copies"] + 1):
+            mixture = ",".join([v9] * copies)
+            path = staging / f"v9-x{copies}.json"
+            argv = _diagnostic(plan, "exposure-sft", output=path, mixture=mixture, **layout,
+                               num_iterations=steps, horizon=steps, max_batches=steps * layout["accumulation"] + 1)
+            elapsed = _run(root, env, argv, path.with_suffix(".log"))
+            report = decision.read_object(path)
+            covered = _v9_replay_covers(report, plan, stage, mixture)
+            pin = {"path": str(directory / path.name), "sha256": sha256(path)}
+            stream = report["stream"]
+            summary["attempts"].append({"copies": copies, "elapsed_seconds": elapsed, "receipt": pin,
+                                        "inferred_steps": stream["stock_sft_completed_loop_steps_inferred"],
+                                        "training_comparable_batches_per_rank": stream["training_comparable_through_batch"],
+                                        "min_emitted_batches_per_rank": stream["min_batches_per_rank"]})
+            if covered:
+                chosen = {"copies": copies, "receipt": pin}
+                break
+        _source_gate(root, plan["source_revision"])
+        _recipe(root, plan["lock_sha256"])
+        for path in staging.iterdir():
+            path.rename(directory / path.name)
+    if chosen:
+        _write(directory / "replay-plan.json", summary | {"status": "ok", "selected_copies": chosen["copies"]})
+        return manifest | {"sft": manifest["sft"] | {"v9_replay": chosen}}
+    _write(directory / "replay-plan.json", summary | {"status": "infeasible"})
+    raise ValueError(f"RL-priced SFT infeasible: no V9 replay reaches {steps} updates within {replay['max_copies']} copies")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
-    parser.add_argument("--execute", action="store_true", help="launch the single resolved action instead of just printing its plan")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--execute", action="store_true", help="launch the single resolved action instead of just printing its plan")
+    mode.add_argument("--plan-rl-sft-replay", type=Path, metavar="FRESH_DIR",
+                      help="measure bounded CPU V9 exposures and print the first feasible RL-priced SFT manifest")
     parser.add_argument("--approval", type=Path, help="independent operator-reviewed approval of the exact manifest")
     parser.add_argument("--approval-sha256")
     parser.add_argument("--allow-downloads", action="store_true", help="authorize network-enabled fresh cache preparation only")
@@ -997,6 +1170,8 @@ def main(argv=None):
             approval = args.approval.resolve(strict=True) if args.approval else None
             result = execute(plan, manifest, manifest_sha, approval, args.approval_sha256,
                              allow_downloads=args.allow_downloads, isolated_offline=args.isolated_offline)
+        elif args.plan_rl_sft_replay is not None:
+            result = _plan_rl_sft_replay(plan, manifest, args.plan_rl_sft_replay)
         else:
             result = plan | {"manifest_sha256": manifest_sha, "required_approval_checks": sorted(APPROVAL_CHECKS[plan["action"]])}
         print(json.dumps(result, indent=2, allow_nan=False))

@@ -53,7 +53,7 @@ def _tensor_sha256(tensor):
     return h.hexdigest()
 
 
-def batch_digest(inputs, targets, *, stage, layout):
+def _batch_layout_check(inputs, targets, stage, layout):
     import torch
 
     if stage not in {"base", "sft"}:
@@ -63,14 +63,19 @@ def batch_digest(inputs, targets, *, stage, layout):
         raise ValueError(f"batch tensors must both have shape {shape}")
     if inputs.dtype != (torch.int64 if stage == "base" else torch.int32) or targets.dtype != torch.int64:
         raise ValueError("batch tensor dtypes differ from the stock stage layout")
-    # Active training receipts transfer each original tensor once. Shape/range
-    # validation, the effective loss mask, and hashing all use the CPU values.
-    inputs = inputs.detach().cpu().contiguous()
-    targets = targets.detach().cpu().contiguous()
+    return shape
+
+
+def _digest_cpu_batch(inputs, targets, stage):
     if not bool(((inputs >= 0).all() & (targets >= (0 if stage == "base" else -1)).all())):
         raise ValueError("invalid input token or target sentinel")
     return {"x": _tensor_sha256(inputs), "y": _tensor_sha256(targets),
             "mask": _tensor_sha256(targets != -1) if stage == "sft" else None}
+
+
+def batch_digest(inputs, targets, *, stage, layout):
+    _batch_layout_check(inputs, targets, stage, layout)
+    return _digest_cpu_batch(inputs.detach().cpu().contiguous(), targets.detach().cpu().contiguous(), stage)
 
 
 def _best_fit(buffer, remaining):
@@ -416,16 +421,49 @@ class ConsumedReceipt:
                          "start_step": start_step, "run_id": run_id, "source_revision": source_revision,
                          "inputs_sha256": inputs_sha256}
         self._batches, self._pending = {}, []
+        self._cuda_staging = None
         self._boundary = start_step
 
     def observe(self, inputs, targets):
-        if len(self._pending) >= self.layout.accumulation:
+        index = len(self._pending)
+        if index >= self.layout.accumulation:
             raise ValueError("uncommitted consumed microbatches exceed accumulation")
-        self._pending.append(batch_digest(inputs, targets, stage=self.identity["stage"], layout=self.layout))
+        if inputs.is_cuda != targets.is_cuda or (index and inputs.is_cuda != (self._pending[0] is None)):
+            raise ValueError("consumed tensor devices differ within the accumulation")
+        stage = self.identity["stage"]
+        if not inputs.is_cuda:
+            self._pending.append(batch_digest(inputs, targets, stage=stage, layout=self.layout))
+            return
+
+        import torch
+
+        shape = _batch_layout_check(inputs, targets, stage, self.layout)
+        if inputs.device != targets.device:
+            raise ValueError("consumed input and target CUDA devices differ")
+        stream = torch.cuda.current_stream(inputs.device)
+        if self._cuda_staging is None:
+            storage = (self.layout.accumulation, *shape)
+            self._cuda_staging = (torch.empty(storage, dtype=inputs.dtype, device="cpu", pin_memory=True),
+                                  torch.empty(storage, dtype=targets.dtype, device="cpu", pin_memory=True),
+                                  torch.cuda.Event(), stream)
+        host_inputs, host_targets, done, staging_stream = self._cuda_staging
+        if stream != staging_stream:
+            raise ValueError("consumed CUDA tensors must use the same training stream")
+        # Enqueue before the stock loader can overwrite its storage on this stream.
+        host_inputs[index].copy_(inputs, non_blocking=True)
+        host_targets[index].copy_(targets, non_blocking=True)
+        self._pending.append(None)
+        if len(self._pending) == self.layout.accumulation:
+            done.record(stream)
 
     def complete(self, step):
         if step != self._boundary + 1 or len(self._pending) != self.layout.accumulation:
             raise ValueError("completed step skips a boundary or lacks exactly one accumulation")
+        if self._pending[0] is None:
+            inputs, targets, done, _ = self._cuda_staging
+            done.synchronize()
+            for i in range(self.layout.accumulation):
+                self._pending[i] = _digest_cpu_batch(inputs[i], targets[i], self.identity["stage"])
         for i, digest in enumerate(self._pending, self._boundary * self.layout.accumulation + 1):
             self._batches[str(i)] = digest
         self._pending.clear()
@@ -440,10 +478,79 @@ class ConsumedReceipt:
                 "checkpoint_meta_sha256": checkpoint_meta_sha256, "batch_digests": self._batches.copy()}
 
 
+def _validate_batch_digest(digest, stage):
+    if not isinstance(digest, dict) or set(digest) != {"x", "y", "mask"} or not all(_sha_valid(digest[k]) for k in ("x", "y")):
+        raise ValueError("malformed tensor digest")
+    if (stage == "base" and digest["mask"] is not None) or (stage == "sft" and not _sha_valid(digest["mask"])):
+        raise ValueError("invalid mask digest for the stage")
+
+
+def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, inputs_sha256=None):
+    """Check the rank recorder contract, independently of any emitted loader trace."""
+    step = checkpoint["step"]
+    if (not _sha_valid(checkpoint.get("model_sha256")) or not _sha_valid(checkpoint.get("meta_sha256"))
+            or (inputs_sha256 is not None and not _sha_valid(inputs_sha256))):
+        raise ValueError("consumed receipts require immutable input, checkpoint metadata and model digests")
+    same = {"schema_version": 1, "basis": "consumed", "stage": stage, "layout": asdict(layout),
+            "run_id": run_id, "source_revision": revision, "completed_step": step,
+            "checkpoint_meta_sha256": checkpoint["meta_sha256"], "checkpoint_model_sha256": checkpoint["model_sha256"]}
+    roster, starts = {}, set()
+    for receipt in receipts:
+        rank, start = receipt.get("rank"), receipt.get("start_step")
+        inputs = receipt.get("inputs_sha256")
+        if inputs_sha256 is None:
+            inputs_sha256 = inputs
+        if (any(receipt.get(key) != value for key, value in same.items())
+                or not _sha_valid(inputs) or inputs != inputs_sha256):
+            raise ValueError("consumed receipt identity, provenance or checkpoint boundary differs")
+        if type(rank) is not int or not 0 <= rank < layout.world_size or rank in roster:
+            raise ValueError("invalid or duplicate consumed rank")
+        if type(start) is not int or not 0 <= start < step:
+            raise ValueError("invalid receipt start boundary")
+        actual = receipt.get("batch_digests", {})
+        first, end = start * layout.accumulation + 1, step * layout.accumulation + 1
+        if not isinstance(actual, dict) or len(actual) != end - first or any(str(i) not in actual for i in range(first, end)):
+            raise ValueError(f"rank {rank}: incomplete, extra (possibly prefetched), or unobserved consumed batches")
+        for value in actual.values():
+            _validate_batch_digest(value, stage)
+        roster[rank] = actual
+        starts.add(start)
+    if len(roster) != layout.world_size or len(starts) != 1:
+        raise ValueError("consumed receipts must cover every rank and agree on the start step")
+    start = starts.pop()
+    return {"basis": "consumed", "start_step": start, "completed_step": step, "inputs_sha256": inputs_sha256,
+            "padded_positions": (step - start) * layout.positions_per_step, "ranks": sorted(roster)}, roster
+
+
+def _compare_fresh_captures(left, right, left_layout, right_layout):
+    """Compare exact common exposure from already captured tensors; do not reread the corpus."""
+    a, a_ranks = left
+    b, b_ranks = right
+    if a["start_step"] != 0 or b["start_step"] != 0:
+        return {"result": "nonfresh_capture"}
+    if left_layout != right_layout:
+        return {"result": "incompatible_layout"}
+    step = min(a["completed_step"], b["completed_step"])
+    batches = step * left_layout.accumulation
+    first = None
+    for i in range(1, batches + 1):
+        key = str(i)
+        for rank in a["ranks"]:
+            x, y = a_ranks[rank][key], b_ranks[rank][key]
+            if x != y:
+                first = {"batch": i, "rank": rank, "fields": [k for k in ("x", "y", "mask") if x[k] != y[k]]}
+                break
+        if first is not None:
+            break
+    inputs_identical = a["inputs_sha256"] == b["inputs_sha256"]
+    return {"result": "mismatch" if first is not None else "match" if inputs_identical else "different_input_descriptors",
+            "first_mismatch": first, "inputs_identical": inputs_identical, "completed_step": step,
+            "batches_per_rank": batches, "padded_positions": step * left_layout.positions_per_step}
+
+
 def verify_consumed(receipts, expected, checkpoint):
     layout = Layout(**expected["layout"])
-    if (not checkpoint or not _sha_valid(checkpoint.get("model_sha256")) or
-            not _sha_valid(checkpoint.get("meta_sha256")) or not _sha_valid(expected.get("inputs_sha256"))):
+    if not checkpoint or not _sha_valid(expected.get("inputs_sha256")):
         raise ValueError("consumed receipts require immutable input, checkpoint metadata and model digests")
     inferred = expected["stream"].get("stock_sft_completed_loop_steps_inferred")
     if expected["stage"] == "sft" and inferred is not None and checkpoint["step"] > inferred:
@@ -451,36 +558,18 @@ def verify_consumed(receipts, expected, checkpoint):
     through = expected["stream"].get("training_comparable_through_batch")
     if through is not None and checkpoint["step"] * layout.accumulation > through:
         raise ValueError("consumed boundary exceeds the trace's comparable training prefix")
-    ranks = set()
-    coverage = set()
-    for receipt in receipts:
-        same = {"schema_version": 1, "basis": "consumed", "stage": expected["stage"], "layout": asdict(layout),
-                "run_id": expected["run_id"], "source_revision": expected["source_revision"],
-                "inputs_sha256": expected["inputs_sha256"], "completed_step": checkpoint["step"],
-                "checkpoint_meta_sha256": checkpoint["meta_sha256"], "checkpoint_model_sha256": checkpoint["model_sha256"]}
-        if any(receipt.get(key) != value for key, value in same.items()):
-            raise ValueError("consumed receipt identity, provenance or checkpoint boundary differs")
-        rank, start = receipt.get("rank"), receipt.get("start_step")
-        if type(rank) is not int or not 0 <= rank < layout.world_size or rank in ranks:
-            raise ValueError("invalid or duplicate consumed rank")
-        if type(start) is not int or not 0 <= start < checkpoint["step"]:
-            raise ValueError("invalid receipt start boundary")
-        ranks.add(rank)
-        coverage.add(start)
-        actual = receipt.get("batch_digests", {})
+    summary, roster = _consumed_capture(
+        receipts, layout=layout, stage=expected["stage"], run_id=expected["run_id"], revision=expected["source_revision"],
+        checkpoint=checkpoint, inputs_sha256=expected["inputs_sha256"])
+    for rank, actual in roster.items():
         emitted = expected["stream"]["per_rank"][str(rank)]["batch_digests"]
-        keys = {str(i) for i in range(start * layout.accumulation + 1, checkpoint["step"] * layout.accumulation + 1)}
-        if set(actual) != keys or not keys <= emitted.keys():
-            raise ValueError(f"rank {rank}: incomplete, extra (possibly prefetched), or unobserved consumed batches")
-        for i in sorted(keys, key=int):
-            if actual[i] != emitted[i]:
+        for i in range(summary["start_step"] * layout.accumulation + 1, checkpoint["step"] * layout.accumulation + 1):
+            key = str(i)
+            if key not in emitted:
+                raise ValueError(f"rank {rank}: incomplete, extra (possibly prefetched), or unobserved consumed batches")
+            if actual[key] != emitted[key]:
                 raise ValueError(f"rank {rank} batch {i}: consumed tensor/mask digest differs from emitted trace")
-    if ranks != set(range(layout.world_size)) or len(coverage) != 1:
-        raise ValueError("consumed receipts must cover every rank and agree on the start step")
-    start = coverage.pop()
-    return {"basis": "consumed", "start_step": start, "completed_step": checkpoint["step"],
-            "padded_positions": (checkpoint["step"] - start) * layout.positions_per_step, "ranks": sorted(ranks),
-            "claim": "supplied rank boundary receipts match all covered emitted tensor/mask digests; not proof of update success or receipt origin"}
+    return dict(summary, claim="supplied rank boundary receipts match all covered emitted tensor/mask digests; not proof of update success or receipt origin")
 
 
 def compare_streams(left, right, *, through_batch=None):
@@ -502,11 +591,7 @@ def compare_streams(left, right, *, through_batch=None):
             if indices[-1] - indices[0] + 1 != len(indices):
                 raise ValueError("tensor digest index roster contains a gap")
             for digest in digests.values():
-                if set(digest) != {"x", "y", "mask"} or not all(_sha_valid(digest[k]) for k in ("x", "y")):
-                    raise ValueError("malformed tensor digest")
-                if ((artifact["stage"] == "base" and digest["mask"] is not None) or
-                        (artifact["stage"] == "sft" and not _sha_valid(digest["mask"]))):
-                    raise ValueError("invalid mask digest for the stage")
+                _validate_batch_digest(digest, stage)
     if left["stage"] != right["stage"] or left["layout"] != right["layout"]:
         return {"result": "incompatible_layout", "first_mismatch": None, "common_batches_per_rank": {}}
     first, overlap, left_only, right_only, excluded = None, {}, {}, {}, {}
@@ -822,10 +907,10 @@ def _run_replay(args):
         right, right_digest = left, left_digest
     else:
         right, right_digest = _load_json_with_sha256(args.right)
-    comparison = compare_streams(left, right)
     resume = right.get("resume") or left.get("resume")
     approximate = bool(resume and resume.get("basis") == "stock_approximate")
     checkpoint, consumed, checks = None, None, None
+    through_batch = None
     if args.checkpoint_meta:
         meta, checkpoint = _checkpoint(args.checkpoint_meta)
         checks = _layout_check(meta, right)
@@ -848,8 +933,17 @@ def _run_replay(args):
                                        "scope": "saved rank-zero cursor/counters; pending prefetched tensors, document buffer and exact RNG/scaler state not restored"}
         if args.consumed_receipt:
             consumed = verify_consumed([_load_json(path) for path in args.consumed_receipt], right, checkpoint)
+            if not approximate:
+                through_batch = required
     elif args.consumed_receipt:
         raise ValueError("--consumed-receipt requires --checkpoint-meta")
+    comparison = compare_streams(left, right, through_batch=through_batch)
+    # compare_streams validates positive batch indices and caps both sides.
+    # Exactly N shared indices <= N therefore covers every batch from 1 to N.
+    prefix_complete = (through_batch is not None and comparison["common_batches_per_rank"] == {
+        str(rank): through_batch for rank in range(layout.world_size)})
+    if through_batch is not None:
+        comparison["checkpoint_bounded_through_batch"] = through_batch
     result = comparison["result"]
     unexpected = ((args.expect == "match" and result == "mismatch" and not approximate)
                   or (args.expect == "difference" and result == "match"))
@@ -862,16 +956,22 @@ def _run_replay(args):
     elif (approximate or checks and (consumed is None or any(check["matches"] is None for check in checks.values()))
           or any(comparison["left_only_batches_per_rank"].values())
           or any(comparison["right_only_batches_per_rank"].values())
-          or left["status"] == "partial" or right["status"] == "partial"):
+          or not prefix_complete and (left["status"] == "partial" or right["status"] == "partial")):
         status = "partial"
     else:
         status = "ok"
-    return {"schema_version": 1, "tool": "replay", "run_id": args.run_id, "source_revision": source_revision(),
+    revision = source_revision()
+    fresh = bool(prefix_complete and not resume and consumed["start_step"] == 0
+                 and revision is not None and left.get("source_revision") == right.get("source_revision") == revision
+                 and right["run_id"] == args.run_id and comparison.get("inputs_identical") is True
+                 and all(check["matches"] is True for check in checks.values()))
+    return {"schema_version": 1, "tool": "replay", "run_id": args.run_id, "source_revision": revision,
             "scope": "measured emitted stream comparison; optional consumed receipt verification", "status": status,
             "checkpoint": checkpoint, "checkpoint_layout": checks, "comparison": comparison,
             "artifacts": {"left_sha256": left_digest, "right_sha256": right_digest},
             "expected_comparison": args.expect,
             "consumed_boundary": consumed,
+            "fresh_consumed_comparison": fresh,
             "resume_contract": "approximate stock PT cursor; matching sampled batches would not prove exact continuation" if approximate else None,
             "not_observed": ["weights/logit reload parity (use runtime)", "next optimizer update parity", "exact training continuation"]}
 
@@ -986,7 +1086,7 @@ def _run_exposure_match(args):
     left, left_hash = _load_json_with_sha256(args.left)
     right, right_hash = _load_json_with_sha256(args.right)
     if left["stage"] != right["stage"]:
-        raise ValueError("matched-FLOP exposure needs two endpoints of the same stage")
+        raise ValueError("exposure matching needs two endpoints of the same stage")
     l = _matched_arm(left, args.left_checkpoint_meta, args.left_consumed_receipt)
     r = _matched_arm(right, args.right_checkpoint_meta, args.right_consumed_receipt)
     common_step = min(l["checkpoint"]["step"], r["checkpoint"]["step"]) if l["layout"] == r["layout"] else None
@@ -1020,12 +1120,12 @@ def _run_exposure_match(args):
     if comparison["result"] == "mismatch":
         recommendation = ("localize_consumed_prefix_divergence" if common["scope"] == "matched_to_consumed_receipts"
                           else "localize_emitted_prefix_divergence")
-    elif matched and shifts:
+    elif shifts:
         recommendation = ("matched_position_contrast" if exact and common_complete and comparison["result"] == "match"
                           else "verify_consumed_before_follow_up")
     return {"schema_version": 1, "tool": "exposure-match", "run_id": args.run_id, "source_revision": source_revision(),
             "scope": "checkpoint-bound stage FLOPs, measured emitted exposure, optional exact consumed digest receipts",
-            "status": "ok" if matched and exact and common_complete and delta is not None else "partial",
+            "status": "ok" if exact and common_complete and delta is not None else "partial",
             "stage": left["stage"], "arms": {"left": l, "right": r},
             "endpoint_evidence_scope": "matched_to_consumed_receipts" if exact else "emitted_or_unobserved",
             "artifacts": {"left_sha256": left_hash, "right_sha256": right_hash},
@@ -1058,11 +1158,11 @@ def register(subparsers):
     parser.add_argument("--consumed-receipt", action="append", default=[], help="Rank-local exact receipt JSON; repeat for every rank")
     parser.add_argument("--expect", choices=("match", "difference", "either"), default="match")
     parser.set_defaults(handler=_run_replay)
-    parser = subparsers.add_parser("exposure-match", help="Compare checkpoint-bound matched-FLOP exposure endpoints and shared prefix")
+    parser = subparsers.add_parser("exposure-match", help="Compare checkpoint-bound exposure endpoints, charges and shared prefix")
     for arm in ("left", "right"):
         parser.add_argument(f"--{arm}", required=True, help="Emitted exposure receipt for this arm")
         parser.add_argument(f"--{arm}-checkpoint-meta", required=True)
         parser.add_argument(f"--{arm}-consumed-receipt", action="append", default=[], help="Repeat for each rank")
-    parser.add_argument("--flop-relative-tolerance", type=float, default=0.0, help="Predeclared stage FLOP gap / max arm FLOPs")
+    parser.add_argument("--flop-relative-tolerance", type=float, default=0.0, help="Descriptive stage FLOP gap tolerance (gap / max arm FLOPs); not a tensor match test")
     parser.add_argument("--minimum-share-shift", type=float, default=0.01, help="Material rate change for exposure follow-up")
     parser.set_defaults(handler=_run_exposure_match)

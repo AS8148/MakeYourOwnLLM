@@ -5,7 +5,7 @@ The question is which model and training lineage produce the best score under th
 ## 1. Freeze what is not being studied
 
 - **Rules.** Keep the catalog, tokenizer, official inference/evaluation, optimizer implementations and RL pipeline fixed as specified in the [course handout](../project_description_BuildYourOwnLLM.pdf) and [starter README, §8](../README.md#8-rules-on-data-models-and-evaluation). Train from scratch on permitted catalog inputs only. The submitted lineage cap is **`3e18` FLOPs**; the 5% noise tolerance is not a spending allowance. The one-model package must run the fixed greedy evaluation offline on a single A100 within two hours. Declare `C_data` and exploration separately from the chosen lineage.
-- **Study data.** Verify [`focused.lock.json`](../configs/data/focused.lock.json) SHA-256 `8e6c15d0a8934d0bba7cb4211daf96379a3668f42d610aa73be68019fe4c727c`. The input pools are four FineWeb, 64 approved FineMath-4+ and 10 approved CodeParrot-clean shards; these are not counts of unfiltered shards delivered to the model. The [focused mixture](../configs/mixtures/focused.json) targets about 59.6/20.5/19.9% by **fetched** tokens. Use the lock's `sft_mixture.spec` (V9), not the separate 177-update coverage mix, unless the comparison changes SFT. Keep the fixed tokenizer and token-byte map. Stop on a mismatch rather than changing the pin to fit the cache.
+- **Study data.** Verify [`focused.lock.json`](../configs/data/focused.lock.json) SHA-256 `bfb8727243a04e64b477efe67b9a4095cdcbf62f9bb2297dff4f914e3c25d4d4`. The prior `8e6c15d0…` seal remains the provenance of historical evidence; only the audited selector-source pin changed. The input pools are four FineWeb, 64 approved FineMath-4+ and 10 approved CodeParrot-clean shards; these are not counts of unfiltered shards delivered to the model. The [focused mixture](../configs/mixtures/focused.json) targets about 59.6/20.5/19.9% by **fetched** tokens. Use the lock's `sft_mixture.spec` (V9), not the separate 177-update coverage mix, unless the comparison changes SFT. Keep the fixed tokenizer and token-byte map. Stop on a mismatch rather than changing the pin to fit the cache.
 - **Study control.** C0 is the unchanged d12 graph on focused pretraining and V9 SFT, under the common layout and schedule below. The 8.87% in handout Table 2 is historical FineWeb-pretrained **validation** performance, not a hidden result, a C0 estimate or a matched data ablation. The current [`runs/baseline.sh`](../runs/baseline.sh) is a runnable recipe, not a fresh Table 2 measurement. A stock rerun would need its own row with the resolved recipe; only a common C0 graph, delivered positions, schedule, V9 SFT and evaluator would isolate the pretraining mixture.
 - **What a number means.** Keep four quantities separate: checkpoint lineage FLOPs, all executed exploration FLOPs, `C_data`, and hardware time (training, compilation, packing, validation, RL rewards, waiting and rebuild). Publish the underlying counts and ledger, not only rounded percentages. Prefix checkpoints cost what produced them; subsequent unused updates belong in exploration, not in the prefix lineage.
 
@@ -65,7 +65,7 @@ Each arm starts fresh, finishes all 616 PT updates and independently starts V9 S
 | V9 SFT, 127 × 32,768 padded positions per arm | 3,220,412,224,241,664 | 9,661,236,672,724,992 |
 | PT → V9 SFT | 253,144,686,886,649,856 | 759,434,060,659,949,568 |
 
-This Bash example renders the three seed-42 manifests without starting any jobs. It inherits the focused lock, shared cache, layout, `pt.cap_flops=250000000000000000`, `lineage_cap_flops=3000000000000000000` and V9 settings from the example, and opts into terminal consumed-tensor receipts. Use the same pinned executable revision for all three:
+This Bash example renders the three seed-42 manifests without starting any jobs. It inherits the focused lock, cache, layout, PT/lineage caps, V9 settings and `selection_bound: true` from the primary C0 manifest. Use the same pinned executable revision for all three:
 
 ```bash
 REVISION=$(git rev-parse HEAD)
@@ -77,8 +77,7 @@ for arm in c0 c5 c9; do
     --arg ref "sft:rec_${ref}_p025_s42_v9:127" \
     '.candidate=$candidate | .source_revision=$rev | .run_id=$name
      | .evidence_dir=("runs/"+$name) | .reference_checkpoint_id=$ref
-     | .pt.tag=$name | .pt.observe.consumed_max_steps=616
-     | .sft.tag=($name+"_v9") | .sft.observe.consumed_max_steps=127' \
+     | .pt.tag=$name | .sft.tag=($name+"_v9")' \
     configs/plans/step4-c0.json > "$name.json"
   python -m scripts.experiment "$name.json"
 done
@@ -120,8 +119,7 @@ for arm in c0 "c$number"; do
     --arg backend "$backend" --arg ref "sft:pair${number}_${other}_p025_s42_v9:127" \
     '.candidate=$candidate | .source_revision=$revision | .layout.backend=$backend
      | .run_id=$name | .evidence_dir=("runs/"+$name) | .reference_checkpoint_id=$ref
-     | del(.pt.cap_flops) | .pt.steps=616 | .pt.tag=$name | .pt.observe.consumed_max_steps=616
-     | .sft.tag=($name+"_v9") | .sft.observe.consumed_max_steps=127' \
+     | del(.pt.cap_flops) | .pt.steps=616 | .pt.tag=$name | .sft.tag=($name+"_v9")' \
     configs/plans/step4-c0.json > "$name.json"
   python -m scripts.experiment "$name.json"
 done
@@ -131,7 +129,7 @@ Choose a **single development evaluation layout for the entire freeze set**, not
 
 Reconcile consumed receipts for both stages in all arms with D02/D04. For C10, check the same-position tensor and mask match independently of the intentionally unequal ledger charges.
 
-For these designs, pin delivered tensor digests and source reach with [D02](diagnostic-toolbox.md#d02-data-and-token-exposure), and reconcile completed updates, boundary/crop/repeat counts and realized SFT masks before interpreting score differences. Use [D05](diagnostic-toolbox.md#d05-greedy-evaluation-and-uncertainty) on development only: predeclare operation count and entity binding on math, prompt length or constraint distance and conditional structure on code, and paired correctness versus validity and metered output length at the fixed 512-token limit. For C7 use those strata to ask whether gating offsets narrow-package losses, not to substitute subgroup findings for the official macro. For C6 compare gate activity and paired outcomes without treating their correlation as causal evidence for token conditioning.
+For these designs, pin delivered tensor digests and source reach with [D02](diagnostic-toolbox.md#d02-data-and-token-exposure), and reconcile completed updates, boundary/crop/repeat counts and realized SFT masks before interpreting score differences. Use [D05](diagnostic-toolbox.md#d05-greedy-evaluation-and-uncertainty) on development only: predeclare supported strata such as operation count, prompt length, constraint distance or conditional structure. Entity binding has no annotation axis in the strata schema; if discussing it for C11, report it only as qualitative inspection, not a quantified subgroup result. Separate official correctness, extraction/syntax and metered output length at the fixed 512-token limit. For C7 use strata to ask whether gating offsets narrow-package losses, not to substitute subgroup findings for the official macro. For C6 compare gate activity and paired outcomes without treating their correlation as causal evidence for token conditioning.
 
 ### Data at each horizon
 
@@ -148,12 +146,14 @@ The [README receipts](../README.md#focused-math-and-python-corpus) cover differe
 ## 3. Calibrate the trials, then shrink the field
 
 1. **Admission and timing, not ranking.** First run the [D01 checker and selected-path reload/cache checks](diagnostic-toolbox.md#d01-compute-and-architecture-parity) on the available pilot backend. A bounded device check can exercise train, prefill, decode and save/reload without committing to a timed sweep. Then measure with [D03](diagnostic-toolbox.md#d03-stability-and-systems-telemetry) and [D04](diagnostic-toolbox.md#d04-replay-resume-and-validation): after compilation/warmup start with 20 consecutive unprofiled updates per window; extend until three adjacent windows agree within 10%. Log peak allocated/reserved memory, data wait, kernel choice, skipped updates, step dispersion and checkpoint time. These checks can reject an infeasible setup on that backend, not predict model score or certify A100 release. Record microbatch and accumulation, replay any changed layout, and do not compare FP8/Hopper versus BF16/SDPA as an architecture effect.
-2. **Calibrate the cheap signal with a real ladder.** Run C0 and C1 at `2.5e17` (0.32–0.35B targets) and `5.0e17` (0.65–0.70B) on seed 42. Include C2 where the reserve allows; C4 is a separate FFN contrast, C3 a separate KV contrast, each with C0 and [D01 admission](diagnostic-toolbox.md#d01-compute-and-architecture-parity). At each endpoint use the same SFT readout and [development greedy outcomes](diagnostic-toolbox.md#d05-greedy-evaluation-and-uncertainty). Carry the C0/C1 pair to `1.10e18` before using the cheap rungs to prioritize later spending. Compare score direction, discordance by subset, floor effects, packed exposure and realized SFT masks. Compare Web/math/code BPB only on frozen common streams. A cheap rung informs spending only within the calibrated contrast when the anchor reproduces the direction and adjacent-rung uncertainty resolves a material difference. Ordering reversals, floor effects and exposure mismatches break that calibration; do not extrapolate to another candidate type. A prefix of a long run can diagnose learning progress but cannot establish transfer from an independently cooled short run.
+2. **Calibrate the cheap signal with a real ladder.** Run C0 and C1 at `2.5e17` (0.32–0.35B targets) and `5.0e17` (0.65–0.70B) on seed 42. Include C2 where the reserve allows; C4 is a separate FFN contrast, C3 a separate KV contrast, each with C0 and [D01 admission](diagnostic-toolbox.md#d01-compute-and-architecture-parity). At each endpoint use the same SFT readout and [development greedy outcomes](diagnostic-toolbox.md#d05-greedy-evaluation-and-uncertainty). Carry the C0/C1 pair to `1.10e18` before using the cheap rungs to prioritize later spending. Compare score direction, discordance by subset, floor effects, packed exposure and realized SFT masks. Compare Web/math/code BPB only on frozen common streams. Seed-42 directions must agree throughout the ladder; an unresolved tie or reversal blocks calibration. For promotion, both paired 95% item intervals at the last cheap rung and its adjacent anchor must have lower bounds above +1 macro point. Report earlier wide intervals without letting them veto the adjacent comparison when their directions agree. If the adjacent pair is weak, record the direction without promoting; consider affordable registered same-rung replication only where it adds evidence. Exposure mismatches also break calibration; do not extrapolate to another candidate type. A prefix of a long run can diagnose learning progress but cannot establish transfer from an independently cooled short run.
 3. **Buy stronger evidence for a small field.** At the anchor, spend extra seeds on C0 and at most two contenders; carry C0 and at most one alternative to `1.80e18` and then `2.70e18` if development evidence, exposure and the resource reserve justify it. Use the same SFT readout and restart each independently scheduled endpoint from scratch. Never extend a cooled short run and label it as a long run with its own schedule. These promotion decisions buy more measurements; a completed eligible checkpoint remains in the freeze set even if its arm is not extended.
 
    The discretionary anchor allocation probe is C8 against the existing seed-42 C0. Reserve it before optional mechanism bundles when the primary schedule and release reserve still fit; adding it costs one more `1.099915169661714432e18` PT branch plus V9, timing and scoring. Its anchor does not validate a cheap-rung proxy or authorize a d10 sweep.
 
-   **Pre-score fallback.** The compact C0/C1 ladder requests `3.70e18` pretraining FLOPs across six runs before SFT or other overhead (C2 at both cheap rungs adds `0.75e18`; another paired anchor seed adds `2.20e18`). Price and order complete bundles using the occupied-time reserve in §5 before viewing scores. If the compact ladder does not fit, run C0 and C1 at the highest affordable common endpoint in the table, with two independent training schedules; make no claim about pilot transfer. If no pair fits, run only the highest affordable reproducible C0 PT→V9 SFT bundle in the table and make no architecture or transfer claim. If none fits with its release reserve, do not launch. Record the feasible bundle, priority and reserve in the run manifest.
+   **Pre-score fallback.** The compact C0/C1 ladder requests `3.70e18` pretraining FLOPs across six runs before SFT or other overhead (C2 at both cheap rungs adds `0.75e18`; another paired anchor seed adds `2.20e18`). Price and order complete bundles using the occupied-time reserve in §5 before viewing scores. If the compact ladder does not fit, run C0 and C1 at the highest affordable common endpoint in the table, with two independent training schedules; make no claim about pilot transfer. If no pair fits, run only the highest affordable reproducible C0 PT→V9 SFT bundle and make no architecture or transfer claim. If none fits with its release reserve, do not launch. Record the reason, priority and reserve in the pinned approval (`basis`, `occupied_gpu_seconds`, `release_reserve_gpu_seconds`).
+
+   The [primary manifests and fallback render commands](#launch-manifests) keep terminal capture on. For a solo C0 run, omit the absent reference before any scores and do not claim a paired audit. This is the same training schedule, not a new recipe.
 4. **One diagnosis, one changed knob.** For an unexpected result first rule out shape/ledger or tokenizer/data parity (D01/D02/D04), optimization faults or bottlenecks (D03), then examine paired category transitions (D05). For example: better BPB without better greedy score and more malformed code → check prompt masks, response lengths and truncation before touching architecture; high repeat and no higher-horizon gain → replay actual data before trying a separately matched horizon or breadth change; collapse with good data and nonfinite/oversized updates → allow the controlled LR ablation below. Only review the development panel. Give a repair a new recipe ID, name the hypothesized mechanism and competing explanation, repeat with a matched control and report both runs. No tuning on the untouched panel, and no interpreting an OOM or failed run as zero model accuracy.
 
 Keep aggregate loss sums/denominators and synchronized phase times separate from the stock logs, whose training loss is the last accumulation microbatch and whose data epoch tracks fetching. Join official per-item records on `(family, subset, id)` and reject missing, extra or duplicate records. `--save-outputs` gives the **solver's** output, not the full raw completion: math may already be reduced to `#### number`, code to an extracted program. Analyze missing versus wrong numbers, empty/syntactically invalid programs, remaining failures and metered length directly. Do not infer tool mistakes, EOS versus truncation, original fence format or code timeout from those fields; use D05's separately labeled diagnostic capture on development only if the fixed scorer is unchanged.
@@ -175,31 +175,52 @@ The 20% arm has 123 nominal warmdown iterations, last full-LR index 493 and firs
 From the repository root, render the two plans without launching:
 
 ```bash
-jq --arg rev "$(git rev-parse HEAD)" '.source_revision=$rev | .pt.warmdown_ratio=0.65' \
-  configs/plans/step4-c0.json > c0-wd65.json
-jq '.run_id="c0-p025-s42-wd20" | .evidence_dir="runs/step4-c0-p025-s42-wd20"
-    | .pt.tag="c0_p025_s42_wd20" | .sft.tag="c0_p025_s42_wd20_v9"
-    | .reference_checkpoint_id="sft:c0_p025_s42_v9:127" | .pt.warmdown_ratio=0.20' \
-  c0-wd65.json > c0-wd20.json
-python -m scripts.experiment c0-wd65.json
-python -m scripts.experiment c0-wd20.json
+rev=$(git rev-parse HEAD)
+for wd in 65 20; do
+  other=65; if [[ "$wd" == 65 ]]; then other=20; fi
+  name="c0_p025_s42_wd$wd"
+  jq --arg rev "$rev" --arg name "$name" --arg ref "sft:c0_p025_s42_wd${other}_v9:127" \
+    --argjson ratio "0.$wd" \
+    '.source_revision=$rev | .run_id=$name | .evidence_dir=("runs/"+$name)
+     | .pt.tag=$name | .sft.tag=($name+"_v9") | .reference_checkpoint_id=$ref | .pt.warmdown_ratio=$ratio' \
+    configs/plans/step4-c0.json > "$name.json"
+  python -m scripts.experiment "$name.json"
+done
 ```
 
 If D03 points to instability, try one prespecified half matrix LR (`pt.matrix_lr=0.01`) against `0.02` at the same graph and budgets. Do not combine that diagnosis with the warmdown or optimizer contrast.
 
 **Optional PT trunk AdamW comparison.** Close-scale sources disagree: [Hybrid Momentum Table 1](https://arxiv.org/html/2610.27674v1#A7.T1) gives Muon/AdamW validation loss 3.50/3.53 near 1B tokens and 3.39/3.39 near 2.1B at 124M, while [LionMuon Table 4](https://arxiv.org/html/2609.35297v1#A4.T4) reports 3.418/3.407 at 2.46B with a different Muon variant and batch. Neither resolves performance on the locked recipe. Keep Muon+AdamW primary; a reserved comparison does not require a Muon fault. Use the [supplied AdamW](../README.md#53-pretraining) for C0's PT trunk only; existing AdamW groups and the native LR schedule stay fixed. Preregister trunk betas `(0.9, 0.95)`, epsilon `1e-10` and static decay `0.1` as a study choice, not a suggested optimum or an equivalent of Muon's cosine decay.
 
-If funded, calibrate three fresh 256-update PT-only AdamW runs at seed 42 with `matrix_lr` `0.0003`, `0.0006` and `0.0012` (center from the course example), identical batch, `.65` warmdown and data. Compare terminal BPB on the same frozen stream and reject nonfinite/unstable runs; among stable runs choose lowest BPB, with exact ties broken by the lower LR. Price `103,864,633,625,935,872` model FLOPs per pilot plus overhead. In **every** pilot render set `pt.matrix_optimizer="adamw"`, `pt.matrix_weight_decay=0.1`, `pt.matrix_lr` to that pilot's value, `pt.steps=256` (delete `pt.cap_flops`), and `sft.load_optimizer=0`. The SFT field is required for rendering even when only the PT argv is used. Set unique run/PT/SFT tags and the exact revision. Use only the rendered native PT command after separate review; no SFT or audit-panel scores for calibration. Do not reuse those weights as anchor prefixes or call the short LR sweep a transfer result.
+If funded, calibrate three fresh 256-update PT-only AdamW runs at seed 42 with `matrix_lr` `0.0003`, `0.0006` and `0.0012` (center from the course example), identical batch, `.65` warmdown and data. Compare terminal BPB on the same frozen stream and reject nonfinite/unstable runs; among stable runs choose lowest BPB, with exact ties broken by the lower LR. Price `103,864,633,625,935,872` model FLOPs per pilot plus overhead. For each render use `selection_bound=false`, remove the reference, set `pt.matrix_optimizer="adamw"`, `pt.matrix_weight_decay=0.1`, `pt.matrix_lr` to that pilot's value, `pt.steps=256` (delete `pt.cap_flops`), and `sft.load_optimizer=0`. The SFT field is required for rendering even when only the PT argv is used. Set unique run/PT/SFT tags and the exact revision. Use only the rendered native PT command after separate review; no SFT or audit-panel scores for calibration. Do not reuse those weights as anchor prefixes or call the short LR sweep a transfer result.
 
-At the `1.10e18` anchor, copy the C0 example for both arms, pin the revision, keep distinct IDs/tags and set `pt.cap_flops=1100000000000000000` and `sft.load_optimizer=0` on **both** arms. On the AdamW arm set `pt.matrix_optimizer="adamw"`, `pt.matrix_weight_decay=0.1` and `pt.matrix_lr` to the chosen rate; the Muon arm keeps the defaults. Both use independent fresh 2,711-update PT schedules and V9/127 SFT with the **same fresh stock** SFT optimizer; a warm-SFT checkpoint is not the control for this contrast. Ledger charge per arm is `1,103,130,653,473,898,496` before analysis, with no implied equality in optimizer memory/time. Compare the same official D05 outcomes. This compares calibrated PT optimizer policies including their distinct decay and update rules, not an optimizer algebra ablation. Do not change RL or the primary warm-start recipe.
+At the `1.10e18` anchor, render two **fresh** C0 controls with `pt.cap_flops=1100000000000000000` and `sft.load_optimizer=0` on both. Set `ADAMW_LR` to the prespecified calibration winner:
+
+```bash
+rev=$(git rev-parse HEAD)
+for policy in muon adamw; do
+  other=muon; if [[ "$policy" == muon ]]; then other=adamw; fi
+  name="c0_p110_s42_$policy"
+  jq --arg rev "$rev" --arg name "$name" --arg ref "sft:c0_p110_s42_${other}_v9:127" \
+    --arg policy "$policy" --argjson lr "$ADAMW_LR" \
+    '.source_revision=$rev | .run_id=$name | .evidence_dir=("runs/"+$name)
+     | .pt.tag=$name | .pt.cap_flops=1100000000000000000
+     | .sft.tag=($name+"_v9") | .sft.load_optimizer=0 | .reference_checkpoint_id=$ref
+     | if $policy=="adamw" then .pt += {matrix_optimizer:"adamw",matrix_weight_decay:0.1,matrix_lr:$lr} else . end' \
+    configs/plans/step4-c0.json > "$name.json"
+  python -m scripts.experiment "$name.json"
+done
+```
+
+Both branches use fresh 2,711-update PT schedules, V9/127 and the same fresh stock SFT optimizer. A warm-SFT checkpoint is not the control. The ledger charge is `1,103,130,653,473,898,496` per arm before analysis; optimizer memory and timing may differ. Compare the same official D05 outcomes. This compares calibrated PT optimizer policies, not optimizer algebra alone. Do not change RL or the primary warm-start recipe.
 
 ### Seeds, splits and promotion rules
 
 - Use `base_train --seed 42` for the primary comparison and 137 and 271 for paired initialization replicates. The seed applies on every rank; it does not reshuffle catalog splits or change packing. Keep rank layout fixed within a pair and record seed, precision/backend, optimizer state rules and update endpoint. A stock `--resume-from-step` restores optimizer and step but resumes data from an approximate row-group cursor. Do not substitute a resumed job for a fresh run in a comparison that needs the exact initial stream.
 - Fingerprint the released `data/val` files (638 items: arithmetic 200, GSM8K-easy 147, Python-math 200, MBPP-easy 91). Before scoring any candidate, within each subset sort by `SHA256('cs433-exp-v1-audit|' + family + '|' + subset + '|' + id)` on UTF-8 bytes (ID breaks hash ties), reserving the first `floor(n/4)` for the untouched audit: 50/36/50/22, 158 total; 480 development. Maintain evaluation-only JSONL copies outside `data/val`, with original family filenames, unmodified rows, sorted by original file order; store membership and file hashes. Have an audit owner keep the score access closed and instrument an allowlist of development IDs before launch. Partitioning is not new training data; run the fixed evaluator with `--suite` pointing only at development during adaptation, full ID set for that panel, and fixed default evaluation settings (not `--max-problems`, different batching, custom prompts or solver). Disable `chat_sft`'s inline release scoring (`--val-every -1`); do not run the full released command before freezing candidates, checkpoints, thresholds and claims. Early held-out training losses are diagnostics, and after RL the internal SFT validation mix is not independent (436 prompt matches and 440 identical assistant conditionings against the fixed RL pool as documented in the README).
 - Use the official [`aggregate_scores`](../tasks/eval_suite.py) macro: each subset has one quarter of the weight. Report every subset and family, wins and regressions on common IDs, and 95% paired stratified item bootstrap intervals (10,000 draws, analysis seed 8128). Give seed-specific estimates and, for replicated evidence, an equal-weight mean over the preregistered paired seeds. For each bootstrap draw resample within subsets and reuse the same IDs across arms and seeds; report spread over seeds separately. The item interval does not quantify training-seed uncertainty or undo checkpoint selection.
-- **Spending and claims.** Use a prospective one-point macro gain as the materiality target for buying extra rungs. With calibrated cheap rungs, positive direction on at least two paired seeds and a paired lower bound above zero support a replicated-gain claim. If the upper bound is below −1 point on both adjacent calibrated rungs, drop further spending on that candidate; wide intervals or opposite signs call for another affordable matched pair or an inconclusive result. A family loss is worth reporting and investigating, not a veto. Thresholds, intervals and replication do not remove a completed feasible checkpoint from consideration.
-- **Freeze by score.** Register trial checkpoints and matched reference IDs before their development results; freeze the resulting eligible set across rungs before any audit scores. Use seed 42 for submission selection and choose the feasible checkpoint with the highest **official macro on development**. Compute from exact subset counts, not rounded percentages. Break exact ties by lower realized lineage FLOPs, then by greater measured A100 memory headroom and lower latency on an identical pre-audit development workload, then a stable checkpoint-ID order. Skip a hardware tie-break if it was not measured for both arms. Feasibility means legal, reproducible, within cap and passing selected-path admission; do not displace a higher scorer because its gain is small, unreplicated or concentrated in one family.
+- **Spending and claims.** Use a prospective one-point macro gain as the materiality target for buying extra rungs. After the last cheap rung and anchor resolve a material gain, a latest-rung gain of at least one point, positive direction on at least two paired seeds, and a paired lower bound above zero support promotion to a specifically priced rung. If the upper bound is below −1 point on both adjacent calibrated rungs, drop further spending on that candidate. Wide intervals or opposite signs call for another affordable matched pair or an inconclusive result, not automatic promotion. A family loss is worth reporting and investigating, not a veto. Thresholds, intervals and replication do not remove a completed feasible checkpoint from consideration.
+- **Freeze by score.** Register checkpoints and matched reference IDs before development results; freeze the eligible set before audit scores. Among feasible seed-42 checkpoints, take the highest **official development macro** from exact subset counts, not rounded percentages. Break exact ties by lower realized lineage FLOPs, then stable checkpoint ID. Hardware still gates feasibility, but is not an additional tie-break. Do not displace a higher feasible scorer because its gain is small, unreplicated or concentrated in one family.
 - **One-time audit.** Freeze the winner and its preregistered distinct matched reference (same-rung C0 for a challenger, C1 for a winning C0 at a shared rung; same-parent baseline for an SFT or RL intervention). If a rung has C0 but no C1, preregister a distinct matched reference for a winning C0 before development scores (for example C8 at the allocation anchor, or C5 or C9 in a recurrence bundle; name which one in advance). If no distinct matched reference is feasible, report no paired audit rather than compare the winner with itself or improvise an unmatched reference. Otherwise run that one comparison on the 158 untouched items with the already frozen analysis. Report its estimate separately from the full released suite, which has different batches and includes the development items. Do not reselect on either audit or full-suite results. If compliance fails, document the invalidated run and use only a compliant fallback designated by the frozen development ordering.
 
 The audit is deliberately a finite check, not a second development loop: one MBPP flip changes the 22-item audit MBPP score by about 4.55 points and the macro by 1.14 points. Pin one evaluation device/precision/backend, world/rank count and default evaluator batch size 256 for the entire freeze set and the selected pair's audit; batched BF16 logits can differ from individually evaluated logits. Pin training layout separately. Use only membership and digest information before freeze. If candidate outcomes for a purported audit item have already been inspected, do not retroactively call the panel blind.
@@ -225,7 +246,7 @@ The builder adds the validation task once per mixture entry: the repeat arm list
 
 Use `--load-optimizer 1` with a valid parent optimizer shard per rank where the primary comparison can support it; missing shards are an admission failure, not an uncontrolled fresh-start fallback. The script restores the group state and resets group LRs to SFT setup values before applying `--init-lr-frac 0.8 --warmup-ratio 0 --warmdown-ratio 0.5 --final-lr-frac 0`. It does not reuse the final pretraining LR or apply the pretraining batch LR correction; inspect effective inherited hyperparameters and decay fields rather than assume every optimizer field is reset. Muon momentum ramps 0.85→0.95 over 300 updates. Use capped endpoint schedules so LR progress is computed from the intended endpoint, and record when prefetch approximates progress or the roster truncates a schedule. Do not compare prefixes of differently cooled schedules as if only cost differed. If SFT destabilizes, run one same-budget `--load-optimizer 0` comparison (optimizer-state mechanism; record non-LR metadata differences), or compare `--init-lr-frac 0.4` with `0.8` for logged LR-related failures, not both changes at once. A final checkpoint may be an earlier saved point only if the exact schedule, step and parent can be reproduced. `--save-every` is a checkpoint interval, not a schedule.
 
-The manifest runner pins `embedding_lr=0.3`, `unembedding_lr=0.008`, `matrix_lr=0.02` for both initial and extra SFT. For the half-initial-LR diagnostic, render `action="sft"` twice from the same pinned `base:tag:step` PT result with `sft.steps=127`, `sft.recipe="v9"`, `sft.device_batch_size=2`, `sft.observe.consumed_max_steps=127` and `sft.init_lr_frac=0.4` versus `0.8`. Copy the parent plan's source revision, cache, lock, candidate, seed and layout. Set `parent` to `{result:{path,sha256}, checkpoint_id, checkpoint_sha256, metadata_sha256}` from the completed PT runner receipt, and assign fresh `run_id`, `evidence_dir` and `sft.tag` to each fork. Preregister distinct SFT reference IDs (use the matching completed V9 endpoint if reusing it), not the base source as the recipe comparator. Use the same optimizer-state rule in both arms (`load_optimizer=1` with pinned stock shards; `0` for both when starting from AdamW PT). This forks PT without rerunning it and produces a completed SFT runner receipt eligible as an exact parent for fixed RL. At V9/127 on C0, the added charge is `3,220,412,224,241,664` FLOPs per arm. Record per-source masks and valid-target counts per microbatch; the loss averages masked means within each microbatch.
+The manifest runner pins `embedding_lr=0.3`, `unembedding_lr=0.008`, `matrix_lr=0.02` for initial and extra SFT. For the half-initial-LR diagnostic, render `action="sft"` twice from the same pinned `base:tag:step` PT result with `selection_bound=true`, V9/127, `sft.device_batch_size=2` and `sft.init_lr_frac=0.4` versus `0.8`. Copy the source revision, cache, lock, candidate, seed and layout. Set `parent` to `{result:{path,sha256}, checkpoint_id, checkpoint_sha256, metadata_sha256}` from the completed PT runner receipt. Give each fresh fork a distinct `run_id`, `evidence_dir` and `sft.tag`; point each fresh arm at the other's terminal SFT endpoint before scores. If reusing an existing matched V9 control, retain its original reference. Use the same optimizer-state rule in both arms (`load_optimizer=1` with pinned stock shards; `0` for both from AdamW PT). This forks PT without rerunning it and produces a completed SFT runner receipt usable as an exact fixed-RL parent. On C0 the added charge is `3,220,412,224,241,664` FLOPs per arm. Record per-source masks and valid-target counts per microbatch; the loss averages masked means within each microbatch.
 
 Use identical rank count/order across each warm-starting base/SFT pair; the stock warm-start state is rank-sharded and shape-indexed. If hardware forces a different `NPROC`, do not assume the old shard layout loads correctly. Rebuild the paired parent with the new layout or define a new comparison with `--load-optimizer 0` on **both** SFT arms; redo exposure and report the change. The 127/177/353 exposure findings are one-rank results, not defaults for all `NPROC`.
 
@@ -235,12 +256,12 @@ Treat no-RL as the default and paired control. Before authorizing a run, indepen
 
 Preregister `(math,code)=(2e6,0)`, `(0,2e6)` or `(1e6,1e6)` from the **same** parent. At d12 the course `1.35F` prior prices 2e6 tokens at `2.089e15` FLOPs and a larger `(1e7,1e7)` at `2.089e16`. Authorize the larger arm only after a development gain and verified bound. Compare **actual RL ledger costs**; equal requested tokens are not necessarily equal FLOPs. Code-only versus mixed changes the code seed (`1234 + index among active domains`), so it is a policy/stream comparison. Compare against the same-parent no-RL checkpoint and, for allocation, against the extra-SFT sibling priced from actual RL FLOPs. Do not promote on sampled reward alone.
 
-For that allocation comparison, fork the extra SFT arm from the exact SFT checkpoint used by RL. Use a unique output tag, replayed locked-data mixture, matched layout and no development scoring inside training. Set `sft.cap_flops` in the fork manifest from the RL sibling's actual incremental charge; the runner floors to whole updates, so pin the RL result and that charge in the comparison record and verify the resulting shortfall. The primary runner recipe explicitly supplies `--embedding-lr 0.3 --unembedding-lr 0.008 --matrix-lr 0.02 --init-lr-frac 0.8 --warmup-ratio 0 --warmdown-ratio 0.5 --final-lr-frac 0`. If using native `chat_sft` directly, pass those flags for the primary recipe and the exact `--source sft --model-tag ... --model-step ...`; a deliberately different recipe must pin its resolved raw values. `chat_sft` saves arguments before inheritance, so omitting the unembedding flag can silently fall back to `0.004` from a parent that recorded `null` despite using `0.008`. With `load_optimizer=1` on the same layout, SFT continues the selected parent's optimizer state but resets group LRs; fixed RL uses fresh state, its own groups and token schedule. This compares two complete continuation policies, not just their losses.
+For that allocation comparison, fork extra SFT from the exact SFT weights and metadata used by RL. Keep its layout, assign a unique output tag and do not score inside training. Use `sft.rl_cost`, not a copied FLOP integer, to buy whole updates from the reconciled RL sibling. The runner reports the unspent shortfall. Primary SFT explicitly supplies `--embedding-lr 0.3 --unembedding-lr 0.008 --matrix-lr 0.02 --init-lr-frac 0.8 --warmup-ratio 0 --warmdown-ratio 0.5 --final-lr-frac 0`. `chat_sft` saves arguments before inheritance, so a manually omitted unembedding flag can fall back to `0.004` from a parent that recorded `null` despite using `0.008`. With `load_optimizer=1`, extra SFT continues the parent's optimizer state but resets group LRs; fixed RL uses fresh state and its own groups and token schedule. This compares complete continuation policies, not just their losses.
 
-**Render the optional fixed-RL allocation pair.** Set `PARENT_RESULT` to the completed runner result (`train` or `sft`) containing the selected SFT checkpoint, `PARENT_ID` to its exact `sft:tag:step` and `GSM8K_FINGERPRINT` to the built official GSM8K RL stream's declared fingerprint. Choose a fresh absolute `FOLLOWUP_DIR` disjoint from the cache and pinned inputs. Run from the repository root using the project Python:
+**Render the optional fixed-RL allocation pair.** Set `PARENT_RESULT` to the completed runner result (`train` or `sft`) containing the selected SFT checkpoint, `PARENT_ID` to its exact `sft:tag:step` and `GSM8K_FINGERPRINT` to the built official GSM8K RL stream's declared fingerprint. Choose a fresh absolute `FOLLOWUP_DIR` disjoint from the cache and pinned inputs. Before RL approval, set `V9_MAX_COPIES` to a positive copy bound justified by the CPU replay reserve and measured V9 packing. Run from the repository root:
 
 ```bash
-python - "$PARENT_RESULT" "$PARENT_ID" "$FOLLOWUP_DIR" "$GSM8K_FINGERPRINT" <<'PY'
+python - "$PARENT_RESULT" "$PARENT_ID" "$FOLLOWUP_DIR" "$GSM8K_FINGERPRINT" "$V9_MAX_COPIES" <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -264,6 +285,7 @@ tag = parent_id.split(":")[1]
 spec.update(action="rl", parent=parent, reference_checkpoint_id=parent_id,
             run_id=f"{tag}_rl_math", evidence_dir=str(root / "rl-evidence"),
             rl=dict(tag=f"{tag}_rl_math", math_tokens=2_000_000, code_tokens=0,
+                    sft_v9_max_copies=int(sys.argv[5]),
                     data_fingerprints={"gsm8k": fingerprint}))
 root.mkdir(parents=True, exist_ok=True)
 with (root / "rl.json").open("x") as f:
@@ -272,61 +294,25 @@ PY
 python -m scripts.experiment "$FOLLOWUP_DIR/rl.json"
 ```
 
-For a code or balanced probe, pin `tinygsm` and `mbpp` whenever `code_tokens` is positive, plus `gsm8k` whenever `math_tokens` is positive. Do not infer the extra-SFT budget from requested tokens. After independently approved RL and reconciled accounting, set `RL_INCREMENTAL_FLOPS` to the exact verified integer charge.
+For a code or balanced probe, pin `tinygsm` and `mbpp` whenever `code_tokens` is positive, plus `gsm8k` whenever `math_tokens` is positive. Do not infer the extra-SFT budget from requested tokens or copy a bare number from a different sibling.
 
-**Preregister the longer control before RL.** Try the locked V9 specification once, then concatenate successively more complete copies of the same ordered alias/weight specification. Use the smallest copy count whose D02 replay reaches the exact FLOP-priced endpoint at the actual SFT layout and cap. Keep alias weights and task order unchanged; the separate `repeat` recipe is for the coverage mix, not V9. The larger C0 RL prior buys roughly 824 updates, but do not divide by 127 to estimate a copy count: combination, packing and stop prefetch need not scale linearly. Budget replay work before approving larger RL and freeze the first successful replay and its mixture before scores; do not adjust the paid endpoint to fit one pass.
-
-The following resolves the exact update count and runs only CPU exposure replays, not training or rollouts:
+**Price the longer control from the completed sibling.** Set `RL_RESULT` to the absolute path of the independently approved RL runner's completed `result.json`, which pins the reconciled `rl-accounting.json` and the preregistered copy bound. The allocation reader verifies terminal accounting, the exact shared parent digest pair, and the paid charge. The planner tries intact, ordered copies of V9; the separate `repeat` recipe is for the coverage mix. The simple 127-updates-per-copy extrapolation is not a stopping rule.
 
 ```bash
-python - "$FOLLOWUP_DIR" "$RL_INCREMENTAL_FLOPS" <<'PY'
-import json
-from pathlib import Path
-import os
-import sys
-import subprocess
-
-root = Path(sys.argv[1])
-spec = json.loads((root / "rl.json").read_text())
-del spec["rl"]
-tag = f"{spec['parent']['checkpoint_id'].split(':')[1]}_extra_v9"
-spec.update(action="sft", run_id=tag, evidence_dir=str(root / "sft-evidence"),
-            sft=dict(tag=tag, recipe="v9", cap_flops=int(sys.argv[2]), device_batch_size=2, load_optimizer=1))
-draft = root / "sft-cost-input.json"
-with draft.open("x") as f:
-    json.dump(spec, f)
-resolved = json.loads(subprocess.check_output([sys.executable, "-m", "scripts.experiment", str(draft)]))
-(stage,) = resolved["stages"]
-steps = stage["user_config"]["num_iterations"]
-micro, accumulation = stage["user_config"]["device_batch_size"], stage["accumulation"]
-world, context = resolved["layout"]["world_size"], resolved["model_config"]["sequence_len"]
-v9 = json.loads(Path("configs/data/focused.lock.json").read_text())["sft_mixture"]["spec"]
-env = dict(os.environ, NANOCHAT_BASE_DIR=resolved["cache_dir"], CUDA_VISIBLE_DEVICES="",
-           DIAGNOSTICS_SOURCE_REVISION=resolved["source_revision"])
-copies = 1
-while True:
-    mixture = ",".join([v9] * copies)
-    output = root / f"sft-replay-v9x{copies}.json"
-    subprocess.run([sys.executable, "-m", "scripts.diagnostics", "--run-id", tag, "--output", str(output),
-                    "exposure-sft", "--mixture", mixture, "--seq-len", str(context), "--microbatch", str(micro),
-                    "--world-size", str(world), "--accumulation", str(accumulation), "--num-iterations", str(steps),
-                    "--horizon", str(steps), "--max-batches", str(steps * accumulation + 1)], env=env, check=True)
-    replay = json.loads(output.read_text())
-    if (replay["status"] == "ok"
-            and replay["stream"]["stock_sft_completed_loop_steps_inferred"] == steps
-            and replay["stream"]["training_comparable_through_batch"] == steps * accumulation):
-        break
-    copies += 1
-if copies > 1:
-    spec["sft"].update(recipe="locked-aliases", mixture=mixture)
-spec["sft"]["observe"] = {"consumed_max_steps": steps}
-with (root / "sft.json").open("x") as f:
-    json.dump(spec, f)
-PY
+RL_RESULT_SHA256=$(sha256sum "$RL_RESULT" | cut -d' ' -f1)
+jq --arg root "$FOLLOWUP_DIR" --arg result "$RL_RESULT" --arg pin "$RL_RESULT_SHA256" \
+  '(.parent.checkpoint_id | split(":")[1] + "_extra_v9") as $tag
+   | del(.rl) | .action="sft" | .selection_bound=true | .run_id=$tag
+   | .evidence_dir=($root+"/sft-evidence")
+   | .sft={tag:$tag,recipe:"v9",device_batch_size:2,load_optimizer:1,
+           rl_cost:{path:$result,sha256:$pin}}' \
+  "$FOLLOWUP_DIR/rl.json" > "$FOLLOWUP_DIR/sft-draft.json"
+python -m scripts.experiment "$FOLLOWUP_DIR/sft-draft.json" \
+  --plan-rl-sft-replay "$FOLLOWUP_DIR/sft-replays" > "$FOLLOWUP_DIR/sft.json" &&
 python -m scripts.experiment "$FOLLOWUP_DIR/sft.json"
 ```
 
-The example assumes the primary V9 microbatch and valid optimizer shards for the shared rank layout. For approval pin RL accounting, the resolved plan, selected replay and copy count. Report the SFT shortfall and, from D02/D04, repeated original placements and masks separately from distinct originals reached; repeated roster copies add no novel source records. If rendering rejects the actual charge because it cannot buy one whole update, report an ineligible pair rather than rounding up.
+The planning mode runs only CPU exposure for the active locked V9 sources, stopping at the first feasible copy count. Each attempt is capped at `paid_steps × accumulation + 1` microbatches per rank. `replay-plan.json` records elapsed CPU-side wall time and emitted counts separately from the training-comparable boundary (the final prefetch is not an update). Keep this cost in the phase reserve. If no copy count reaches the endpoint within the pinned bound, or the RL charge cannot buy one whole update, report the pair infeasible rather than shortening or rounding up. This is an experiment constraint, not a separate course rule. Launch review pins the final manifest including the selected replay and RL result. Check the shortfall and report repeated placements separately from distinct originals; V9 copies add no new source records.
 
 Launch exactly the course RL pipeline: `python -m scripts.prepare_data --rl`, then `python -m scripts.chat_rl --source sft --model-tag "$SFT_TAG" --model-step "$SFT_STEP" --output-tag "$RL_TAG" --math-tokens 2e6 --code-tokens 0` for the math probe; substitute only declared token amounts and run IDs/steps. The frozen SFT parent is a study control, not a course or CLI restriction: the [loader](../nanochat/checkpoint_manager.py) accepts `base`, `sft` and `rl` despite the narrower CLI help. Verify only the parent path actually used. Fixed [`chat_rl.py`](../scripts/chat_rl.py) / [`rl.py`](../nanochat/rl.py) use 16 problems globally/update and 16 samples/problem, temperature 1.0/top-k 50, cap 256 generated positions, frozen rewards and group-mean REINFORCE, fixed Muon/AdamW and linear decay from 0.01 times the baseline group LRs. `NPROC` must divide 16. `--source rl` adds a new inherited ledger stage and starts new streams, counters and optimizer; it is not a bit-exact continuation of a stopped run. No RL optimizer/data/algorithm edits, reward shaping, distillation or turn changes.
 
@@ -346,15 +332,41 @@ For each domain the deterministic step bound is `ceil(requested / (256 × (p_min
 
 Price local pilots with the hardware actually available. Keep offline A100 acceptance as a separate capacity requirement to confirm before committing to a release bundle; leave its time and memory estimates unverified if only local evidence exists. A missing A100 reservation is not a failed pilot nor permission to mark release qualified.
 
-**Launch manifests.** From the repository root, render the [C0 pilot manifest](../configs/plans/step4-c0.json) in the project environment:
+<a id="launch-manifests"></a>
+
+**Launch manifests.** The [C0](../configs/plans/step4-c0.json) and [C1](../configs/plans/step4-c1.json) primary templates render fresh PT at 616/659 updates, V9/127 SFT, reciprocal terminal SFT references, and terminal capture for both stages. From the repository root, pin and render:
 
 ```bash
-python -m scripts.experiment configs/plans/step4-c0.json
+rev=$(git rev-parse HEAD)
+for arm in c0 c1; do
+  jq --arg rev "$rev" '.source_revision=$rev' "configs/plans/step4-$arm.json" > "$arm-p025.json"
+  python -m scripts.experiment "$arm-p025.json"
+done
 ```
 
-Rendering does not launch a job. It resolves the graph, PT and SFT update counts, rank/accumulation layout, charge and argument vectors. Use the output to review D01–D04 evidence, expected checkpoint IDs, available occupied time and the reserve before launch. Copy the manifest for each arm and freeze its revision, input lock, seed, layout, optimizer, endpoint and any matched reference. `prepare` is separate from training. `train` starts fresh PT and runs its preregistered SFT branch. `sft` can fork a completed base result at explicit `sft.steps`, or an SFT result; only the latter permits `sft.cap_flops` for allocation. Both use the exact parent's pins. Build separately locked data comparisons, such as FineWeb5, using their documented native commands.
+For the deliberate one-arm fallback at this rung, pin and render `configs/plans/step4-c0-solo.json` instead of the pair using the same `jq` filter. It intentionally shares the paired C0 run ID, checkpoint IDs, schedule and stage capture. It is an alternative admission decision, not another launch or a substitute reference.
 
-`pt.observe` and `sft.observe` accept `telemetry: {"start": ..., "steps": ...}` for a bounded window and `consumed_max_steps` equal to that stage's planned endpoint for terminal exposure receipts. Set `sft.recipe` to `v9`, `coverage`, `repeat`, `expansion` (with `complement_train_count`), or `locked-aliases` (with an inline `mixture` in the intended order, using aliases from the active lock).
+For a higher common rung, use `PT_CAP` and `RUNG` from §2 (`500000000000000000`/`p050`, `1100000000000000000`/`p110`, `1800000000000000000`/`p180`, or `2700000000000000000`/`p270`). Set `ARMS=(c0 c1)` for a pair or `ARMS=(c0-solo)` for the single-arm fallback:
+
+```bash
+rev=$(git rev-parse HEAD)
+for arm in "${ARMS[@]}"; do
+  graph=${arm%-solo}
+  other=c0; if [[ "$graph" == c0 ]]; then other=c1; fi
+  name="${graph}_${RUNG}_s42"
+  jq --arg rev "$rev" --arg name "$name" --arg ref "sft:${other}_${RUNG}_s42_v9:127" \
+    --argjson cap "$PT_CAP" \
+    '.source_revision=$rev | .run_id=$name | .evidence_dir=("runs/"+$name)
+     | .pt.tag=$name | .pt.cap_flops=$cap | .sft.tag=($name+"_v9")
+     | if has("reference_checkpoint_id") then .reference_checkpoint_id=$ref else . end' \
+    "configs/plans/step4-$arm.json" > "$name.json"
+  python -m scripts.experiment "$name.json"
+done
+```
+
+Rendering does not launch a job. Review the graph, schedule, layout, charge and exact argument vectors before admission. `prepare` is separate. `train` starts fresh PT and runs its preregistered SFT branch. `sft` can fork a completed base or SFT checkpoint with exact result, checkpoint and metadata pins; use `sft.steps` for initial SFT and `sft.rl_cost` only for the matched optional RL allocation. `sft.cap_flops` can set an independent extra-SFT budget but is not RL cost provenance.
+
+Use `selection_bound=true` for any candidate you may select; a manifest with a preregistered `reference_checkpoint_id` defaults to it. It arms the existing consumed-tensor observer through the resolved terminal step of every PT/SFT stage and the runner pins each rank's receipt in the completed result. For timing-only native argv, set `selection_bound=false` and omit `observe.consumed_max_steps`; the tensor observer is off. `pt.observe` and `sft.observe` may still add bounded `telemetry: {"start": ..., "steps": ...}` or opt into a terminal `consumed_max_steps` equal to the resolved endpoint. SFT supports `v9`, `coverage`, `repeat`, `expansion` (with `complement_train_count`), and `locked-aliases` (with an inline ordered `mixture` of active locked aliases).
 
 Two optional schedule fields resolve into the native argv and expected saved `user_config`: `pt.warmdown_ratio` (finite `[0,1]`, default `0.65`) and `sft.init_lr_frac` (finite `(0,1]`, default `0.8`). Use only the field for the preregistered diagnostic; neither changes the graph, endpoint ledger or the other stage's schedule.
 

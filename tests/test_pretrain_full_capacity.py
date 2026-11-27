@@ -7,6 +7,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
+import tiktoken
+
 from nanochat.datapipe import _doc_digest
 from scripts.data_audit.pretrain_quality import keep_codeparrot_examples_v4, keep_finemath_worked_v2
 import catalog_pt_full_capacity as cap
@@ -74,6 +76,40 @@ class FullCapacityTest(unittest.TestCase):
                     self.assertFalse(cap.keep_codeparrot_fit_logic(code, {}))
                 finally:
                     os.chdir(cwd)
+                    cap._nonrepresentative_code_copies.cache_clear()
+
+    def test_relative_symlink_parent_uses_stock_cache(self):
+        code = 'def f(x):\n    return x + 1\n'
+        cwd = Path.cwd()
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            child = root / 'physical' / 'child'
+            child.mkdir(parents=True)
+            (root / 'link').symlink_to(child, target_is_directory=True)
+            cache = child.parent / 'cache'
+            encoding = tiktoken.Encoding(
+                name='relative-cache-test',
+                pat_str='(?s).',
+                mergeable_ranks={bytes([i]): i for i in range(256)},
+                special_tokens={'<|bos|>': 256},
+            )
+            cap.RustBPETokenizer(encoding, '<|bos|>').save(cache / 'tokenizer')
+            (cache / election.FILENAME).write_text(json.dumps({
+                'cross_route_equivalent': [
+                    {'other_copies': [{'exact_sha256': sha256(code.encode()).hexdigest()}]}
+                ],
+                'invalid_indentation_mates': [],
+            }))
+            with patch.dict(os.environ, {'NANOCHAT_BASE_DIR': 'link/../cache'}):
+                try:
+                    os.chdir(root)
+                    self.assertTrue(Path(cap.get_base_dir()).samefile(cache))
+                    self.assertTrue(cap._fits_stock_row(code))
+                    self.assertFalse(cap.keep_codeparrot_fit_logic(code, {}))
+                    self.assertTrue(cap.keep_codeparrot_fit_logic(code.replace('x', 'y'), {}))
+                finally:
+                    os.chdir(cwd)
+                    cap._tokenizer.cache_clear()
                     cap._nonrepresentative_code_copies.cache_clear()
 
     def test_source_election_requires_same_full_ast(self):

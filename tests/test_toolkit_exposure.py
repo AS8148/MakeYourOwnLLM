@@ -158,6 +158,90 @@ class ExposureTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "shifted tokens/mask"):
                 trace([short] * 6)
 
+    def test_consumed_replay_compares_the_exact_checkpoint_prefix_of_reusable_traces(self):
+        layout = Layout(4, 1, 2, 2)
+        inputs_sha = "a" * 64
+        inputs = {"mixture": [["example", 1]], "sources": {"example": {"fingerprint": "b" * 64}}}
+        revision, run_id = "test-revision", "run"
+
+        def tensors(rank, batch, *, change=False):
+            values = torch.full((layout.microbatch, layout.seq_len), batch + rank, dtype=torch.int64)
+            return values, values + (100 if change else 1)
+
+        def emitted(last, *, changed_batch, skip_first=False, status="ok"):
+            ranks = {
+                str(rank): {"batch_digests": {
+                    str(batch): batch_digest(*tensors(rank, batch, change=rank == 1 and batch == changed_batch),
+                                             stage="base", layout=layout)
+                    for batch in range(2 if skip_first and rank == 1 else 1, last + 1)
+                }} for rank in range(layout.world_size)
+            }
+            return {"schema_version": 1, "tool": "exposure-pt", "stage": "base", "status": status,
+                    "basis": "emitted", "run_id": run_id, "source_revision": revision, "layout": asdict(layout),
+                    "inputs": inputs, "inputs_sha256": inputs_sha,
+                    "stream": {"training_comparable_through_batch": last,
+                               "stock_sft_completed_loop_steps_inferred": None, "per_rank": ranks}}
+
+        with TemporaryDirectory() as tmp, patch("scripts.diagnostics.exposure.source_revision", return_value=revision):
+            root = Path(tmp)
+
+            def save(filename, document):
+                path = root / filename
+                path.write_text(json.dumps(document), encoding="utf-8")
+                return path
+
+            meta = save("meta_000001.json", {
+                "step": 1, "max_seq_len": layout.seq_len, "device_batch_size": layout.microbatch,
+                "batch_size": layout.microbatch * layout.world_size * layout.accumulation,
+                "total_batch_size": layout.positions_per_step, "mixture": dict(inputs["mixture"]),
+                "compute_ledger": {"stages": [
+                    {"stage": "base_train", "data": {"pretrain": {"example": "b" * 64}}}]},
+            })
+            model = root / "model_000001.pt"
+            model.write_bytes(b"fixture model")
+            consumed = []
+            for rank in range(layout.world_size):
+                (root / f"optim_000001_rank{rank}.pt").touch()
+                record = ConsumedReceipt(stage="base", rank=rank, layout=layout, start_step=0, run_id=run_id,
+                                         source_revision=revision, inputs_sha256=inputs_sha)
+                for batch in range(1, layout.accumulation + 1):
+                    record.observe(*tensors(rank, batch))
+                record.complete(1)
+                consumed.append(save(f"consumed-{rank}.json", record.artifact(
+                    checkpoint_model_sha256=sha256(model.read_bytes()).hexdigest(),
+                    checkpoint_meta_sha256=sha256(meta.read_bytes()).hexdigest())))
+
+            right = save("right-longer.json", emitted(4, changed_batch=None))
+            left = save("left-future-divergence.json", emitted(3, changed_batch=3, status="partial"))
+            args = SimpleNamespace(left=left, right=right, checkpoint_meta=meta, consumed_receipt=consumed,
+                                   run_id=run_id, expect="match")
+            complete = _run_replay(args)
+            self.assertEqual(complete["status"], "ok")
+            self.assertTrue(complete["fresh_consumed_comparison"])
+            self.assertEqual(complete["comparison"]["checkpoint_bounded_through_batch"], 2)
+            self.assertEqual(complete["comparison"]["common_batches_per_rank"], {"0": 2, "1": 2})
+            self.assertEqual(complete["comparison"]["result"], "match")
+
+            unbound = _run_replay(SimpleNamespace(**(vars(args) | {"checkpoint_meta": None, "consumed_receipt": []})))
+            self.assertEqual(unbound["status"], "failed")
+            self.assertNotIn("checkpoint_bounded_through_batch", unbound["comparison"])
+            self.assertEqual(unbound["comparison"]["first_mismatch"], {"batch": 3, "rank": 1, "fields": ["y"]})
+
+            args.left = save("left-incomplete.json", emitted(3, changed_batch=3, skip_first=True))
+            incomplete = _run_replay(args)
+            self.assertEqual(incomplete["status"], "partial")
+            self.assertFalse(incomplete["fresh_consumed_comparison"])
+            self.assertEqual(incomplete["comparison"]["common_batches_per_rank"], {"0": 2, "1": 1})
+            self.assertEqual(incomplete["comparison"]["result"], "match")
+
+            args.left = save("left-prefix-divergence.json", emitted(3, changed_batch=2))
+            args.expect = "difference"
+            different = _run_replay(args)
+            self.assertEqual(different["status"], "ok")
+            self.assertTrue(different["fresh_consumed_comparison"])  # Full observation, not a parity pass.
+            self.assertEqual(different["comparison"]["result"], "mismatch")
+            self.assertEqual(different["comparison"]["first_mismatch"], {"batch": 2, "rank": 1, "fields": ["y"]})
+
     def test_immediate_tensor_digest_and_exact_all_rank_consumed_boundary(self):
         layout = Layout(3, 1, 2, 2)
         x = torch.tensor([[0, 1, 2]], dtype=torch.int32)
@@ -207,6 +291,33 @@ class ExposureTests(unittest.TestCase):
         y[0, 0] = -2
         with self.assertRaisesRegex(ValueError, "target sentinel"):
             batch_digest(x, y, stage="sft", layout=layout)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA pinned staging")
+    def test_cuda_stages_reused_loader_buffers_before_overwrite_for_both_stages(self):
+        layout = Layout(3, 1, 1, 3)
+        stream = torch.cuda.Stream()
+        for stage, dtype in (("base", torch.int64), ("sft", torch.int32)):
+            with self.subTest(stage=stage), torch.cuda.stream(stream):
+                recorder = ConsumedReceipt(stage=stage, rank=0, layout=layout, start_step=0,
+                                           run_id="run", source_revision="rev", inputs_sha256="c" * 64)
+                x = torch.empty((1, 3), dtype=dtype, device="cuda")
+                y = torch.empty((1, 3), dtype=torch.int64, device="cuda")
+                expected = {}
+                for step in (1, 2):
+                    for i in range(layout.accumulation):
+                        k = (step - 1) * layout.accumulation + i + 1
+                        cpu_x = torch.tensor([[k, k + 1, k + 2]], dtype=dtype, device="cpu")
+                        cpu_y = torch.tensor([[k + 1, -1 if stage == "sft" and i % 2 else k + 2, k + 3]],
+                                             dtype=torch.int64, device="cpu")
+                        x.copy_(cpu_x)
+                        y.copy_(cpu_y)
+                        expected[str(k)] = batch_digest(cpu_x, cpu_y, stage=stage, layout=layout)
+                        recorder.observe(x, y)
+                        x.fill_(100)
+                        y.fill_(200)
+                    recorder.complete(step)
+                receipt = recorder.artifact(checkpoint_model_sha256="a" * 64, checkpoint_meta_sha256="b" * 64)
+                self.assertEqual(receipt["batch_digests"], expected)
 
     def test_opt_in_writer_seals_exact_checkpoint_and_stops_at_cap(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"NANOCHAT_BASE_DIR": tmp}):
@@ -331,7 +442,7 @@ class ExposureTests(unittest.TestCase):
 
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            def arm(tag, step, roster=dataset):
+            def arm(tag, step, roster=dataset, *, flops=2400):
                 directory = root / tag
                 directory.mkdir()
                 stream = trace_batches(stage="sft", layout=layout, horizon=step, max_batches=step,
@@ -348,7 +459,7 @@ class ExposureTests(unittest.TestCase):
                 meta = {"step": step, "max_seq_len": 8, "device_batch_size": 1, "batch_size": 1, "total_batch_size": 8,
                         "user_config": {"mixture": "example", "num_iterations": -1},
                         "compute_ledger": {"stages": [{"stage": "sft", "step": step, "model_tag": tag, "tokens": 8 * step,
-                                                      "flops": 2400, "data": {"sft": {"example": fingerprint}}}]}}
+                                                      "flops": flops, "data": {"sft": {"example": fingerprint}}}]}}
                 meta_path = directory / f"meta_{step:06d}.json"
                 metadata_bytes = json.dumps(meta).encode()
                 meta_path.write_bytes(metadata_bytes)
@@ -384,6 +495,16 @@ class ExposureTests(unittest.TestCase):
             self.assertEqual(report["endpoint_delta"]["sft_masks"]["loss_valid_targets"]["count_delta_beyond_left_rate"], -4)
             self.assertEqual(report["extensions_from_shared_prefix"]["right"]["sources"]["example"]["repeat_placement_share"]["count_delta"], 1)
             self.assertEqual(report["follow_up"]["recommendation"], "matched_position_contrast")
+
+            same, same_meta, same_receipt = arm("same-masks-different-charge", 1, flops=2556)
+            uneven = _run_exposure_match(SimpleNamespace(**(vars(args) | {
+                "right": same, "right_checkpoint_meta": same_meta, "right_consumed_receipt": [same_receipt]})))
+            self.assertEqual(uneven["status"], "ok")
+            self.assertFalse(uneven["matched_flops"]["within_tolerance"])
+            self.assertEqual(uneven["shared_prefix"]["comparison"]["result"], "match")
+            self.assertEqual(uneven["endpoint_delta"]["padded_positions_delta"], 0)
+            self.assertEqual(uneven["endpoint_delta"]["sft_masks"]["loss_valid_targets"]["count_delta"], 0)
+            self.assertIsNone(uneven["follow_up"]["recommendation"])
 
             changed = {**short, "ids": [0, 11, 13, 1, 40, 2]}
             args.right, args.right_checkpoint_meta, rr = arm("changed", 3, [changed, *dataset[1:]])

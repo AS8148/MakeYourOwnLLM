@@ -74,6 +74,10 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/sft-exposure.j
 
 These commands observe emitted stock CPU-loader tensors and reconcile the covered batches with the packing reconstruction. Mixture shares target **fetches**, not placed positions. PT reports packing, crop and repeat evidence; SFT separates padded, masked, supervised and positive-byte positions. Distinct counts summed across ranks are not globally unique originals. SFT `--num-iterations` mirrors the trainer (`-1` for uncapped by step count); `--horizon` and `--max-batches` bound observation, not the stock stop. Neither command proves that the trainer used the emitted batches. See D04 for capture.
 
+Set `NANOCHAT_BASE_DIR` to the locked cache and `DIAGNOSTICS_SOURCE_REVISION` to the plan's exact source revision.
+
+For the primary seed-42 pair, the resolved PT plans are C0/616 and C1/659 updates at accumulation 256. Use `--horizon 616 --max-batches 157696` for C0 and `--horizon 659 --milestone 616 --max-batches 168704` for C1. The V9/127 traces both use the locked `SFT_MIXTURE`, `--num-iterations 127 --accumulation 16 --horizon 127 --max-batches 2033`. Use the actual run ID and revision for each trace; keep each rank's full consumed prefix and exclude the diagnostic-only SFT fetch.
+
 At matched stage FLOPs, compare both realized endpoints and the shared prefix. Retain digests from batch 1 and include the shorter endpoint as `--milestone` in the longer trace. The [exposure decision](experiment-plan.md#data-at-each-horizon) depends on changes in source and repeats beyond the expected extra positions.
 
 ```bash
@@ -83,7 +87,7 @@ python -m scripts.diagnostics --run-id "$COMPARISON" --output "$EVIDENCE/exposur
   --left-consumed-receipt "$LEFT_RANK0" --right-consumed-receipt "$RIGHT_RANK0"
 ```
 
-Repeat each consumed-receipt flag for all ranks. If stage charges are not identical, use a preregistered `--flop-relative-tolerance`. Unmatched layouts cannot certify a common tensor prefix; emitted-only endpoints remain partial. These counts do not establish score effects or generation fit. Check actual response lengths and cap/terminal evidence separately in D05.
+Repeat each consumed-receipt flag for all ranks. For first-rung C0/C1 PT, `--flop-relative-tolerance 0.00025` covers the roughly 0.0225% relative gap from whole-update rounding; check the shared tensor prefix separately. V9 has a roughly 6.50% relative charge gap despite common SFT exposure. Report `matched_flops.within_tolerance: false` at zero tolerance without treating it as a replay failure: exact common exposure has `shared_prefix.scope: "matched_to_consumed_receipts"`, `shared_prefix.complete: true`, `shared_prefix.comparison.result: "match"`, and `endpoint_delta.padded_positions_delta: 0`. Unmatched layouts cannot certify a common tensor prefix; emitted-only endpoints remain partial. These counts do not establish score effects or generation fit.
 
 ## D03 Stability and systems telemetry
 
@@ -102,7 +106,9 @@ Distributed elapsed rates use the slowest rank. Do not add overlapping host and 
 
 ## D04 Replay, resume and validation
 
-Add `--consumed-receipts "$EVIDENCE/consumed" --diagnostics-run-id "$RUN" --consumed-max-steps N` to PT/SFT for a bounded capture. Set `N` to cover a planned save from launch or resume. Hashing is off without the option. Capture hashes tensors just before forward, closes an accumulation at the stock loop boundary and seals one file per rank only after a matching checkpoint save. A final save beyond the capture cap does not get a receipt. The emitted trace used for verification must carry the matching run ID, revision, input descriptor and layout.
+The [selection-bound runner manifests](experiment-plan.md#launch-manifests) arm the native PT/SFT observer at every resolved terminal step and pin the actual rank receipts in `result.json`. For direct native invocation, use `--consumed-receipts "$EVIDENCE/consumed" --diagnostics-run-id "$RUN" --consumed-max-steps N`. Hashing is off without capture; leave it off for timing-only jobs. Capture hashes tensors just before forward, closes an accumulation at the stock loop boundary and seals one file per rank only after a matching checkpoint save. A final save beyond the capture cap does not get a receipt. The emitted trace must carry the matching run ID, revision, input descriptor and layout.
+
+On CUDA, capture queues X/Y copies before buffer reuse and fences once per accumulation before hashing the staged CPU tensors. The copies and CPU work still change runtime; do not use a captured run for baseline timing.
 
 ```bash
 python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/replay.json" \
@@ -111,6 +117,8 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/replay.json" \
 ```
 
 Repeat `--consumed-receipt` for every rank. With SFT accumulation one, a nominal cap of `N` can produce `N-1` completed loop steps because the terminal prefetch is not used. Compare against the saved step, not the requested cap. `replay` checks tensor/mask digests, checkpoint files and optimizer-shard roster; it does not compare optimizer state tensors or prove an exact next update. For a stock PT resume trace, pass `exposure-pt --resume-meta "$CHECKPOINT_META"` and compare with `replay --expect either` when checking for divergence. The stock cursor does not restore buffered/prefetched tokens or exact RNG/scaler state, so even matching sampled batches cannot prove exact continuation. Use `runtime` for loaded graph parity.
+
+For selection, use two fresh emitted traces at the endpoint and the actual checkpoint-bound consumed receipt from every rank. The D04 result must be `ok` with `comparison.result: "match"` and a complete fresh boundary from step 0. A correctly located divergence remains diagnostic evidence even if `--expect difference` or `either` returns `ok`; it cannot establish replay parity.
 
 Validation is a separate check. [`evaluate_bpb`](../nanochat/loss_eval.py) divides loss on valid positive-byte targets by `ln(2)` times the bytes of those same targets. Record comparable validation inputs; changing the SFT mixture can change its native validation roster. `--val-every -1` prevents SFT from scoring released rows during training; it does not suppress terminal BPB. Keep the official audit panel separate from both BPB and training (D05).
 
@@ -152,15 +160,17 @@ CUDA_VISIBLE_DEVICES="" python -m scripts.diagnostics --run-id "$RUN" --output "
   --annotations "$ANNOTATIONS" --annotations-sha256 "$ANNOTATIONS_SHA256"
 ```
 
-Pin this receipt in the contrast's prerun manifest along with the split, revision, paired seeds and checkpoint IDs, stratum axis and group boundaries. Pass it to both `official-eval` launches with `--strata-prerun FILE --strata-prerun-sha256 SHA`, and set `strata_prerun` to `{manifest, manifest_sha256}` in the pairs manifest. The comparison reports common-item denominators, gains, losses and extraction or syntax transitions. Use the resulting item IDs for bounded `diagnose` replays. Hashes show the declared contrast was used for both launches; the declaration that it was chosen before seeing results is an attestation. Strata do not change the official macro or checkpoint eligibility.
+Pin this receipt in each contrast's prerun manifest along with the split, revision, paired seeds and checkpoint IDs, stratum axis and group boundaries. Attach all registered contrasts that use an arm to its single `official-eval` launch with repeated `--strata-preruns FILE SHA` (runner `evaluate`: top-level `strata_preruns: [{"path":"FILE","sha256":"SHA"}, ...]`). For one contrast, the singular `--strata-prerun FILE --strata-prerun-sha256 SHA` form still works; do not mix forms. Each pairs manifest names its specific `strata_prerun: {manifest, manifest_sha256}`, which both archived launches must pin. Thus C5 and C9 can reuse their official rows for C5–C0, C9–C0 and C9–C5 without rescoring. Compare common-item denominators, gains, losses and extraction or syntax transitions. Pins confirm the declared contrast on both launches; choosing it before scores is an attestation. Strata do not change the official macro or eligibility.
 
 Set `strata_prerun_sha256` on the candidate trial in the round manifest to use this evidence in `after-round`. If the candidate lost and you want to diagnose it, set `diagnose_checkpoint` to that candidate's ID. This changes the diagnostic focus, not the freeze.
 
-The version-1 round manifest pins `source_revision`, the development `panel_sha256`, and the preregistered `trials` (checkpoint and reference IDs/hashes, run/comparison IDs, feasibility and hashed `evidence` slots). Attach `exposure_matches` and measured spending evidence where relevant; a loop slot also pins `examples` and `examples_sha256`. See the [manifest reader](../scripts/diagnostics/decision.py) for fields for optional evidence. `after-round` only reads receipts: it ranks eligible seed-42 checkpoints by exact development macro, breaks ties by charged FLOPs and checkpoint ID, and proposes a follow-up or reports what blocks one. It does not run training. For audit, use `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` with the same launch options for each member of the selected pair; pin the freeze in the audit pairs manifest too. Do not reopen selection after audit.
+The version-1 round manifest pins `source_revision`, development `panel_sha256`, and each trial's checkpoint/reference IDs and hashes, run/comparison IDs, feasibility and hashed `evidence` slots. Every scored trial must set `origin: {"receipt":"PATH/TO/result.json","receipt_sha256":"SHA"}` to its completed runner result. `after-round` checks the scored weights and metadata against that result, along with the run, revision, active lock, actual seed 42 and preregistered reference. A selection-bound solo launch carries no reference; do not attach one later. SFT and RL forks use their explicit runner reference. Other pairings may reuse official rows in independent `paired-eval` analyses, not as substituted selection references.
+
+Attach `exposure_matches` and measured spending evidence where relevant; a loop slot also pins `examples` and `examples_sha256`. `after-round` only reads receipts: it ranks eligible checkpoints by exact development macro, ties by charged FLOPs and checkpoint ID, and reports what supports further spending. For audit, use `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` with the same launch options for each member of the selected pair; pin the freeze in the audit pairs manifest too. Do not reopen selection after audit.
 
 To ask `after-round` whether a cheap pilot justifies further spending, name the cheap rungs, anchor and graph pair in `spending.ladder` (`cheap_rung_ids`, `anchor_rung_id`, `reference_candidate`, `candidate`). Each `spending.history` entry pins the rung's development `paired-eval` receipt plus the `endpoints` for each scored seed. In each `{seed, reference, candidate}` pair, pin the runner's `result.json` as `receipt`/`receipt_sha256` and its `attempt.json` as `attempt`/`attempt_sha256`. The result identifies what completed; the attempt gives the resolved controls and schedule.
 
-The tool checks that the same controls and independently scheduled endpoints support the comparison. A missing rung, unresolved tie, or reversed direction cannot justify spending on the cheap signal. Agreement on observed development outcomes is evidence for this contrast, not proof that it will hold at a greater budget. Calibration changes the spending recommendation, not checkpoint selection.
+The ladder checks the charged schedule and the complete, fresh PT **and** SFT consumed receipts in each runner result for every scored seed; it compares exact rank-local tensor/mask digests over the common prefix. `exposure-match` can add diagnostic counts, but is not a substitute for those captures. After these checks, agreement of the seed-42 point estimates gives direction, not promotion. Compare the pinned D05 paired 95% item intervals at the last cheap rung and adjacent anchor: to support promotion, both lower bounds must exceed +1 macro point. A gap in the rung indices or a weak interval is reported as `directional_only`, with the calibration pair and its intervals. An unresolved tie or reversal, or missing exposure, does not support the cheap signal. Weak same-direction results can still warrant a priced, preregistered same-rung replicate where it adds evidence; an adjacent pair with both upper bounds below −1 point retains the stop-spending rule. These intervals are conditional on the scored seeds; calibration changes spending, not checkpoint selection.
 
 When native rows do not explain a development regression, request bounded diagnosis of selected failed IDs:
 
@@ -239,6 +249,15 @@ python -m scripts.diagnostics --run-id "$RL_RUN" --output "$EVIDENCE/rl-accounti
 ```
 
 Set `RL_PREFLIGHT_SHA256` from the saved preflight file and `RL_MANIFEST_SHA256` from the seal receipt. For multiple ranks replace `python -m` on the capture command with `torchrun --standalone --nproc-per-node "$NPROC" --module`. Do not share a top-level `--output` across the ranks. The observer records compact scalars, not corpus or completion text; its I/O is not timing evidence. `rl-accounting` re-reduces exact debits, logical generation FLOPs and padded policy FLOPs against the ledger using a D01 estimator bound to the selected RL checkpoint. A completed, sealed run can also verify a recorded intermediate save; its schedule is still the longer run's schedule. With only `--checkpoint` and `--metadata`, the audit returns partial stock totals. Neither stock totals nor a bounded `rl-probe` can replace the full stream proof.
+
+Read per-domain credit directly from the current full accounting receipt, with no rollouts or source programs:
+
+```bash
+python -m scripts.diagnostics --run-id "$RL_RUN" --output "$EVIDENCE/rl-live-credit.json" \
+  rl-probe --accounting "$RL_ACCOUNTING" --accounting-sha256 "$RL_ACCOUNTING_SHA256"
+```
+
+Use the accounting run ID and exact receipt digest. The selected prefix reports updates, positive-LR updates, valid targets, nonzero-credit targets, and positive-LR updates and targets with nonzero credit. For an intermediate save this stops at that save, not at the end of the stream. Older or stock-only accounting leaves trajectory credit `not_observed`, not zero. Positive LR plus nonzero credit does not establish parameter movement.
 
 ## D07 Packaging and reporting
 

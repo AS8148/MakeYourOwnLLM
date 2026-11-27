@@ -265,7 +265,70 @@ def _domain_summary(steps, native, mode):
     return domains
 
 
+def _accounting_credit(args):
+    from .rl_accounting import CREDIT_FIELDS, CREDIT_SCOPE
+
+    if not args.accounting or not args.accounting_sha256:
+        raise ValueError("Supply both --accounting and --accounting-sha256")
+    if args.observations or args.log or args.metadata:
+        raise ValueError("Use --accounting separately from --observations, --log and --metadata")
+    receipt, binding = _bounded_json(args.accounting, 1 << 20)
+    if (binding["sha256"] != args.accounting_sha256 or receipt.get("schema_version") != 1
+            or receipt.get("tool") != "rl-accounting" or receipt.get("run_id") != args.run_id):
+        raise ValueError("RL accounting digest, schema or run ID mismatch")
+    scope = receipt.get("scope")
+    if (scope, receipt.get("status")) not in {("observed_fixed_rl_full_stream", "ok"), ("stock_checkpoint_ledger_only", "partial")}:
+        raise ValueError("Expected a verified RL accounting receipt or a partial stock checkpoint receipt")
+    steps = receipt.get("steps")
+    if type(steps) is not int or steps < 1 or not re.fullmatch(r"rl:[A-Za-z0-9_.-]+:" + str(steps), receipt.get("checkpoint_id", "")):
+        raise ValueError("RL accounting checkpoint and selected step do not match")
+    if any(not re.fullmatch(r"[a-f0-9]{64}", receipt.get(key, "")) for key in ("checkpoint_sha256", "metadata_sha256")):
+        raise ValueError("RL accounting omits checkpoint or metadata pins")
+    ledger = receipt.get("ledger")
+    if ledger is not None:
+        _, tag, _ = receipt["checkpoint_id"].split(":")
+        amounts = (ledger.get("flops"), ledger.get("rollout_flops"), ledger.get("math_tokens"), ledger.get("code_tokens"))
+        if ((ledger.get("stage"), ledger.get("model_tag"), ledger.get("step")) != ("rl", tag, steps)
+                or any(type(n) not in (int, float) or not math.isfinite(n) or n < 0 for n in amounts)
+                or not 0 < amounts[1] < amounts[0] or any(int(n) != n for n in amounts[2:])
+                or receipt.get("stock_stage_flops") != amounts[0]
+                or receipt.get("domain_tokens") != dict(zip(_DOMAINS, amounts[2:], strict=True))):
+            raise ValueError("RL accounting selected ledger does not match its totals or checkpoint")
+    credit = receipt.get("trajectory_credit")
+    domains = {d: dict.fromkeys(CREDIT_FIELDS) for d in _DOMAINS}
+    if credit is not None and credit.get("scope") != "not_observed":
+        if ledger is None:
+            raise ValueError("Verified RL accounting credit requires the selected ledger row")
+        if (scope != "observed_fixed_rl_full_stream" or credit.get("scope") != CREDIT_SCOPE
+                or not re.fullmatch(r"[a-f0-9]{64}", receipt.get("manifest_sha256", ""))):
+            raise ValueError("RL accounting credit is not bound to a verified rank stream")
+        domains = credit["domains"]
+        if set(domains) != set(_DOMAINS) or any(
+            set(row) != set(CREDIT_FIELDS) or any(type(n) is not int or n < 0 for n in row.values())
+            or not row["positive_lr_nonzero_credit_updates"] <= row["positive_lr_updates"] <= row["updates"]
+            or not row["positive_lr_nonzero_credit_targets"] <= row["nonzero_credit_targets"] <= row["valid_targets"]
+            or bool(row["positive_lr_nonzero_credit_updates"]) != bool(row["positive_lr_nonzero_credit_targets"])
+            for row in domains.values()
+        ) or sum(row["updates"] for row in domains.values()) != steps:
+            raise ValueError("Invalid RL accounting trajectory credit counts")
+        observed = True
+    else:
+        observed = False
+    return {"schema_version": 1, "tool": "rl-probe", "run_id": args.run_id,
+            "status": "ok" if observed else "partial", "scope": CREDIT_SCOPE if observed else "derived",
+            "source_revision": receipt.get("source_revision"), "checkpoint_id": receipt["checkpoint_id"],
+            "checkpoint_sha256": receipt["checkpoint_sha256"], "metadata_sha256": receipt["metadata_sha256"],
+            "selected_steps": steps, "domains": domains, "steps": [], "issues": [],
+            "ledger": ledger,
+            "sources": {"accounting": binding}, "trajectory_credit": "observed" if observed else "not_observed",
+            "notes": ["Compact accounting contains no per-step text, tokens or timing.",
+                      "Valid targets and nonzero-advantage targets are not the stock budget debit.",
+                      "Positive learning rate with nonzero centered credit does not prove parameter movement."]}
+
+
 def _rl_command(args):
+    if getattr(args, "accounting", None) or getattr(args, "accounting_sha256", None):
+        return _accounting_credit(args)
     if not (args.observations or args.log or args.metadata):
         raise ValueError("Supply an RL observation file, stock log and/or checkpoint metadata")
     sources = {}
@@ -501,6 +564,8 @@ def register(subparsers):
     rl.add_argument("--observations", type=Path)
     rl.add_argument("--log", type=Path)
     rl.add_argument("--metadata", type=Path)
+    rl.add_argument("--accounting", type=Path, help="verified rl-accounting receipt for compact actual credit")
+    rl.add_argument("--accounting-sha256", help="independent SHA-256 pin of the selected accounting receipt")
     rl.set_defaults(handler=_rl_command)
     loop = subparsers.add_parser("loop-probe", help="Compare one and two passes of a loaded graph's diagnostic extension")
     loop.add_argument("--model", required=True, help="Explicit model STAGE:TAG:STEP")
