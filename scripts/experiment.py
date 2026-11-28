@@ -672,6 +672,9 @@ def resolve(manifest, *, root=ROOT, revision=None):
                 strata_args.extend(("--strata-preruns", str(path), pin))
         command = _diagnostic(plan, "official-eval", output=evidence / "official.json",
             model=checkpoint["checkpoint_id"], expect_checkpoint_sha256=checkpoint["checkpoint_sha256"],
+            expect_metadata_sha256=checkpoint["metadata_sha256"], expect_tokenizer_sha256=plan["tokenizer_sha256"],
+            expect_token_bytes_sha256=plan["token_bytes_sha256"], expect_dtype=f"torch.{plan['layout']['dtype']}",
+            expect_backend=plan["layout"]["backend"],
             panel="development", released=root / RELEASED, suite=suite, summary=evidence / "summary.json",
             rows=evidence / "rows.jsonl", stdout=evidence / "official.log", device_type=plan["layout"]["device"],
             world_size=plan["layout"]["world_size"], **strata)
@@ -846,11 +849,14 @@ print(json.dumps({"layout": layout, "fa3_kernel_sha256": kernel}))
         args.append("fa3-window")
     _run(root, env, args, path)
     proof = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
-    observed = proof["layout"]
+    _require_runtime_layout(requested, proof["layout"])
+    return proof["layout"], proof["fa3_kernel_sha256"]
+
+
+def _require_runtime_layout(requested, observed):
     require(observed["device_type"] == requested["device"] and observed["dtype"] == f"torch.{requested['dtype']}"
             and observed["backend"] == requested["backend"] and observed["world_size"] == requested["world_size"],
             "runtime layout differs from plan; no automatic backend or dtype fallback")
-    return observed, proof["fa3_kernel_sha256"]
 
 
 def _verify_built(groups, base):
@@ -991,21 +997,23 @@ def _train_action(plan, manifest, root, env, base, evidence, times):
     return records
 
 
-def _evaluate_action(plan, root, env, evidence, actual_layout, times):
+def _evaluate_action(plan, root, env, evidence, times):
     checkpoint = plan["checkpoint"]
     # Native capture checks the pinned weight hash and before/after snapshots.
     _digest(Path(checkpoint["metadata_file"]), checkpoint["metadata_sha256"])
     times["official"] = _run(root, env, [*plan["commands"]["official"], "--execute", "--isolated-offline"], evidence / "capture.log")
     receipt_path = evidence / "official.json"
     receipt, receipt_pin = _json_artifact(receipt_path)
+    layout = receipt["layout"]
+    _require_runtime_layout(plan["layout"], layout)
     require(receipt["tool"] == "official-eval" and receipt["status"] == "ok" and receipt["source_revision"] == plan["source_revision"]
             and receipt["run_id"] == plan["run_id"] and receipt["panel"] == "development"
-            and receipt["panel_sha256"] == plan["development"]["panel_sha256"] and receipt["layout"] == actual_layout
+            and receipt["panel_sha256"] == plan["development"]["panel_sha256"]
             and all(receipt[k] == checkpoint[k] for k in CHECKPOINT_BINDING)
             and receipt["before"] == receipt["after"]
             and all(receipt["after"][k]["sha256"] == plan[f"{k}_sha256"] for k in ("tokenizer", "token_bytes")),
             "official receipt failed the plan's checkpoint, metadata, layout, panel or tokenizer binding")
-    return {"path": str(receipt_path), "sha256": receipt_pin}
+    return {"path": str(receipt_path), "sha256": receipt_pin}, layout
 
 
 def _fixed_rl_manifest_pins(root, base, names):
@@ -1078,7 +1086,7 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
     require(not evidence.exists(), "evidence directory must be fresh; never resume or overwrite an experiment")
     if action == "prepare":
         require(not base.exists() or (base.is_dir() and not any(base.iterdir())), "fresh preparation requires an empty cache")
-    else:
+    elif action != "evaluate":  # Official capture checks the tokenizer pins before scoring.
         _tokenizer(plan, base)
     stages = plan.get("stages", ())
     for stage in stages:
@@ -1094,7 +1102,9 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
     if action == "prepare":
         base.mkdir(parents=True, exist_ok=True)
         _write(base / ".focused-preparation.json", {"manifest_sha256": manifest_sha})
-    actual_layout, kernel_sha = (None, None) if action == "prepare" else _runtime_gate(plan, root, env, evidence)
+    actual_layout = kernel_sha = None
+    if action in ("train", "sft", "rl"):
+        actual_layout, kernel_sha = _runtime_gate(plan, root, env, evidence)
     if qualification is not None:
         qualified_layout, qualified_kernel = qualification
         require(actual_layout == qualified_layout, "C10 launch hardware or runtime layout differs from native FA3 qualification")
@@ -1121,7 +1131,7 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
     if action in ("train", "sft"):
         result["checkpoints"] = _train_action(plan, manifest, root, env, base, evidence, times)
     elif action == "evaluate":
-        result["official_eval"] = _evaluate_action(plan, root, env, evidence, actual_layout, times)
+        result["official_eval"], actual_layout = _evaluate_action(plan, root, env, evidence, times)
     elif action == "rl":
         result["checkpoints"] = [_rl_action(plan, root, env, base, evidence, times)]
         accounting = evidence / "rl-accounting.json"

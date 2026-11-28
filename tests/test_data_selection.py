@@ -13,6 +13,8 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from nanochat.datapipe import doc_key
+
 from scripts import profile_data_build
 from scripts.data_audit import built, pretrain, recipe
 from scripts.data_audit.gsm8k_filters import (
@@ -368,6 +370,41 @@ class PretrainSelectionTests(unittest.TestCase):
         self.assertFalse(keep_codeparrot_source_v2(conflict, {}))
         quoted = 'EXAMPLE = """\n' + conflict + '"""\n'
         self.assertTrue(keep_codeparrot_source_v2(quoted, {}))
+        self.assertFalse(keep_codeparrot_source_v2(quoted + conflict, {}))
+        quoted_opener = 'EXAMPLE = """\n<<<<<<< demonstration\n"""\n'
+        embedded = conflict.replace("value = 1\n", quoted_opener)
+        self.assertFalse(keep_codeparrot_source_v2(embedded, {}))
+
+    def test_codeparrot_accepts_operator_after_dedent_at_each_marker(self):
+        conflict = "<<<<<<< HEAD\nvalue = 1\n=======\nvalue = 2\n>>>>>>> topic\n"
+        block = "if choose:\n    value = 3\n"
+        for marker in ("<<<<<<<", "=======", ">>>>>>>"):
+            with self.subTest(marker=marker):
+                document = conflict.replace(marker, block + marker)
+                self.assertFalse(keep_codeparrot_source_v2(document, {}))
+                self.assertFalse(keep_codeparrot_broad_v4(document, {}))
+                self.assertFalse(keep_codeparrot_examples_v4(document, {}))
+
+    def test_codeparrot_conflict_gate_keeps_conservative_marker_scope(self):
+        conflict = "<<<<<<< HEAD\nvalue = 1\n=======\nvalue = 2\n>>>>>>> topic\n"
+        crlf = conflict.replace("=======\n", "======= \t\n").replace("\n", "\r\n").rstrip()
+        indented = " " + conflict
+        self.assertEqual(doc_key(conflict), doc_key(crlf))
+        self.assertEqual(doc_key(conflict), doc_key(indented))
+        self.assertFalse(keep_codeparrot_source_v2(crlf, {}))
+        self.assertTrue(keep_codeparrot_source_v2(indented, {}))
+        self.assertFalse(keep_codeparrot_source_v2(
+            conflict.replace("=======\n", "||||||| base\nvalue = 0\n=======\n"), {},
+        ))
+        for document in (
+            "".join("# " + line for line in conflict.splitlines(keepends=True)),
+            conflict.replace("=======\n", "======= not-a-separator\n"),
+            conflict.replace("<<<<<<<", "<<<<<<<<"),
+            conflict.replace("value = 2\n", "<<<<<<< nested\nvalue = 2\n"),
+            'EXAMPLE = """\n' + conflict,
+        ):
+            with self.subTest(document=document):
+                self.assertTrue(keep_codeparrot_source_v2(document, {}))
 
     def test_codeparrot_rejects_html_document_not_python_string(self):
         html = "<!DOCTYPE html>\n<html><body><p>Example</p></body></html>\n"

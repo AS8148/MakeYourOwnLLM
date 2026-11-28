@@ -1,6 +1,6 @@
 """Stock loader tensor observations, explicit consumed receipts, and stream comparison."""
 
-from bisect import bisect_right
+from bisect import bisect_right, insort
 from collections import Counter, defaultdict, deque
 from contextlib import closing
 from dataclasses import asdict, dataclass
@@ -43,12 +43,11 @@ def _sha_valid(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
-def _tensor_sha256(tensor):
+def _array_sha256(array, dtype):
     # Include dtype and dimensions so different interpretations cannot alias. Hash
     # the exact immediate value, before the stock PT loader reuses its X/Y storage.
-    array = tensor.numpy()
     little_endian = array.astype(array.dtype.newbyteorder("<"), copy=False)
-    h = sha256(_json_bytes([str(tensor.dtype), list(tensor.shape)]))
+    h = sha256(_json_bytes([dtype, list(array.shape)]))
     h.update(b"\0")
     h.update(memoryview(little_endian).cast("B"))
     return h.hexdigest()
@@ -68,10 +67,11 @@ def _batch_layout_check(inputs, targets, stage, layout):
 
 
 def _digest_cpu_batch(inputs, targets, stage):
-    if not bool(((inputs >= 0).all() & (targets >= (0 if stage == "base" else -1)).all())):
+    x, y = inputs.numpy(), targets.numpy()
+    if x.min(initial=0) < 0 or y.min(initial=0) < (0 if stage == "base" else -1):
         raise ValueError("invalid input token or target sentinel")
-    return {"x": _tensor_sha256(inputs), "y": _tensor_sha256(targets),
-            "mask": _tensor_sha256(targets != -1) if stage == "sft" else None}
+    return {"x": _array_sha256(x, str(inputs.dtype)), "y": _array_sha256(y, str(targets.dtype)),
+            "mask": _array_sha256(y != -1, "torch.bool") if stage == "sft" else None}
 
 
 def batch_digest(inputs, targets, *, stage, layout):
@@ -91,6 +91,44 @@ def _best_fit(buffer, remaining):
         if length < shortest_length:
             shortest, shortest_length = i, length
     return best, shortest
+
+
+class _PTBuffer:
+    """Active lengths in order; insertion order matters only within a length."""
+
+    def __init__(self):
+        self._lengths = []
+        self._buckets = {}
+        self._size = 0
+
+    def __len__(self):
+        return self._size
+
+    def __iter__(self):
+        # Snapshots only count buffered records and tokens by source.
+        for bucket in self._buckets.values():
+            yield from bucket
+
+    def append(self, entry):
+        length = len(entry[0])
+        bucket = self._buckets.get(length)
+        if bucket is None:
+            bucket = self._buckets[length] = deque()
+            insort(self._lengths, length)
+        bucket.append(entry)
+        self._size += 1
+
+    def take(self, remaining):
+        # With no fit, stock PT crops the shortest, breaking ties the same way.
+        index = max(0, bisect_right(self._lengths, remaining) - 1)
+        length = self._lengths[index]
+        bucket = self._buckets[length]
+        entry = bucket.popleft()
+        if not bucket:
+            self._lengths.pop(index)
+            del self._buckets[length]
+        self._size -= 1
+        return entry
 
 
 class _Attribution:
@@ -134,7 +172,8 @@ def _pt_batches(tokenizer, mixture, layout, rank, resume, *, buffer_size=1000, t
     bos = tokenizer.get_bos_token_id()
     capacity = layout.seq_len + 1
     packed = np.empty((layout.microbatch, capacity), dtype=np.int64)
-    source_fetches, captured, buffer = deque(), deque(), []
+    source_fetches, captured = deque(), deque()
+    buffer = _PTBuffer()
     attribution = _Attribution()
     initial = resume["tokens"] if resume else {}
     counts = {name: initial.get(name, 0) for name, _ in mixture}
@@ -192,8 +231,7 @@ def _pt_batches(tokenizer, mixture, layout, rank, resume, *, buffer_size=1000, t
                             attribution.sources[name].update(fetched_records=1, fetched_tokens=len(tokens))
                     start = len(row)
                     remaining = capacity - start
-                    best, shortest = _best_fit(buffer, remaining)
-                    tokens, record = buffer.pop(shortest if best is None else best)
+                    tokens, record = buffer.take(remaining)
                     name, locator = record["source"], record["locator"]
                     take = min(remaining, len(tokens))
                     end = start + take

@@ -22,6 +22,12 @@ def sequence(question, expression):
 
 
 class Sequences(unittest.TestCase):
+    def test_cash_note_cannot_hide_an_unparsed_flow(self):
+        q = ('Jade had $15. She spent $3 on a notebook and lost 5 dollars. Then, she received $12 '
+             'for her birthday. How much money does Jade have now?')
+        self.assertIsNone(sequence_claim(q))
+        self.assertEqual(sequence_claim(q.replace(' and lost 5 dollars', ''))[1], 24)
+
     def test_motion_subset_and_untargeted_trip(self):
         q = 'Alice walked 3 miles in 1 hour and then ran 6 miles in 1 hour. How far did Alice walk?'
         repro = document(q, '3+6')

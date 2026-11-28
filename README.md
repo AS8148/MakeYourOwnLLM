@@ -467,6 +467,11 @@ verified raw cache files, link `raw` and `task_data` into a new cache and run th
 same order; passage through the stock builder still requires the catalog
 listings. To regenerate only the sidecar from already verified CodeParrot and
 tokenizer files without downloads, add `--offline` to the election command.
+The stock builder can reuse an older same-spec output even after filter code
+changes. If the old fingerprints are still cached, stage only
+`catalog_codeparrot_broad_other` and `focused_tinygsm_complement_v9` in a fresh
+cache with the pinned raw inputs, tokenizer and election sidecar. Switch to
+those two outputs after verifying them against the current lock.
 Relative `NANOCHAT_BASE_DIR` paths are interpreted from the working directory.
 If a path includes a symlink followed by `..`, the selectors follow the same
 filesystem traversal as the stock builder and read from the same cache.
@@ -511,10 +516,22 @@ overlapping parent aliases. The weights target fetched tokens, not model
 inputs. The default weights were selected for a horizon of 1,321,205,760
 packed next-token targets. A shorter run reaches different parts of the
 catalog, so assess exposure at the actual training budget.
-Physical loader replay checked the default horizon and a separately weighted
-838,860,800-target comparison. The four CodeParrot removals preserved the
-broad-code text order reached at both horizons. These are data checks, not
-model scores.
+Before the merge-conflict correction, physical loader replay checked the
+default horizon and a separately weighted 838,860,800-target comparison. The
+four earlier indentation removals preserved the broad-code text order reached
+at both horizons.
+
+**CodeParrot merge conflicts.** All ten pinned shards (477,028 rows) were
+checked against the corrected lexical detector. It found 76 missed conflicts
+in broad training and none in the examples or context/logic aliases. The
+stock rebuild removed exactly those 76 from the union, leaving 440,237 train
+and 2,000 internal validation documents. The stock shuffle moved 1,669
+surviving documents each way between splits. None of the rejected documents
+shared a normalized key, so the sidecar and its elected representatives stayed
+the same. On the corrected mix, the stock loader matched independent packing
+for one C0 update (524,288 targets). Receipt SHA-256 prefixes: raw census
+`d45ddd7e578f4a57`, rebuilt split and order `909a88ed141021db`, packed update
+`b1a4f90afc9714d1`.
 
 **FineMath context correction.** A deterministic check rejects a cumulative
 hits-per-game answer only when the complete explanation proves that it
@@ -544,10 +561,10 @@ Two clean stock builds reproduced the same fingerprint
 and byte-identical outputs. The train and internal-validation union lost
 only the erroneous document; 66 documents moved each way between the
 splits. The released evaluation files, tokenizer and mixture weights
-were unchanged. The focused length replay at 1,321,205,760 targets found
-26,182 distinct complete context documents, down from 26,188, and 2,262
-more context targets. The real stock loader matched the independent
-token replay through 4,194,304 targets; the first batch that differed
+were unchanged. Before the CodeParrot conflict correction, the focused
+length replay at 1,321,205,760 targets found 26,182 distinct complete context
+documents, down from 26,188, and 2,262 more context targets. The stock loader
+matched independent token replay through 4,194,304 targets; the first batch that differed
 from the old recipe ended at 2,154,496. Receipt SHA-256 prefixes: replica
 `7869a55c4083e1c0`, focused length replay `33efcb38b6b834c5`, focused stock
 check `1991ca00b13bc805`.
@@ -566,9 +583,10 @@ validation unchanged. It contains 5,220,589 training documents and 2,000
 validation documents, with fingerprint
 `d40d885a4567a1ec490a41bd15c1584831e7e9cd8cfeeaf4aaf6edf8838e6df8`.
 
-**Current, corrected context alias.** The optional length replays agreed
-through 1,981,808,640 packed targets. At 2,642,411,520 targets, the five-shard
-mixture reached 2,432,705 distinct complete Web documents versus 2,320,771
+**Corrected FineMath context, before the CodeParrot conflict correction.**
+The optional length replays agreed through 1,981,808,640 packed targets.
+At 2,642,411,520 targets, the five-shard mixture reached 2,432,705 distinct
+complete Web documents versus 2,320,771
 for four shards, a gain of 111,934. Repeated Web fetches fell from 204,352
 to zero. The checked FineWeb calculation still reached the five-shard
 inputs whole. Receipt SHA-256 prefixes: four `50c1d666011ec0e5`, five
@@ -712,19 +730,31 @@ Read the SFT expression from the lock and pass it as `--mixture "$SFT_MIXTURE"`:
 SFT_MIXTURE=$(python -c 'import json; print(json.load(open("configs/data/focused.lock.json"))["sft_mixture"]["spec"])')
 ```
 
-The default SFT mixture has 21,792 nominal training occurrences and 1,392 internal
+The default SFT mixture has 21,791 nominal training occurrences and 1,392 internal
 validation records. It uses 8,409 worked and 1,373 broad GSM8K occurrences,
-8,516 affirmative and 3,046 complementary TinyGSM originals, two passes through
+8,516 affirmative and 3,045 complementary TinyGSM originals, two passes through
 49 checked MBPP originals, one pass through 335 residual MBPP originals, and
 15 supplemental originals. The selectors keep the original text.
 
-The two TinyGSM training files contain 662,950 eligible originals. Setting both
+The two TinyGSM training files contain 662,873 eligible originals. Setting both
 weights to `1` puts every original in the roster without rebuilding. The
 packer and run length determine how many reach the model.
 
-At the same 127 updates and 4,161,536 padded positions as V6, the V9 stock
-replay delivered 5,618 newly checkable TinyGSM originals versus 68 for V6 under
-the same checks. Complete original coverage rose from 17,545 to 19,008 and
+**TinyGSM answer correction.** A census of all 696,830 pinned raw rows found
+references that provably return `Ellipsis` through local aliases and complete
+count premises that imply impossible negative holdings. The stock complement
+rebuild removed 78 elected records and chose one valid circumference answer
+in place of a non-answer from the same family. There are 642,144 complement
+train and 500 validation rows; the affirmative split is unchanged. At 127
+updates the corrected stock replay still packed 4,161,536 padded positions,
+with 19,000 distinct complete source-row locators and 2,625,350 supervised
+targets. No removed identity appears in any eligible SFT training prefix.
+Receipt SHA-256 prefixes: rebuilt split and order `5fb114c0f3b27589`, paired
+replay `7f25b64f5006066b`.
+
+Before that correction, at the same 127 updates and 4,161,536 padded
+positions as V6, the V9 stock replay delivered 5,618 newly checkable TinyGSM
+originals versus 68 for V6 under the same checks. Complete original coverage rose from 17,545 to 19,008 and
 supervised positions from 2,597,214 to 2,626,593. The replay reached 492 rather
 than 494 checked GSM8K and 49 rather than 53 checked MBPP. It reached no
 known-wrong TinyGSM or MBPP positions under these checks. Ambiguous MBPP
@@ -732,11 +762,12 @@ references remain eligible in the residual; unproved cases are not labeled
 correct or wrong. These are fixed-layout data-loader measurements, not model
 results or FLOPs.
 
-With the same one-rank layout (1,024 positions, two rows per microbatch, 16
-microbatches per update), a 177-update replay delivered all 20,729 checked
-TinyGSM originals. It used 5,799,936 padded positions, 39.4% more than the
-127-update default comparison. To reproduce that mix, set the existing SFT
-weights to `1` except `focused_tinygsm_complement_v9:0.0047651042242467939`.
+On the earlier V9 build, a 177-update replay with the same one-rank layout
+(1,024 positions, two rows per microbatch, 16 microbatches per update)
+delivered all 20,729 checked TinyGSM originals. Its 5,799,936 padded positions
+cost 39.4% more than the default comparison. To try those weights on the
+corrected data, use `1` for all sources except
+`focused_tinygsm_complement_v9:0.0047651042242467939` and replay before claiming coverage.
 Another 177-update mix listed all 20,729 checked originals but delivered only
 20,727, so roster counts alone cannot establish coverage.
 
@@ -747,10 +778,11 @@ and added 3,046 complementary originals. It used almost twice the padded
 positions and repeated substantially more examples. These are options to
 compare on the released evaluation suite once the training budget is set.
 
-Use the official suite for evaluation. Of the 1,392 internal SFT validation
-records, 436 match the fixed RL training pool exactly or after whitespace
-normalization; 440 share exact assistant conditioning. These are training-pool
-matches, not observed rollouts. Internal validation is not independent after RL.
+Use the official suite for evaluation. Of the 1,392 current internal SFT
+validation records, 435 match the fixed RL training pool exactly or after
+whitespace normalization; 439 share exact assistant conditioning (receipt
+`da75b492d09359bb`). These are training-pool matches, not observed rollouts.
+Internal SFT validation is not independent after RL.
 
 The optional `focused_magicoder_python_complement_v4` alias is inactive by
 default. Its 37,665 training and 500 validation rows are disjoint from the

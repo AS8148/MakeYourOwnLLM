@@ -77,7 +77,8 @@ def _amount(event, unit, balance, initial, actor, pronouns, prior):
     if event['name'] and _person(event['name']) == actor:
         raise ValueError('self transfer')
     if event['recipient_pos']:
-        _owner(_PRONOUNS[event['recipient_pos'].lower()], actor, pronouns)
+        who = _PRONOUNS[event['recipient_pos'].lower()]
+        _owner(who, actor, pronouns, prior is not None and prior['name'] is not None and _competing_person(who, prior))
     if event['f']:
         if event['first_basis'] and (prior is not None or event['first_basis'].lower() == 'it' and unit != 'USD'):
             raise ValueError('no established share basis')

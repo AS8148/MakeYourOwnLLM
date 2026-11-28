@@ -146,39 +146,57 @@ def keep_finemath_provenance_v4(document: str, record: dict) -> bool:
 
 
 def _unresolved_conflict(document):
-    if "<<<<<<<" not in document:
-        return False
-    opening = None
-    separator = None
+    markers = ("<<<<<<<", "=======", ">>>>>>>")
+    offset = 0
+    for marker in markers:
+        offset = document.find(marker, offset)
+        if offset < 0:
+            return False
+        offset += len(marker)
+
+    pending = []
+    previous, line, stage = 0, 1, 0
     for match in _CONFLICT_MARKER.finditer(document):
         marker = match["marker"]
-        if marker == "<<<<<<<":
-            opening, separator = match.start(), None
-        elif marker == "=======" and match.group().strip() != marker:
+        if marker == markers[1] and match[0].strip() != marker:
             continue  # Separator accepts whitespace, not a label.
-        elif marker == "=======":
-            separator = match.start()
-        elif opening is not None and separator is not None:
-            marks = iter((position, operator) for position, operator in (
-                (opening, "<<"), (separator, "=="), (match.start(), ">>")
-            ))
-            position, operator = next(marks)
-            line = document.count("\n", 0, position) + 1
-            try:
-                for token in tokenize.generate_tokens(StringIO(document).readline):
-                    if token.end[0] < line:
-                        continue
-                    if token.start != (line, 0) or token.type != tokenize.OP or token.string != operator:
-                        return False
-                    following = next(marks, None)
-                    if following is None:
-                        return True
-                    next_position, operator = following
-                    line += document.count("\n", position, next_position)
-                    position = next_position
-            except (SyntaxError, tokenize.TokenError):
-                return False
-            return False
+        offset = match.start()
+        line += document.count("\n", previous, offset)
+        previous = offset
+        pending.append((line, marker))
+        # Check only for an ordered subsequence here: a quoted opener may
+        # appear between two real marks, but must not reset the lexical state.
+        if stage < len(markers) and marker == markers[stage]:
+            stage += 1
+    if stage != len(markers):
+        return False
+
+    remaining = iter(pending)
+    target = next(remaining, None)
+    stage = 0
+    try:
+        for token in tokenize.generate_tokens(StringIO(document).readline):
+            row, column = token.start
+            while target is not None and target[0] < row:
+                target = next(remaining, None)
+            if target is None:
+                break
+            if row != target[0] or column != 0:
+                continue
+            marker = target[1]
+            # A multiline string has no operator here. A zero-width DEDENT
+            # may occur at the right position before the actual operator.
+            if token.type != tokenize.OP or token.string != marker[:2]:
+                continue
+            target = next(remaining, None)
+            if marker == markers[0]:
+                stage = 1
+            elif marker == markers[1] and stage:
+                stage = 2
+            elif marker == markers[2] and stage == 2:
+                return True
+    except (SyntaxError, tokenize.TokenError):
+        return False  # No verified triple before the tokenizer stopped.
     return False
 
 

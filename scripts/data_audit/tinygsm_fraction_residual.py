@@ -235,6 +235,8 @@ def _inventory(facts, ask):
                 raise _OpenContract
             if (amount * (100 if unit == 'USD' else 1)).denominator != 1 or move != 'add' and amount > left:
                 raise _OpenContract
+            if request.re is _ASK_LEFT and request['days'] and amount and when is None:
+                raise _OpenContract  # Every balance-changing event needs a date at a dated cutoff.
             left += amount if move == 'add' else -amount
             if recipient:
                 key = _person(recipient)

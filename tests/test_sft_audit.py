@@ -5,7 +5,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from scripts.data_audit.sft import audit
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from scripts.data_audit.sft import BATCH_SIZE, audit, format_raw_batches
+from tasks.tinygsm import TinyGSM
 
 
 class SFTAuditCoverage(unittest.TestCase):
@@ -48,3 +52,53 @@ class SFTAuditCoverage(unittest.TestCase):
                 self.assertEqual(source["coverage"], coverage)
                 if title == "bad count":
                     self.assertIn(f"{name}/train: scanned 1 JSONL lines, manifest declares 2", report["errors"])
+
+
+class TinyGSMRawAudit(unittest.TestCase):
+    def test_batches_preserve_stock_formatting_and_raw_defects(self):
+        rejected = "official_formatter_rejected_row"
+        bad_question = "raw_question_blank_or_nontext"
+        bad_code = "raw_python_blank_or_nontext"
+        valid = [
+            ({"question": f"  Café problem {i}.\r\n", "code": f"\n def simple_math_problem():\n    return {i}\n "}, set())
+            for i in range(BATCH_SIZE)
+        ]
+        mixed = valid + [
+            ({"question": "", "code": "  "}, {bad_question, bad_code}),
+            ({"question": None, "code": "def solution():\n    return 0"}, {bad_question, rejected}),
+            ({"question": "Has no code", "code": None}, {bad_code, rejected}),
+            ({"question": "Nested fence", "code": "```py\n# simple_math_problem\n```"}, set()),
+        ]
+        for name, cases in (
+            ("mixed", mixed),
+            ("missing_code", [({"question": "Missing column"}, {bad_code, rejected})]),
+            ("nontext", [({"question": 7, "code": "def solution():\n    return 0"}, {bad_question, rejected})]),
+        ):
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                path = Path(directory) / f"{name}.parquet"
+                table = pa.Table.from_pylist([row for row, _ in cases])
+                pq.write_table(table, path, row_group_size=BATCH_SIZE)
+                stock = TinyGSM.__new__(TinyGSM)
+                stock.table = pq.read_table(path)
+                task = TinyGSM.__new__(TinyGSM)
+                batches = list(format_raw_batches(path, "tinygsm", "train", task, "table"))
+                self.assertEqual([start for start, _, _ in batches], list(range(0, len(cases), BATCH_SIZE)))
+                for start, counts, rows in batches:
+                    chunk = cases[start:start + BATCH_SIZE]
+                    failures = sum(rejected in issues for _, issues in chunk)
+                    self.assertEqual(dict(counts), {
+                        "cache_rows": len(chunk),
+                        "catalog_eligible_rows": len(chunk),
+                        "hard_defects": failures,
+                        **({"officially_formatted_rows": len(chunk) - failures} if failures < len(chunk) else {}),
+                    })
+                    for index, ((locator, raw, conversation, issues), (expected_raw, expected_issues)) in enumerate(
+                        zip(rows, chunk, strict=True), start=start
+                    ):
+                        self.assertEqual(locator, {"upstream_split": "train", "path": str(path), "row_0_based": index})
+                        self.assertEqual(raw, expected_raw)
+                        self.assertEqual(issues, expected_issues)
+                        if rejected in expected_issues:
+                            self.assertIsNone(conversation)
+                        else:
+                            self.assertEqual(conversation, stock.get_example(index))

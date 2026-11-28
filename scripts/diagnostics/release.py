@@ -9,12 +9,12 @@ import subprocess
 from types import SimpleNamespace
 
 from .decision import (
-    CAP, RELEASED_SHA256, _artifact, _artifact_bytes, _artifact_object, _check_suite, _decode, _equal_number,
+    CAP, RELEASED_SHA256, _FILE_IDENTITY_FIELDS, _artifact, _artifact_bytes, _artifact_object, _check_suite, _decode, _equal_number,
     _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count, digest, digest_json, macro,
     number, read_official_rows, require, sha256, text, validate_official,
 )
 
-SEAL_SHA256 = "2de16c674a96f8b1b5c103839b5f50a734272977d245925ca3c3ab5b0c27e8c1"
+SEAL_SHA256 = "ad36aaa6bb6838c116a86b54971cf92c6a1de354fc0dce4e17212213521e9dba"
 TOP_FILES = {"submission.json", "data_manifest.json", "data_card.json", "experiment.sh"}
 TOKENIZER = {"tokenizer.pkl": "tokenizer_sha256", "token_bytes.pt": "token_bytes_sha256"}
 RUNNER_PATH = "runs/experiment.sh"
@@ -227,7 +227,7 @@ def _built_sources(package, card, required, locked, declared):
     return total
 
 
-def _stage_files(base, entries, terminal, selected, *, package_terminal=False):
+def _stage_files(base, entries, terminal, selected, *, package_terminal=False, weight_pins=None):
     identities, _, _, _ = _completed_metadata(terminal)
     require([item.get("checkpoint_id") for item in entries] == identities, "stage receipts do not cover the ordered lineage")
     stages = terminal["compute_ledger"]["stages"]
@@ -242,7 +242,7 @@ def _stage_files(base, entries, terminal, selected, *, package_terminal=False):
                     "terminal stage file pins differ from the bundled checkpoint")
             meta = terminal
         else:
-            model_path = _artifact(base, row, "checkpoint")
+            model_path = _artifact(base, row, "checkpoint", weight_pins=weight_pins)
             meta_path = base / row["metadata"]
             require(model_path.name == f"model_{step:06d}.pt" and meta_path.name == f"meta_{step:06d}.json"
                     and model_path.resolve().parent == meta_path.resolve().parent, f"stage checkpoint filename mismatch: {ident}")
@@ -490,7 +490,7 @@ def _verify_tagged_runner(revision, expected):
     require(hashlib.sha256(contents).hexdigest() == expected, "packaged runner differs from the tagged revision")
 
 
-def _release(args, *, reproduction_config=None, report_compliance=False):
+def _release(args, *, reproduction_config=None, report_compliance=False, weight_pins=None):
     manifest_raw = args.manifest.read_bytes() if reproduction_config is None else None
     config = _json_object(manifest_raw, args.manifest) if manifest_raw is not None else reproduction_config
     identity = config.get("checkpoint_id")
@@ -587,7 +587,7 @@ def _release(args, *, reproduction_config=None, report_compliance=False):
         fresh_uids = {row["uid"] for row in fresh_terminal["compute_ledger"]["stages"]}
         require(old_uids.isdisjoint(fresh_uids), "fresh runner reuses original ledger stage IDs")
         _assert_semantic(terminal, fresh_terminal)
-        fresh_stages, _ = _stage_files(base, fresh["stages"], fresh_terminal, None)
+        fresh_stages, _ = _stage_files(base, fresh["stages"], fresh_terminal, None, weight_pins=weight_pins)
         if lineage is not None:
             for original, reproduced in zip(lineage, fresh_stages):
                 for key in ("model_config", "layout", "training_inputs"):
@@ -674,8 +674,13 @@ def _authorize_reproduction(args, revision, snapshot, layout, editable_model_sha
             "fresh evaluation tokenizer or token-byte map differs from the release seal")
     # Package-runtime evidence is not part of authorizing a fresh scorer launch.
     inputs = {k: value for k, value in config.items() if k not in {"package_evaluation", "runtime", "wall_time"}}
+    # Within this prelaunch check, the terminal weights already have a verified
+    # snapshot. Earlier stages and the separate postlaunch snapshot still hash.
+    weights = snapshot["checkpoint"]
+    weight_pins = {(Path(weights["path"]), weights["sha256"]): tuple(weights[k] for k in _FILE_IDENTITY_FIELDS)}
     report = _release(SimpleNamespace(manifest=manifest, package=args.reproduction_package, seal=args.reproduction_seal,
-                                      released=args.released, run_id=args.run_id), reproduction_config=inputs)
+                                      released=args.released, run_id=args.run_id), reproduction_config=inputs,
+                      weight_pins=weight_pins)
     proof = report["reproduced"]["authorization_sha256"]
     require(digest(proof) and report["selected_evaluation"]["layout"] == layout
             and report["selected_evaluation"]["editable_model_sha256"] == editable_model_sha256,

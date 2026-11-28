@@ -5,6 +5,15 @@ from scripts.data_audit.tinygsm_two_event_fraction import two_event_fraction_cla
 
 
 class TwoEventFractionTests(unittest.TestCase):
+    def test_second_recipient_possessive_can_have_named_competitor(self):
+        ambiguous = ('Sam has 24 apples. Sam gave half of them to Alice. Then Sam gave half of the '
+                     'remaining apples to her brother. How many apples does Sam have left?')
+        self.assertIsNone(two_event_fraction_claim(ambiguous))
+        self.assertEqual(two_event_fraction_claim(ambiguous.replace('her brother', 'Dave')).expected, 6)
+        coordinated = ('Thomas had 36 marbles. He gave away 3/4 of the marbles to his friend, then gave '
+                       '2/3 of the remaining marbles to his cousin. How many marbles does Thomas still have?')
+        self.assertEqual(two_event_fraction_claim(coordinated).expected, 3)
+
     def test_basis_changes_the_answer(self):
         for share, expected in (('the original apples', 7), ('the remaining apples', 8), ('what he had left', 8), ('them', None), ('his remaining coins', None)):
             with self.subTest(share=share):

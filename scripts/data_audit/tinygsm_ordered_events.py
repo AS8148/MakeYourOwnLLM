@@ -123,7 +123,7 @@ def _solve_counts(roles, facts, links, totals):
         root_value, = anchors
         for role, (scale, offset) in expressions.items():
             n = scale * root_value + offset
-            if n < 0 or n.denominator != 1:
+            if n.denominator != 1:
                 return None
             values[role] = n
         remaining.difference_update(expressions)
@@ -234,13 +234,21 @@ def _relative(q):
     values = _solve_counts(roles, facts, links, totals)
     if values is None:
         return EventClaim(family, unit, None, True)
-    if total:
-        value = sum((values[r] for r in _group(total['group'], roles)), F(0))
-    elif diff:
-        direction = 1 if diff['sign'].lower() == 'more' else -1
-        value = direction * (values[_name(diff['a'])] - values[_name(diff['b'])])
-    else:
-        value = values[_name(single['a'])]
+    negative = any(n < 0 for n in values.values())
+    try:
+        if total:
+            value = sum((values[r] for r in _group(total['group'], roles)), F(0))
+        elif diff:
+            direction = 1 if diff['sign'].lower() == 'more' else -1
+            value = direction * (values[_name(diff['a'])] - values[_name(diff['b'])])
+        else:
+            value = values[_name(single['a'])]
+    except (KeyError, ValueError):
+        if negative:
+            return EventClaim(family, unit, None, True)
+        raise
+    if negative:
+        return EventClaim('impossible_ordered_count_premise', unit, None, True)
     return EventClaim(family, unit, value if value >= 0 else None, True)
 
 
@@ -513,7 +521,7 @@ def event_claim(question):
     try:
         if question.count('$') >= 2 and (' each' in low or ' apiece' in low) and (claim := _purchase(question)):
             return claim
-        if 'how many' in low and (' as many ' in low or ' more ' in low or ' fewer ' in low):
+        if 'how many' in low and (' as many ' in low or ' more ' in low or ' fewer ' in low or ' less ' in low):
             if claim := _relative(question):
                 return claim
         if 'recipe' in low and ' cup' in low and (claim := _cups(question[:-1])):

@@ -145,6 +145,8 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/official-launc
 
 `official-eval` requires `--execute --isolated-offline`. The evaluator runs generated programs for code items; the second flag attests to external isolation and does not supply it. The launcher pins checkpoint, metadata and inputs around the fixed [evaluator](../scripts/evaluate.py), and records the course revision and source hashes, editable GPT hash, and project revision. The scorer uses batch size 256, one greedy sample, a cap of 512 new tokens subject to context and allowance, calculator integration, fixed extraction and the released checks. Keep the runtime and layout identical across arms. Solver output is not raw completion text, and the meter is not completion length.
 
+The experiment runner checks the planned scorer layout and input bytes before scoring. A direct launch can request the same checks by supplying all five flags together: `--expect-metadata-sha256`, `--expect-tokenizer-sha256`, `--expect-token-bytes-sha256`, `--expect-dtype` (for example, `torch.bfloat16`), and `--expect-backend` (`FA3` or `PyTorch SDPA`).
+
 ```bash
 python -m scripts.diagnostics --run-id "$COMPARISON" --output "$EVIDENCE/paired.json" \
   paired-eval --manifest "$PANELS/manifest.json" --panel development --pairs "$PAIRS_JSON"
