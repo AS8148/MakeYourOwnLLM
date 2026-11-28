@@ -131,8 +131,11 @@ class DecisionTests(unittest.TestCase):
                 "expect_backend": LAYOUT["backend"],
             } | eval_expectations)
         if strata_plan is not None:
-            args.strata_prerun = strata_plan
-            args.strata_prerun_sha256 = d.sha256(strata_plan)
+            if isinstance(strata_plan, tuple):
+                args.strata_preruns = [(path, d.sha256(path)) for path in strata_plan]
+            else:
+                args.strata_prerun = strata_plan
+                args.strata_prerun_sha256 = d.sha256(strata_plan)
         if full_authorization:
             current = {"checkpoint_id": ident, "eligible": True, "checkpoint_sha256": d.sha256(checkpoint),
                        "checkpoint_metadata_sha256": d.sha256(meta_path)}

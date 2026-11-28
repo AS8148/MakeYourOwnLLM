@@ -516,6 +516,7 @@ def _loop_command(args):
     from nanochat import flash_attention
     from nanochat.checkpoint_manager import build_model, checkpoint_dir_of
     from nanochat.gpt import GPT
+    from nanochat.common import get_base_dir
 
     from .runtime import _input_identities, sha256_file, source_revision
 
@@ -529,11 +530,12 @@ def _loop_command(args):
     step = int(raw_step)
     root = Path(checkpoint_dir_of(stage, tag)).resolve(strict=True)
     paths = {"model_sha256": root / f"model_{step:06d}.pt", "meta_sha256": root / f"meta_{step:06d}.json"}
+    paths["tokenizer_sha256"] = Path(get_base_dir()) / "tokenizer" / "tokenizer.pkl"
     identities = _input_identities(paths)
     digests = {name: sha256_file(path) for name, path in paths.items()}
     model, _, metadata = build_model(root, step, device, phase="eval")
     if _input_identities(paths) != identities:
-        raise ValueError("Checkpoint files changed while sealing the loaded graph")
+        raise ValueError("Checkpoint or tokenizer files changed while sealing the loaded graph")
     recorded_step = metadata.get("step")
     if stage == "rl" and recorded_step is None:
         entries = metadata.get("compute_ledger", {}).get("stages", [])

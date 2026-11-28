@@ -195,11 +195,14 @@ class LoopProbeTest(unittest.TestCase):
             model_file.write_bytes(b"model bytes")
             meta_file = root / "meta_000007.json"
             meta_file.write_bytes(b'{"step":7}')
+            (root / "tokenizer").mkdir()
+            (root / "tokenizer" / "tokenizer.pkl").write_bytes(b"tokenizer bytes")
             examples_file = root / "examples.json"
             examples_file.write_text(json.dumps(self._examples))
             args = argparse.Namespace(model="base:c0:7", examples=examples_file, device="cpu", tolerance=1e-5, run_id="r")
-            with patch("nanochat.checkpoint_manager.checkpoint_dir_of", return_value=root) as resolve, patch(
-                    "nanochat.checkpoint_manager.build_model", return_value=(stock, None, {"step": 7})) as load:
+            with (patch("nanochat.common.get_base_dir", return_value=root),
+                  patch("nanochat.checkpoint_manager.checkpoint_dir_of", return_value=root) as resolve,
+                  patch("nanochat.checkpoint_manager.build_model", return_value=(stock, None, {"step": 7})) as load):
                 result = probes._loop_command(args)
                 resolve.assert_called_once_with("base", "c0")
                 load.assert_called_once_with(root, 7, torch.device("cpu"), phase="eval")
@@ -221,6 +224,7 @@ class LoopProbeTest(unittest.TestCase):
             "stage": "base", "tag": "c0", "step": 7,
             "meta_sha256": hashlib.sha256(b'{"step":7}').hexdigest(),
             "model_sha256": hashlib.sha256(b"model bytes").hexdigest(),
+            "tokenizer_sha256": hashlib.sha256(b"tokenizer bytes").hexdigest(),
         })
 
     def test_aligned_mask_and_functionally_no_op_second_pass(self):

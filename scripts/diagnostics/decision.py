@@ -656,7 +656,6 @@ def _launch_binding(base, entry, panel, revision, ident, expected_run=None, meta
             "official evaluator launch receipt does not bind the resolved checkpoint and outputs")
     return launch
 
-
 def _arm(base, entry, panel, revision):
     ident = entry.get("checkpoint_id")
     require(checkpoint_id(ident), "expected an explicit stage:tag:step")
@@ -775,6 +774,9 @@ def _diagnoses(path, panel_sha256, arms, source_revision, opponents):
         items.append({"checkpoint_sha256": checkpoint, "family": row["family"], "subset": row["subset"], "id": row["id"],
                       "parity": trace["parity"], "generation_parity": gen_parity, "scorer_parity": score_parity,
                       "observed_labels": observed, "paired_regression": regressed,
+                      "archived_assembled_syntax_error": _observed_label("syntax_error", evidence, row["family"]),
+                      "execution_failure_origin": ((evidence.get("execution") or {}).get("failure_origin")
+                                                   if "execution_exception" in observed else None),
                       "drift": next((record for record in (evidence.get("batch"), evidence.get("score"))
                                      if record and record.get("kind") == "replay_drift"), None),
                       "trace_sha256": slot["trace_sha256"]})
@@ -867,11 +869,18 @@ def _paired(args):
         scores.append(delta)
         pairs.append((a, b))
         if args.panel == "development":
+            by_seed[-1]["code_regressions"] = [
+                {"family": new["family"], "subset": new["subset"], "id": new["id"],
+                 "archived_output_state": _output_state(new), "official_over_allowance": new["over_allowance"]}
+                for key, old in sorted(a.items()) if key[0].startswith("code/") and old["correct"]
+                and not (new := b[key])["correct"]
+            ]
             if stratified is not None:
                 require(all(strata.matches_launch(arm, strata_binding) for arm in (ref, candidate)),
                         "official launch did not bind this strata prerun and tokenizer")
-                report, seed_transitions = strata.compare_seed(stratum_members, (ref, candidate), (a, b), pair["seed"],
-                                                               (reference, pair["candidate"]), args.pairs.parent)
+                report, seed_transitions = strata.compare_seed(
+                    stratum_members, (ref, candidate), (a, b), pair["seed"], (reference, pair["candidate"]),
+                    args.pairs.parent, include_items=plan["contrast"]["axis"] == "operation_count")
                 stratum_seeds.append(report)
             else:
                 seed_transitions = {s: Counter() for s in SUBSETS}
@@ -992,6 +1001,16 @@ def _loop_evidence(base, slot, probe, checkpoint):
             "one/two-pass evidence used a different checkpoint")
     examples_file = _artifact(base, slot, "examples")
     require(source.get("sha256") == slot["examples_sha256"], f"one/two-pass evidence used a different token roster: {examples_file}")
+    examples, targets, upward, downward, nll, observed_effect = _validated_loop_probe(probe)
+    return {"scope": "teacher_forced_shifted_targets_only", "example_sha256": slot["examples_sha256"], "valid_targets": targets,
+            "effect": "mixed_target_flips" if upward and downward else observed_effect,
+            "producer_effect": observed_effect, "delta_nll_per_target": nll,
+            "activation": _loop_activation_reference(base, slot, examples),
+            "examples": [{k: x[k] for k in ("id", "target_mask_sha256", "valid_targets",
+                         "wrong_to_correct_targets", "correct_to_wrong_targets")} for x in examples]}
+
+
+def _validated_loop_probe(probe):
     examples = probe["examples"]
     require(examples and len({x.get("id") for x in examples}) == len(examples)
             and all(digest(x.get("target_mask_sha256")) and count(x.get("valid_targets")) and x["valid_targets"] > 0
@@ -1016,12 +1035,7 @@ def _loop_evidence(base, slot, probe, checkpoint):
         else "changed_distribution_without_material_nll_change")
     require(probe["second_pass_effect"] == observed_effect and probe["delta_nll_per_target"] == nll,
             "loop conclusion differs from measured row pairs")
-    return {"scope": "teacher_forced_shifted_targets_only", "example_sha256": slot["examples_sha256"], "valid_targets": targets,
-            "effect": "mixed_target_flips" if upward and downward else observed_effect,
-            "producer_effect": observed_effect, "delta_nll_per_target": nll,
-            "activation": _loop_activation_reference(base, slot, examples),
-            "examples": [{k: x[k] for k in ("id", "target_mask_sha256", "valid_targets",
-                         "wrong_to_correct_targets", "correct_to_wrong_targets")} for x in examples]}
+    return examples, targets, upward, downward, nll, observed_effect
 
 
 def _trial_origin(base, trial, arm, stage, revision, cache):

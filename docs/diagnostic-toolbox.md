@@ -9,8 +9,8 @@ The [course handout](../project_description_BuildYourOwnLLM.pdf) (§§2–5, 7�
 | [D01](#d01-compute-and-architecture-parity) | Does the architecture fit the budget and actually run through the fixed stack? | Resolved model/phase shapes, steps, ledger and bounded operator counts → `compute.json` |
 | [D02](#d02-data-and-token-exposure) | Did each comparison deliver the intended training signal and does it fit greedy output limits? | Sealed inputs, mixture, packing layout, actual update horizon, rendering and masks → `exposure.json` |
 | [D03](#d03-stability-and-systems-telemetry) | Is the run stable, and what limits feasible wall time? | Existing training logs plus sampled reductions/timers → `metrics.jsonl`, optional short trace |
-| [D04](#d04-replay-resume-and-validation) | Can a result be reproduced, compared, or safely continued? | Checkpoint/shards, tensor-stream IDs, fixed validation inputs → `replay.json` and validation points |
-| [D05](#d05-greedy-evaluation-and-uncertainty) | What changed the official score, and how strong is the evidence? | Official output rows plus optional generation/scorer observations → paired comparisons and failure counts |
+| [D04](#d04-replay-resume-and-validation) | Can a result be reproduced, compared, or safely continued? | Checkpoint/shards, tensor-stream IDs, fixed validation inputs → replay and per-domain checkpoint curves |
+| [D05](#d05-greedy-evaluation-and-uncertainty) | What changed the official score, and how strong is the evidence? | Official rows plus optional archived traces → paired comparison, recurrence and Python failure diagnostics |
 | [D06](#d06-fixed-rl-probes) | Does the parent show usable sampled credit, and can we account for a fixed RL run? | Frozen-pool receipt for admission; whole-run debit and ledger receipts for accounting |
 | [D07](#d07-packaging-and-reporting) | Can the submitted model and claims be checked independently? | Pinned manifests, runner, package, ledger and official scores → release audit and report tables |
 
@@ -124,6 +124,32 @@ For selection, use two fresh emitted traces at the endpoint and the actual check
 
 Validation is a separate check. [`evaluate_bpb`](../nanochat/loss_eval.py) divides loss on valid positive-byte targets by `ln(2)` times the bytes of those same targets. Record comparable validation inputs; changing the SFT mixture can change its native validation roster. `--val-every -1` prevents SFT from scoring released rows during training; it does not suppress terminal BPB. Keep the official audit panel separate from both BPB and training (D05).
 
+### Frozen checkpoint curves
+
+Before inspecting losses, pick the saved PT steps to compare and freeze a small common validation geometry. This reads the existing focused cache only: it verifies the active lock, mixture, tokenizer and byte map, recomputes the logical digests of declared validation parquet, and packs `val` through the stock single-rank loader. It never opens training files or `data/val`.
+
+```bash
+NANOCHAT_BASE_DIR="$CACHE" python -m scripts.diagnostics \
+  --run-id "$PROBE" --output "$EVIDENCE/curve-freeze.json" \
+  checkpoint-curve-freeze --batch-size 2 --sequence-length 1024 --batches 4
+```
+
+Put `schema_version: 1`, `freeze: {receipt, receipt_sha256}` and two labeled `arms` in `curve-inputs.json`. Resolve the freeze path relative to the registration file. Each arm is `{label, checkpoints}`; each entry in `checkpoints` has `run_id`, `tag`, `step`, `checkpoint_sha256`, `metadata_sha256`, and optionally the integer `nominal_cap_flops` for that schedule. Use the saved diagnostic run ID if present (the runner sets it for selection-bound jobs); otherwise use the native saved `run` value. Pins come from the exact `$CACHE/base_checkpoints/TAG/{model,meta}_STEP` files or the matching runner result. Use the same graph and seed within each arm. A runner that saves only its endpoint can contribute several separately scheduled rungs under the same arm label; their endpoint change is **not** a within-run learning curve. For that, use saved milestones from one registered schedule.
+
+```bash
+CURVE_PIN=$(sha256sum "$EVIDENCE/curve-inputs.json" | cut -d ' ' -f 1)
+HF_HUB_OFFLINE=1 NANOCHAT_BASE_DIR="$CACHE" NANOCHAT_DTYPE="$PROBE_DTYPE" \
+  python -m scripts.diagnostics --run-id "$PROBE" --output "$EVIDENCE/checkpoint-curve.json" \
+  checkpoint-curve --manifest "$EVIDENCE/curve-inputs.json" --manifest-sha256 "$CURVE_PIN" \
+  --device "$PROBE_DEVICE" --dtype "$PROBE_DTYPE"
+```
+
+For CPU/float32 on a GPU host, hide CUDA at launch. Use the same device, dtype and backend for all points. The command rebuilds the bounded frozen tensors once, checks their exact packed positions, and loads one checkpoint at a time. Read each domain’s requested versus active aliases, fetched epoch counters and positive-byte denominators: these batches need not cover every alias or independent document. BPB is `loss_sum_nats / (ln(2) × target_bytes)`; the loss count omits the same zero-byte targets. Zero bytes is an error.
+
+`completed_flops` is the exact integer charge at the saved scratch-PT step; `scheduled_flops` is the rounded schedule’s charge if fully completed, not a claim that it was; `nominal_cap_flops` is the declared ceiling, not a coordinate. Equal completed charges give an exact pair and per-domain BPB deltas. Otherwise the receipt names the closest lower and upper **observed** points (either can be absent), with no interpolation or claim of matched compute. Inspect early-to-late domain changes even if there is no exact pair. These results do not adjudicate budget, set a launch cutoff, or rank submissions.
+
+Use a single process and a freeze context of at least two tokens. Exact FLOP alignment does not establish a controlled comparison: each point records its resolved native seed (`null` means the stock default, 42), rank count, per-rank microbatch, global batch, training context, positions per update and accumulation. Exact pairs and early-to-late summaries list seed and packing differences; treat mismatches as descriptive only. Matching those fields does not certify identical consumed tensors or optimization schedules.
+
 ## D05 Greedy evaluation and uncertainty
 
 Freeze the [planned split](experiment-plan.md#seeds-splits-and-promotion-rules) before scoring. Keep `data/val` intact for decontamination and final acceptance. Use a new partition directory; keep its audit child out of development jobs.
@@ -187,6 +213,34 @@ python -m scripts.diagnostics --run-id "$DIAGNOSIS_RUN" --output "$EVIDENCE/diag
 Repeat `--target` for up to eight items. The default inspects archived output and uses fixed extraction and math scoring; it can check code syntax without executing submissions. For native generation replay, use `--replay --isolated-offline` only inside a disposable, network-disabled environment with no secrets or writable host mounts. The flag attests to isolation; it does not provide it. Replay is bounded to matching single-rank official batches.
 
 An exact whole-batch output and meter match supports formatting, cap and syntax findings even without code scoring. If a companion item drifts, the affected batch is inconclusive; evidence from matching batches remains usable. `--execute-code` separately permits the fixed executor for selected code. Attribute runtime or test failures only when the original scorer replay matches. Pass the index to `paired-eval --diagnosis` and keep official correctness unchanged.
+
+### Competing explanations on the same development items
+
+For C9 (full cycle), C5 (middle cycle) and C0 (dense), archive C9 as the candidate against both references on the same development seed. Preregister the same `item-strata` annotations and `contrast: {"subset":"math/arithmetic","axis":"operation_count","low_max":1,"high_min":3,"min_items":2}` in the two contrast manifests (example boundaries; set yours before scores). The two `paired-eval` receipts must share the exact archived C9 launch; no rerun is needed to create paired receipts from existing captures that already bound both manifests. Default to equal training charges. If the design accepts a small difference, preregister an identical top-level `max_relative_flop_gap` in both plans; the denominator is the largest of the three charges. A mismatch is not evidence for looping.
+
+To test the second pass on those same items, first freeze up to 16 preregistered IDs in `refs.json`: `schema_version: 1`, development `panel_sha256`, `subset: "math/arithmetic"`, and `items` with each `id`. Attach an explicit `reference` only when supplying a prospective teacher-forced answer; if absent the helper uses an available nonempty string answer and otherwise reports the item unavailable. Do not derive references from model outputs.
+
+```bash
+CUDA_VISIBLE_DEVICES="" python -m scripts.diagnostics --run-id "$PROBE" \
+  --output "$EVIDENCE/hypothesis-examples.json" hypothesis-examples \
+  --references "$REFS" --references-sha256 "$REFS_SHA256" \
+  --tokenizer "$TOKENIZER" --tokenizer-sha256 "$TOKENIZER_SHA256" --examples "$LOOP_EXAMPLES"
+# Pin LOOP_EXAMPLES_SHA256 as top-level loop_examples_sha256 in both prerun manifests.
+# Once the matching C9 checkpoint exists:
+python -m scripts.diagnostics --run-id "$PROBE" --output "$EVIDENCE/same-item-loop.json" \
+  loop-probe --model "$C9_CHECKPOINT" --examples "$LOOP_EXAMPLES" --device "$PROBE_DEVICE"
+```
+
+Create a version-1 hypothesis manifest with `panel: "development"`, `panel_sha256`, `source_revision`, `seed`, and `full_vs_dense` / `full_vs_middle` slots of `{receipt, receipt_sha256}`. Add `training_origins` with keys `full`, `middle`, and `dense`. Each is `{receipt, receipt_sha256, attempt, attempt_sha256}`: pin the original fresh `train` runner's `result.json` and its `attempt.json`, not the evaluation runner's result. These bind the actual seed, exact C9/C5/C0 model config, checkpoint hashes, integer cumulative charges, and comparable paid PT or PT→SFT stages. Matching controls means the archived stage data, policy, updates and layout match, with the runner's shape-adjusted Muon decay checked separately; it does not certify identical consumed tensors or optimizer state. If native training evidence is missing, legacy, or mismatched, the report retains the exact greedy item comparisons but does not interpret them as a matched effect.
+
+Optional `loop` pins the loop-probe `receipt`, frozen `examples` and `tokenizer` (each with its `_sha256`). Use `python_pair: {receipt, receipt_sha256}` to analyze another development pair, or supply just that slot for a Python-only analysis. Otherwise Python uses `full_vs_dense`. To include already captured typed diagnosis, attach its index to the selected `paired-eval --diagnosis`.
+
+```bash
+python -m scripts.diagnostics --run-id "$PROBE" --output "$EVIDENCE/hypotheses.json" \
+  hypotheses --manifest "$HYPOTHESES" --manifest-sha256 "$HYPOTHESES_SHA256"
+```
+
+Read the high/low operation bins, denominators and keyed greedy flips for both controls beside the matched one-/two-pass answer loss. A better second-pass readout does not by itself show that full recurrence beats either trained control; missing or conflicting evidence leaves the explanation open. Python covers **reference correct → candidate wrong** items, separating observed generation cap, malformed output, verified test assertion or program exception, and unknown/other. Resource-labeled cases stay other unless the same trace observed an actual generation cap. Neither a long reported length nor a parseable program proves truncation or a behavior failure. These commands do not open the audit panel, rescore rows or run programs; keep their receipts separate from official ranking and spending decisions.
 
 ## D06 Fixed RL probes
 
