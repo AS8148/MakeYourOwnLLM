@@ -918,6 +918,7 @@ def _verify_built(groups, base):
     from nanochat.datapipe import content_sha256
     from scripts.data_audit.built import _files, _fingerprint
 
+    verified = []
     for kind, sources in groups.items():
         for name, expected in sources.items():
             directory = base / "data" / name if kind == "pretrain" else base / "data" / "sft" / name
@@ -932,6 +933,42 @@ def _verify_built(groups, base):
             for file, digest in declared.items():
                 payload = actual[file]
                 require(payload.resolve() == payload and content_sha256(str(payload)) == digest, f"built content digest mismatch: {payload}")
+                verified.append(str(payload))
+    return verified
+
+
+def _pretraining_admission(plan, root, base, evidence, built_paths, manifest_sha, approval_sha):
+    recipe, recipe_pin = _json_artifact(evidence / "recipe.json")
+    raw = recipe["raw_inputs"]
+    require(all(section["status"] == "passed" for section in (recipe, recipe["repository_inputs"], raw, recipe["exposure"])),
+            "pretraining admission requires successful repository, raw and exposure verification")
+    raw_paths = []
+    for name, row in sorted(raw["files"].items()):
+        relative = Path(name)
+        require(not relative.is_absolute() and relative.parts and relative.parts[0] in {"raw", "task_data"}
+                and ".." not in relative.parts and row["status"] == "passed"
+                and decision.digest(row["sha256"]) and row["sha256"] == row["observed_sha256"],
+                "invalid verified raw input in the pretraining admission roster")
+        staged = base / relative
+        canonical = staged.resolve(strict=True)
+        require(canonical.is_file() and _disjoint(canonical, root / RELEASED),
+                "verified raw input must resolve to a regular file outside the released suite")
+        raw_paths.append({"path": str(staged), "canonical_path": str(canonical)})
+    path = evidence / "pretrain-admission.json"
+    recipe_binding = {"path": str(evidence / "recipe.json"), "sha256": recipe_pin}
+    _write(path, {"schema_version": 1, "scope": "verified_inputs_waiting_for_operator_pretraining_admission",
+                  "run_id": plan["run_id"], "source_revision": plan["source_revision"], "manifest_sha256": manifest_sha,
+                  "lock_sha256": plan["lock_sha256"],
+                  "approval_sha256": approval_sha, "recipe": recipe_binding,
+                  "raw_paths": raw_paths,
+                  "built_paths": [{"path": item, "canonical_path": item} for item in sorted(set(built_paths))]})
+    pin = sha256(path)
+    binding = {"path": str(path), "sha256": pin}
+    print("PRETRAIN_ADMISSION_READY " + json.dumps(binding, separators=(",", ":")), flush=True)
+    require(sys.stdin.buffer.read(1) == b"1", "pretraining admission requires the supervisor byte '1'; no training started")
+    _digest(path, pin)
+    _digest(Path(recipe_binding["path"]), recipe_pin)
+    return binding
 
 
 def _tokenizer(plan, base):
@@ -1140,13 +1177,16 @@ def _rl_action(plan, root, env, base, evidence, times):
     return record | {"lineage_flops": exact, "rl_manifest_sha256": proof["manifest_sha256"]}
 
 
-def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downloads=False, isolated_offline=False, root=ROOT):
+def execute(plan, manifest, manifest_sha, approval, approval_sha, *,
+            allow_downloads=False, isolated_offline=False, wait_for_pretraining=False, root=ROOT):
     reviewed = _authorize(plan, manifest_sha, approval, approval_sha, allow_downloads=allow_downloads,
                           isolated_offline=isolated_offline)
     exploratory = reviewed["scope"] == DEVELOPMENT_EXPLORATION_SCOPE
     if exploratory:
         require(manifest.get("action") == "train" and manifest.get("selection_bound") is False,
                 "resolved exploration opt-out differs from the approved manifest")
+    require(not wait_for_pretraining or (exploratory and plan["action"] == "train"),
+            "--wait-for-pretraining requires an explicit development exploration train approval")
     qualification = (_fa3_window_qualification(plan, approval.parent, reviewed["fa3_window"])
                      if _needs_fa3_window(plan) else None)
     action = plan["action"]
@@ -1175,10 +1215,13 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
         require(not model.parent.exists(), f"RL output checkpoint tag exists: {model.parent}")
     evidence.mkdir(parents=True)
     attempt_path = evidence / "attempt.json"
-    _write(attempt_path, {"scope": "attempt_not_completion_evidence", "manifest_sha256": manifest_sha,
-        "approval_sha256": approval_sha, "approval": reviewed, "plan": plan, "allow_downloads": allow_downloads,
-        "isolated_offline_operator_attestation": isolated_offline})
-    attempt_pin = sha256(attempt_path) if "development_launcher" in plan else None
+    attempt = {"scope": "attempt_not_completion_evidence", "manifest_sha256": manifest_sha,
+               "approval_sha256": approval_sha, "approval": reviewed, "plan": plan, "allow_downloads": allow_downloads,
+               "isolated_offline_operator_attestation": isolated_offline}
+    if wait_for_pretraining:
+        attempt["wait_for_pretraining"] = True
+    _write(attempt_path, attempt)
+    attempt_pin = sha256(attempt_path) if wait_for_pretraining or "development_launcher" in plan else None
     if action == "prepare":
         base.mkdir(parents=True, exist_ok=True)
         _write(base / ".focused-preparation.json", {"manifest_sha256": manifest_sha})
@@ -1205,8 +1248,14 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
             for kind, sources in stage["data"].items():
                 groups.setdefault(kind, {}).update(sources)
         hash_start = perf_counter()
-        _verify_built(groups, base)
+        built_paths = _verify_built(groups, base)
         times["built_payload_hashes"] = perf_counter() - hash_start
+        if wait_for_pretraining:
+            wait_start = perf_counter()
+            result["pretrain_admission"] = _pretraining_admission(plan, root, base, evidence, built_paths, manifest_sha, approval_sha)
+            times["pretrain_admission_wait"] = perf_counter() - wait_start
+            _digest(attempt_path, attempt_pin)
+            _source_gate(root, plan["source_revision"])
     if action == "prepare" and manifest["prepare_rl"]:
         names = dict.fromkeys(source for group in rl_accounting.SOURCES.values() for source in group)
         result["prepared_rl_source_fingerprints"] = _fixed_rl_manifest_pins(root, base, names)
@@ -1300,9 +1349,12 @@ def main(argv=None):
     parser.add_argument("--approval-sha256")
     parser.add_argument("--allow-downloads", action="store_true", help="authorize network-enabled fresh cache preparation only")
     parser.add_argument("--isolated-offline", action="store_true", help="attest external network-off, no-secrets isolation and immutable inputs")
+    parser.add_argument("--wait-for-pretraining", action="store_true",
+                        help="on an approved exploration train, wait for stdin byte '1' after verifying inputs")
     args = parser.parse_args(argv)
     try:
-        require(args.execute or not any((args.allow_downloads, args.isolated_offline, args.approval, args.approval_sha256)),
+        require(args.execute or not any((args.allow_downloads, args.isolated_offline, args.approval, args.approval_sha256,
+                                         args.wait_for_pretraining)),
                 "authorization flags require --execute")
         manifest_path = args.manifest.resolve(strict=True)
         manifest, manifest_sha = _json_artifact(manifest_path)
@@ -1310,7 +1362,8 @@ def main(argv=None):
         if args.execute:
             approval = args.approval.resolve(strict=True) if args.approval else None
             result = execute(plan, manifest, manifest_sha, approval, args.approval_sha256,
-                             allow_downloads=args.allow_downloads, isolated_offline=args.isolated_offline)
+                             allow_downloads=args.allow_downloads, isolated_offline=args.isolated_offline,
+                             wait_for_pretraining=args.wait_for_pretraining)
         elif args.plan_rl_sft_replay is not None:
             result = _plan_rl_sft_replay(plan, manifest, args.plan_rl_sft_replay)
         else:

@@ -1,6 +1,7 @@
 """Validate manifests and render commands without training, benchmarking, or network access."""
 
 from copy import deepcopy
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import sys
 import time
 import unittest
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts import experiment as ex
 from scripts.diagnostics import decision
@@ -523,6 +524,85 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(attempt["approval_sha256"], result["approval_sha256"])
         self.assertEqual(result["approval_sha256"], approval_sha)
         self.assertFalse(result["selection_bound"])
+
+    def test_pretraining_admission_waits_after_verified_inputs_and_refuses_other_scopes(self):
+        manifest = self.manifest | {"selection_bound": False}
+        plan = render(manifest)
+        manifest_sha = "a" * 64
+        approval = self.tmp / "approval.json"
+        ordinary = dict(schema_version=1, scope=ex.APPROVAL_SCOPE, manifest_sha256=manifest_sha,
+                        operator="Operator", reviewer="Reviewer", basis="Synthetic timing evidence",
+                        checks=dict.fromkeys(ex.APPROVAL_CHECKS["train"], True),
+                        occupied_gpu_seconds=7, release_reserve_gpu_seconds=8)
+        with patch.object(ex, "_run") as run:
+            with self.assertRaisesRegex(ValueError, "requires an explicit development exploration train approval"):
+                ex.execute(plan, manifest, manifest_sha, approval, write_json(approval, ordinary), wait_for_pretraining=True)
+            run.assert_not_called()
+
+        exploratory = ordinary | {"scope": ex.DEVELOPMENT_EXPLORATION_SCOPE, "release_reserve_gpu_seconds": None,
+                                  "checks": dict.fromkeys(ex.DEVELOPMENT_EXPLORATION_CHECKS, True)}
+        approval_pin = write_json(approval, exploratory)
+        base = Path(plan["cache_dir"])
+        canonical = self.tmp / "operator-staged.parquet"
+        canonical.touch()
+        raw = base / "raw" / "fixture.parquet"
+        raw.parent.mkdir(parents=True)
+        raw.symlink_to(canonical)
+        built = base / "data" / "fixture" / "part.parquet"
+        expected = "e" * 64
+        for byte in (b"", b"0", b"1"):
+            with self.subTest(byte=byte):
+                evidence = self.tmp / f"barrier-{byte.hex()}"
+                draft = manifest | {"evidence_dir": str(evidence)}
+                plan = render(draft)
+                events = []
+                ready = io.StringIO()
+
+                def recipe(*_):
+                    events.append("recipe")
+                    write_json(evidence / "recipe.json", {"status": "passed", "repository_inputs": {"status": "passed"},
+                        "raw_inputs": {"status": "passed", "files": {"raw/fixture.parquet": {
+                            "status": "passed", "sha256": expected, "observed_sha256": expected}}},
+                        "exposure": {"status": "passed"}})
+                    return 1
+
+                def verify(*_):
+                    events.append("verify")
+                    return [str(built)]
+
+                def admit(size):
+                    self.assertEqual(size, 1)
+                    events.append("admit")
+                    self.assertTrue(ready.getvalue().startswith("PRETRAIN_ADMISSION_READY "))
+                    return byte
+
+                def train(*_):
+                    events.append("train")
+                    return []
+
+                with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                        patch.object(ex, "_runtime_gate", return_value=({}, None)), patch.object(ex, "_run", side_effect=recipe), \
+                        patch.object(ex, "_verify_built", side_effect=verify), patch.object(ex, "_train_action", side_effect=train), \
+                        patch.object(ex.sys, "stdin", buffer=Mock(read=admit)), patch.object(ex.sys, "stdout", ready):
+                    if byte == b"1":
+                        result = ex.execute(plan, draft, manifest_sha, approval, approval_pin, wait_for_pretraining=True)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "supervisor byte '1'; no training started"):
+                            ex.execute(plan, draft, manifest_sha, approval, approval_pin, wait_for_pretraining=True)
+                self.assertEqual(events, ["recipe", "verify", "admit"] + (["train"] if byte == b"1" else []))
+                [line] = ready.getvalue().splitlines()
+                binding = json.loads(line.removeprefix("PRETRAIN_ADMISSION_READY "))
+                report = evidence / "pretrain-admission.json"
+                self.assertEqual(binding, {"path": str(report), "sha256": ex.sha256(report)})
+                data = decision.read_object(report)
+                self.assertEqual(data["raw_paths"], [{"path": str(raw), "canonical_path": str(canonical)}])
+                self.assertEqual(data["built_paths"], [{"path": str(built), "canonical_path": str(built)}])
+                self.assertEqual(data["lock_sha256"], plan["lock_sha256"])
+                self.assertTrue(decision.read_object(evidence / "attempt.json")["wait_for_pretraining"])
+                if byte == b"1":
+                    self.assertEqual(result["pretrain_admission"], binding)
+                else:
+                    self.assertFalse((evidence / "result.json").exists())
 
     def _pinned_checkpoint(self, *, kind="sft", matrix_optimizer="muon"):
         """Make a synthetic checkpoint reference for render and provenance rejection tests."""
