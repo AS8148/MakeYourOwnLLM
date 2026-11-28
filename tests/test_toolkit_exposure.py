@@ -110,6 +110,35 @@ class ExposureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "differs from stock tensors"):
                     trace_batches(stage="base", layout=layout, horizon=1, max_batches=1, rank_factory=make)
 
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_pt_staging_pins_cuda_device_forms_and_preserves_stream(self):
+        def source(*_):
+            for group in range(4):
+                doc = " ".join(str(i) for i in range(4 * group + 1, 4 * group + 5))
+                yield [doc], {"pq_idx": 0, "rg_idx": group, "epoch": 1}
+
+        def batches(device):
+            loader = dataloader.tokenizing_distributed_data_loader_with_state_bos_bestfit(
+                PTTokens(), 1, 4, "train", [("example", 1.0)], device=device, buffer_size=1,
+            )
+            # The loader reuses the device buffer. Snapshot on the same stream
+            # without synchronizing between batches.
+            return [(x.clone(), y.clone(), state) for x, y, state in islice(loader, 4)]
+
+        with patch.object(dataloader, "_source_batches", side_effect=source):
+            cpu = batches(torch.device("cpu"))
+            for device in ("cuda", torch.device("cuda"), torch.device("cuda", torch.cuda.current_device())):
+                with self.subTest(device=repr(device)):
+                    with patch.object(torch, "empty", wraps=torch.empty) as allocate:
+                        cuda = batches(device)
+                    self.assertEqual([call.kwargs["pin_memory"] for call in allocate.call_args_list
+                                      if "pin_memory" in call.kwargs], [True])
+                    for (cx, cy, cs), (gx, gy, gs) in zip(cpu, cuda, strict=True):
+                        self.assertEqual((gx.device.type, gy.device.type), ("cuda", "cuda"))
+                        self.assertTrue(torch.equal(cx, gx.cpu()))
+                        self.assertTrue(torch.equal(cy, gy.cpu()))
+                        self.assertEqual(cs, gs)
+
     def test_resumed_stock_loader_advances_past_saved_group(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"NANOCHAT_BASE_DIR": tmp}):
             root = Path(tmp) / "data/example/train"

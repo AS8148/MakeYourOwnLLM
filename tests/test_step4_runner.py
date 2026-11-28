@@ -106,7 +106,7 @@ class RunnerTests(unittest.TestCase):
             ("C7", 717226992, {"n-kv-head": "2", "mlp-type": "swiglu"}),
             ("C8", 499386264, {"depth": "10", "aspect-ratio": "64", "n-kv-head": "5"}),
             ("C9", 773851824, {"full-depth-cycle": True}),
-            ("C10", 710150832, {"window-pattern": "SSSL", "depth": "12", "aspect-ratio": "64"}),
+            ("C10", 710233776, {"window-pattern": "SSSL", "depth": "12", "aspect-ratio": "64"}),
             ("C11", 773851824, {"laplacian-heads": "3"}),
         )
         lock = decision.read_object(ex.ROOT / ex.LOCK)
@@ -137,8 +137,8 @@ class RunnerTests(unittest.TestCase):
                     self.assertEqual(pt_steps, 671)
                     self.assertEqual(plan["model_config"]["window_pattern"], "SSSL")
                     self.assertEqual(base["positions"], 351_797_248)
-                    self.assertEqual(base["flops"], 249_829_108_362_510_336)
-                    self.assertEqual(sft["flops"], 2_955_318_252_797_952)
+                    self.assertEqual(base["flops"], 249_858_287_833_448_448)
+                    self.assertEqual(sft["flops"], 2_955_663_427_239_936)
                 if candidate == "C11":
                     self.assertEqual(plan["model_config"]["laplacian_heads"], 3)
                     self.assertNotIn("--laplacian-heads", sft["argv"])
@@ -201,7 +201,7 @@ class RunnerTests(unittest.TestCase):
         manifest["pt"]["from_lineage_cap"] = True
         per_update = f * 524288
         manifest["lineage_cap_flops"] = 3 * per_update + 127 * 32768 * f + 11
-        manifest["pt"]["observe"] = {"telemetry": {"start": 1, "steps": 2}, "consumed_max_steps": 3}
+        manifest["pt"]["observe"] = {"telemetry": {"start": 1, "steps": 2, "update_elements": 64}, "consumed_max_steps": 3}
         manifest["pt"]["matrix_lr"] = 0.013
         plan = render(manifest)
         base, sft = plan["stages"]
@@ -217,9 +217,13 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(flag(base["argv"], "matrix-lr"), "0.013")
         self.assertEqual(base["user_config"]["matrix_lr"], 0.013)
         self.assertEqual(flag(base["argv"], "telemetry"), str(Path(plan["evidence_dir"]) / "base-metrics.jsonl"))
+        self.assertEqual(flag(base["argv"], "telemetry-update-elements"), "64")
+        self.assertEqual(base["user_config"]["telemetry_update_elements"], 64)
         self.assertEqual(flag(base["argv"], "consumed-max-steps"), "3")
         self.assertEqual(flag(base["argv"], "diagnostics-run-id"), plan["run_id"])
         self.assertNotIn("--telemetry", sft["argv"])
+        with self.assertRaisesRegex(ValueError, "telemetry update_elements must be at most 4096"):
+            render(manifest | {"pt": manifest["pt"] | {"observe": {"telemetry": {"start": 1, "steps": 2, "update_elements": 4097}}}})
         with self.assertRaisesRegex(ValueError, "matrix_lr must be finite and positive"):
             render(manifest | {"pt": manifest["pt"] | {"matrix_lr": float("inf")}})
         manifest["sft"]["device_batch_size"] = 3
@@ -260,8 +264,8 @@ class RunnerTests(unittest.TestCase):
         plan = render(self.manifest | {"candidate": "C10", "pt": pt})
         base, sft = plan["stages"]
         self.assertEqual(base["positions"], 322_961_408)
-        self.assertEqual(base["flops"], 229_351_312_595_091_456)
-        self.assertEqual(sft["flops"], 2_955_318_252_797_952)
+        self.assertEqual(base["flops"], 229_378_100_306_116_608)
+        self.assertEqual(sft["flops"], 2_955_663_427_239_936)
         with self.assertRaisesRegex(ValueError, "C10 training requires native window backend FA3"):
             ex.execute(plan, self.manifest, "a" * 64, None, None)
 

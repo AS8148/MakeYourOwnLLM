@@ -478,7 +478,7 @@ class GPT(nn.Module):
         assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S and L."
         # Map characters to window sizes
         long_window = config.sequence_len
-        short_window = -(-long_window // 4 // 128) * 128  # ceil to FA3 tile size (2048 -> 768)
+        short_window = -(-long_window // 4 // 128) * 128  # round quarter context up to a multiple of 128
         char_to_window = {
             "L": (long_window, 0),
             "S": (short_window, 0),
@@ -495,13 +495,21 @@ class GPT(nn.Module):
     def get_device(self):
         return self.transformer.wte.weight.device
 
+    def _ledger_attention_width(self, left, tokens):
+        if left < 0:
+            return tokens
+        # A local left radius excludes the current key. Keep the long-window
+        # ledger capped at the configured context as in the course baseline.
+        return min(tokens, left + (left < self.config.sequence_len))
+
     def estimate_flops(self):
         """
         Return the estimated FLOPs per token for the model (forward + backward).
         Each matmul weight parameter contributes 2 FLOPs (multiply *, accumulate +) in forward, and 2X that in backward => 2+4=6.
         Cleanest explanation of this: https://medium.com/@dzmitrybahdanau/the-flops-calculus-of-language-model-training-3b19c1f025e4
-        On top of that, 12 * h * q * effective_seq_len accounts for key @ query matmul flops inside attention.
-        With sliding windows, effective_seq_len varies per layer (capped by window size).
+        The course convention charges 12 * h * q * effective_seq_len for QK and AV
+        across forward and backward. Use the maximum key count, including the current
+        token, rather than a causal average or a count of physical kernel operations.
         Ref: https://arxiv.org/abs/2204.02311 (PaLM paper).
         This is ~1% off from the exact formulas of Chinchilla paper, the difference is:
         - Chinchilla counts the embedding layer as flops (? weird, it's just a lookup => we ignore)
@@ -509,11 +517,7 @@ class GPT(nn.Module):
         """
         h, q, t = self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
         # Sum attention FLOPs per layer, accounting for sliding window
-        attn_flops = 0
-        for window_size in self.window_sizes:
-            window = window_size[0]  # (left, right) tuple, we use left
-            effective_seq = t if window < 0 else min(window, t)
-            attn_flops += 12 * h * q * effective_seq
+        attn_flops = 12 * h * q * sum(self._ledger_attention_width(left, t) for left, _ in self.window_sizes)
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
         return num_flops_per_token
 
@@ -534,21 +538,21 @@ class GPT(nn.Module):
     def estimate_decode_flops(self, context_len):
         """
         Forward FLOPs to decode one token at a given context length during inference:
-        2 FLOPs per matmul param, plus attention over min(context, window) per layer.
+        2 FLOPs per matmul param, plus attention over retained keys (including the current token).
         """
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
-        attn_flops = sum(4 * h * q * min(context_len, window) for window, _ in self.window_sizes)
+        attn_flops = 4 * h * q * sum(self._ledger_attention_width(left, context_len) for left, _ in self.window_sizes)
         decode_flops = 2 * self.num_matmul_params() + attn_flops
         return decode_flops
 
     def estimate_prefill_flops(self, num_tokens):
-        """Forward FLOPs to prefill a prompt: causal, so token t attends to min(t, window)."""
+        """Forward FLOPs to prefill a prompt, counting the causal pairs in each window."""
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
         attn_flops = 0
-        for window, _ in self.window_sizes:
-            w = min(window, num_tokens)
+        for left, _ in self.window_sizes:
+            w = self._ledger_attention_width(left, num_tokens)
             attended_tokens = w * (w + 1) // 2 + (num_tokens - w) * w # ramp up to w, then flat
             attn_flops += 4 * h * q * attended_tokens
         prefill_flops = 2 * self.num_matmul_params() * num_tokens + attn_flops
@@ -561,13 +565,12 @@ class GPT(nn.Module):
         return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
 
     def kv_read_bytes(self, context_len):
-        """Bytes of KV cache *read* by one decode step at a given context length, per row.
-        Sliding window layers only attend to (and read) the last `window` tokens."""
+        """Logical bytes of retained KV per decode step and row, not physical memory traffic."""
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = COMPUTE_DTYPE.itemsize
         total = 0
-        for window, _ in self.window_sizes:
-            total += 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes * min(context_len, window)
+        for left, _ in self.window_sizes:
+            total += 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes * self._ledger_attention_width(left, context_len)
         return total
 
     def num_scaling_params(self):

@@ -654,7 +654,126 @@ def _launch_binding(base, entry, panel, revision, ident, expected_run=None, meta
             "official evaluator launch receipt does not bind the resolved checkpoint and outputs")
     return launch
 
-def _arm(base, entry, panel, revision):
+
+_SEED_CHECKPOINT_PINS = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
+
+
+def _seed_ledger(meta, ident):
+    kind, tag, step = ident.split(":")
+    step = int(step)
+    ledger = (meta.get("compute_ledger") or {}).get("stages")
+    require(isinstance(ledger, list) and ledger and step > 0, "seed evidence requires a trained checkpoint ledger")
+    tail = ledger[-1]
+    require((tail.get("stage"), tail.get("model_tag"), tail.get("step")) ==
+            ("base_train" if kind == "base" else kind, tag, step)
+            and meta.get("step", tail["step"] if kind == "rl" else None) == step,
+            "seed evidence metadata does not identify the checkpoint's ledger endpoint")
+    return ledger
+
+
+def _fresh_seed(meta, checkpoint, seed):
+    ledger = _seed_ledger(meta, checkpoint["checkpoint_id"])
+    flags = meta.get("user_config") or {}
+    saved = flags.get("seed")
+    actual = 42 if saved is None else saved  # The stock trainer records null when using its default.
+    require(checkpoint["checkpoint_id"].startswith("base:") and len(ledger) == 1
+            and type(flags.get("resume_from_step")) is int and flags["resume_from_step"] == -1
+            and flags.get("init_from") is None and ledger[0].get("init_from") is None,
+            "independent seed evidence requires fresh pretraining, not a resumed or inherited initialization")
+    require("seed" in flags and type(actual) is int and actual == seed,
+            f"checkpoint metadata does not bind the declared initialization seed {seed}")
+    return {k: checkpoint[k] for k in _SEED_CHECKPOINT_PINS}
+
+
+def _seed_metadata(base, origin, checkpoint, path):
+    # Native paths work in place; the existing stage-archive convention also allows relocation.
+    archive = next((row for row in origin.get("stages", [])
+                    if row.get("checkpoint_id") == checkpoint["checkpoint_id"]), None)
+    if archive is not None:
+        require(all(archive.get(k) == checkpoint[k] for k in _SEED_CHECKPOINT_PINS),
+                "seed archive differs from the completed runner checkpoint pins")
+        path = base / archive["metadata"]
+    return _pinned_receipt(path, checkpoint["metadata_sha256"], kind="seed metadata")
+
+
+def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache):
+    """Follow a pinned native fork to the PT checkpoint that actually initialized its weights."""
+    from .release import SEAL_SHA256
+
+    result = _cached_receipt(base, origin, cache)
+    attempt = _artifact_object(base, origin, "attempt")
+    plan = attempt["plan"]
+    action = result.get("action")
+    require(result.get("schema_version") == 1 and result.get("scope") == "completed_explicit_experiment_launch"
+            and action in ("train", "sft", "rl") and result.get("source_revision") == revision
+            and result.get("lock_sha256") == SEAL_SHA256 and type(result.get("seed")) is int and result["seed"] == seed
+            and attempt.get("scope") == "attempt_not_completion_evidence"
+            and plan.get("scope") == "resolved_plan_not_execution_evidence" and type(plan.get("seed")) is int
+            and all(digest(result.get(k)) and result[k] == attempt.get(k) for k in ("manifest_sha256", "approval_sha256"))
+            and all(result.get(k) == plan.get(k) for k in ("schema_version", "action", "run_id", "source_revision",
+                    "cache_dir", "lock_sha256", "candidate", "seed", "layout", "model_config"))
+            and all(plan.get(k) == protocol[k] for k in ("tokenizer_sha256", "token_bytes_sha256")),
+            f"paired seed origin does not bind a completed native launch and attempt for seed {seed}")
+    records = result["checkpoints"]
+    require([row["checkpoint_id"].split(":")[0] for row in records] == {
+                "train": ["base", "sft"], "sft": ["sft"], "rl": ["rl"]}[action]
+            and all(checkpoint_id(row.get("checkpoint_id")) and digest(row.get("checkpoint_sha256"))
+                    and digest(row.get("metadata_sha256")) for row in records)
+            and sum(all(row.get(k) == checkpoint[k] for k in _SEED_CHECKPOINT_PINS) for row in records) == 1
+            and meta.get("model_config") == plan["model_config"],
+            "paired seed origin does not bind the scored checkpoint and metadata")
+    ledger = _seed_ledger(meta, checkpoint["checkpoint_id"])
+    stages = plan.get("stages", [])
+    require(action == "rl" or [stage.get("checkpoint_id") for stage in stages] ==
+            [row["checkpoint_id"] for row in records], "paired seed attempt stage IDs differ from the completed launch")
+    if action == "train":
+        pt = records[0]
+        pt_id = pt["checkpoint_id"]
+        require(plan.get("parent") is None and stages[0].get("parent") is None
+                and type(stages[0]["user_config"].get("seed")) is int and stages[0]["user_config"]["seed"] == seed,
+                "paired seed origin requires a fresh PT attempt with the declared seed")
+        if checkpoint["checkpoint_id"] == pt_id:
+            return _fresh_seed(meta, pt, seed)
+        _, tag, step = pt_id.split(":")
+        require(tag not in (".", "..") and stages[1].get("parent") == ledger[-1].get("parent") == pt_id,
+                "paired SFT seed origin does not bind its native PT parent")
+        path = Path(plan["cache_dir"]) / "base_checkpoints" / tag / f"meta_{int(step):06d}.json"
+        pt_meta = _seed_metadata(base, origin, pt, path)
+        require(pt_meta.get("model_config") == plan["model_config"] and _seed_ledger(pt_meta, pt_id) == ledger[:-1],
+                "paired SFT metadata differs from its pinned PT lineage")
+        return _fresh_seed(pt_meta, pt, seed)
+
+    parent, parent_origin = plan.get("parent"), origin.get("parent")
+    require(isinstance(parent, dict) and isinstance(parent_origin, dict)
+            and checkpoint_id(parent.get("checkpoint_id")) and digest(parent.get("result_sha256"))
+            and parent["result_sha256"] == parent_origin.get("receipt_sha256")
+            and ledger[-1].get("parent") == parent["checkpoint_id"]
+            and (action == "rl" or stages[0].get("parent") == parent["checkpoint_id"]),
+            "paired fork seed origin requires the native attempt's exact pinned parent result and attempt")
+    parent_meta = _seed_metadata(base, parent_origin, parent, Path(parent["metadata_file"]))
+    require(_seed_ledger(parent_meta, parent["checkpoint_id"]) == ledger[:-1],
+            "paired fork metadata differs from its pinned parent lineage")
+    return _native_seed(base, parent_origin, parent, parent_meta, seed, revision, protocol, cache)
+
+
+def _arm_seed(base, entry, arm, launch, seed, revision, cache):
+    path = base / entry["metadata"] if "metadata" in entry else Path(launch["before"]["metadata"]["path"])
+    require(entry.get("metadata_sha256", arm["metadata_sha256"]) == arm["metadata_sha256"],
+            "paired seed metadata pin differs from the official launch")
+    meta = _pinned_receipt(path, arm["metadata_sha256"], kind="seed metadata")
+    if "origin" not in entry:
+        require(arm["checkpoint_id"].startswith("base:"), "multi-seed scores for derived checkpoints require a pinned native origin")
+        return {"seed": seed, "basis": "fresh_pt_checkpoint_metadata",
+                "initialization_checkpoint": _fresh_seed(meta, arm, seed)}
+    origin = entry["origin"]
+    initialization = _native_seed(base, origin, arm, meta, seed, revision, arm["source_and_tokenizer"],
+                                  cache if cache is not None else {})
+    return {"seed": seed, "basis": "completed_native_training_ancestry",
+            "receipt_sha256": origin["receipt_sha256"], "attempt_sha256": origin["attempt_sha256"],
+            "initialization_checkpoint": initialization}
+
+
+def _arm(base, entry, panel, revision, *, seed=None, origin_cache=None):
     ident = entry.get("checkpoint_id")
     require(checkpoint_id(ident), "expected an explicit stage:tag:step")
     _layout(entry["layout"])
@@ -671,7 +790,7 @@ def _arm(base, entry, panel, revision):
     counts = validate_official(summary, rows)
     flops = summary["budget"]["total_flops"]
     require(number(flops), "invalid official lineage total")
-    return ({
+    arm = {
         "checkpoint_id": ident, "checkpoint_sha256": entry["checkpoint_sha256"],
         "metadata_sha256": launch["metadata_sha256"], "launch_sha256": entry["launch"]["receipt_sha256"],
         "source_and_tokenizer": {"scorer_sources_sha256": digest_json(launch["fixed_source_sha256"]),
@@ -683,7 +802,10 @@ def _arm(base, entry, panel, revision):
         "strata_binding": launch.get("strata_binding"), "model_context_tokens": launch.get("model_context_tokens"),
         **({"strata_bindings": launch["strata_bindings"]} if "strata_bindings" in launch else {}),
         "lineage_flops": flops, "meter": summary["summary"]["inference_tokens_per_problem"],
-    }, rows)
+    }
+    if seed is not None:
+        arm["training_seed_binding"] = _arm_seed(base, entry, arm, launch, seed, revision, origin_cache)
+    return arm, rows
 
 
 def _observed_label(label, item, family):
@@ -831,6 +953,7 @@ def _paired(args):
     arms = {}
     opponents = {}
     checkpoint_ids = set()
+    initialization_seeds, origin_cache = {}, {}
     layout = source_and_tokenizer = None
     transitions = {s: Counter() for s in SUBSETS}
     for pair in raw:
@@ -841,8 +964,10 @@ def _paired(args):
             arms[candidate["checkpoint_sha256"]] = (candidate, b)
             by_seed.append({"seed": pair["seed"], "reference": None, "candidate": candidate, "macro_delta": None})
             continue
-        ref, a = _arm(args.pairs.parent, reference, panel, config["source_revision"])
-        candidate, b = _arm(args.pairs.parent, pair["candidate"], panel, config["source_revision"])
+        seed = pair["seed"] if len(seeds) > 1 else None
+        ref, a = _arm(args.pairs.parent, reference, panel, config["source_revision"], seed=seed, origin_cache=origin_cache)
+        candidate, b = _arm(args.pairs.parent, pair["candidate"], panel, config["source_revision"],
+                            seed=seed, origin_cache=origin_cache)
         require(ref["checkpoint_id"] != candidate["checkpoint_id"], "a paired control must be distinct")
         for arm, rows in ((ref, a), (candidate, b)):
             if args.panel == "audit":
@@ -851,6 +976,10 @@ def _paired(args):
             require(text(arm["run_id"]) and arm["checkpoint_sha256"] not in arms and arm["checkpoint_id"] not in checkpoint_ids,
                     "checkpoint ID or bytes reused across arms or declared independent seeds")
             checkpoint_ids.add(arm["checkpoint_id"])
+            if seed is not None:
+                root = arm["training_seed_binding"]["initialization_checkpoint"]["checkpoint_sha256"]
+                require(initialization_seeds.setdefault(root, seed) == seed,
+                        "the same PT checkpoint bytes cannot support distinct initialization seeds")
             if layout is None:
                 layout = arm["layout"]
                 source_and_tokenizer = arm["source_and_tokenizer"]
@@ -903,10 +1032,17 @@ def _paired(args):
                    "item_interval_95": intervals["subsets"][s]} for s in SUBSETS}
     families = {f: {"delta": sum(r["families"][f] for r in by_seed) / len(seeds),
                     "item_interval_95": intervals["families"][f]} for f in ("math", "code")}
+    seed_provenance = "single_pair"
+    if len(seeds) > 1:
+        native = all(arm["training_seed_binding"]["basis"] == "completed_native_training_ancestry"
+                     for arm, _ in arms.values())
+        seed_provenance = "verified_native_ancestry" if native else "standalone_metadata_diagnostic"
     comparison = {
         "macro": {"delta": sum(scores) / len(scores), "item_interval_95": intervals["macro"]},
         "subsets": subsets, "families": families, "draws": DRAW_COUNT, "analysis_seed": BOOTSTRAP_SEED,
-        "method": "paired stratified percentile item bootstrap with IDs shared across training seeds",
+        "method": ("paired stratified percentile item bootstrap with IDs shared across seed-labeled pairs" if len(seeds) > 1
+                   else "paired stratified percentile item bootstrap"),
+        "training_seed_provenance": seed_provenance,
         "training_seed_delta_range": [min(scores), max(scores)] if len(seeds) > 1 else None,
         "limitations": "Conditional on scored checkpoints and panel; does not quantify training-seed uncertainty or correct for selection.",
     }
@@ -1421,7 +1557,7 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
     }, score
 
 
-_RECORDER_FLAGS = {"diagnostics_run_id", "telemetry", "telemetry_start", "telemetry_steps",
+_RECORDER_FLAGS = {"diagnostics_run_id", "telemetry", "telemetry_start", "telemetry_steps", "telemetry_update_elements",
                    "consumed_receipts", "consumed_max_steps", "consumed_terminal_only", "save_every"}
 _MATERIAL_MACRO_DELTA = .01
 

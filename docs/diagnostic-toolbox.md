@@ -39,6 +39,8 @@ For C10, use `--window-pattern SSSL` with neither cycling flag and resolve conte
 
 CPU math SDPA may count dense masked work. Report the difference from the logical ledger. To establish GPU feasibility and cost, qualify native FA3 at production shapes and measure training, prefill and decode on the selected backends.
 
+C10's ledger counts 257 retained keys for the native 256-left window, including the current token. The short CPU parity evidence is historical and not native launch qualification. Don't relabel a receipt made under the old 256-key ledger: regenerate the revision-bound C10 runtime and launch evidence, endpoint ledgers and D07 estimates, and any applicable RL preflight and closure receipts. The corrected arithmetic is not a timing or memory result.
+
 For native C10 launch qualification, put the rendered training plan's exact `.model_config` in a new JSON file and use the same visible hardware, BF16 and rank count as the planned training layout:
 
 ```bash
@@ -119,6 +121,21 @@ Repeat each consumed-receipt flag for all ranks. For first-rung C0/C1 PT, `--flo
 
 The tool recommends a position-matched follow-up only when the input descriptors and consumed prefix match, the endpoints consumed different numbers of positions, and their FLOP gap is within the declared tolerance. Investigate a verified prefix mismatch first.
 
+### Bounded PT context replay
+
+On the same active focused cache, both CPU replays matched the stock loader at their own geometry (`status: ok`; receipt SHA-256 prefixes `dd25ea711202d71a` for 1,024 and `3ff39ef636dfd7251` for 2,048). Each emitted 2,097,152 targets across four updates of 524,288 positions, on one rank with microbatch 2. Global sequence batch changed from 512 to 256, and accumulation from 256 to 128.
+
+| Exposure at equal positions | Context 1,024 | Context 2,048 |
+|---|---:|---:|
+| Worked FineMath, distinct complete locators | 48 | 83 |
+| Broad FineMath, distinct complete locators | 277 | 296 |
+| Broad CodeParrot, distinct complete locators | 60 | 121 |
+| Web, distinct complete locators | 2,972 | 2,376 |
+| Exact-fit FineMath, distinct complete locators | 5 | Unreached |
+| Total crops | 1,537 | 615 |
+
+Both narrow CodeParrot aliases were unreached. Packed source shares changed despite fixed mixture weights. This is an equal-position comparison of emitted exposure, not equal FLOPs, full-rung behavior, training consumption, or evidence of a speed or accuracy gain.
+
 ## D03 Stability and systems telemetry
 
 For existing stdout, use `telemetry --stage base_train --log FILE` or `--stage sft`. Native loss is an EMA of last-microbatch means, the reported LR is rounded, and successful/overflow updates are not known from those logs.
@@ -154,6 +171,8 @@ For selection, use two fresh emitted traces at the endpoint and the actual check
 
 Validation is a separate check. [`evaluate_bpb`](../nanochat/loss_eval.py) divides loss on valid positive-byte targets by `ln(2)` times the bytes of those same targets. Record comparable validation inputs; changing the SFT mixture can change its native validation roster. `--val-every -1` prevents SFT from scoring released rows during training; it does not suppress terminal BPB. Keep the official audit panel separate from both BPB and training (D05).
 
+The focused runner requests PT BPB at step 0, every 250 and terminal (10,485,760 positions per call), and SFT BPB at step 0, every 200 and terminal (5,242,880 positions per call). At one rank, microbatch 2 and context 1024 these are 5,120 and 2,560 forward batches per call, not counts of distinct originals or throughput measurements. V9/127 has only the initial and terminal SFT calls. Time validation separately for a quote. Neither stock weighted PT `val` nor native roster-dependent SFT `val` establishes independent families.
+
 ### Frozen checkpoint curves
 
 Before inspecting losses, pick the saved PT steps to compare and freeze a small common validation geometry. This reads the existing focused cache only: it verifies the active lock, mixture, tokenizer and byte map, recomputes the logical digests of declared validation parquet, and packs `val` through the stock single-rank loader. It never opens training files or `data/val`.
@@ -183,6 +202,79 @@ Compare at `completed_flops`, the exact integer charge at the saved scratch-PT s
 Use a single process and a freeze context of at least two tokens. Exact FLOP alignment does not establish a controlled comparison: each point records its resolved native seed (`null` means the stock default, 42), rank count, per-rank microbatch, global batch, training context, positions per update and accumulation. Exact pairs and early-to-late summaries list seed and packing differences; treat mismatches as descriptive only. Matching those fields does not certify identical consumed tensors or optimization schedules.
 
 Each point records `resumed_from_step`: `null` for a fresh run or the exact saved native restart boundary, including step zero if used. Any comparison involving a resumed point is descriptive even when the run ID, planned horizon, charged FLOPs, seed and packing agree. The resumed input cursor is approximate. Keep the observed BPB, denominators and exact completed ledger charge rather than attributing a difference to uninterrupted progress.
+
+### Cross-shard PT diagnostic
+
+[`pt_holdout.py`](../scripts/data_audit/pt_holdout.py) profiles the stock PT validation roster alongside uniform and shard/origin-stratified samples of the built train splits. With seed 0 and 4,096 sampled originals per alias, the stock and both alias-matched panels each have 6,441 rows. Stock spans only three initial raw shards, one per registry; `stratified_matched` spans all 78 approved raw shards, with 5,678 rows from later shards. This is measured coverage, not evidence of independence, and the stratified candidate is not held out from the current training corpus.
+
+In `stratified_matched`, 3,537 whole originals fit context 1,024. At 2,048 another 1,284 would fit, including 15 exact worked-math originals, 156 with a top-level function and its own logic, and two static code examples. These are unweighted original-length and static-signal counts: not packed exposure, gradients, throughput, scores or a recommendation to double context.
+
+**Verified against the focused corpus.** Full verification of the retained profile took 180.48 s with six readers in the measured environment (receipt SHA-256 `2033d877642f249828a0562ae9b2482f2c9641e6c6bb96740a54e62698bd6d6c`). All 6,441 stock validation rows and all 4,096 sampled fifth-shard Web documents, including the 2,000 matched to stock Web, had no exact or stock-normalized full-document match in focused PT train and no matching original or prefix in the canonical tokenizer feed under the implemented keys. The fifth-shard sample is not a holdout for an arm trained on that append.
+
+Both broader 6,441-row draws are wholly in current PT train. The tokenizer replay also matched 362 stratified and 397 uniform rows. Stratification reached 64 exact FineMath shards and 55 worked originals versus 43 and 35 for uniform. Use it to inspect breadth, not to estimate representative proportions or claim a loss improvement. A genuinely broader holdout from these rows would need exclusions in a separately built arm and fresh verification; the active locked corpus did not change.
+
+The published `pt-holdout-panels/fifth-four-shard-v1/panel.json` under the focused cache (SHA-256 `d144671552703ad6e3c1a09ae74a835963f88b3d8dceaedf089520244958f05a`) contains 4,096 originals for the **four-shard focused arm only**. Do not score the optional training arm that includes the append against that panel. The separate prospective `plan.json` (SHA-256 `0f1012c9c047a8b6b43599728b0752a50ab6925725cb4f86a12963d40ee38724`) selected 6,079 of the 6,441 stratified rows after excluding 362 Web tokenizer hits. That shortfall is a screen result, not a cap on use. The plan names seven replacement aliases; none was rebuilt or qualified. Neither artifact contains model scores.
+
+From the repository root, use the locked cache and a fresh profile output path. Include `--fifth-base "$FIFTH_CACHE"` only to profile the separately accepted five-shard FineWeb cache as well:
+
+```bash
+python -m scripts.data_audit.pt_holdout profile --base-dir "$CACHE" \
+  --sample-per-alias 4096 --seed 0 --output "$PT_PROFILE"
+python -m scripts.data_audit.pt_holdout verify --profile "$PT_PROFILE" \
+  --profile-sha256 "$PT_PROFILE_SHA256" --workers "$PT_SCAN_WORKERS" \
+  --output "$PT_VERIFICATION"
+```
+
+Set `$PT_SCAN_WORKERS` for the disk and CPU available (the default is one; the measured full scan used six). Reuse a trusted profile rather than rerunning raw provenance just to verify a new named arm.
+
+`verify` scans the focused arm by default. Pass one `--arm FILE` per additional training arm, with its name, cache (`base`), alias-to-weight `mixture` and alias-to-fingerprint `fingerprints`. A panel row qualifies for an exact-document diagnostic only with raw provenance and verified absence under the implemented exact/stock-normalized checks from every declared training corpus and the canonical tokenizer input replay. That does not exclude paraphrases or related families. Report both optimizer-only and joint exclusion counts, opportunities to remove rows and bytes by alias, and resulting panel underfill. Don't replace the canonical tokenizer.
+
+To publish only jointly verified rows, set `$PT_PANEL_DIR` to a new direct child of `$CACHE/pt-holdout-panels` and `$PT_PANEL` to the named panel in the receipts. Keep the requested and realized coverage alongside the output:
+
+```bash
+python -m scripts.data_audit.pt_holdout materialize --profile "$PT_PROFILE" \
+  --profile-sha256 "$PT_PROFILE_SHA256" --verification "$PT_VERIFICATION" \
+  --verification-sha256 "$PT_VERIFICATION_SHA256" --panel "$PT_PANEL" \
+  --output-dir "$PT_PANEL_DIR" --verified-subset
+```
+
+If the subset is empty, there is no loss panel to evaluate. For a nonempty panel and a compatible, explicitly pinned PT checkpoint, use the verified arm name from `panel.json` and its trusted SHA-256:
+
+```bash
+python -m scripts.data_audit.pt_holdout evaluate --panel-dir "$PT_PANEL_DIR" \
+  --panel-sha256 "$PT_PANEL_SHA256" --arm "$PT_ARM" \
+  --checkpoint-dir "$PT_CHECKPOINT_DIR" --step "$PT_STEP" \
+  --checkpoint-sha256 "$PT_CHECKPOINT_SHA256" --metadata-sha256 "$PT_METADATA_SHA256" \
+  --device "$LOSS_DEVICE" --sequence-length "$LOSS_CONTEXT" --batch-size "$LOSS_BATCH" \
+  --output "$EVIDENCE/pt-panel-bpb.json"
+```
+
+Use finite document-prefix BPB, not the native packed PT validation stream, for a materialized `val`-only panel. Keep checkpoint, metadata, panel and tokenizer pins; report per-alias documents, targets and bytes alongside any byte-weighted aggregate. Match length, batch and runtime across arms. The evaluator's metadata match does not authenticate what a checkpoint actually saw; a training-origin claim needs separately trusted step-zero ancestry and consumed-input captures through the measured boundary. A proposed exclusion plan does not alter the locked corpus or qualify a new arm for launch.
+
+### Screened SFT loss after RL
+
+This is a separate masked-loss diagnostic, not native SFT validation and not D05. [`sft_holdout.py`](../scripts/data_audit/sft_holdout.py) freezes corrected stock validation membership as an intentionally leaky control and screens a second stream of physical SFT validation rows against every physical train row of all 14 locked SFT aliases and all fixed RL train pools. It screens identities and conditioning, then uses recognized family keys and keeps at most one usable original per connected component. It does not screen earlier PT or prove that undetected families are disjoint. A row's eligibility for native SFT loss validation is separate from whether it was actually consumed there.
+
+At context 1024 and batch 2, the receipt retained 1,311 of 1,892 candidates: 851 from the stock roster and 460 optional Magicoder rows. It dropped 520 training identities, 19 recognized training-family matches, two ambiguous rows and 40 over context. The retained rows supplied 278,355 supervised targets, including 276,912 positive-byte targets. Four identified MBPP rows supply 263 targets and 528 bytes; identified math has no support. The other 1,307 rows are family-unresolved (847 math, 460 code). Separately screened alternatives from fixed RL validation did not fill that gap: two TinyGSM rows shared training templates and two MBPP rows were verified byte-for-byte in active SFT train. Neither source adds rows to this diagnostic.
+
+To reproduce the measured geometry from the repository root, set `$CACHE` to the locked cache and `$SFT_HOLDOUT` to a new direct child of `$CACHE/diagnostics/sft-holdout`:
+
+```bash
+python -m scripts.data_audit.sft_holdout --base-dir "$CACHE" \
+  --output-dir "$SFT_HOLDOUT" --context 1024 --batch-size 2
+```
+
+The measured receipt is `diagnostics/sft-holdout/context1024-batch2-v2/receipt.json` relative to the cache, SHA-256 `d96eaa62bc033b62976e674da468265fe840dc4f75d35bd0d37a1171a78ab6f0`. Preserve its bytes and both frozen stream files. Only after a fixed RL run has completed and [D06](#d06-fixed-rl-probes) has reconciled the sealed full stream, evaluate the exact parent and child on the same geometry:
+
+```bash
+python -m scripts.data_audit.sft_holdout --base-dir "$CACHE" \
+  --evaluate "$SFT_HOLDOUT" --receipt-sha256 "$SFT_HOLDOUT_SHA256" \
+  --rl-seal "$RL_SEAL" --rl-seal-sha256 "$RL_SEAL_SHA256" \
+  --rl-accounting "$RL_ACCOUNTING" --rl-accounting-sha256 "$RL_ACCOUNTING_SHA256" \
+  --device "$LOSS_DEVICE" --batch-size 2 --loss-output "$EVIDENCE/sft-heldout-loss.json"
+```
+
+Use the final D06 seal (`capture/manifest.json` for the runner), the reconciled `rl-accounting.json` and their trusted SHA-256 pins. Record device and observed dtype. Read `rl_minus_parent` separately on each stream by alias, registry, domain and `domain_scope`/`registry_scope`; pair each nats/target or BPB delta with its supervised targets and positive-byte denominators. Report a zero-support group as unsupported, not a tie. The `all` diagnostic group mixes evidence scopes. Do not compare its absolute loss with stock to infer transfer: membership differs. The comparison of interest is the change from parent to RL on identical rows and masks within each group.
 
 ## D05 Greedy evaluation and uncertainty
 

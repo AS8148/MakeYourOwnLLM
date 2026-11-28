@@ -731,6 +731,18 @@ class CandidateModelsTest(unittest.TestCase):
                                  window_pattern="SSSL", vocab_size=tokenizer.get_vocab_size())
         model = make_model(cfg, active=True).eval()
         self.assertEqual(model.window_sizes, [(256, 0)] * 3 + [(1024, 0)])
+        width = cfg.n_embd
+        weights = model.num_matmul_params()
+        self.assertEqual(model.estimate_flops(), 6 * weights + 12 * width * (3 * 257 + 1024))
+        kv_bytes = model.kv_bytes_per_token() // cfg.n_layer
+        for tokens in (256, 257, 258, 259, 1025):
+            with self.subTest(tokens=tokens):
+                retained_keys = 3 * min(tokens, 257) + min(tokens, 1024)
+                self.assertEqual(model.estimate_decode_flops(tokens), 2 * weights + 4 * width * retained_keys)
+                self.assertEqual(model.kv_read_bytes(tokens), kv_bytes * retained_keys)
+                expected_pairs = sum(3 * min(t, 257) + min(t, 1024) for t in range(1, tokens + 1))
+                self.assertEqual(model.estimate_prefill_flops(tokens),
+                                 2 * weights * tokens + 4 * width * expected_pairs)
         ids = torch.randint(cfg.vocab_size, (1, 259), generator=torch.Generator().manual_seed(101))
         other = ids.flip(dims=(1,))
         sdpa = nn.functional.scaled_dot_product_attention

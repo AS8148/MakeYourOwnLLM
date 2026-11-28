@@ -660,12 +660,14 @@ def _expected_domain(done, budget):
 
 
 def _geometry(model, config):
+    from .release import _window_key_limit
+
     _require(model["config"] == config, "RL estimator model config differs from final checkpoint")
     seq, width, heads = (config[key] for key in ("sequence_len", "n_embd", "n_head"))
     weights, windows = model["official_matmul_parameters"], model["windows_left_distance"]
     _require(all(_int(n, 1) for n in (seq, width, heads, weights)) and width % heads == 0 and windows
-             and len(windows) == config["n_layer"] and all(_int(w) for w in windows), "invalid RL model cost geometry")
-    unit = 6 * weights + 12 * width * sum(min(w, seq) for w in windows)
+             and len(windows) == config["n_layer"] and all(_int(w, -1) for w in windows), "invalid RL model cost geometry")
+    unit = 6 * weights + 12 * width * sum(seq if w < 0 else min(seq, _window_key_limit(w, seq)) for w in windows)
     return [seq, width, heads, weights, windows], unit
 
 

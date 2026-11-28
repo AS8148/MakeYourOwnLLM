@@ -2,11 +2,15 @@
 
 from dataclasses import asdict
 from hashlib import sha256
+import io
 import json
 import math
 import os
 from pathlib import Path
+import runpy
+import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -294,6 +298,31 @@ class Step4TrainingChainTest(unittest.TestCase):
                              [(slot, owners[slot]) for slot in slots])
             self.assertTrue(all(math.isfinite(v[k]) and v[k] >= 0 for v in visits
                                 for k in ("output_rms", "residual_change_rms")))
+
+    def test_native_sft_rejects_sequence_lengths_outside_parent_context(self):
+        model = SimpleNamespace(config=SimpleNamespace(sequence_len=CONTEXT))
+        for params, meta, invalid in (
+            (["--max-seq-len", str(CONTEXT + 1)], {"max_seq_len": CONTEXT}, CONTEXT + 1),
+            ([], {"max_seq_len": CONTEXT + 1}, CONTEXT + 1),
+            (["--max-seq-len", "1"], {"max_seq_len": CONTEXT}, 1),
+            ([], {"max_seq_len": 1}, 1),
+            ([], {"max_seq_len": 0}, 0),
+        ):
+            stderr = io.StringIO()
+            with (
+                self.subTest(params=params, meta=meta),
+                patch.dict(os.environ),
+                patch.object(sys, "argv", ["chat_sft", "--device-type", "cpu", *params]),
+                patch("nanochat.common.compute_init", return_value=(False, 0, 0, 1, torch.device("cpu"))),
+                patch("nanochat.checkpoint_manager.load_model", return_value=(model, None, meta)),
+                patch("torch.compile") as compile_model,
+                patch("sys.stderr", stderr),
+                self.assertRaises(SystemExit) as exit_status,
+            ):
+                runpy.run_module("scripts.chat_sft", run_name="__main__")
+            self.assertEqual(exit_status.exception.code, 2)
+            self.assertIn(f"parent model context ({CONTEXT}); got {invalid}", stderr.getvalue())
+            compile_model.assert_not_called()
 
     def test_c5_stock_pt_to_warm_sft(self):
         self._assert_stock_pt_to_sft(

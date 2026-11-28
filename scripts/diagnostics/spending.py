@@ -56,7 +56,7 @@ def _workload(plan):
                "save_every": s["user_config"].get("save_every"),
                "capture_terminal_only": s["user_config"].get("consumed_terminal_only"),
                "observers": sorted(k for k in s["user_config"] if k in _STEADY_OBSERVERS),
-               "telemetry": {k: s["user_config"][k] for k in ("telemetry_start", "telemetry_steps")
+               "telemetry": {k: s["user_config"][k] for k in ("telemetry_start", "telemetry_steps", "telemetry_update_elements")
                              if k in s["user_config"]}} for s in plan["stages"]]
     return digest_json({k: plan[k] for k in ("source_revision", "lock_sha256", "layout", "candidate",
                                               "tokenizer_sha256", "token_bytes_sha256")} | plan_controls(plan)
