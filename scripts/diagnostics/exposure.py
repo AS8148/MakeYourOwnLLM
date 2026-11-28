@@ -44,8 +44,8 @@ def _sha_valid(value):
 
 
 def _array_sha256(array, dtype):
-    # Include dtype and dimensions so different interpretations cannot alias. Hash
-    # the exact immediate value, before the stock PT loader reuses its X/Y storage.
+    # Include dtype and shape so identical bytes with different layouts hash differently.
+    # Hash before the stock PT loader reuses its X/Y storage.
     little_endian = array.astype(array.dtype.newbyteorder("<"), copy=False)
     h = sha256(_json_bytes([dtype, list(array.shape)]))
     h.update(b"\0")
@@ -164,7 +164,7 @@ class _Attribution:
 
 
 def _pt_batches(tokenizer, mixture, layout, rank, resume, *, buffer_size=1000, tokenizer_batch_size=128):
-    """Extend the built audit's capture/reconciliation to arbitrary observed horizons and ranks."""
+    """Capture and reconcile stock PT batches for one rank; trace_batches aligns ranks and applies horizons."""
     import numpy as np
 
     from nanochat import dataloader
@@ -410,7 +410,7 @@ def _snapshot(attribution, buffer, stage, totals, batches, layout):
 
 
 def trace_batches(*, stage, layout, horizon, max_batches, rank_factory, milestones=(), start_batch=1, origin_step=0):
-    """Produce rank-aligned, measured emitted evidence; stage consumption is not witnessed here."""
+    """Record what each loader rank emits. This does not show what training consumed."""
     endpoints = sorted(set(milestones) | {horizon})
     if (type(horizon) is not int or horizon <= 0 or type(max_batches) is not int or max_batches <= 0
             or not 1 <= start_batch <= max_batches or any(not 0 < m <= horizon for m in endpoints)):
@@ -463,7 +463,7 @@ def trace_batches(*, stage, layout, horizon, max_batches, rank_factory, mileston
 
 
 class ConsumedReceipt:
-    """Optional opt-in boundary recorder: observe before buffer reuse, commit after each loop step."""
+    """Capture batches before buffer reuse and commit them after each loop step."""
 
     def __init__(self, *, stage, rank, layout, start_step, run_id, source_revision, inputs_sha256):
         if (stage not in {"base", "sft"} or not 0 <= rank < layout.world_size or type(start_step) is not int
@@ -539,7 +539,7 @@ def _validate_batch_digest(digest, stage):
 
 
 def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, inputs_sha256=None, emitted_per_rank=None):
-    """Validate each rank capture, retaining its digests only when there is no emitted trace to verify against."""
+    """Validate each rank capture. Retain its digests only if no emitted trace is available for comparison."""
     step = checkpoint["step"]
     if (not _sha_valid(checkpoint.get("model_sha256")) or not _sha_valid(checkpoint.get("meta_sha256"))
             or (inputs_sha256 is not None and not _sha_valid(inputs_sha256))):
@@ -586,7 +586,7 @@ def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, 
 
 
 def _compare_fresh_captures(left, right, left_layout, right_layout):
-    """Compare exact common exposure from already captured tensors; do not reread the corpus."""
+    """Compare the common exposure prefix from captured tensor digests without rereading the corpus."""
     a, a_ranks = left
     b, b_ranks = right
     if a["start_step"] != 0 or b["start_step"] != 0:
@@ -866,8 +866,8 @@ class _ConsumedWriter:
             except Exception as exc:
                 error = f"consumed receipt binding for step {step}: {exc}"
 
-        # Publish rank-zero hashes in the same collective as the rank-local save
-        # and input-validation outcomes. No rank writes a receipt after a failed save.
+        # Send rank zero's hashes with all ranks' save and validation results.
+        # A failed save stops every rank before any receipt is written.
         outcomes = gather((error, binding))
         check_errors(item[0] for item in outcomes)
         model_hash, meta_hash = outcomes[0][1]
@@ -880,8 +880,7 @@ class _ConsumedWriter:
                 output.write("\n")
         except Exception as exc:
             error = f"writing consumed receipt {path}: {exc}"
-        # Even a successful local write must wait for other ranks' outcomes
-        # before the trainer is allowed to enter its next collective.
+        # Check every rank's write result before any trainer rank enters the next collective.
         check_errors(gather(error))
 
 
@@ -1079,7 +1078,7 @@ _MASK_ENDPOINT_COUNTS = ("loss_valid_targets", "ignored_targets", "pad_target_po
 
 
 def _endpoint_snapshot(artifact, step):
-    """Aggregate additive counts without pretending rank-local IDs are globally unique."""
+    """Sum counts by rank; distinct IDs are counted within each rank only."""
     layout = Layout(**artifact["layout"])
     stream = artifact["stream"]
     if (artifact.get("resume") or step <= 0 or stream.get("training_comparable_through_batch", 0) < step * layout.accumulation):
@@ -1147,7 +1146,7 @@ def _matched_arm(artifact, meta_path, receipt_paths):
 def _rate_delta(left_count, right_count, left_denominator, right_denominator):
     left = left_count / left_denominator if left_denominator else None
     right = right_count / right_denominator if right_denominator else None
-    # Length-only expectation extrapolates the left rate, not outcome or source ID.
+    # Estimate how much the count would change if only the number of positions changed.
     expected = None if left is None else left * (right_denominator - left_denominator)
     change = right_count - left_count
     return {"left_count": left_count, "right_count": right_count, "left_rate": left, "right_rate": right,

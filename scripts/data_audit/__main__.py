@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> int:
             args.scratch_dir.mkdir(parents=True, exist_ok=True)
 
     os.environ["NANOCHAT_BASE_DIR"] = str(args.base_dir)
-    # The official helpers may print diagnostics; reserve stdout for the report.
+    # Send helper output to stderr so stdout contains only the JSON report.
     with redirect_stdout(sys.stderr):
         stage = import_module(f".{args.stage}", package=__package__)
         report = stage.audit(args)

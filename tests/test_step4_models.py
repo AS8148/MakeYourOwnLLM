@@ -255,8 +255,8 @@ class CandidateModelsTest(unittest.TestCase):
                     model(IDS[:, :-1], kv_cache=cache)
                     with FlopCounterMode(display=False) as decode:
                         model(IDS[:, -1:], kv_cache=cache)
-                # Prefill's math kernel computes the upper triangular pairs;
-                # the official estimate correctly prices the causal positions.
+                # The math kernel computes the masked upper triangle during prefill.
+                # The official estimate counts only causal pairs.
                 self.assertEqual(prefill.get_total_flops(),
                                  model.estimate_prefill_flops(t) + 2 * cfg.n_layer * d * t * (t - 1) - 2 * 24)
                 self.assertEqual(decode.get_total_flops(), model.estimate_decode_flops(t))
@@ -270,8 +270,8 @@ class CandidateModelsTest(unittest.TestCase):
         self.assert_shared_gradients_match_untied(cfg, FULL_CYCLE_SOURCES, range(6), 6)
 
     def assert_shared_gradients_match_untied(self, cfg, sources, owners, stride):
-        # BF16 eager casts must accumulate independent visit gradients into FP32,
-        # rather than adding the two local BF16 gradients before converting.
+        # Cast each visit's gradient to FP32 before accumulation so the sum
+        # doesn't round in BF16.
         with patch("nanochat.gpt.COMPUTE_DTYPE", torch.bfloat16), sdpa_kernel(SDPBackend.MATH):
             shared = make_model(cfg, active=True)
             with torch.no_grad():
@@ -408,7 +408,7 @@ class CandidateModelsTest(unittest.TestCase):
                     torch.testing.assert_close(restored(IDS), active_logits, rtol=0, atol=0)
 
             report = probe_model(restored, length=cfg.sequence_len)
-            self.assertEqual(report["status"], "partial", report)  # no Engine/tokenizer claims here
+            self.assertEqual(report["status"], "partial", report)  # No tokenizer was supplied for Engine checks.
             self.assertTrue(all(check["ok"] for check in report["parity"]["ordinary"].values()))
             self.assertTrue(all(row["checks"]["logits"]["ok"] for row in report["parity"]["ragged"]))
             for phase in report["counts"].values():
@@ -650,7 +650,7 @@ class CandidateModelsTest(unittest.TestCase):
                     self.assertFalse(torch.equal(cache.v_cache[i], cache.v_cache[i + 6]))
 
             report = probe_model(restored, length=4)
-            self.assertEqual(report["status"], "partial", report)  # No tokenizer/Engine claim.
+            self.assertEqual(report["status"], "partial", report)  # This probe omits the tokenizer and Engine checks.
             self.assertEqual(report["model"]["physical_block_modules"], 6)
             self.assertEqual(report["model"]["block_projection_sources"], list(FULL_CYCLE_SOURCES))
             self.assertEqual(report["parity"]["cache_shape"][0], 12)

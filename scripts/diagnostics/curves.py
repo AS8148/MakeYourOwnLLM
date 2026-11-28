@@ -1,4 +1,4 @@
-"""Fixed held-out pretraining loss; never an official score or launch gate."""
+"""Measure pretraining loss on fixed held-out data, separately from official scoring and launch checks."""
 
 from bisect import bisect_left
 from contextlib import closing, contextmanager, redirect_stdout
@@ -99,8 +99,8 @@ def _validation_alias(cache, alias, fingerprint):
         canonical = alias_root / name
         snapshot[path] = _file_snapshot(path)
         require(snapshot[path][0] == canonical, f"validation payload escapes its built alias: {path}")
-        # The stock logical digest is UTF-8 text plus a NUL separator per row.
-        # Stream it in row groups; never open a training split or a released suite.
+        # Stream validation row groups into the stock logical hash: UTF-8
+        # text followed by a NUL for each row. Leave training and suite files unopened.
         logical = hashlib.sha256()
         with _stable_file(path) as stream:
             parquet = pq.ParquetFile(stream)
@@ -139,7 +139,7 @@ def _freeze(cache, geometry):
     tokenizer_dir = cache / "tokenizer"
     tokenizer_path, bytes_path = tokenizer_dir / "tokenizer.pkl", tokenizer_dir / "token_bytes.pt"
     snapshots = {path: _file_snapshot(path) for path in (tokenizer_path, bytes_path)}
-    # The repository lock, not an operator-supplied pickle hash, authorizes this tokenizer.
+    # Verify the tokenizer against the repository lock before unpickling it.
     tokenizer = RustBPETokenizer(pickle.loads(_pinned_bytes(tokenizer_path, lock["tokenizer_sha256"], kind="tokenizer")),
                                  "<|bos|>")
     with _stable_file(bytes_path) as stream:
@@ -249,6 +249,8 @@ def _point(cache, slot, evidence, mixture, fingerprints, rates):
               "accumulation": batch // (world * micro)}
     require(_positive(planned) and step <= planned and count(record["tokens"])
             and record["tokens"] == total_batch * step, f"checkpoint completed positions differ: {ident}")
+    resume = saved.get("resume_from_step")
+    require(type(resume) is int and -1 <= resume <= step, f"invalid native resume boundary: {ident}")
     config_key = json.dumps(config, sort_keys=True)
     if config_key not in rates:
         with torch.device("meta"):
@@ -256,8 +258,8 @@ def _point(cache, slot, evidence, mixture, fingerprints, rates):
     rate = rates[config_key]
     require(_positive(rate), f"checkpoint estimator did not yield integer FLOPs: {ident}")
     charged, planned_charge = rate * record["tokens"], rate * total_batch * planned
-    # The stock ledger serializes a float. Check its exact expected rounded value,
-    # but never use it as a match key (above 2**53 adjacent integer charges can collide).
+    # Check the ledger's rounded float, but match on the exact integer charge:
+    # above 2**53 adjacent charges can round to the same float.
     require(all(type(value) in (int, float) and value == (float(charged) if type(value) is float else charged)
                 for value in (record["flops"], ledger["train_flops"])), f"checkpoint FLOPs ledger differs: {ident}")
     cap = slot.get("nominal_cap_flops")
@@ -265,7 +267,7 @@ def _point(cache, slot, evidence, mixture, fingerprints, rates):
             f"registered PT schedule exceeds its nominal cap: {ident}")
     point = {"checkpoint_id": ident, "checkpoint_sha256": slot["checkpoint_sha256"],
              "metadata_sha256": slot["metadata_sha256"], "run_id": run, "tag": tag, "step": step, "seed": seed,
-             "saved_seed": saved_seed, "training_layout": layout,
+             "saved_seed": saved_seed, "training_layout": layout, "resumed_from_step": None if resume == -1 else resume,
              "completed_positions": record["tokens"], "flops_per_position": rate, "completed_flops": charged,
              "scheduled_steps": planned, "scheduled_flops": planned_charge, "nominal_cap_flops": cap,
              "unused_at_scheduled_end_flops": None if cap is None else cap - planned_charge}
@@ -297,7 +299,7 @@ def _evaluate(path, pin, config, device, packed, streams):
     from nanochat.checkpoint_manager import _patch_missing_keys
     from nanochat.gpt import GPT, GPTConfig
 
-    # Hash and load the same descriptor, not whichever target a pathname may name later.
+    # Use one open file for both hashing and loading so a path change cannot swap the bytes.
     require(path.resolve(strict=True) == path, f"checkpoint no longer resolves to its native cache path: {path}")
     with _stable_file(path) as stream:
         require(_stream_sha256(stream) == pin, f"checkpoint weights digest mismatch: {path}")
@@ -310,7 +312,7 @@ def _evaluate(path, pin, config, device, packed, streams):
     with torch.device("meta"):
         model = GPT(config)
     model.load_state_dict(weights, strict=True, assign=True)
-    # Only rotary buffers are nonpersistent. Do not allocate and initialize a second set of weights.
+    # The checkpoint supplies the weights; only the nonpersistent rotary buffers need initialization.
     model.cos, model.sin = model._precompute_rotary_embeddings(model.rotary_seq_len, config.n_embd // config.n_head)
     return _score_model(model.eval(), packed, streams)
 
@@ -320,8 +322,10 @@ def _training_comparison(left, right):
     mismatched = [field for field, value in a.items() if value != b[field]]
     if left["seed"] != right["seed"]:
         mismatched.insert(0, "seed")
-    return {"status": "descriptive_only_unmatched_training_controls" if mismatched else "matched_seed_and_packing",
-            "mismatched_fields": mismatched}
+    interrupted = any(point["resumed_from_step"] is not None for point in (left, right))
+    status = ("descriptive_only_interrupted_trajectory" if interrupted else
+              "descriptive_only_unmatched_training_controls" if mismatched else "matched_seed_and_packing")
+    return {"status": status, "mismatched_fields": mismatched}
 
 
 def _alignment(left, right):
@@ -397,8 +401,11 @@ def _run(args):
             require(len(configurations) == 1, "within an arm, keep model config fixed")
             require(len({p["completed_flops"] for p in points}) == len(points), "within an arm, register only one point per charge")
             points.sort(key=lambda p: p["completed_flops"])
+            disposition = ("independent_schedules" if len(trajectory) > 1 else
+                           "interrupted_schedule" if any(p["resumed_from_step"] is not None for p in points) else
+                           "single_registered_schedule")
             results.append({"label": arm["label"], "model_config": json.loads(configurations.pop()),
-                            "trajectory": "single_registered_schedule" if len(trajectory) == 1 else "independent_schedules",
+                            "trajectory": disposition,
                             "points": points})
         require(len(jobs) > 1, "register at least two distinct checkpoints across arms")
         measured = {ident: _evaluate(path, pin, config, device, packed, evidence["streams"])
@@ -409,10 +416,14 @@ def _run(args):
             points = arm["points"]
             if len(points) > 1:
                 first, last = points[0], points[-1]
-                within_schedule = (first["run_id"], first["tag"]) == (last["run_id"], last["tag"])
+                disposition = {
+                    "single_registered_schedule": "within_registered_schedule",
+                    "interrupted_schedule": "interrupted_schedule_descriptive_only",
+                    "independent_schedules": "independent_schedules_descriptive_only",
+                }[arm["trajectory"]]
                 arm["observed_endpoint_change"] = {
                     "from_checkpoint_id": first["checkpoint_id"], "to_checkpoint_id": last["checkpoint_id"],
-                    "disposition": "within_registered_schedule" if within_schedule else "independent_schedules_descriptive_only",
+                    "disposition": disposition,
                     "training_comparison": _training_comparison(first, last),
                     "last_minus_first_bpb": {d: last["domains"][d]["bpb"] - first["domains"][d]["bpb"] for d in _DOMAINS},
                 }

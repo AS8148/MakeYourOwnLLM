@@ -12,6 +12,7 @@ import torch
 
 from nanochat.gpt import GPT, GPTConfig, Linear
 from scripts.diagnostics.runtime import (
+    _eval_workload, _probe_eval_feasibility, _run_eval_feasibility,
     _independent_window_attention, _run, _run_fa3_window, _window_cache_checks,
     causal_pairs, fa3_kernel_identity, probe_model, provision_model, sha256_file,
 )
@@ -197,6 +198,95 @@ class RuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed while sealing"):
                     _run(args)
                 probe.assert_not_called()
+
+    def test_eval_feasibility_exercises_stock_engine_at_exact_mixed_geometry(self):
+        from scripts.diagnostics.__main__ import main
+        from nanochat.engine import COMPUTE_DTYPE
+
+        groups = [(240, 2, 4), (16, 5, 1)]
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(config()))
+            output = Path(tmp) / "receipt.json"
+            with patch("nanochat.engine.use_calculator", side_effect=AssertionError("unexpected tool use")) as calc:
+                status = main(["--run-id", "fixture", "--output", str(output), "eval-feasibility",
+                               "--config", str(path), "--device", "cpu", "--decode-iterations", "2",
+                               *[part for group in groups for part in ("--group", *map(str, group))]])
+            self.assertEqual(status, 0)
+            report = json.loads(output.read_text())
+            calc.assert_not_called()
+            self.assertEqual(report["origin"]["config_sha256"], sha256_file(path))
+        self.assertEqual(report["status"], "partial", report)
+        self.assertIsNone(report["target"]["hardware_observed"])
+        self.assertIsNone(report["target"]["backend"])
+        self.assertIsNone(report["failure"])
+        self.assertEqual(report["timing"]["layout"]["world_size"], 1)
+        self.assertEqual(report["timing"]["layout"]["device_type"], "cpu")
+        self.assertEqual(report["timing"]["workload"]["dense_cache_sequence_len"], 10)
+        self.assertEqual(report["cache"]["observed_shape_per_k_or_v"], [2, 256, 10, 1, 24])
+        self.assertEqual(report["cache"]["observed_k_plus_v_bytes"],
+                         2 * 2 * 256 * 10 * 24 * (torch.finfo(COMPUTE_DTYPE).bits // 8))
+        for phase, iterations in (("ragged_cache_allocation", 1), ("prefill", 256), ("decode", 2)):
+            row = report["timing"]["phases"][phase]
+            self.assertEqual((row["status"], row["attempted_iterations"], row["iterations"]), ("ok", iterations, iterations))
+            self.assertGreater(row["elapsed_seconds"], 0)
+            self.assertIsNone(row["peak_allocated_bytes"])
+            self.assertIsNone(row["peak_reserved_bytes"])
+        json.dumps(report, allow_nan=False)
+
+    def test_eval_feasibility_distinguishes_allocator_oom_and_infrastructure(self):
+        model = provision_model(config(), "cpu", 42)
+        workload = _eval_workload([(240, 2, 4), (16, 5, 1)], 2)
+        stock_zeros = torch.zeros
+        for error, kind in ((torch.OutOfMemoryError, "ragged_cache_allocator_oom"), (RuntimeError, "infrastructure")):
+            with self.subTest(kind=kind):
+                def injected_alloc(*shape, **kwargs):
+                    if shape == (2, 256, 10, 1, 24):
+                        raise error("allocation out of memory")
+                    return stock_zeros(*shape, **kwargs)
+
+                with patch("torch.zeros", side_effect=injected_alloc):
+                    cache, phases, failure = _probe_eval_feasibility(model, workload)
+                self.assertEqual(failure["kind"], kind)
+                self.assertEqual(failure["phase"], "ragged_cache_allocation")
+                self.assertEqual(cache["planned_shape_per_k_or_v"], [2, 256, 10, 1, 24])
+                self.assertIsNone(cache["observed_shape_per_k_or_v"])
+                self.assertEqual(phases["ragged_cache_allocation"]["status"], "failed")
+                self.assertEqual(phases["ragged_cache_allocation"]["attempted_iterations"], 1)
+                self.assertEqual(phases["ragged_cache_allocation"]["iterations"], 0)
+                self.assertEqual(phases["prefill"]["status"], "not_observed")
+                self.assertEqual(phases["decode"]["status"], "not_observed")
+
+        with patch.object(model, "forward", side_effect=torch.OutOfMemoryError("prefill")):
+            cache, phases, failure = _probe_eval_feasibility(model, workload)
+        self.assertEqual(failure["kind"], "phase_oom")
+        self.assertEqual(failure["phase"], "prefill")
+        self.assertEqual(phases["ragged_cache_allocation"]["iterations"], 1)
+        self.assertEqual(phases["prefill"]["attempted_iterations"], 1)
+
+    def test_eval_feasibility_rejects_invalid_geometry_before_provisioning(self):
+        with self.assertRaisesRegex(ValueError, "256 rows"):
+            _eval_workload([(128, 2, 4), (127, 5, 1)], 2)
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(config()))
+            args = argparse.Namespace(config=path, checkpoint=None, device="cpu", run_id="fixture",
+                                      group=[(240, 2, 4), (16, 5, 2)], decode_iterations=2)
+            with (patch("scripts.diagnostics.runtime.provision_model") as provision,
+                  self.assertRaisesRegex(ValueError, "fit the model context")):
+                _run_eval_feasibility(args)
+            provision.assert_not_called()
+
+    def test_eval_feasibility_records_unavailable_cuda_without_claiming_oom(self):
+        args = argparse.Namespace(device="cuda", run_id="fixture", group=[(240, 2, 4), (16, 5, 1)],
+                                  decode_iterations=2)
+        with patch("torch.cuda.is_available", return_value=False):
+            report = _run_eval_feasibility(args)
+        self.assertEqual(report["status"], "not_observed")
+        self.assertEqual(report["failure"]["kind"], "infrastructure")
+        self.assertIsNone(report["target"]["hardware_observed"])
+        self.assertIsNone(report["target"]["backend"])
+        self.assertIsNone(report["timing"]["layout"])
 
     def test_cli_rejects_existing_output_before_running_a_probe(self):
         from contextlib import redirect_stderr

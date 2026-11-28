@@ -1,4 +1,4 @@
-"""Manifest consumer checks: render only, no training, benchmark or network."""
+"""Validate manifests and render commands without training, benchmarking, or network access."""
 
 from copy import deepcopy
 import json
@@ -72,6 +72,27 @@ class RunnerTests(unittest.TestCase):
             render(self.manifest | {"selection_bound": 1})
         with self.assertRaisesRegex(ValueError, "equal to planned steps"):
             render(self.manifest | {"pt": self.manifest["pt"] | {"observe": {"consumed_max_steps": 615}}})
+
+    def test_pt_save_every_is_an_interior_save_not_a_new_endpoint_or_capture_boundary(self):
+        default = render(self.manifest)
+        pt, sft = default["stages"]
+        self.assertEqual(flag(pt["argv"], "save-every"), "-1")
+        manifest = self.manifest | {"pt": self.manifest["pt"] | {"save_every": 400}}
+        scheduled = render(manifest)
+        checkpoint, readout = scheduled["stages"]
+        self.assertEqual(flag(checkpoint["argv"], "save-every"), "400")
+        self.assertIn("--consumed-terminal-only", checkpoint["argv"])
+        self.assertEqual(checkpoint["user_config"], pt["user_config"] | {
+            "save_every": 400, "consumed_terminal_only": True})
+        self.assertEqual(readout, sft)
+        self.assertEqual({k: checkpoint[k] for k in pt.keys() - {"argv", "user_config"}},
+                         {k: pt[k] for k in pt.keys() - {"argv", "user_config"}})
+        self.assertEqual(scheduled["planned_lineage_flops"], default["planned_lineage_flops"])
+        unobserved = render(manifest | {"selection_bound": False})
+        self.assertNotIn("--consumed-terminal-only", unobserved["stages"][0]["argv"])
+        for invalid in (True, 1.5, 0, -1, 616, 617):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "pt.save_every"):
+                render(self.manifest | {"pt": self.manifest["pt"] | {"save_every": invalid}})
 
     def test_real_model_estimates_and_commands(self):
         cases = (
@@ -381,7 +402,7 @@ class RunnerTests(unittest.TestCase):
             validate()
 
     def _pinned_checkpoint(self, *, kind="sft", matrix_optimizer="muon"):
-        """A synthetic reference for render/provenance rejection; not execution evidence."""
+        """Make a synthetic checkpoint reference for render and provenance rejection tests."""
         plan = render(self.manifest)
         stage = plan["stages"][0 if kind == "base" else 1]
         base = Path(plan["cache_dir"])
@@ -518,7 +539,7 @@ class RunnerTests(unittest.TestCase):
         Path(slots[1]["path"]).write_text("{}")
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             render(evaluation)
-        # A deliberately preregistered solo run must not acquire a post hoc reference.
+        # A branch registered as solo cannot add a post hoc reference.
         result = Path(checkpoint["result"]["path"])
         checkpoint["result"]["sha256"] = write_json(result, decision.read_object(result) | {"selection_bound": True})
         del evaluation["strata_preruns"]

@@ -42,7 +42,7 @@ class TinyGSMV23Tests(unittest.TestCase):
             for prompt, body, retain in (
                 (question, wrong, False),
                 (question, ["return 105"], True),
-                (question, ["return 113"], True),  # Not proved correct merely because it is below the bound.
+                (question, ["return 113"], True),  # The bound leaves 113 possible without proving it correct.
                 (question, ["height = 7", "return 30 * 14 + height ** 3"], True),
                 (question.replace("14 meters", "14 feet"), wrong, True),
                 (question.replace("the midpoint of a long side", "a point outside it"), wrong, True),

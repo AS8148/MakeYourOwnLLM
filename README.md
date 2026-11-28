@@ -379,8 +379,8 @@ You cannot use other data or create new data (§8).
 
 #### Audit cached data
 
-`scripts.data_audit` reads local raw and built data. It does not fetch or rebuild files.
-After building the pilot sources and training the fixed tokenizer (§5.2), for example:
+`scripts.data_audit` scans the raw and built files already in your cache.
+Build the pilot sources and train the fixed tokenizer (§5.2) before running these examples:
 
 ```bash
 python -m scripts.data_audit pretrain --config configs/data/audit_pilot.json --sources audit_finemath
@@ -389,19 +389,19 @@ python -m scripts.data_audit built --config configs/data/audit_pilot.json --sour
 ```
 
 Use `--base-dir` to override `$NANOCHAT_BASE_DIR` (default: `~/.cache/nanochat`) and
-`--scratch-dir` for disk-backed indexes. `--sample-size` limits the displayed examples,
-not the scan. Reports go to stdout unless you set `--output`. A hard failure exits with
-status 1; read the coverage fields even if the command exits successfully.
+`--scratch-dir` for disk-backed indexes. The scan still covers the same rows if you lower
+`--sample-size`; it just shows fewer examples. Reports go to stdout unless you set `--output`.
+A hard failure exits with status 1. Read the coverage fields even when the command succeeds.
 
 - `pretrain` scans cached raw shards before filtering, caps and decontamination. It estimates
   token counts from a sample.
-- `sft` checks approved cached rows and looks for exact formatter matches for built conversations
-  where possible. A match identifies a possible source, and the audit never executes reference code.
-- `built` checks manifests, output hashes and train–validation overlap. The contamination
-  check covers the released suite and the exact matcher, so hidden and paraphrased overlap remain
-  unknown. For a short loader replay, pass the training recipe's `--pretrain-mixture` inline
-  or as a JSON file. Without it, the replay uses equal weights. Token metrics use the cached
-  official tokenizer when available.
+- `sft` scans approved cached rows and tries to trace built conversations back to their
+  sources by exact formatter match. It does this without executing reference code.
+- `built` checks manifests and output hashes and looks for exact overlap between built train
+  and validation records. It separately runs the official n-gram contamination check against
+  released questions on both splits; hidden items and paraphrases are outside that check.
+  For a short loader replay, give `--pretrain-mixture` inline or as a JSON file. The replay
+  defaults to equal weights and uses the cached official tokenizer for token metrics when available.
 
 `--scan-workers` defaults to at most four usable CPUs for `pretrain` and `sft`, and eight for `built`, honoring
 CPU affinity where supported. Use `--scan-workers 1` for a serial scan. The worker paths differ by stage:
@@ -412,36 +412,36 @@ CPU affinity where supported. Use `--scan-workers 1` for a serial scan. The work
   faster than serial (10.585 s vs. 22.141 s) on 60,000 raw SmolTalk/TinyGSM rows plus 21,000 built rows.
 - `built` parallelizes only the released-suite contamination check. Workers load the index from one
   temporary file; serial mode creates no index file. On a 65,536-row built FineWeb slice, the CLI ran
-  in 8.752 s with eight workers and 8.711 s with sixteen, including startup. Both reports matched the
-  earlier serial report byte for byte. This result does not establish an optimal worker count.
+  in 8.752 s with eight workers and 8.711 s with sixteen. Both reports matched the
+  earlier serial report byte for byte.
 
-These timings include startup and apply to the listed slices. Smaller scans can be faster with fewer workers.
+All timings include startup. The fastest worker count can differ on other slices, especially smaller ones.
 
 #### Focused math and Python corpus
 
-[`configs/data/focused.json`](configs/data/focused.json) uses the four curriculum FineWeb shards
-unchanged. The FineMath partitions use all 64 approved shards and the CodeParrot
-partitions use all 10; the legacy alias names do not describe these shard
-counts. The context-fit lanes route complete worked equations and function
-logic. The complementary lanes are not certified by those checks.
-GSM8K's worked subset checks linked calculator traces. None of these selections
-rewrite the surviving records.
+[`configs/data/focused.json`](configs/data/focused.json) keeps the four curriculum FineWeb
+shards unchanged and partitions all 64 approved FineMath shards and all 10 approved
+CodeParrot shards. The older alias names don't reflect those counts. The context-fit
+partitions select complete worked equations and function logic that fit the context.
+For GSM8K's worked subset, the selector checks linked calculator traces. Selection into
+the complementary partitions doesn't certify that the examples pass those checks.
+Every selected record keeps its original text.
 
-TinyGSM uses two disjoint aliases from the same approved first shard. A checked
-reference must agree with an answer derived independently from the prompt.
-Supported cases include exact quantities, events, relationships, geometry,
-rates, conversions, and cash flows. If independent claims conflict or the
-answer is underdetermined, the selector abstains. Both aliases exclude proven
-contradictions and use the same guarded election; the complement is not certified.
+TinyGSM's two aliases partition the eligible records from the same approved first shard.
+A reference passes the answer check only if it agrees with an answer the selector can derive from
+the prompt. The check covers cases such as exact quantities, events, relationships, geometry,
+rates, conversions and cash flows. The selector abstains when independent claims conflict or
+the premises don't determine an answer. Both aliases apply the same guarded election and exclude
+proven contradictions. The complement can still contain unverified answers.
 The fixed tokenizer, released evaluation and fixed RL sets are unchanged.
 
-**Fresh data cache.** From the root of the tagged checkout, activate the project
-environment and set `NANOCHAT_BASE_DIR` to an empty directory on a disk that can
-hold the raw shards, final outputs and the stock builder's temporary spill.
-This data preparation requires network access. Set `HF_TOKEN` if needed for rate
-limits. The default cache is `~/.cache/nanochat` when `NANOCHAT_BASE_DIR` is
-unset. Choose a worker count that suits your machine (`DATA_WORKERS`, default
-`4`). Run in this order, stopping on any failed command:
+For a fresh cache, activate the project environment at the root of the tagged checkout.
+Set `NANOCHAT_BASE_DIR` to an empty directory with room for the raw shards, final outputs
+and the stock builder's temporary spill. If unset, it defaults to `~/.cache/nanochat`.
+Data preparation needs network access. Set `HF_TOKEN` if you hit rate limits, and use
+`DATA_WORKERS` to choose a worker count for your machine (default: `4`).
+
+Run these commands in order. Stop if any command fails:
 
 ```bash
 set -e
@@ -451,42 +451,42 @@ python -B -m scripts.tok_train
 python -B -m catalog_pt_code_election --release-lock configs/data/focused.lock.json --num-workers "$DATA_WORKERS"
 REST=$(python -B -c 'import json; c=json.load(open("configs/data/focused.json")); print(",".join([a for a in c["pretrain"] if a != "fineweb"] + list(c["sft"])))')
 python -B -m scripts.prepare_data --config configs/data/focused.json --only "$REST" --num-workers "$DATA_WORKERS"
-# If the experiment uses RL, prepare only the fixed course problems:
+# For an RL run, use the fixed course problems:
 # python -B -m scripts.prepare_data --rl --num-workers "$DATA_WORKERS"
 python -B -m scripts.data_audit recipe --config configs/data/focused.json \
   --release-lock configs/data/focused.lock.json \
   --pretrain-mixture configs/mixtures/focused.json --verify-exposure
 ```
 
-The election command uses the stock CodeParrot download path, verifies the
-locked URL order, raw bytes and fixed tokenizer, then writes only selection
-metadata. It replaces the sidecar only if the generated bytes match the lock.
+Run the election before building the CodeParrot partitions. It downloads through the stock
+CodeParrot path and checks the locked URL order, raw bytes and fixed tokenizer. It writes
+only selection metadata and replaces the sidecar only if the generated bytes match the lock.
 The recipe exposure check rejects a missing or different sidecar.
-It must run before the CodeParrot partitions are built. To reuse
-verified raw cache files, link `raw` and `task_data` into a new cache and run the
-same order; passage through the stock builder still requires the catalog
-listings. To regenerate only the sidecar from already verified CodeParrot and
-tokenizer files without downloads, add `--offline` to the election command.
-The stock builder can reuse an older same-spec output even after filter code
-changes. If the old fingerprints are still cached, stage only
-`catalog_codeparrot_broad_other` and `focused_tinygsm_complement_v9` in a fresh
-cache with the pinned raw inputs, tokenizer and election sidecar. Switch to
-those two outputs after verifying them against the current lock.
+
+To reuse verified raw files, link `raw` and `task_data` into the new cache and keep the same
+build order. The stock builder still consults the catalog listings. If you just need the sidecar
+and already have the verified CodeParrot and tokenizer files, add `--offline` to the election
+command.
+
+The stock builder can reuse an older output with the same spec even after filter code
+changes. If the older fingerprints are still cached, stage only `catalog_codeparrot_broad_other`
+and `focused_tinygsm_complement_v9` in a fresh cache with the pinned raw inputs, tokenizer
+and election sidecar. Check the new fingerprints against the current lock before switching.
 Relative `NANOCHAT_BASE_DIR` paths are interpreted from the working directory.
 If a path includes a symlink followed by `..`, the selectors follow the same
 filesystem traversal as the stock builder and read from the same cache.
-The election also excludes an exact CodeParrot original when Python rejects its
-indentation and a narrowly routed valid mate independently matches its
-non-margin lines and significant tokens. Four broad-training originals meet
-this rule in the approved input; their valid mates are unchanged.
+The election drops an exact CodeParrot original if Python rejects its indentation and a valid
+mate in the narrow partition independently matches its non-margin lines and significant tokens.
+Four broad-training originals met that rule in the approved input. Their valid mates stayed.
 
-The lock binds the checkout, released-suite bytes, and approved raw inputs.
-The stock listing check confirmed the approved order for all three pretraining
-catalogs. The approved full FineMath/CodeParrot bytes were assembled and checked
-against their pins, and the CodeParrot sidecar was separately reproduced
-offline. We did not run the entire fresh-cache sequence end to end. If any
-listing, byte hash or fingerprint differs, stop; do not update the lock or
-substitute a different shard to make a run pass.
+The lock pins the checkout, released-suite bytes and approved raw inputs. We checked the stock
+listing order for all three pretraining catalogs, assembled and verified the full pinned
+FineMath and CodeParrot bytes, and reproduced the CodeParrot sidecar offline. The complete
+fresh-cache sequence remains untested.
+
+Stop if any listing, byte hash or fingerprint differs.
+To resolve a mismatch, verify the pinned shard or built output.
+Keep the lock unchanged and don't substitute another shard.
 
 `recipe --verify-exposure` checks the tokenizer and token-byte map without
 deserializing them. It also checks both mixture recipes and the built
@@ -511,34 +511,34 @@ PYTHONPATH=.:tests python -m unittest test_data_selection test_tinygsm_stratifie
   test_tinygsm_cohort test_tinygsm_cohort_v23 test_tinygsm_source_proofs test_tinygsm_full test_data_recipe
 ```
 
-For pretraining, pass `--mixture configs/mixtures/focused.json`, without the
-overlapping parent aliases. The weights target fetched tokens, not model
-inputs. The default weights were selected for a horizon of 1,321,205,760
-packed next-token targets. A shorter run reaches different parts of the
-catalog, so assess exposure at the actual training budget.
-Before the merge-conflict correction, physical loader replay checked the
-default horizon and a separately weighted 838,860,800-target comparison. The
-four earlier indentation removals preserved the broad-code text order reached
-at both horizons.
+For pretraining, pass `--mixture configs/mixtures/focused.json` and leave out any overlapping
+parent aliases. The mixture weights govern which tokens the loader fetches. The fractions it
+actually packs into model inputs can differ. We chose the default weights for a run of
+1,321,205,760 packed next-token targets. Check what the loader reaches at your actual budget,
+since a shorter run sees a different part of the corpus.
 
-**CodeParrot merge conflicts.** All ten pinned shards (477,028 rows) were
-checked against the corrected lexical detector. It found 76 missed conflicts
-in broad training and none in the examples or context/logic aliases. The
-stock rebuild removed exactly those 76 from the union, leaving 440,237 train
-and 2,000 internal validation documents. The stock shuffle moved 1,669
-surviving documents each way between splits. None of the rejected documents
-shared a normalized key, so the sidecar and its elected representatives stayed
-the same. On the corrected mix, the stock loader matched independent packing
-for one C0 update (524,288 targets). Receipt SHA-256 prefixes: raw census
-`d45ddd7e578f4a57`, rebuilt split and order `909a88ed141021db`, packed update
+Before correcting the merge-conflict detector, we replayed through the default horizon and a
+separately weighted horizon of 838,860,800 targets. At both horizons, the loader reached the
+same broad-code texts in the same order after the four indentation removals.
+
+The corrected lexical detector scanned all ten pinned CodeParrot shards (477,028 rows).
+It found 76 previously missed merge conflicts in broad training and none in the examples or
+context/logic aliases. The stock rebuild removed exactly those 76 documents, leaving 440,237
+training and 2,000 internal validation documents. The shuffle moved 1,669 survivors in each
+direction between splits. Each rejected document had a unique normalized key, so the sidecar
+and its elected representatives stayed the same.
+
+On the corrected mix, the stock loader agreed with independent packing through one C0 update
+(524,288 targets). Receipt SHA-256 prefixes: raw census `d45ddd7e578f4a57`,
+rebuilt split and order `909a88ed141021db`, packed update
 `b1a4f90afc9714d1`.
 
-**FineMath context correction.** A deterministic check rejects a cumulative
-hits-per-game answer only when the complete explanation proves that it
-multiplied the hit counts by the game counts and divided by the sum of the
-two game counts. One document matched across all 64 pinned FineMath shards
-(6,699,493 rows): it reports `67.307...` where 80 hits after 100 games gives
-`0.8` (raw census `9725e56564015097`).
+One FineMath document gives cumulative hits per game as `67.307...` when 80 hits in 100
+games gives `0.8`. The selector rejects this error only when the full explanation shows
+that it multiplied hit counts by game counts and divided by the sum of the two game counts.
+That document was the only match in all 64 pinned shards
+(6,699,493 rows; raw census
+`9725e56564015097`).
 
 With the pinned raw shards and tokenizer already in the cache, use the stock
 command to prepare only the corrected context alias:
@@ -548,13 +548,13 @@ python -B -m scripts.prepare_data --config configs/data/focused.json \
   --only catalog_finemath_context_exact_v2 --num-workers 1
 ```
 
-The default-seed `1337` build was rejected: one training document contained
-510 bytes from the previous shard's spill (receipt `e07f35dc61a2e379`).
-Stock preparation keeps a buffered reader open across spill truncation. A
-synthetic check reproduced the stale read on native Linux storage and the
-external drive. Seed `1342` was the first to pass all 63 spill boundaries
-at the measured byte lengths (receipt `4c96c4ee42801a16`). This check does
-not establish safety with a different survivor set or reader buffer.
+The build with the default seed (`1337`) put 510 bytes from the previous shard's spill into
+one training document (receipt `e07f35dc61a2e379`). The stock builder keeps a buffered
+reader open when it truncates the spill. A synthetic check reproduced the stale read on
+both native Linux storage and the external drive. At the measured byte lengths, `1342`
+was the first seed to pass all 63 spill boundaries
+(receipt `4c96c4ee42801a16`). A different survivor set or reader buffer
+needs its own check.
 
 Two clean stock builds reproduced the same fingerprint
 `db5125798f5bb03af8c5074738bd9816b46675c339e2b72f9410072861283d4a`
@@ -574,38 +574,38 @@ focused lock (`7b939d494c570b18`) and the retained
 `catalog_finemath_context_exact_nine` artifact. The rejected `1337` build
 is not a rollback artifact.
 
-**Optional long-horizon FineWeb breadth.** The matched
-[`four-shard`](configs/mixtures/fineweb_long_horizon_four.json) and
-[`five-shard`](configs/mixtures/fineweb_long_horizon_five.json) mixtures use
-identical weights and differ only in the FineWeb alias. The five-shard
-build preserved all four-shard training documents in order and left
-validation unchanged. It contains 5,220,589 training documents and 2,000
-validation documents, with fingerprint
+The optional [`four-shard`](configs/mixtures/fineweb_long_horizon_four.json) and
+[`five-shard`](configs/mixtures/fineweb_long_horizon_five.json) mixtures use the same
+weights and differ only in the FineWeb alias. The build with five shards kept the
+four-shard training documents in order and left validation unchanged. It has
+5,220,589 training documents and 2,000 validation documents, with fingerprint
 `d40d885a4567a1ec490a41bd15c1584831e7e9cd8cfeeaf4aaf6edf8838e6df8`.
 
-**Corrected FineMath context, before the CodeParrot conflict correction.**
-The optional length replays agreed through 1,981,808,640 packed targets.
-At 2,642,411,520 targets, the five-shard mixture reached 2,432,705 distinct
-complete Web documents versus 2,320,771
-for four shards, a gain of 111,934. Repeated Web fetches fell from 204,352
-to zero. The checked FineWeb calculation still reached the five-shard
-inputs whole. Receipt SHA-256 prefixes: four `50c1d666011ec0e5`, five
-`91e5fa57681c81ae`.
+With the corrected FineMath context and before the CodeParrot conflict correction,
+the length replays agreed through 1,981,808,640 packed targets. At 2,642,411,520
+targets, the five-shard run delivered 2,432,705 distinct whole Web documents versus
+2,320,771 for four shards, a gain of 111,934. Repeat Web fetches fell from 204,352
+to zero. The verified FineWeb calculation still reached the five-shard inputs whole.
+Receipt SHA-256 prefixes: four `50c1d666011ec0e5`, five `91e5fa57681c81ae`.
 
-A real five-shard stock check with the corrected context alias matched the
-independent token replay through 4,259,840 targets. Against the old context
-alias in that mixture, the first changed batch ended at 4,206,592. The
-four-shard counterpart uses the same weights and verified identical Web
-bytes in all 66 refill windows used by this check; its tensors were not
-run separately. Stock check receipt: `4eb1517f57a608f8`. There is no new
-late tensor-seam measurement or model-score comparison.
+The stock five-shard loader with the corrected context alias matched independent
+token replay through 4,259,840 targets. Compared to the same mixture with the old
+context alias, the first changed batch ended at 4,206,592. We verified identical
+Web bytes for the four-shard mixture in all 66 refill windows used by the check,
+with the same weights, but did not run its tensors separately.
+Stock check receipt: `4eb1517f57a608f8`.
 
-**Historical, previous context alias.** The stock loader produced identical
-tensors for the first 4,194,304 targets. A length replay gave the same
-exposure counts through 1,981,808,640 packed targets. In a separate stock
-packer check around the boundary, the first tensor difference ended at
-2,519,221,248, when the fifth shard entered the buffer. The exposure joins
-in the quality audits below use this historical recipe and mask.
+The corrected comparison has no late tensor-seam measurement or model scores.
+We did measure the late seam with the previous context alias, as described below.
+
+In that earlier check, the stock loader produced identical tensors for the first
+4,194,304 targets. A length replay gave the same exposure counts through
+1,981,808,640 packed targets. In a separate stock packer check near the boundary,
+the first different batch ended at 2,519,221,248, when the fifth shard entered
+the buffer.
+
+The quality audits below match documents against the exposure results from that
+earlier recipe and mask.
 
 At 2,642,411,520 targets, the length replay found 111,924 more distinct
 complete Web documents, zero repeated Web fetches (down from 204,352), and
@@ -625,17 +625,17 @@ unreached. The samples were not a factual accuracy audit. Receipt SHA-256
 prefixes: physical acceptance `f8f11eff9d2e90f4`, shell census
 `99f7fefc7c5774a7`.
 
-A separate scan of all 1,038,229 appended documents found one linked
-calculation under the exact rational-arithmetic rules. The earlier check
-missed its intermediate products because they use `x` and decimals written
-without a leading zero. No unfenced Python prompt and output matched
-the supported primitive-expression grammar. Twelve documents matched a
-loose methods/results cue, including three substantive research abstracts
-delivered whole, but none matched
-the stricter same-metric, same-unit rule. One abstract's fitted polynomials
-reproduce two reported rounded values if `θ1` denotes the linear term;
-that does not verify the study or define a selection rule. These checks
-do not cover all useful prose, symbolic or rounded calculations, or code.
+An exact rational-arithmetic scan of all 1,038,229 appended documents found one linked
+calculation. An earlier check missed its intermediate products, which use `x` and
+decimals without a leading zero. No unfenced Python prompt and output matched the
+supported primitive-expression grammar. A loose methods/results check flagged 12 documents,
+including three substantive research abstracts the loader delivered whole. None passed
+the stricter test that requires the same metric and unit. One abstract's fitted polynomials
+reproduce two reported rounded values if `θ1` is the linear term. That observation alone
+neither verifies the study nor gives us a selection rule. The scans cover only the
+specified cases; useful prose, symbolic or rounded calculations, and code can fall
+outside them.
+
 Positive assay receipt SHA-256 prefix: `10798016a4ff6dfe`.
 
 An expanded check of the full append found no additional unconditional
@@ -672,18 +672,18 @@ prefixes: cross-shard census `2eb37d0235f0fd5c`, whole-pair originals
 `56602aa4eee415b0`, whole token spans `241f20c8d4631b50`, cropped token spans
 `9c596798e5973639`.
 
-A narrow metadata rule matched three checked append documents. In a
-counterfactual using the stock shuffle, omitting those three moved the verified
-worked example from training ordinal 4,375,358 to 4,745,847, beyond the
-original fetch boundary. That is a change in order, not a measurement of
-whether the reordered loader would reach it. The checks do not establish a
-gain from filtering or reweighting, so FineWeb5 remains an optional breadth
-source with unchanged weights. Counterfactual receipt SHA-256 prefix:
+A stock-shuffle simulation tested omitting the three checked append documents that matched
+a narrow metadata rule. That moved the verified worked example from training ordinal
+4,375,358 to 4,745,847, beyond the original fetch boundary. Whether the reordered loader
+would still reach the example is unknown.
+
+The checks give no evidence that filtering or reweighting would help, so FineWeb5 remains an
+optional breadth source with unchanged weights. Counterfactual receipt SHA-256 prefix:
 `250c69487c13d410`.
 
-On a machine with sufficient space for the additional raw shard, stock
-outputs and builder spill, acquire and verify the pinned raw files using the
-stock catalog API, then build only the optional alias. From the repo root:
+Reserve disk space for the added raw shard, stock outputs and builder spill. From the
+repo root, use the stock catalog API to fetch and verify the pinned files, then build
+only the optional alias:
 
 ```bash
 set -e
@@ -740,49 +740,49 @@ The two TinyGSM training files contain 662,873 eligible originals. Setting both
 weights to `1` puts every original in the roster without rebuilding. The
 packer and run length determine how many reach the model.
 
-**TinyGSM answer correction.** A census of all 696,830 pinned raw rows found
-references that provably return `Ellipsis` through local aliases and complete
-count premises that imply impossible negative holdings. The stock complement
-rebuild removed 78 elected records and chose one valid circumference answer
-in place of a non-answer from the same family. There are 642,144 complement
-train and 500 validation rows; the affirmative split is unchanged. At 127
-updates the corrected stock replay still packed 4,161,536 padded positions,
-with 19,000 distinct complete source-row locators and 2,625,350 supervised
-targets. No removed identity appears in any eligible SFT training prefix.
-Receipt SHA-256 prefixes: rebuilt split and order `5fb114c0f3b27589`, paired
-replay `7f25b64f5006066b`.
+We checked all 696,830 pinned TinyGSM rows for references that provably return `Ellipsis`
+through local aliases and complete count premises that imply impossible negative holdings.
+The stock complement rebuild removed 78 elected records. In one family it picked a valid
+circumference answer in place of a non-answer. The complement now has 642,144 training and
+500 validation rows; the affirmative split stayed the same.
 
-Before that correction, at the same 127 updates and 4,161,536 padded
-positions as V6, the V9 stock replay delivered 5,618 newly checkable TinyGSM
-originals versus 68 for V6 under the same checks. Complete original coverage rose from 17,545 to 19,008 and
-supervised positions from 2,597,214 to 2,626,593. The replay reached 492 rather
-than 494 checked GSM8K and 49 rather than 53 checked MBPP. It reached no
-known-wrong TinyGSM or MBPP positions under these checks. Ambiguous MBPP
-references remain eligible in the residual; unproved cases are not labeled
-correct or wrong. These are fixed-layout data-loader measurements, not model
-results or FLOPs.
+The corrected stock replay still packed 4,161,536 padded positions in 127 updates, including
+19,000 distinct complete source-row locators and 2,625,350 supervised targets. No removed
+identity appears in any eligible SFT training prefix.
+Receipt SHA-256 prefixes: rebuilt split and order `5fb114c0f3b27589`, paired replay
+`7f25b64f5006066b`.
 
-On the earlier V9 build, a 177-update replay with the same one-rank layout
-(1,024 positions, two rows per microbatch, 16 microbatches per update)
-delivered all 20,729 checked TinyGSM originals. Its 5,799,936 padded positions
-cost 39.4% more than the default comparison. To try those weights on the
-corrected data, use `1` for all sources except
-`focused_tinygsm_complement_v9:0.0047651042242467939` and replay before claiming coverage.
-Another 177-update mix listed all 20,729 checked originals but delivered only
-20,727, so roster counts alone cannot establish coverage.
+The earlier V9 replay reached 5,618 newly checkable TinyGSM originals compared with 68 in
+V6 under the same checks. Both runs used 127 updates and 4,161,536 padded positions.
+Complete original coverage rose from 17,545 to 19,008 and supervised positions from
+2,597,214 to 2,626,593. Coverage dropped slightly for checked GSM8K (494 to 492) and checked
+MBPP (53 to 49). The checks found no known-wrong TinyGSM or MBPP positions in the replay.
+The MBPP residual can still contain ambiguous references; the selector leaves unproved
+cases unlabeled. This fixed-layout replay measures what the loader delivered.
+It gives no model scores or compute measurements.
 
-At 127 updates, an alternative exposed 924 more complementary TinyGSM
-originals but lost one checked worked GSM8K original. At 353 updates, an
-expansion preserved the verified identities seen in the 177-update mix
-and added 3,046 complementary originals. It used almost twice the padded
-positions and repeated substantially more examples. These are options to
-compare on the released evaluation suite once the training budget is set.
+On the earlier V9 build, a 177-update replay delivered all 20,729 checked TinyGSM
+originals. It used the same one-rank layout: 1,024 positions, two rows per microbatch
+and 16 microbatches per update. Its 5,799,936 padded positions cost 39.4% more than
+the default comparison. Another 177-update mix listed the same number of checked
+originals but delivered only 20,727.
 
-Use the official suite for evaluation. Of the 1,392 current internal SFT
-validation records, 435 match the fixed RL training pool exactly or after
-whitespace normalization; 439 share exact assistant conditioning (receipt
-`da75b492d09359bb`). These are training-pool matches, not observed rollouts.
-Internal SFT validation is not independent after RL.
+To try the first mix on the corrected data, set all weights to `1` except
+`focused_tinygsm_complement_v9:0.0047651042242467939`. Replay it before claiming
+coverage; a roster alone tells you what was available to pack.
+
+An alternative 127-update mix reached 924 more complementary TinyGSM originals at the cost
+of one checked worked GSM8K original. An expansion to 353 updates kept the verified
+identities seen at 177 updates and added 3,046 complementary originals, with nearly twice
+as many padded positions and substantially more repeats. Once the training budget is set, compare
+with the official scorer on development. Keep the full released suite closed until freeze.
+
+Of the 1,392 current internal SFT validation records, 435 match the fixed RL training
+pool exactly or after whitespace normalization. Another measure found 439 with exact
+assistant conditioning (receipt `da75b492d09359bb`). The counts describe the training
+pool, not actual rollouts.
+After RL, the internal SFT split can't serve as an independent
+validation set.
 
 The optional `focused_magicoder_python_complement_v4` alias is inactive by
 default. Its 37,665 training and 500 validation rows are disjoint from the

@@ -159,13 +159,13 @@ class _Loop(torch.nn.Module):
     def forward(self, tokens):
         logits = self._logits(tokens, 2)
         if self.wrong_stock:
-            # Deliberately disagree only on conditioning positions excluded from NLL.
+            # Change only conditioning positions, which NLL excludes.
             logits[0, 0, 3] += 1
         return logits
 
     def _logits(self, tokens, passes):
         logits = torch.zeros((*tokens.shape, 4))
-        # First target is masked out. A large change there must not imply useful credit.
+        # This large change at the first target should disappear under the loss mask.
         logits[0, 0, 3] = 32 * passes
         if self.useful and passes == 2:
             logits[0, 1, 2] = 4

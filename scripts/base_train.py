@@ -97,6 +97,8 @@ parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bp
 parser.add_argument("--eval-tokens", type=int, default=20*524288, help="number of tokens to evaluate val loss on")
 parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
+parser.add_argument("--consumed-terminal-only", action="store_true", default=argparse.SUPPRESS,
+                    help="record the complete consumed stream but only seal its terminal checkpoint")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
 add_training_arguments(parser)
@@ -106,6 +108,7 @@ if args.num_iterations <= 0 or args.resume_from_step < -1 or args.resume_from_st
 if args.resume_from_step == -1 and args.device_batch_size is None:
     args.device_batch_size = 32
 user_config = vars(args).copy()  # for logging
+consumed_terminal_only = getattr(args, "consumed_terminal_only", False)
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
 
@@ -146,8 +149,8 @@ print0(f"Vocab size: {vocab_size:,}")
 # -----------------------------------------------------------------------------
 # Initialize the Model
 
-# Restore the exact checkpoint graph before materializing weights. The CLI is
-# authoritative only for a fresh model; the model tag still locates the resume.
+# Build the saved graph before applying its checkpoint weights. Architecture
+# flags apply to fresh models; on resume the CLI model tag selects the checkpoint.
 base_dir = get_base_dir()
 resuming = args.resume_from_step != -1
 model_data, init_meta, meta_data = None, None, None
@@ -190,9 +193,9 @@ else:
     args.depth = model_config.n_layer
     args.max_seq_len = model_config.sequence_len
     args.head_dim = model_config.n_embd // model_config.n_head
-    # The original ratio (before head alignment) determines the d12 anchor.
-    # An old init-from record may not describe the checkpoint graph; in that
-    # case use the inferred ratio, as the stock init-from path did.
+    # The d12 anchor uses the aspect ratio before head alignment. If a saved
+    # init-from ratio doesn't match the checkpoint graph, infer it from the
+    # checkpoint shape as in the stock init-from path.
     saved_ratio = source_meta.get("user_config", {}).get("aspect_ratio")
     if type(saved_ratio) is int and saved_ratio > 0 and -(-args.depth * saved_ratio // args.head_dim) == model_config.n_head:
         args.aspect_ratio = saved_ratio
@@ -210,8 +213,8 @@ if not using_fa3 and "S" in model_config.window_pattern.upper():
     print0(f"WARNING: PyTorch SDPA honors the resolved sliding window pattern "
            f"{model_config.window_pattern!r} with a mask, but may still compute masked attention pairs.")
 
-# Only an exact resume inherits any optimizer settings. Initialization from
-# checkpoint weights deliberately uses the fresh-run optimizer contract.
+# Exact resume inherits optimizer settings. Init-from loads weights and
+# configures the optimizer as a fresh run would.
 explicit_matrix_lr = args.matrix_lr
 if resuming:
     saved_user_config = meta_data.get("user_config", {})
@@ -440,7 +443,6 @@ if args.matrix_optimizer == "muon":
         print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
 # -----------------------------------------------------------------------------
-# Initialize the supplied MuonAdamW with the resolved matrix policy.
 optimizer = model.setup_optimizer(
     # AdamW hyperparameters
     unembedding_lr=args.unembedding_lr * batch_lr_scale,
@@ -623,7 +625,8 @@ while True:
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
         if measured:
             telemetry.phase_start("checkpoint_host")
-        coordinated_save = consumed is not None and consumed.covers(step)
+        coordinated_save = (consumed is not None and (last_step or not consumed_terminal_only)
+                            and consumed.covers(step))
         checkpoint_save_error = None
         try:
             ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,

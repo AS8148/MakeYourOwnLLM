@@ -1,8 +1,9 @@
-"""Diagnose pinned development failures without modifying official results.
+"""Inspect failures from a pinned development run without changing official results.
 
-Archive mode never executes a generated program. Replay requires a disposable,
-externally isolated offline environment: even native generation can call the
-calculator, and the released code scorer is not a security sandbox.
+Archive mode reads saved results without running generated programs. Use a
+disposable offline environment with external isolation for replay: native
+generation can call the calculator, and the released code scorer is not a
+security sandbox.
 """
 
 from contextlib import redirect_stdout
@@ -120,7 +121,7 @@ def _syntax(item, extracted):
     from tasks.eval_suite import build_program
 
     try:
-        # The executor compiles this exact source. No bytecode is ever executed here.
+        # Compile the same source as the released executor, but stop before execution.
         compile(build_program(item, extracted, item["test"]), "<llm>", "exec", dont_inherit=True)
     except SyntaxError as exc:
         return _observed(kind="syntax_error", exception_type=type(exc).__name__, line=exc.lineno,
@@ -176,7 +177,7 @@ def _termination(tokens, steps, limit, last, terminal_ids, limit_sources):
 
 
 def _execution(item, code, result):
-    # These are the released runner's reports, not trusted exception objects.
+    # Classify failures from the released runner's text reports rather than exception objects.
     from tasks.eval_suite import build_program
 
     exception_type = origin = line = None

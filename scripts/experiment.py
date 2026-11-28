@@ -108,7 +108,7 @@ def _digest(path, expected):
 
 
 def _json_artifact(path, expected=None):
-    """Decode the same bytes that are verified or recorded in a pin."""
+    """Decode the payload and hash those same bytes."""
     require(path == path.resolve() and path.is_file(), f"missing or unsafe file: {path}")
     payload = path.read_bytes()
     observed = hashlib.sha256(payload).hexdigest()
@@ -256,7 +256,8 @@ def _accumulation(batch, micro, world, minimum):
     return accumulation
 
 
-def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data, flags, parent=None, architecture=(), observe=None):
+def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data, flags, parent=None, architecture=(),
+                    observe=None, save_every=-1):
     positions = batch * plan["model_config"]["sequence_len"] * steps
     module = "scripts.base_train" if stage == "base" else "scripts.chat_sft"
     if observe is not None:
@@ -276,9 +277,11 @@ def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data
         evidence = Path(plan["evidence_dir"])
         flags |= dict(consumed_receipts=str(evidence / f"{stage}-consumed"),
                       diagnostics_run_id=plan["run_id"], consumed_max_steps=steps)
+        if stage == "base" and save_every > 0:
+            flags["consumed_terminal_only"] = True
     common = dict(run="dummy", device_type=plan["layout"]["device"], batch_size=batch,
                   device_batch_size=micro, num_iterations=steps, embedding_lr=0.3,
-                  unembedding_lr=0.008, save_every=-1)
+                  unembedding_lr=0.008, save_every=save_every)
     return {
         "checkpoint_id": f"{stage}:{tag}:{steps}", "parent": parent, "positions": positions,
         "flops": positions * plan["flops_per_position"], "accumulation": accumulation, "data": data,
@@ -334,7 +337,7 @@ def _sft(plan, options, lock, parent, exposure, *, v9_copies=None):
 def _train(plan, manifest, lock, architecture, decay):
     pt = _fields(manifest["pt"], ("tag", "device_batch_size"),
                  ("cap_flops", "steps", "from_lineage_cap", "matrix_lr", "matrix_optimizer", "matrix_weight_decay",
-                  "warmdown_ratio", "observe"))
+                  "warmdown_ratio", "observe", "save_every"))
     require(len(pt.keys() & {"cap_flops", "steps", "from_lineage_cap"}) == 1,
             "PT needs exactly one of cap_flops, steps or from_lineage_cap")
     tag = _tag(pt["tag"])
@@ -352,6 +355,8 @@ def _train(plan, manifest, lock, architecture, decay):
             budget = _int(pt["cap_flops"], "PT cap_flops")
             require(budget <= CAP, "PT cap exceeds strict course cap")
         steps = _int(budget // per_update, "affordable PT steps")
+    save_every = _int(pt["save_every"], "pt.save_every") if "save_every" in pt else -1
+    require(save_every < steps, "pt.save_every must schedule a save strictly before the terminal PT step")
     micro = pt["device_batch_size"]
     accumulation = _accumulation(PT_BATCH, micro, plan["layout"]["world_size"], 1)
     matrix_optimizer = pt.get("matrix_optimizer", "muon")
@@ -376,11 +381,11 @@ def _train(plan, manifest, lock, architecture, decay):
                  eval_every=250, eval_tokens=20 * 524288, sample_every=-1, **optimizer_flags)
     base = _training_stage(plan, "base", tag=tag, steps=steps, batch=PT_BATCH, micro=micro, accumulation=accumulation,
                            architecture=architecture, flags=flags, data={"pretrain": lock["sources"]["pretrain"]},
-                           observe=pt.get("observe"))
+                           observe=pt.get("observe"), save_every=save_every)
     sft = _sft(plan, sft_options, lock, base["checkpoint_id"], exposure)
     if matrix_optimizer == "adamw":
         require(sft["user_config"]["load_optimizer"] == 0, "AdamW PT requires fresh SFT optimizer (load_optimizer=0)")
-    # PT cap and total cap are separate independent ceilings, not alternate schedules.
+    # The PT cap limits pretraining; the total cap also includes SFT.
     plan["pt_shortfall_flops"] = budget - base["flops"] if budget is not None else None
     plan["effective_pt_cap_flops"] = budget
     plan["stages"] = [base, sft]
@@ -416,7 +421,7 @@ def _checkpoint(root, base, slot, revision):
     require(record is not None, "checkpoint/metadata pins do not match the completed launch")
     model, path = _checkpoint_paths(base, pins["checkpoint_id"])
     require(all(decision.digest(pins[k]) for k in ("checkpoint_sha256", "metadata_sha256")), "invalid checkpoint digests")
-    # Render is read-only and does not hash multi-GB weights. Execute checks those bytes before launch.
+    # Rendering checks that the weight file exists. The launcher hashes it before execution.
     require(model == model.resolve() and model.is_file(), f"missing exact checkpoint: {model}")
     meta, _ = _json_artifact(path, pins["metadata_sha256"])
     stage, tag, step = _identity(pins["checkpoint_id"])
@@ -612,7 +617,7 @@ def _rl(plan, options, lock, parent, evidence):
 
 
 def resolve(manifest, *, root=ROOT, revision=None):
-    """Validate a run spec and render argv; never create files or run training/scoring."""
+    """Validate a run spec and render commands without writing files or running training or scoring."""
     require(isinstance(manifest, dict) and isinstance(manifest.get("action"), str)
             and manifest["action"] in ACTION_FIELDS, "unknown experiment action")
     action = manifest["action"]
@@ -754,7 +759,7 @@ def _write(path, value):
 
 def _source_gate(root, revision):
     require(source_revision() == revision, "checkout revision changed after resolving the plan")
-    # Keep manifests, run logs and unrelated proposal edits out of this check.
+    # Check all files under SOURCE_PATHS. Manifests and run logs outside those paths can be dirty.
     changed = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_PATHS], cwd=root)
     require(not changed, "launch requires a committed, clean executable source tree")
 
@@ -788,8 +793,8 @@ def _run(root, env, argv, log):
         nonlocal pending
         if pending is None:
             pending = signum
-            # Popen can create the child before returning its handle. Don't raise
-            # until the launcher owns a handle it can signal and reap.
+            # Popen can start the child before returning its handle. Defer
+            # the interrupt until the launcher can signal and reap the child.
             if child is not None:
                 raise _Terminated(signum)
 
@@ -807,15 +812,15 @@ def _run(root, env, argv, log):
     except KeyboardInterrupt as error:
         if child is not None:
             signum = error.args[0] if isinstance(error, _Terminated) else signal.SIGINT
-            pending = signum  # ignore repeat signals until both child and group are cleaned up
+            pending = signum  # Ignore repeated signals while cleaning up the child and its group.
             with suppress(ProcessLookupError):
                 os.killpg(child.pid, signum)
             try:
-                child.wait(timeout=35)  # allow torchrun to complete its own worker shutdown
+                child.wait(timeout=35)  # Give torchrun time to shut down its workers.
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
                 pass
             finally:
-                # Descendants that ignore the first signal must not outlive the launch.
+                # Kill any descendants still running after the first signal.
                 with suppress(ProcessLookupError):
                     os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
@@ -918,7 +923,7 @@ def _consumed_pins(plan, stage, kind, step):
                 f"consumed rank evidence disagrees on checkpoint digests: {path}")
         model_sha, metadata_sha = hashes
         pins.append({"path": str(path), "sha256": digest})
-        del row  # Don't hold one rank's tensor digests while decoding the next.
+        del row  # Release this rank's tensor digests before decoding the next rank.
     return model_sha, metadata_sha, pins
 
 
@@ -1169,8 +1174,8 @@ def _plan_rl_sft_replay(plan, manifest, directory, *, root=ROOT):
     env = _environment(plan)
     env["CUDA_VISIBLE_DEVICES"] = ""
     attempts = []
-    # An emitted receipt alone can be pinned by a later launch. Keep receipts
-    # private until the post-capture source and lock checks have passed.
+    # A later launch can pin an emitted receipt, so publish only after the
+    # post-capture source and lock checks pass.
     chosen = None
     with TemporaryDirectory(dir=directory, prefix=".pending-") as staging:
         staging = Path(staging)

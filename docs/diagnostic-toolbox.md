@@ -1,8 +1,8 @@
 # Diagnostic toolbox
 
-Use D01–D07 to answer the decisions in the [experiment plan](experiment-plan.md). Run the commands from the repository root with the project's installed Python environment. Start with D01, D02 and D04 on a bounded case, add D03 to the first controlled pilot, and use the frozen development panel for D05. D06 is optional; D07 is for the selected lineage.
+Start with a small case for D01, D02 and D04, then add D03 to the first controlled pilot. Use the frozen development panel for D05. D06 is optional; run D07 for the selected lineage. The [experiment plan](experiment-plan.md) explains when each check can change a decision. Run the commands from the repository root with the project's installed Python environment.
 
-The [course handout](../project_description_BuildYourOwnLLM.pdf) (§§2–5, 7–8 and Appendix C) and the released scorer govern: only the submitted weight lineage is charged against `3e18` training FLOPs; report exploration and declare data-selection FLOPs separately. Fixed tokenizer, data builder/catalog and task formatting, optimizer implementations, RL, solver, generation and evaluation are not instrumentation extension points. Run the official tools unmodified; additional observations come from existing outputs, permitted pretraining/SFT loop boundaries, or isolated diagnostic invocations of the original APIs. Do not score a patched solver, train on the released suite, or use a diagnostic trace as a new training source.
+The [course handout](../project_description_BuildYourOwnLLM.pdf) (§§2–5, 7–8 and Appendix C) sets a `3e18` training FLOP cap on the submitted weight lineage. Report exploration and declare data-selection FLOPs separately. Keep the tokenizer, data builder and catalog, task formatting, optimizer implementations, RL, solver, generation and evaluator unchanged. Gather extra observations from existing outputs, permitted PT/SFT loop boundaries or separate calls to the original APIs. Keep released-suite data and diagnostic traces out of training.
 
 | ID | Decision | Inputs → evidence |
 |---|---|---|
@@ -14,7 +14,9 @@ The [course handout](../project_description_BuildYourOwnLLM.pdf) (§§2–5, 7�
 | [D06](#d06-fixed-rl-probes) | Does the parent show usable sampled credit, and can we account for a fixed RL run? | Frozen-pool receipt for admission; whole-run debit and ledger receipts for accounting |
 | [D07](#d07-packaging-and-reporting) | Can the submitted model and claims be checked independently? | Pinned manifests, runner, package, ledger and official scores → release audit and report tables |
 
-Run `python -m scripts.diagnostics --help` or `python -m scripts.diagnostics COMMAND --help` for current flags. Put `--run-id "$RUN" --output "$EVIDENCE/<new-file>.json"` before the subcommand; create the evidence directory first. Use a separate ID for each launch or comparison and pin each checkpoint as `stage:tag:step`. Preserve raw outputs and their SHA-256 digests. Read both `scope` and `status`: `ok` is a check within that scope, `partial` is incomplete evidence, and `not_observed` is not a zero or a pass. The examples are commands to run when their prerequisites are met, not records of completed training or evaluation.
+Run `python -m scripts.diagnostics --help` or `python -m scripts.diagnostics COMMAND --help` for current flags. Create the evidence directory, then put `--run-id "$RUN" --output "$EVIDENCE/<new-file>.json"` before the subcommand. Give each launch or comparison its own ID, pin each checkpoint as `stage:tag:step`, and save raw outputs with their SHA-256 digests.
+
+Read `status` alongside `scope`. `ok` means the stated check passed, `partial` means the evidence is incomplete, and `not_observed` means the value or outcome is unknown. The commands below are examples; check their prerequisites before running them.
 
 ## D01 Compute and architecture parity
 
@@ -29,9 +31,13 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/runtime.json" 
 
 For C9, replace `--shared-depth` with `--full-depth-cycle`; do not supply both. For either cycle, match the exact config and require the expected projection-owner map, one optimizer owner per tensor, and 12 attention calls with distinct logical KV slots. At production shape C0/C5/C9 have identical train, prefill and decode ledger charges despite different stored matrix counts. Verify both ordinary and ragged cached use after strict reload; a short CPU fixture does not qualify the GPU release path.
 
-`runtime` can also provision a graph with `--config CONFIG.json` (all resolved `GPTConfig` fields); use `--tokenizer-dir` if that graph needs rendering and generation checks. The checkpoint form uses the fixed loader and cache tokenizer. It checks bounded train forward/backward, prefill, cached decode, causal/window behavior and, where a tokenizer is available, greedy engine behavior. It does not take an optimizer step or certify the target GPU kernel, production context, ragged batch size or throughput. An unsupported no-cache one-token path or cross-chunk smear path is not an engine failure. The dense math counter can include masked attention pairs; explain the difference rather than changing the ledger estimate.
+To provision a graph directly, pass `--config CONFIG.json` with all resolved `GPTConfig` fields. Add `--tokenizer-dir` for rendering and generation checks. The checkpoint form uses the fixed loader and the cache tokenizer. `runtime` checks bounded training forward/backward, prefill, cached decode, causal/window behavior and, with a tokenizer, greedy engine behavior. It takes no optimizer step. Check the target GPU kernel, production context, ragged batch size and throughput separately.
 
-For C10 use `--window-pattern SSSL` without either cycling flag and resolve the production context 1024; a 16-token checker cannot exercise the intended local boundary. For the checkpoint-bound receipt, run `python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/runtime.json" runtime --checkpoint "$MODEL_ID" --device cpu --length 259`. That bounded length straddles the native 256-left edge. Verify nine local and three full calls, final slot full, unchanged logical KV shape, and ordinary/ragged cached parity beyond the window. CPU math SDPA may count dense masked work; report its delta from the logical ledger, not a measured FLOP or time saving. Qualify native FA3 window execution independently at production shapes and measure real training, prefill and decode on the selected backends. The bounded CPU receipt does not establish GPU speed or feasibility. The protected engine keeps a 36 MiB raw BF16 slab per 1024-token row.
+Treat unsupported one-token calls without a cache and unsupported cross-chunk smear as limitations of those paths, not of the engine. If the dense math counter includes masked attention pairs, report the discrepancy and leave the ledger estimate unchanged.
+
+For C10, use `--window-pattern SSSL` with neither cycling flag and resolve context 1024. The 16-token checker stops before the local window boundary. For the checkpoint-bound receipt, run `python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/runtime.json" runtime --checkpoint "$MODEL_ID" --device cpu --length 259`. This crosses the native 256-left edge. Check for nine local and three full calls with the last slot full, unchanged logical KV shape, and ordinary and ragged cached parity past the window. The protected engine still allocates 36 MiB of raw BF16 KV per 1024-token row.
+
+CPU math SDPA may count dense masked work. Report the difference from the logical ledger. To establish GPU feasibility and cost, qualify native FA3 at production shapes and measure training, prefill and decode on the selected backends.
 
 For native C10 launch qualification, put the rendered training plan's exact `.model_config` in a new JSON file and use the same visible hardware, BF16 and rank count as the planned training layout:
 
@@ -42,7 +48,9 @@ NANOCHAT_DTYPE=bfloat16 python -m scripts.diagnostics --run-id "$RUN" --output "
   fa3-window --config "$C10_CONFIG" --world-size "$NPROC"
 ```
 
-`fa3-window` is a bounded synthetic forward/backward and ordinary/ragged cache/window parity check at production geometry, not a training job, timing claim or A100 release check. Use a clean executable checkout and require `status: "ok"`. In a C10 `train`, `sft` or `rl` approval add `"fa3_window": {"path": "<receipt path>", "sha256": "<receipt digest>"}` with the path absolute or relative to the approval file. The runner checks the receipt's hash, scope, revision, model config and native checks before launch, then compares the observed CUDA BF16 FA3 hardware layout and loaded FA3 kernel digest before stage or data verification. Matching GPU models do not excuse a different loaded artifact. The digest is recorded separately from the layout. Other candidates and development evaluation do not use this approval field. The 259-token CPU receipt remains separate.
+`fa3-window` uses synthetic inputs at production shapes to check forward/backward, window behavior and ordinary and ragged cache parity. Run it from a clean executable checkout and require `status: "ok"`. Leave training, timing and the A100 release check to their own runs.
+
+In a C10 `train`, `sft` or `rl` approval, add `"fa3_window": {"path": "<receipt path>", "sha256": "<receipt digest>"}`. The path can be absolute or relative to the approval file. The runner verifies the hash, scope, revision, model config and native checks before launch. It then verifies the observed CUDA BF16 FA3 hardware layout and, separately, the digest of the loaded FA3 kernel before checking the stage or data. Both must match even if the GPU models are the same. Keep the 259-token CPU receipt separate; other candidates and development evaluation don't use this approval field.
 
 For C11 use `--laplacian-heads 3` on the unshared all-L graph. Check attention output and gradient against an explicit `V − PV` reference for those heads, stock behavior for the remaining heads and strict reload with ordinary/ragged KV parity. The matrix counter omits the 4,608 forward subtractions per position and their backward/traffic effects; report them separately. Identical ledger and cache shape do not certify equal runtime.
 
@@ -57,11 +65,29 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/loop.json" \
   loop-probe --model "$MODEL_ID" --examples "$FROZEN_TOKEN_EXAMPLES" --device cpu
 ```
 
-Supply a frozen JSON array of `{id, tokens, mask}` objects with a binary mask aligned to the token sequence. The one- and two-pass settings use the same prefix and shifted targets. The receipt pins the model, metadata and examples, checks two-pass logits against ordinary forward, and reports NLL and both directions of top-1 flips. For C5 and C9 each visit records its logical slot, projection owner, output RMS and RMS change from the incoming residual; the two-pass result also reports RMS change across the second cycle. Check 4 then 8 recurrent visit observations for C5 and 6 then 12 for C9. Omitting a pass also changes the path feeding the output (including the backout when its source is skipped), so this is not an isolated test of the tied weights. The one-pass setting is teacher-forced and diagnostic only, never the prefill or decoding path or evidence of official greedy gains.
+Supply a frozen JSON array of `{id, tokens, mask}` objects. Align each binary mask with the token sequence. The one- and two-pass settings use the same prefix and shifted targets. The receipt pins the model, metadata and examples, checks two-pass logits against ordinary forward, and reports NLL and both directions of top-1 flips.
+
+For C5 and C9, it records each visit's logical slot, projection owner, output RMS and RMS change from the incoming residual. It also reports RMS change across the second cycle. Expect 4 and 8 recurrent visits for C5 at one and two passes, and 6 and 12 for C9. Omitting a pass changes which states feed the output, including the backout when its source is skipped. The teacher-forced one-pass setting is for diagnosis only. It changes more than the tied weights, runs outside the official prefill and decode paths, and doesn't measure official greedy gains.
+
+### Prospective A100 feasibility (optional, before freeze)
+
+If evaluator fit could change a long-rung spending decision, run `eval-feasibility` on one A100-80GB with the exact rendered model config or `--checkpoint "$MODEL_ID"` for strict loading. Declare a synthetic mix of prompt lengths and post-metering allowances in advance; each row must fit its actual context. This example is a stress geometry for a 1,024-token context, not an estimate of the evaluation distribution:
+
+```bash
+NANOCHAT_DTYPE=bfloat16 python -m scripts.diagnostics --run-id "$RUN" \
+  --output "$EVIDENCE/eval-feasibility.json" eval-feasibility --config "$MODEL_CONFIG" \
+  --device cuda --group 240 128 512 --group 16 896 128 --decode-iterations 2
+```
+
+The fixed engine allocates the full rectangular batch of 256 rows (one sample each). The long prompt and largest allowance occur in different rows, so the cache has `896 + 512 + 1 = 1409` slots per row, even though no individual prompt plus allowance exceeds 1,024. The probe uses the stock cache allocator, all 256 row prefills and a bounded number of ragged decode columns with inert synthetic token IDs instead of sampling. No dataset, scorer, generated program or calculator runs.
+
+Read `cache`, `timing.workload`, `timing.layout` and `timing.phases` together. The receipt distinguishes attempted and completed work, synchronizes CUDA at phase boundaries, and reports process-local allocator peaks and free memory at each phase start. `ragged_cache_allocator_oom` identifies a failure from the fixed allocator for the declared geometry on the observed device. A malformed request, missing GPU, model load failure or OOM in a later phase is a different outcome.
+
+Check occupancy before attributing a failure to the graph. A CPU or another GPU can exercise the path, but only the target A100 layout can answer whether that layout fits. The times apply to this batch and layout alone. Keep the post-freeze public acceptance run for full-suite timing.
 
 ## D02 Data and token exposure
 
-Verify the [locked recipe](../README.md?plain=1#L456-L458) and [built payload](../README.md?plain=1#L489-L491) before interpreting a loader trace. Use the actual mixture and layout, including accumulation. For example, trace two loop steps with at most nine emitted microbatches per rank at accumulation four:
+Verify the [locked recipe](../README.md?plain=1#L456-L458) and [built payload](../README.md?plain=1#L497-L499) before interpreting a loader trace. Use the actual mixture and layout, including accumulation. For example, trace two loop steps with at most nine emitted microbatches per rank at accumulation four:
 
 ```bash
 python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/pt-exposure.json" \
@@ -72,7 +98,9 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/sft-exposure.j
   --seq-len 1024 --microbatch 2 --world-size 1 --accumulation 4 --horizon 2 --max-batches 9
 ```
 
-These commands observe emitted stock CPU-loader tensors and reconcile the covered batches with the packing reconstruction. Mixture shares target **fetches**, not placed positions. PT reports packing, crop and repeat evidence; SFT separates padded, masked, supervised and positive-byte positions. Distinct counts summed across ranks are not globally unique originals. SFT `--num-iterations` mirrors the trainer (`-1` for uncapped by step count); `--horizon` and `--max-batches` bound observation, not the stock stop. Neither command proves that the trainer used the emitted batches. See D04 for capture.
+These commands compare tensors emitted by the stock CPU loader with the packing reconstruction for those same batches. The mixture sets fetch shares; the packed shares can differ. PT reports packing, crops and repeats. SFT counts padded, masked, supervised and positive-byte positions separately. An original can appear on multiple ranks, so summing rank-local distinct counts can overcount.
+
+SFT `--num-iterations` mirrors the trainer (`-1` for no step cap). `--horizon` and `--max-batches` limit observation only. Use D04 to verify what the trainer actually consumed.
 
 Set `NANOCHAT_BASE_DIR` to the locked cache and `DIAGNOSTICS_SOURCE_REVISION` to the plan's exact source revision.
 
@@ -104,7 +132,7 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/telemetry.json
 
 Indices are zero-based. The trainer writes a rank-zero stream with rank-aggregated target counts, loss sums and empty microbatches where the loss contract is known. It records attempted loop boundaries, completed optimizer calls, scaler skips, group LRs and decay, host timings, and CUDA event timings and memory on CUDA. After resume, completed calls are counted since launch; earlier successes are unknown. Optional `--telemetry-update-elements N` (1–4096) samples the rank-zero prefix of one tensor per optimizer group for unscaled pre-reduction gradients and parameter deltas. Optimizer calls alone do not establish parameter movement.
 
-Distributed elapsed rates use the slowest rank. Do not add overlapping host and CUDA spans or treat optimizer time as isolated communication time. The first-eleven-step cutoff is only a timing stratum; check whether compilation has actually ended. Terminal validation and save timings appear only if the boundary is inside the window. Keep the observer off for baseline timing; recheck apparent spikes on a bounded window before changing the [optimizer recipe](experiment-plan.md#common-optimization-recipe-and-its-scope).
+Use the slowest rank for distributed elapsed rates. Host and CUDA spans can overlap, and optimizer time can include more than communication. Check whether compilation has ended instead of assuming it stops at the first-eleven-step cutoff. The trace includes terminal validation and save timings only if the window covers that boundary. Keep capture off for baseline timing. If you see a spike, recheck it in a bounded window before changing the [optimizer recipe](experiment-plan.md#common-optimization-recipe-and-its-scope).
 
 ## D04 Replay, resume and validation
 
@@ -118,7 +146,9 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/replay.json" \
   --checkpoint-meta "$CHECKPOINT_META" --consumed-receipt "$RANK0_RECEIPT"
 ```
 
-Repeat `--consumed-receipt` for every rank. With SFT accumulation one, a nominal cap of `N` can produce `N-1` completed loop steps because the terminal prefetch is not used. Compare against the saved step, not the requested cap. `replay` checks tensor/mask digests, checkpoint files and optimizer-shard roster; it does not compare optimizer state tensors or prove an exact next update. For a stock PT resume trace, pass `exposure-pt --resume-meta "$CHECKPOINT_META"` and compare with `replay --expect either` when checking for divergence. The stock cursor does not restore buffered/prefetched tokens or exact RNG/scaler state, so even matching sampled batches cannot prove exact continuation. Use `runtime` for loaded graph parity.
+Repeat `--consumed-receipt` for every rank. With SFT accumulation one, a cap of `N` can complete only `N-1` steps because the last fetch is unused. Compare through the saved step. `replay` checks tensor and mask digests, checkpoint files and which optimizer shards exist. It leaves the optimizer state tensors and the next update unchecked.
+
+For a stock PT resume trace, pass `exposure-pt --resume-meta "$CHECKPOINT_META"` and compare with `replay --expect either` to look for divergence. The stock cursor doesn't restore buffered or prefetched tokens or exact RNG/scaler state. Matching sampled batches can't prove exact continuation. Use `runtime` to check the loaded graph.
 
 For selection, use two fresh emitted traces at the endpoint and the actual checkpoint-bound consumed receipt from every rank. The D04 result must be `ok` with `comparison.result: "match"` and a complete fresh boundary from step 0. A correctly located divergence remains diagnostic evidence even if `--expect difference` or `either` returns `ok`; it cannot establish replay parity.
 
@@ -136,6 +166,8 @@ NANOCHAT_BASE_DIR="$CACHE" python -m scripts.diagnostics \
 
 Put `schema_version: 1`, `freeze: {receipt, receipt_sha256}` and two labeled `arms` in `curve-inputs.json`. Resolve the freeze path relative to the registration file. Each arm is `{label, checkpoints}`; each entry in `checkpoints` has `run_id`, `tag`, `step`, `checkpoint_sha256`, `metadata_sha256`, and optionally the integer `nominal_cap_flops` for that schedule. Use the saved diagnostic run ID if present (the runner sets it for selection-bound jobs); otherwise use the native saved `run` value. Pins come from the exact `$CACHE/base_checkpoints/TAG/{model,meta}_STEP` files or the matching runner result. Use the same graph and seed within each arm. A runner that saves only its endpoint can contribute several separately scheduled rungs under the same arm label; their endpoint change is **not** a within-run learning curve. For that, use saved milestones from one registered schedule.
 
+For a within-run comparison, set optional `pt.save_every` in the native experiment manifest to a positive integer below the resolved PT endpoint. Saves occur at positive multiples of the interval and at the existing terminal step; use an interval above half the endpoint for only one interior save. Budget the extra model/metadata and optimizer-shard writes and keep checkpoint/observer overhead out of steady-state timing. No schedule, position, charge, SFT parent or terminal eligibility changes. If consumed capture is enabled, it still records the whole run and seals only the terminal checkpoint; the interior files are for this frozen diagnostic, not a new terminal runner result or official score.
+
 ```bash
 CURVE_PIN=$(sha256sum "$EVIDENCE/curve-inputs.json" | cut -d ' ' -f 1)
 HF_HUB_OFFLINE=1 NANOCHAT_BASE_DIR="$CACHE" NANOCHAT_DTYPE="$PROBE_DTYPE" \
@@ -146,9 +178,11 @@ HF_HUB_OFFLINE=1 NANOCHAT_BASE_DIR="$CACHE" NANOCHAT_DTYPE="$PROBE_DTYPE" \
 
 For CPU/float32 on a GPU host, hide CUDA at launch. Use the same device, dtype and backend for all points. The command rebuilds the bounded frozen tensors once, checks their exact packed positions, and loads one checkpoint at a time. Read each domain’s requested versus active aliases, fetched epoch counters and positive-byte denominators: these batches need not cover every alias or independent document. BPB is `loss_sum_nats / (ln(2) × target_bytes)`; the loss count omits the same zero-byte targets. Zero bytes is an error.
 
-`completed_flops` is the exact integer charge at the saved scratch-PT step; `scheduled_flops` is the rounded schedule’s charge if fully completed, not a claim that it was; `nominal_cap_flops` is the declared ceiling, not a coordinate. Equal completed charges give an exact pair and per-domain BPB deltas. Otherwise the receipt names the closest lower and upper **observed** points (either can be absent), with no interpolation or claim of matched compute. Inspect early-to-late domain changes even if there is no exact pair. These results do not adjudicate budget, set a launch cutoff, or rank submissions.
+Compare at `completed_flops`, the exact integer charge at the saved scratch-PT step. `scheduled_flops` is what the rounded schedule would charge if completed, and `nominal_cap_flops` is the declared ceiling. The receipt gives per-domain BPB deltas when the completed charges match. Otherwise it reports the nearest observed point above and below where available, without interpolation. You can still inspect early-to-late changes by domain. Use the separate checks for budget, launch and submission decisions.
 
 Use a single process and a freeze context of at least two tokens. Exact FLOP alignment does not establish a controlled comparison: each point records its resolved native seed (`null` means the stock default, 42), rank count, per-rank microbatch, global batch, training context, positions per update and accumulation. Exact pairs and early-to-late summaries list seed and packing differences; treat mismatches as descriptive only. Matching those fields does not certify identical consumed tensors or optimization schedules.
+
+Each point records `resumed_from_step`: `null` for a fresh run or the exact saved native restart boundary, including step zero if used. Any comparison involving a resumed point is descriptive even when the run ID, planned horizon, charged FLOPs, seed and packing agree. The resumed input cursor is approximate. Keep the observed BPB, denominators and exact completed ledger charge rather than attributing a difference to uninterrupted progress.
 
 ## D05 Greedy evaluation and uncertainty
 
@@ -169,7 +203,9 @@ python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/official-launc
   --stdout "$EVIDENCE/official.log" --execute --isolated-offline
 ```
 
-`official-eval` requires `--execute --isolated-offline`. The evaluator runs generated programs for code items; the second flag attests to external isolation and does not supply it. The launcher pins checkpoint, metadata and inputs around the fixed [evaluator](../scripts/evaluate.py), and records the course revision and source hashes, editable GPT hash, and project revision. The scorer uses batch size 256, one greedy sample, a cap of 512 new tokens subject to context and allowance, calculator integration, fixed extraction and the released checks. Keep the runtime and layout identical across arms. Solver output is not raw completion text, and the meter is not completion length.
+`official-eval` requires `--execute --isolated-offline`. The evaluator runs generated programs for code items, and `--isolated-offline` attests that you've already isolated the environment. The launcher pins the checkpoint, metadata and inputs around the fixed [evaluator](../scripts/evaluate.py). It records the course revision and source hashes, editable GPT hash and project revision.
+
+Use the same runtime and layout across arms. The scorer uses batch size 256, one greedy sample, up to 512 new tokens subject to context and allowance, calculator integration, fixed extraction and the released checks. The saved output is the solver's result after processing; the meter and the completion length are separate.
 
 The experiment runner checks the planned scorer layout and input bytes before scoring. A direct launch can request the same checks by supplying all five flags together: `--expect-metadata-sha256`, `--expect-tokenizer-sha256`, `--expect-token-bytes-sha256`, `--expect-dtype` (for example, `torch.bfloat16`), and `--expect-backend` (`FA3` or `PyTorch SDPA`).
 
@@ -182,7 +218,24 @@ python -m scripts.diagnostics --run-id "$ROUND" --output "$EVIDENCE/round-result
 
 The version-1 pairs manifest declares `source_revision`, `panel_sha256`, `paired_seeds` and `pairs` ordered by seed. Each `reference`/`candidate` arm specifies `checkpoint_id`, `run_id`, `layout` (copy it from the launch receipt), and `suite_dir`, plus `checkpoint`, `summary` and `rows` paths with corresponding `*_sha256` pins. Set `launch` to `{receipt, receipt_sha256}` for the official launch. `paired-eval` checks exact keyed membership, reconciles counts, and reports subset wins/losses and stratified item uncertainty under the official macro. Training-seed spread is separate. A small interval or a small gap is not evidence of equivalence.
 
-Use `item-strata` for predeclared contrasts within a development subset. It renders prompts with the pinned tokenizer and records their length; it can also join annotations by `(family, subset, id)`. Annotate operation count, carry, conditions or explicit constraint spans before scoring. Constraint distance measures characters from the end of an annotated span to the end of the released question. It is not a token position or an attention measurement. Unknown labels remain unknown. Hide CUDA devices for this renderer-only command so importing the fixed inference stack cannot probe GPU kernels.
+### C7 four-arm interaction
+
+Preregister C0/C3/C4/C7 at the same PT update count and schedule, seed(s), train and scoring layouts, and warm-started V9 endpoint. Require all-rank terminal PT and SFT consumed capture on each train manifest (`selection_bound` or stage `observe.consumed_max_steps` at the endpoint). Use the existing development `official-eval` archives; do not rescore or run generated programs for this analysis.
+
+The v1 factorial manifest sets `panel: "development"`, `panel_sha256`, `source_revision`, `paired_seeds`, and `seeds` ordered by the declared seeds. Each `seeds` entry is `{seed, arms: {C0, C3, C4, C7}}`. Each arm uses the `paired-eval` arm fields above plus `origin: {receipt, receipt_sha256, attempt, attempt_sha256}` for the native `result.json` and `attempt.json`. Paths are relative to the factorial manifest (or absolute). Pin the manifest, then run:
+
+```bash
+python -m scripts.diagnostics --run-id "$COMPARISON" --output "$EVIDENCE/factorial.json" \
+  factorial-eval --manifest "$FACTORIAL_INPUT" --manifest-sha256 "$FACTORIAL_PIN"
+```
+
+The command checks that the arms, schedules and graph/control bindings match, that each fresh consumed trace is complete with the same tensors and masks, and that every score file contains exactly the expected item keys. It reports `C4−C0`, `C7−C3`, `C7−C0` and `(C7−C3)−(C4−C0)` on the official four-subset macro. For each contrast it gives seed-specific deltas and an item interval from shared draws across all arms and seeds within each subset. This preserves the pairing for the interaction; intervals from separate pairs cannot be subtracted to get it.
+
+Interpret the contrasts for the native FFN and KV packages as implemented. Seed-population uncertainty, memory and timing are outside this analysis, and official rank is unchanged.
+
+### Item strata and next-round decisions
+
+Use `item-strata` for differences you register within a development subset before scoring. It renders prompts with the pinned tokenizer, records their lengths and can join annotations by `(family, subset, id)`. Annotate operation count, carry, conditions or explicit constraint spans. Leave unknown labels unknown. Constraint distance counts characters between the end of the annotated span and the end of the released question; it's neither a token position nor an attention measurement. Hide CUDA devices for this renderer-only command to keep the imported inference stack from probing GPU kernels.
 
 ```bash
 CUDA_VISIBLE_DEVICES="" python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/item-strata.json" \
@@ -196,11 +249,48 @@ Set `strata_prerun_sha256` on the candidate trial in the round manifest to use t
 
 The version-1 round manifest pins `source_revision`, development `panel_sha256`, and each trial's checkpoint/reference IDs and hashes, run/comparison IDs, feasibility and hashed `evidence` slots. Every scored trial must set `origin: {"receipt":"PATH/TO/result.json","receipt_sha256":"SHA"}` to its completed runner result. `after-round` checks the scored weights and metadata against that result, along with the run, revision, active lock, actual seed 42 and preregistered reference. A selection-bound solo launch carries no reference; do not attach one later. SFT and RL forks use their explicit runner reference. Other pairings may reuse official rows in independent `paired-eval` analyses, not as substituted selection references.
 
-Attach `exposure_matches` and measured spending evidence where relevant; a loop slot also pins `examples` and `examples_sha256`. `after-round` only reads receipts: it ranks eligible checkpoints by exact development macro, ties by charged FLOPs and checkpoint ID, and reports what supports further spending. For audit, use `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` with the same launch options for each member of the selected pair; pin the freeze in the audit pairs manifest too. Do not reopen selection after audit.
+For a paired audit, add `attempt` and `attempt_sha256` to both trials' `origin` objects to pin the original training `attempt.json`. Add `stages`, the original archives in order through each scored checkpoint, with `checkpoint_id`, `checkpoint`, `checkpoint_sha256`, `metadata` and `metadata_sha256` for each stage. The round compares planned PT bounds and scored-stage endpoints for independent schedules, or the exact archived parent for an intervention. Use the existing development score receipts.
+
+The 127 versus 177 update SFT coverage comparison from the same parent is valid on development. Its arms have different paid positions, so the current same-position audit gate cannot authenticate that pair. This leaves development ranking unchanged.
+
+An absent or ineligible reference, unusable optional reference archives, or a mismatch in the matched controls leaves the winner unchanged with no paired audit. Check `audit_reference_status: "invalid"` and `audit_reference_invalid_reason` for invalid reference evidence, such as `audit_archives_unusable` or `different_matched_controls`. Mandatory selection evidence still fails closed if malformed or hash-mismatched. Selection pins the tokenizer and byte map to the focused lock and doesn't use D07 receipts.
+
+Attach `exposure_matches` where relevant; a loop slot also pins `examples` and `examples_sha256`. `after-round` reads receipts and resolves any draft spending manifests without launching them. It ranks eligible checkpoints by exact development macro, ties by charged FLOPs and checkpoint ID, and emits diagnosis in `next_experiment` and adaptive spending in `next_spend`. A diagnostic on an unrelated checkpoint does not decide what the named contrast can buy. For audit, use `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` on each member of the authenticated pair with the frozen launch options. Pin the freeze in the audit pairs manifest too. Do not reopen selection after audit.
 
 To ask `after-round` whether a cheap pilot justifies further spending, name the cheap rungs, anchor and graph pair in `spending.ladder` (`cheap_rung_ids`, `anchor_rung_id`, `reference_candidate`, `candidate`). Each `spending.history` entry pins the rung's development `paired-eval` receipt plus the `endpoints` for each scored seed. In each `{seed, reference, candidate}` pair, pin the runner's `result.json` as `receipt`/`receipt_sha256` and its `attempt.json` as `attempt`/`attempt_sha256`. The result identifies what completed; the attempt gives the resolved controls and schedule.
 
-The ladder checks the charged schedule and the complete, fresh PT **and** SFT consumed receipts in each runner result for every scored seed; it compares exact rank-local tensor/mask digests over the common prefix. `exposure-match` can add diagnostic counts, but is not a substitute for those captures. After these checks, agreement of the seed-42 point estimates gives direction, not promotion. Compare the pinned D05 paired 95% item intervals at the last cheap rung and adjacent anchor: to support promotion, both lower bounds must exceed +1 macro point. A gap in the rung indices or a weak interval is reported as `directional_only`, with the calibration pair and its intervals. An unresolved tie or reversal, or missing exposure, does not support the cheap signal. Weak same-direction results can still warrant a priced, preregistered same-rung replicate where it adds evidence; an adjacent pair with both upper bounds below −1 point retains the stop-spending rule. These intervals are conditional on the scored seeds; calibration changes spending, not checkpoint selection.
+The ladder checks charged schedules and complete, fresh PT and SFT consumed receipts for every scored seed. It compares exact rank-local tensor and mask hashes over the common prefix. Use `exposure-match` for additional counts, never in place of capture. Matching seed-42 directions are only the first check. For promotion, the paired item lower bounds at the last cheap rung and its adjacent anchor must both exceed +1 point.
+
+With a weak interval, consider only an unused registered seed at that rung. With a missing adjacent rung, use only its registered seed-42 pair. An index gap between observed rungs, a seed-42 tie or reversal, or missing integrity receipts cannot be repaired by another anchor seed. Stop spending when two calibrated adjacent upper bounds fall below −1 point. The freeze still ranks eligible completed checkpoints independently.
+
+#### Receipt-backed spending quotes
+
+`next_spend` prices the primary capped PT→V9 ladder. Price explicit-step anchor-only mechanism comparisons separately at independent launch review. Evidence that explains a mechanism doesn't tell you whether its follow-up fits the budget.
+
+Before inspecting scores, register `spending.actions`. Each action sets `kind` (`complete_rung`, `replicate`, or `higher_rung`), `rung_id`, `rung_index` and `seeds`. A replicate buys one unused seed at a time. A higher rung includes 42 and buys a strictly larger whole-update PT endpoint for both roles. You can register `additional_candidate` only on a same-rung replicate, matching the reference's nominal controls and paid positions and compute. It stays out of the two-role ladder estimate.
+
+In `branches`, provide one `{manifest, jobs}` entry per arm and seed, with distinct fresh runner tags. A pin such as `manifest` is `{"receipt":"PATH","receipt_sha256":"SHA"}`; paths are relative to the round manifest unless absolute. Keep the locked fresh PT→V9 controls and scoring layout. Without a complete receipt-backed quote, `next_spend` lists the discriminating action and any unapproved quote without authorizing a run. Use `spending.manual_estimate` only for planning notes.
+
+- Pin an operator-confirmed `calendar` on each action. Set `schema_version: 1`, `scope: "operator_attested_serial_resource_calendar"`, `source_revision`, `operator`, `start_utc`, `verified_at_utc`, `availability_valid_until_utc`, `deadline_seconds`, `gpu_seconds_limit`, `slot_seconds` and `resources` keyed by resource name. Use UTC for timestamps (e.g. ISO 8601 with `Z`). Each resource gives the exact observed `layout`, `environment_sha256` (a hash of the hardware, interconnect and runtime context), `allocated_gpus` and sorted disjoint `windows` of `[start_seconds,end_seconds]` offsets. Confirm queue and placement, CPU availability and A100-80GB capacity. Count every reserved GPU, even when idle.
+
+  The serial schedule keeps phase order and rounds up to scheduler granularity. The quote uses real `as_of_utc` to clip elapsed windows, rounding the current offset up to that granularity, and records `current_offset_seconds`. If the calendar includes `incurred_gpu_seconds`, the quote subtracts it from `gpu_seconds_limit`; otherwise the limit is already the remaining capacity. A known unavailable window doesn't fit; missing availability leaves it unpriced.
+- Write each measured job as `{resource, timing}`. The timing pin names a `schema_version: 1`, `scope: "measured_occupied_process"` record with `operator`, `source_revision`, `phase`, `workload_sha256`, exact observed `layout`, `environment_sha256`, `log` and `log_sha256`. The immutable wall log needs separate `elapsed_seconds=…` and `exit_status=0` lines. GNU `time` can produce them with `LC_ALL=C` and format `elapsed_seconds=%e\nexit_status=%x`. Save the command, workload and hardware record so the operator can attest that the timing applies. For `train`, an applicable full-process measurement can use the normalized branch workload.
+
+  For `development`, also pin `official_eval`: an authorized native `official-eval` receipt for the matching panel, layout and inputs, with its isolation attestation. The scorer and tokenizer must match exactly, and the hashed checkpoint metadata must match the resolved model geometry. Keep `fresh_prepare` and `package` on measured logs.
+- If you lack full-process timing at the proposed horizon, set `pt_updates` and `sft_updates` in `jobs.train` and name its resource. For each stage, pin the completed runner `attempt` and `result`, the corresponding `base.log` or `sft.log` at its resolved evidence path (`log_sha256`), `environment_sha256`, zero-based `start` after compilation and warmup, and `window_steps` (at least 20). Price the whole updates using the slowest mean from three adjacent windows that agree within 10%, on the same graph, packing, optimizer and runtime layout.
+
+  Include timing pins for `{pt,sft}_setup_and_save` (including excess warmup), `{pt,sft}_validation` (one BPB call), `{pt,sft}_capture_update` (extra capture per update when enabled), and `runner_setup` (work outside the two stage processes). In-loop telemetry or interior saves require measured whole-process timing. The estimate applies to the measured configuration; execution and time still depend on what runs.
+- Each branch's `jobs` needs `train` and `development`. Use a draft pass to get `workload_sha256`, per-stage `stage_profiles` and missing release or job workload hashes. `development` uses the branch workload plus the frozen development panel digest. Two seeds with the same resolved work can share a timing estimate. Match overheads to their stage profile (`runner_setup` uses PT).
+
+  Under `release`, key each possible lineage by its reported workload digest. Book `full_release_eval` for the original full-panel capture. Allow for the optional paired audit, then `package`, `fresh_prepare` and `train`. After fresh training, book `fresh_full_eval` for the fresh checkpoint on the original full scorer's exact layout. Book `a100_acceptance` separately for the packaged run. Include all currently eligible checkpoints and proposed branches. Quote one possible winner at a time, with a full restart of one at-risk job before its dependents. The quote identifies the most occupied and longest scenarios, which may differ, and lists the timing pins and bookings.
+
+  Use `{resource, booking}` for `full_release_eval`, `fresh_full_eval` and `a100_acceptance`. Pin a booking with `schema_version: 1`, `scope: "operator_booked_phase_envelope"`, `status: "booked"`, the calendar's `operator`, `source_revision`, `phase`, `workload_sha256`, the relevant `panel_sha256`, `scorer_protocol_sha256` (`digest_json` of the D05 `source_and_tokenizer`), `calendar_sha256`, the `resource` key, exact `layout` and `environment_sha256`, and sorted `windows`. Each window must match a whole window in the pinned resource calendar. You can include separate retry windows.
+
+  If planning a paired audit, add `paired_audit` to the lineage's release entry. Set `panel_sha256` to the exact audit digest in the frozen D05 partition. Add two `{resource, booking}` jobs, `audit_winner` and `audit_reference`. Bind each role's `workload_sha256` to `digest_json({release_workload_sha256: work, role: phase})`, where `work` is the lineage's release workload digest and `phase` is the role name. Both jobs use the frozen development scoring layout, which may differ from the layout for original and fresh full scoring. Use the same frozen audit panel, scorer and tokenizer for both jobs. Omit `paired_audit` if you aren't planning an audit. These slots debit the same budget; booking them doesn't authenticate the eventual pair or authorize access to its scores.
+
+  The quote charges each whole slot. `a100_acceptance` needs one full, non-MIG CUDA A100-80GB, batch size 256, default `torch.bfloat16` and `PyTorch SDPA`, with at least 7,200 seconds reserved for an offline attempt. Booking it establishes capacity; D07 still needs a qualifying run within the course limit. Missing required phases stay unpriced. Don't score audit or full inputs early or substitute a bounded `eval-feasibility` time.
+
+  Read a fitting quote as conditional on those bookings: `scope: "matched_bundle_resource_quote_not_launch_approval"` and `affordability_basis: "conditional_on_booked_release_phase_envelopes"`. Booked jobs have `basis: "booked_phase_envelope_not_measured"` and `observed_seconds: null`. Obtain independent approval before launch.
 
 When native rows do not explain a development regression, request bounded diagnosis of selected failed IDs:
 
@@ -210,7 +300,7 @@ python -m scripts.diagnostics --run-id "$DIAGNOSIS_RUN" --output "$EVIDENCE/diag
   --target "$LAUNCH_RECEIPT" "$LAUNCH_SHA256" "$FAILED_ITEM_ID"
 ```
 
-Repeat `--target` for up to eight items. The default inspects archived output and uses fixed extraction and math scoring; it can check code syntax without executing submissions. For native generation replay, use `--replay --isolated-offline` only inside a disposable, network-disabled environment with no secrets or writable host mounts. The flag attests to isolation; it does not provide it. Replay is bounded to matching single-rank official batches.
+Repeat `--target` for up to eight items. By default the command reads archived output, uses fixed extraction and math scoring, and can check Python syntax without running the programs. To replay native generation, run `--replay --isolated-offline` in a disposable environment with the network off and no secrets or writable host mounts. The flag records your isolation attestation. Replay covers matching single-rank official batches only.
 
 An exact whole-batch output and meter match supports formatting, cap and syntax findings even without code scoring. If a companion item drifts, the affected batch is inconclusive; evidence from matching batches remains usable. `--execute-code` separately permits the fixed executor for selected code. Attribute runtime or test failures only when the original scorer replay matches. Pass the index to `paired-eval --diagnosis` and keep official correctness unchanged.
 
@@ -225,8 +315,8 @@ CUDA_VISIBLE_DEVICES="" python -m scripts.diagnostics --run-id "$PROBE" \
   --output "$EVIDENCE/hypothesis-examples.json" hypothesis-examples \
   --references "$REFS" --references-sha256 "$REFS_SHA256" \
   --tokenizer "$TOKENIZER" --tokenizer-sha256 "$TOKENIZER_SHA256" --examples "$LOOP_EXAMPLES"
-# Pin LOOP_EXAMPLES_SHA256 as top-level loop_examples_sha256 in both prerun manifests.
-# Once the matching C9 checkpoint exists:
+# Set top-level loop_examples_sha256 to LOOP_EXAMPLES_SHA256 in both prerun manifests.
+# Run the probe once the matching C9 checkpoint exists.
 python -m scripts.diagnostics --run-id "$PROBE" --output "$EVIDENCE/same-item-loop.json" \
   loop-probe --model "$C9_CHECKPOINT" --examples "$LOOP_EXAMPLES" --device "$PROBE_DEVICE"
 ```
@@ -244,7 +334,7 @@ Read the high/low operation bins, denominators and keyed greedy flips for both c
 
 ## D06 Fixed RL probes
 
-Compare the selected SFT parent with the optional RL child using D05. Sampled reward is not the greedy score: GSM8K uses parsed reward, while TinyGSM and MBPP use the fixed runnable reference or training-prompt tests. See the [RL allocation plan](experiment-plan.md#fixed-optional-rl) for the no-RL control and conservative prompt bounds. Bounds need the minimum and maximum length across **all** built rows in each active source before checkability filtering; a replay sample cannot provide them.
+Use D05 to compare the SFT parent and the optional RL child on greedy accuracy. In D06, GSM8K uses parsed reward; TinyGSM and MBPP use the fixed runnable reference or training-prompt tests. For compute bounds, measure prompt minima and maxima over every built row of each active source before checkability filtering. A replay sample covers only its prefix. See the [RL allocation plan](experiment-plan.md#fixed-optional-rl) for the no-RL control and conservative bounds.
 
 ### Before authorizing RL: frozen-pool credit
 
@@ -270,7 +360,9 @@ python -m scripts.diagnostics --run-id "$POOL_RUN" --output "$EVIDENCE/rl-pool-c
   rl-probe --observations "$EVIDENCE/rl-frozen-pool.json"
 ```
 
-The capture uses the stock sampler and rewards on that bounded prefix and saves sampled IDs, rewards, masks/target fields and input pins without creating an optimizer, updating weights or modifying the trainer. Pin the launch and both receipts in the RL approval's evidence basis. For each proposed active domain, inspect the probe's `steps[].groups[]`: require at least one group with `reward_class: "mixed"` and `nonzero_credit_targets > 0`. The derived probe can be `partial` because policy work and timing were not observed; the group fields do not establish prevalence, positive-LR updates, parameter movement or greedy gain. An absent, failed or nonqualifying capture leaves that domain off. Review source-wide prompt bounds, post-debit LR and the occupied-time reserve separately.
+The capture saves sampled IDs, rewards, masks and target fields, and input pins for the bounded stock sample. It doesn't modify the trainer, create an optimizer or update weights. Pin the launch and both receipts in the RL approval's evidence basis.
+
+For each proposed active domain, look in `steps[].groups[]` for at least one group with `reward_class: "mixed"` and `nonzero_credit_targets > 0`. Leave a domain off if its capture is absent, failed or doesn't qualify. The probe can be `partial` because it doesn't observe policy work or timing. The group fields show that qualifying credit exists in this prefix; they can't tell how often it occurs, whether actual updates have positive LR, whether weights move or whether greedy scores improve. Check source-wide prompt bounds, post-debit LR and the occupied-time reserve separately.
 
 ### Reading saved probes and actual run accounting
 
@@ -285,18 +377,18 @@ The probe checks group centering and shifted masks. All-equal rewards carry no c
 
 For an authorized RL run that may enter the submitted lineage, start with `rl-accounting-preflight`. A version-1 launch JSON pins `run_id`, `source_revision`, `parent_checkpoint_id`, `parent_checkpoint_sha256`, `parent_metadata_sha256`, `tokenizer_sha256`, `output_tag`, `world_size`, `budget` (`math`, `code`) and `data_fingerprints` for the active sources. The parent is explicit (`base:tag:step`, `sft:tag:step` or `rl:tag:step`). Use the fixed `scripts.prepare_data --rl` inputs, a fresh shared capture directory and a fresh output tag. Preflight reads parent metadata, renders the pinned built prompts and checks the model structure on the meta device. It reports compact per-source extrema and the conservative lineage FLOP bound, without loading weights, generating, running rewards or executing programs.
 
-**`rl-accounting-capture` runs the unchanged `scripts.chat_rl`, including its code rewards.** It requires `--execute`, a pinned preflight receipt and `--isolated-offline`. The last flag is an operator attestation, not a sandbox or measurement. Run in a disposable environment with the network off, no host secrets or writable host mounts, and keep pinned inputs read-only throughout the run. Omit `stock_run` from the launch JSON or set it to `"dummy"`; W&B logging is disabled.
+Run `rl-accounting-capture` in a disposable environment with no network, host secrets or writable host mounts. Keep pinned inputs read-only throughout. This runs the unchanged `scripts.chat_rl`, including code rewards. Pass `--execute`, the pinned preflight receipt and `--isolated-offline`; the last flag attests that you've set up isolation. Leave `stock_run` out of the launch JSON or set it to `"dummy"`; W&B logging is disabled.
 
 ```bash
 python -m scripts.diagnostics --run-id "$RL_RUN" --output "$EVIDENCE/rl-preflight.json" \
   rl-accounting-preflight --launch "$RL_LAUNCH"
 
-# One rank. For multiple ranks, launch this module with torchrun as described below.
+# This command runs one rank. For multiple ranks, use torchrun as shown below.
 python -m scripts.diagnostics --run-id "$RL_RUN" \
   rl-accounting-capture --launch "$RL_LAUNCH" --capture-dir "$RL_CAPTURE" \
   --execute --isolated-offline --preflight "$EVIDENCE/rl-preflight.json" --preflight-sha256 "$RL_PREFLIGHT_SHA256"
 
-# Only after every rank exits successfully:
+# Wait for every rank to exit successfully before sealing.
 python -m scripts.diagnostics --run-id "$RL_RUN" --output "$EVIDENCE/rl-seal.json" \
   rl-accounting-seal --launch "$RL_LAUNCH" --capture-dir "$RL_CAPTURE"
 python -m scripts.diagnostics --run-id "$RL_RUN" --output "$EVIDENCE/rl-accounting.json" \
@@ -319,16 +411,20 @@ Use the accounting run ID and exact receipt digest. The selected prefix reports 
 
 ## D07 Packaging and reporting
 
-Follow the [sealed build order](../README.md#focused-math-and-python-corpus) and [final execution plan](experiment-plan.md#5-final-spend-execution-and-evidence). Before packaging, capture the frozen checkpoint on the full released suite with the D05 `official-eval` command using `--panel full --suite data/val --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"`. The command checks the frozen weights and metadata hashes.
+Follow the [sealed build order](../README.md#focused-math-and-python-corpus) and [final execution plan](experiment-plan.md#5-final-spend-execution-and-evidence). After development freeze, commit `runs/experiment.sh` for the frozen lineage. Keep `source_revision` as the archived development commit and pin the runner-bearing `release_revision` separately. D07 verifies that it descends from development and changes only `runs/experiment.sh`, the named release docs (README, experiment plan, toolbox), and `.json`, `.jsonl`, or `.log` evidence under `runs/release-evidence/`. Do not change training or evaluator code, model, configs, data pins or dependencies.
 
-To use the preregistered compliance fallback, pass `--compliance-failure "$COMPLIANCE_FAILURE" --compliance-failure-sha256 "$COMPLIANCE_FAILURE_SHA256"`. The receipt must bind the frozen winner's exact weights and metadata and have scope `verified_pinned_release_compliance_violation`. Missing or malformed evidence and older ambiguous failure receipts do not qualify. Package the accepted frozen checkpoint:
+Set aside separate scorer slots for the original full-panel run, the fresh full-panel run on that same layout, and packaged A100 acceptance. If you plan a paired audit, reserve both jobs before opening audit scores. The [spending quote](#receipt-backed-spending-quotes) accounts for those slots; it does not authenticate the audit pair or qualify the package.
+
+Before packaging, capture the frozen checkpoint with D05 `official-eval --panel full --suite data/val --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"`. The launch checks the frozen weights, metadata, scorer and tokenizer. If the original full capture was made on the verified release commit rather than the development commit, set `selected_evaluation.source_revision` to that commit. Package the same checkpoint:
 
 ```bash
 python -m scripts.make_submission --model "$FROZEN_MODEL" --runner "$FROZEN_RUNNER" \
   --data-card "$CARD_INPUT" --out "$PACKAGE"
 ```
 
-The package must contain one policy checkpoint, matching metadata and tokenizer, the runner, manifests and completed data card. Reproduce the frozen lineage from a fresh cache with the recorded rank layout; a copied checkpoint is not fresh-run evidence. Independently capture the packaged result offline using the same full-panel and freeze flags, replacing `--model` with `--submission "$PACKAGE" --checkpoint-id "$FROZEN_MODEL"`. For grading-path qualification use `--device-type cuda --world-size 1` on the specified A100.
+The package must contain one policy checkpoint, the matching metadata and tokenizer, the runner, manifests and a completed data card. Reproduce the frozen lineage from a fresh cache with the recorded training rank layout. Copying the chosen checkpoint doesn't count as reproduction.
+
+Capture the packaged result independently and offline. Use the same full-panel and freeze flags, replacing `--model` with `--submission "$PACKAGE" --checkpoint-id "$FROZEN_MODEL"`. Qualification requires `--device-type cuda --world-size 1` on one full, non-MIG A100-80GB, batch size 256, default BF16 and the fixed SDPA path. Record `torch_version` and measured `device_memory_bytes` (at least 80,000,000,000). A valid off-layout run still gives scores, elapsed time and memory for the observed layout, but leaves grading-path qualification partial.
 
 ```bash
 python -m scripts.diagnostics --run-id "$RELEASE" --output "$EVIDENCE/release-audit.json" \
@@ -336,16 +432,30 @@ python -m scripts.diagnostics --run-id "$RELEASE" --output "$EVIDENCE/release-au
   --seal configs/data/focused.lock.json --released data/val
 ```
 
-The version-1 release manifest pins file hashes, selected checkpoint, revision, full panel and development freeze. Supply stage metadata, independent charge checks and the selected and packaged official launch receipts; name the parity rule (`exact_official_rows` or `exact_item_outcomes`). For RL, pin the D06 stream in `rl_accounting: {manifest, manifest_sha256}`. `release-audit` checks artifacts and reconciles the ledger. It does not run the runner or evaluator, enforce isolation, or measure A100 runtime.
+The version-1 release manifest pins file hashes, selected checkpoint, `source_revision`, `release_revision`, full panel and development freeze. Include `stages`, stage metadata and the independent estimator for each charged stage, plus the selected and packaged official launch receipts. Choose a parity rule: `exact_official_rows` or `exact_item_outcomes`. Record packaged runtime and `fresh_reproduction.source_revision` at the release commit. If the lineage used RL, pin the D06 stream in `rl_accounting: {manifest, manifest_sha256}`. `release-audit` reconciles the evidence and ledger. Run the runner, evaluator, isolation and A100 timing checks independently.
 
-Fresh semantic replay and fresh score parity are separate. To score fresh weights with new metadata, resolve the frozen checkpoint ID in the fresh cache, but keep the **original** development freeze unchanged. Use the preregistered release manifest that pins the tagged runner, fresh stage files and training inputs, and original evaluation. Omit `fresh_reproduction.evaluation` until after capture.
+If the fixed full-package process reaches its 7,200-second deadline or exits with `torch.cuda.OutOfMemoryError`, have someone other than the launch operator archive the process and environment logs and attest to the cause. Keep failed or partial scores out of the release report.
+
+In a separate release manifest for the winner, pin `a100_layout` for the exact grading attempt and `a100_failure: {receipt, receipt_sha256}`. Include the complete independent charge proof (`stages`, every required estimator and any RL accounting). The winner must be within the strict cap before D07 can classify a resource failure. Omit `package_evaluation`, `runtime` and `fresh_reproduction` from this manifest.
+
+In the independently observed receipt, use `schema_version: 1`, `scope: "independent_offline_a100_package_observation"`, distinct `operator` and `observer`, `termination` (`deadline_exceeded` or `torch.cuda.OutOfMemoryError`), `deadline_seconds: 7200`, and measured `process_elapsed_seconds`. Use the same exact grading layout required for successful acceptance. Record `cuda_capability: [8, 0]`, `device_memory_bytes` (at least `80e9`), `dtype_override_absent: true` and `attention_override_absent: true` from that environment. An off-layout failure can't authorize substitution.
+
+D07 requires seven independently observed conditions: `network_off`, `external_caches_absent`, `secrets_absent`, `stock_full_package_invocation`, `evaluation_started`, `clean_release_checkout` and `exclusive_gpu`. Set each only if the observer verified it. Pin `process_log` and `environment_log` with their `*_sha256` hashes; their paths are relative to the observation JSON. Record `source_revision`, `release_revision`, `checkpoint_id`, `checkpoint_sha256`, `metadata_sha256`, `freeze_sha256`, `panel_sha256`, `seal_sha256`, `layout` and `package_files_sha256` (SHA-256 of the manifest's `files` map as compact, sorted-key JSON).
+
+Use the `verified_frozen_package_a100_resource_failure` D07 receipt with `--compliance-failure` and `--compliance-failure-sha256` for the next eligible frozen arm's full capture. Put `compliance_failure: {receipt, receipt_sha256}` in that arm's release manifest. Keep the same freeze, prove the winner's exact package and observed failure, and run all release checks on the fallback. If the named arm isn't next in the frozen order, `compliance_fallback_status: "not_next_eligible"` leaves the fallback unset. A generic process exit, no reservation, a late completed capture without independent hard-stop evidence or a repairable package defect does not authorize substitution.
+
+Reproducing the training lineage and matching the score are separate checks. For score parity, resolve the frozen checkpoint ID against the fresh cache and keep the original development freeze. Use the preregistered release manifest to pin the tagged runner, fresh stage files, training inputs and original evaluation. Check each native capture separately; observer destinations don't change training-input equality. Leave `fresh_reproduction.evaluation` unset until after capture.
+
+In both original and fresh `stages`, check the saved stage's native `user_config`. For stages with consumed-tensor capture enabled, pin `consumed_receipts: [{path, sha256}, ...]` with one receipt per rank. For stages with telemetry enabled, pin `telemetry: {path, sha256}` for the native JSONL file. D07 rechecks the checkpoint digests and each capture's own revision, run ID and layout.
+
+Set `EVAL_DEVICE` and `ORIGINAL_EVAL_WORLD_SIZE` from the archived original scorer layout. The scorer's rank count is independent of training `NPROC`.
 
 ```bash
 python -m scripts.diagnostics --run-id "$FRESH_EVAL_RUN" --output "$EVIDENCE/fresh-launch.json" \
   official-eval --panel full --suite data/val --model "$FROZEN_MODEL" \
   --expect-checkpoint-sha256 "$FRESH_MODEL_SHA256" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256" \
   --reproduction-manifest "$PREREGISTERED_RELEASE" --reproduction-manifest-sha256 "$REPRODUCTION_SHA256" \
-  --reproduction-package "$ORIGINAL_PACKAGE" --device-type "$EVAL_DEVICE" --world-size "$NPROC" \
+  --reproduction-package "$ORIGINAL_PACKAGE" --device-type "$EVAL_DEVICE" --world-size "$ORIGINAL_EVAL_WORLD_SIZE" \
   --summary "$EVIDENCE/fresh-summary.json" --rows "$EVIDENCE/fresh-rows.jsonl" \
   --stdout "$EVIDENCE/fresh.log" --execute --isolated-offline
 ```
@@ -356,7 +466,7 @@ In the report, separate training lineage FLOPs, declared `C_data` and exploratio
 
 ## Implementation checks
 
-Bounded single-thread CPU comparisons in the existing `.venv` preserved exact ordinary and ragged cache parity checks and ragged counts. At 16 positions, elapsed time went from 117.048 to 109.166 ms and peak RSS from 341,076 to 334,792 KiB; at 256 positions, from 1,456.810 to 1,330.401 ms and from 598,568 to 517,736 KiB. Integer rollout charge matched exactly on 1,088 edge and mixed cases (median 110.703 to 5.264 ms). The paired bootstrap was bit-identical on 480 items × 3 seeds over 10,000 draws (494.537 to 480.100 ms). These measurements cover the diagnostic implementations only. They do not measure training throughput, CUDA behavior or official scores.
+In bounded single-thread CPU runs in the existing `.venv`, both implementations gave the same ordinary and ragged cache parity checks and ragged counts. At 16 positions, time fell from 117.048 to 109.166 ms and peak RSS from 341,076 to 334,792 KiB. At 256 positions, time fell from 1,456.810 to 1,330.401 ms and RSS from 598,568 to 517,736 KiB. The integer rollout charge matched on all 1,088 edge and mixed cases, with median time down from 110.703 to 5.264 ms. The paired bootstrap was bit-identical on 480 items × 3 seeds over 10,000 draws (494.537 to 480.100 ms). The timings cover only the CPU diagnostics. Training throughput, CUDA behavior and official scores weren't measured here.
 
 The step-four integration check used a temporary synthetic cache and two real CPU updates per stage. It started SFT from an explicit pretraining checkpoint, checked the inherited AdamW step and exact ledger, reconciled emitted and consumed tensors, and reloaded the SFT weights through the fixed engine. The separate pretraining check distinguished resume from `--init-from`: the head optimizer step advanced from one to two on resume and restarted at one on the fork. A changed batch layout was rejected.
 

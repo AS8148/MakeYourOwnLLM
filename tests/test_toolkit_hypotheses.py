@@ -313,7 +313,7 @@ class HypothesesTests(unittest.TestCase):
             with strata._cpu_offline_imports():
                 slots, full, _ = self._recurrence_pairs(prep["examples_sha256"])
             loop, _ = self._loop_slot(path, full)
-            slots.pop("training_origins")  # Renderer import cannot rely on native planning having run.
+            slots.pop("training_origins")  # Exercise the renderer's import guard without native planning.
             with patch.object(builtins, "__import__", new=import_on_simulated_gpu):
                 report = self._run(slots | {"loop": loop})["recurrence"]
             self.assertTrue(torch.cuda.is_available())

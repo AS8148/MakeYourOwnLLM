@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sys
 
-from . import curves, decision, diagnosis, exposure, hypotheses, probes, release, rl_accounting, runtime, telemetry
+from . import curves, decision, diagnosis, exposure, factorial, hypotheses, probes, release, rl_accounting, runtime, telemetry
 
 
 def main(argv=None):
@@ -13,7 +13,7 @@ def main(argv=None):
     parser.add_argument("--run-id", required=True, help="recorded launch or comparison ID")
     parser.add_argument("--output", type=Path, help="write a new JSON receipt to this path instead of stdout")
     commands = parser.add_subparsers(dest="command", required=True)
-    for module in (runtime, exposure, telemetry, curves, decision, diagnosis, hypotheses, probes, rl_accounting, release):
+    for module in (runtime, exposure, telemetry, curves, decision, factorial, diagnosis, hypotheses, probes, rl_accounting, release):
         module.register(commands)
     args = parser.parse_args(argv)
     if not args.run_id.strip():

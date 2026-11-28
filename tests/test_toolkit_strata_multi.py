@@ -88,7 +88,7 @@ class MultiStrataLaunchTests(unittest.TestCase):
         unbound = preregister("c5", "c9", "alternate-composition")
         pins = {pair: decision.sha256(plan) for pair, plan in plans.items()}
         registrations = {tag: [(str(path), pins[pair]) for pair, path in plans.items() if tag in pair] for tag in tags}
-        # One endpoint registered this additional contrast; that cannot authorize the other endpoint.
+        # This contrast is unbound because only c5 registered it.
         registrations["c5"].append((str(unbound), decision.sha256(unbound)))
         duplicate_seed_arm = decision.read_object(plans["c0", "c5"])
         duplicate_seed_arm["pairs"].append({"seed": 137, "reference": identities["c0"], "candidate": identities["c9"]})

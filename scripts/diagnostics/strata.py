@@ -76,8 +76,9 @@ def _annotation_features(annotation, question, key):
                     f"constraint span does not exactly match the released question: {key}")
     operations = annotation.get("operations")
     return {
-        # Character proxy from the earliest annotated constraint end to the user-message end.
-        # Not a token span, an attention-window distance, or a claim that other constraints are absent.
+        # Count characters from the end of the earliest annotated constraint to the
+        # end of the user message. This measures neither token nor attention-window
+        # distance and says nothing about unannotated constraints.
         "constraint_distance_chars": len(question) - min(span["end"] for span in spans) if spans else None,
         "operation_count": len(operations) if operations is not None else None,
         "carry": annotation.get("carry"), "conditional": annotation.get("conditional"),
@@ -97,7 +98,7 @@ def _trusted_tokenizer(path, pin):
     from nanochat.tokenizer import RustBPETokenizer
 
     require(pin == _focused_tokenizer_sha256(), "item strata require the exact trusted focused-lock tokenizer")
-    # Deserialize only the exact reviewed tokenizer bytes, not any caller-supplied hash match.
+    # Verify the pickle bytes against the focused lock before deserializing.
     return RustBPETokenizer(pickle.loads(_pinned_bytes(path, pin)), "<|bos|>")
 
 
@@ -161,7 +162,7 @@ def prepare(args):
 
 
 def load(base, slot, panel, revision, *, tables=None):
-    """Read pinned plan/table bytes, retaining only the declared contrast's memberships."""
+    """Read the pinned plan and table, keeping membership only for the declared contrast."""
     path = base / slot["manifest"]
     plan_pin = slot.get("manifest_sha256")
     plan = _pinned_object(path, plan_pin)
@@ -374,7 +375,7 @@ def next_evidence(trial, paired, seed_row):
         return {"status": "not_observed", "manifest_sha256": pin}
     require(evidence["binding"]["manifest_sha256"] == pin,
             "after-round strata prerun SHA differs from the declared trial")
-    # Orientation was frozen with the declaration, so do not reinterpret it for the reference trial.
+    # Candidate and reference roles come from the preregistration.
     if seed_row["candidate"]["checkpoint_id"] != trial["checkpoint_id"]:
         return None
     tier = evidence["candidate_loss_tier"]

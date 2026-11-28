@@ -176,7 +176,7 @@ class _TrainingTelemetry:
         self.output.flush()
 
     def finish_terminal(self):
-        """A validation/save boundary does not constitute an optimizer attempt."""
+        """Record the terminal validation/save boundary without counting an optimizer attempt."""
         names = ("stop_flag_reduce_host", "validation_bpb_host", "validation_suite_host",
                  "sample_generation_host", "checkpoint_host")
         readings = self._rank_readings(self.torch.tensor(
@@ -217,7 +217,7 @@ class _TrainingTelemetry:
                 else:
                     counts = torch.stack(counts)
                     count, empty = counts.sum(), (counts == 0).sum()
-            # One packed receipt transfer per sampled attempt. No second gradient collective.
+            # Pack each sampled attempt into one transfer without adding a gradient collective.
             metrics = torch.tensor([*timing.values(), *(memory or []), 0, 0, 0], device=self.device,
                                    dtype=torch.float32 if self.device.type == "mps" else torch.float64)
             if loss_sum is not None:
