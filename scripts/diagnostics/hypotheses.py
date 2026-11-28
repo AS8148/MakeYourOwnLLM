@@ -208,7 +208,7 @@ def _training_origin(base, slot, arm, recipe, revision, cache):
     require(count(lineage_flops) and lineage_flops > 0 and official._equal_number(arm["lineage_flops"], lineage_flops),
             "runner lineage charge differs from the exact scored checkpoint")
     with strata._cpu_offline_imports():
-        from scripts.experiment import _model
+        from scripts.experiment import _model, _stage_layout
 
         expected_config, _, _, nominal_decay = _model(recipe)  # Resolve the runner's graph without a checkpoint or forward pass.
     runtime = result["runtime_layout"]
@@ -228,9 +228,12 @@ def _training_origin(base, slot, arm, recipe, revision, cache):
         parent = ident
         step = int(ident.rsplit(":", 1)[1])
         micro, batch, accum = flags["device_batch_size"], flags["batch_size"], stage["accumulation"]
+        seq_len = _stage_layout(plan, stage)["seq_len"]
         require(all(count(x) and x > 0 for x in (step, micro, batch, accum, plan["flops_per_position"]))
                 and flags["num_iterations"] == step and batch == micro * layout["world_size"] * accum
-                and stage["positions"] == step * batch * result["model_config"]["sequence_len"]
+                and count(seq_len) and (seq_len == result["model_config"]["sequence_len"] if kind == "base"
+                                       else 1 < seq_len <= result["model_config"]["sequence_len"])
+                and stage["positions"] == step * batch * seq_len
                 and count(stage["flops"]) and stage["flops"] == stage["positions"] * plan["flops_per_position"]
                 and isinstance(stage["data"], dict) and bool(stage["data"]),
                 "runner stage updates, training layout, source bindings or paid positions are inconsistent")

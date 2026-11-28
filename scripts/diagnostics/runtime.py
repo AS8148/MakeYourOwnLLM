@@ -249,11 +249,162 @@ def _rows_close(actual, expected, atol, rtol):
             "max_abs": float((actual - expected).abs().max())}
 
 
+class _CacheParity:
+    """Observe the math-SDPA path without replacing its writes or attention."""
+
+    def __init__(self, model, capacity):
+        cfg = model.config
+        self.windows = model.window_sizes
+        self.heads = cfg.n_head
+        self.kv_heads = cfg.n_kv_head
+        self.width = cfg.n_embd // cfg.n_head
+        self.capacity = capacity
+        self.flags = {}
+
+    @staticmethod
+    def shadow(cache):
+        import torch
+
+        return tuple(torch.zeros_like(t) for t in (cache.k_cache, cache.v_cache))
+
+    def check(self, name, flag):
+        self.flags.setdefault(name, []).append(flag)
+
+    def exact(self, name, actual, expected):
+        if actual.shape != expected.shape or actual.dtype != expected.dtype:
+            self.check(name, False)
+        elif actual.numel():
+            self.check(name, (actual == expected).all())
+        else:
+            self.check(name, True)
+
+    def report(self):
+        import torch
+
+        checks = {}
+        for name, flags in self.flags.items():
+            tensors = [flag for flag in flags if not isinstance(flag, bool)]
+            checks[name] = {"ok": not any(flag is False for flag in flags)
+                                  and (not tensors or bool(torch.stack(tensors).all()))}
+        return checks
+
+    def forward(self, model, ids, cache, shadow, starts, *, measure=False):
+        import torch
+        import torch.nn.functional as F
+        from nanochat.flash_attention import flash_attn
+
+        rows, queries = ids.shape
+        ends = [start + queries for start in starts]
+        self.check("cache_geometry", rows == cache.batch_size == len(starts))
+        expected_starts = torch.tensor(starts, dtype=torch.int32, device=ids.device)
+        expected_cache_shape = (len(self.windows), rows, self.capacity, self.kv_heads, self.width)
+        layer = 0
+        native = flash_attn.flash_attn_with_kvcache
+        geometry = {}
+
+        def observe(q, k_cache, v_cache, *, k, v, cache_seqlens, causal, window_size, ragged):
+            nonlocal layer
+            slot = layer
+            layer += 1
+            if slot >= len(self.windows):
+                return native(q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
+                              causal=causal, window_size=window_size, ragged=ragged)
+
+            left, right = self.windows[slot]
+            self.check("cache_geometry", causal and right in (-1, 0) and window_size == (left, right)
+                       and ragged == cache.ragged)
+            if left not in geometry:
+                # Absolute positions from the test's schedule, not the forwarded offsets.
+                first = (max(0, ends[0] - left - 1) if not cache.ragged and queries == 1 and left >= 0 else 0)
+                keys = torch.arange(first, max(ends), device=ids.device)
+                distances = expected_starts[:, None, None] + (
+                    torch.arange(queries, device=ids.device)[None, :, None] - keys)
+                mask = distances >= 0
+                if left >= 0:
+                    mask &= distances <= left
+                geometry[left] = first, mask[:, None]
+            first, expected_mask = geometry[left]
+            self.exact("cache_offsets", cache_seqlens, expected_starts)
+            self.check("cache_geometry", q.shape == (rows, queries, self.heads, self.width))
+            for projected, reference in zip((k, v), shadow):
+                expected_shape = (rows, queries, self.kv_heads, self.width)
+                valid = projected is not None and projected.shape == expected_shape and projected.dtype == reference.dtype
+                self.check("cache_geometry", valid)
+                if valid:
+                    for row, (start, end) in enumerate(zip(starts, ends)):
+                        reference[slot, row, start:end].copy_(projected[row])
+
+            sdpa = F.scaled_dot_product_attention
+            calls = 0
+
+            def observe_sdpa(aq, ak, av, *args, **kwargs):
+                nonlocal calls
+                calls += 1
+                self.exact("attended_queries", aq, q.transpose(1, 2))
+                for name, actual, reference in zip(("attended_k", "attended_v"), (ak, av), shadow):
+                    self.exact(name, actual, reference[slot, :, first:max(ends)].transpose(1, 2))
+                mask = kwargs.get("attn_mask", args[0] if args else None)
+                is_causal = kwargs.get("is_causal", args[2] if len(args) > 2 else False)
+                if mask is None:
+                    mask = (torch.ones_like(expected_mask) if not is_causal
+                            else torch.ones_like(expected_mask).tril())
+                elif is_causal or mask.dtype != torch.bool:
+                    self.check("attended_positions", False)
+                try:
+                    # The stock mask is either shared across heads or implicit.
+                    mask = torch.broadcast_to(mask, expected_mask.shape)
+                except RuntimeError:
+                    self.check("attended_positions", False)
+                else:
+                    self.exact("attended_positions", mask, expected_mask)
+                return sdpa(aq, ak, av, *args, **kwargs)
+
+            with patch.object(F, "scaled_dot_product_attention", observe_sdpa):
+                result = native(q, k_cache, v_cache, k=k, v=v, cache_seqlens=cache_seqlens,
+                                causal=causal, window_size=window_size, ragged=ragged)
+            self.check("attention_calls", calls == 1)
+            return result
+
+        with patch.object(flash_attn, "flash_attn_with_kvcache", observe):
+            if measure:
+                result = _measure(model, lambda: model(ids, kv_cache=cache), cache_starts=starts)
+            else:
+                result = model(ids, kv_cache=cache)
+        self.check("attention_calls", layer == len(self.windows))
+        for suffix, actual, reference in zip(("k", "v"), (cache.k_cache, cache.v_cache), shadow):
+            self.check("cache_geometry", actual.shape == reference.shape == expected_cache_shape
+                       and actual.dtype == reference.dtype)
+            for row, (start, end) in enumerate(zip(starts, ends)):
+                self.exact(f"past_{suffix}", actual[:, row, :start], reference[:, row, :start])
+                self.exact(f"written_{suffix}", actual[:, row, start:end], reference[:, row, start:end])
+                self.exact(f"untouched_{suffix}", actual[:, row, end:], reference[:, row, end:])
+        return result
+
+    def prefill_row(self, cache, shadow, source, source_shadow, row, length):
+        cache.prefill_rows(source, row, row + 1)
+        for suffix, actual, reference, before in zip(
+            ("k", "v"), (cache.k_cache, cache.v_cache), shadow, source_shadow
+        ):
+            reference[:, row, :length].copy_(before[:, 0, :length])
+            self.exact(f"transferred_{suffix}", actual, reference)
+
+
+def _cross_shape_kv(actual, expected, atol, rtol):
+    # Preserve the old comparison as numerical evidence, not a storage check.
+    # Even identical BF16 operands may dispatch GEMV in decode and GEMM in
+    # prefill; residual layers, normalization, and rotary can amplify drift.
+    result = _rows_close(actual.float(), expected.float(), atol, rtol)
+    result["within_logit_tolerance"] = result.pop("ok")
+    return result
+
+
 def _parity(model, ids, make_cache, atol, rtol):
     import torch
 
     n = ids.shape[1]
     ordinary = make_cache(1)
+    ordinary_integrity = _CacheParity(model, n)
+    ordinary_shadow = ordinary_integrity.shadow(ordinary)
     expected = model(ids)
     changed = ids.clone()
     split = n // 2
@@ -264,7 +415,7 @@ def _parity(model, ids, make_cache, atol, rtol):
     step_checks = []
     shape_mismatches = {}
     for i in range(n):
-        logits = model(ids[:, i:i+1], kv_cache=ordinary)
+        logits = ordinary_integrity.forward(model, ids[:, i:i+1], ordinary, ordinary_shadow, [i])
         ref = expected[:, i:i+1]
         position_ok = (ordinary.cache_seqlens == i+1).all()
         if logits.shape != ref.shape:
@@ -292,7 +443,10 @@ def _parity(model, ids, make_cache, atol, rtol):
     if first_mismatch is not None:
         all_prefixes["first_mismatch_position"] = first_mismatch
     reference = make_cache(1)
-    cached_prefill = _rows_close(model(ids, kv_cache=reference), expected, atol, rtol)
+    reference_shadow = ordinary_integrity.shadow(reference)
+    cached_prefill = _rows_close(
+        ordinary_integrity.forward(model, ids, reference, reference_shadow, [0]), expected, atol, rtol
+    )
     compare = lambda a, b: _rows_close(a, b, atol, rtol)
     extras = {
         "uncached_one_token": {"status": "not_observed",
@@ -305,55 +459,72 @@ def _parity(model, ids, make_cache, atol, rtol):
         "cached_prefill": cached_prefill,
         "one_token_prompt_and_all_decode_prefixes": all_prefixes,
         "one_token_prompt_logits": prefix_checks[0],
-        "ordinary_final_k": compare(ordinary.k_cache, reference.k_cache),
-        "ordinary_final_v": compare(ordinary.v_cache, reference.v_cache),
         "ordinary_previous_embedding": compare(ordinary.prev_embedding, reference.prev_embedding),
     }
+    raw_ordinary = {name: _cross_shape_kv(a, b, atol, rtol) for name, a, b in (
+        ("k", ordinary.k_cache, reference.k_cache), ("v", ordinary.v_cache, reference.v_cache),
+    )}
+    checks["ordinary_final_kv_comparable"] = {"ok": all(c["max_abs"] is not None for c in raw_ordinary.values())}
     if reference.cache_seqlens.tolist() != [n]:
         raise ValueError("ordinary prefill cache position differs from prompt length")
     ragged = make_cache(2, ragged=True)
+    ragged_integrity = _CacheParity(model, n)
+    ragged_shadow = ragged_integrity.shadow(ragged)
+    raw_ragged = []
+    sequences = (ids, (ids + 1) % model.config.vocab_size)
     ragged_checks = []
     ragged_counts = None
     for order in ((1, n-2), (n-2, 1)):
         ragged.reset()
         if ragged.prev_embedding is not None or ragged.cache_seqlens.tolist() != [0, 0]:
             raise ValueError("ragged cache did not reset positions and previous embedding")
-        sequences = (ids, changed)
         for row, length in enumerate(order):
             individual = make_cache(1)
-            model(sequences[row][:, :length], kv_cache=individual)
-            ragged.prefill_rows(individual, row, row+1)
+            individual_shadow = ragged_integrity.shadow(individual)
+            ragged_integrity.forward(model, sequences[row][:, :length], individual, individual_shadow, [0])
+            ragged_integrity.prefill_row(ragged, ragged_shadow, individual, individual_shadow, row, length)
         if ragged.cache_seqlens.tolist() != list(order):
             raise ValueError("ragged cache row positions differ after prefill")
         for offset in (1, 2):
             positions = [length + offset for length in order]
             x = torch.cat([seq[:, pos-1:pos] for seq, pos in zip(sequences, positions)])
+            starts = [pos - 1 for pos in positions]
             if ragged_counts is None:
-                output, ragged_counts = _measure(model, lambda: model(x, kv_cache=ragged),
-                                                 cache_starts=[pos-1 for pos in positions])
+                output, ragged_counts = ragged_integrity.forward(
+                    model, x, ragged, ragged_shadow, starts, measure=True
+                )
             else:
-                output = model(x, kv_cache=ragged)
+                output = ragged_integrity.forward(model, x, ragged, ragged_shadow, starts)
             if ragged.cache_seqlens.tolist() != positions:
                 raise ValueError("ragged decode did not advance both rows")
             for row, (seq, pos) in enumerate(zip(sequences, positions)):
                 individual = make_cache(1)
-                independent = model(seq[:, :pos], kv_cache=individual)
+                individual_shadow = ragged_integrity.shadow(individual)
+                independent = ragged_integrity.forward(model, seq[:, :pos], individual, individual_shadow, [0])
+                raw = {name: _cross_shape_kv(a[:, row:row+1, :pos], b[:, :, :pos], atol, rtol)
+                       for name, a, b in (("k", ragged.k_cache, individual.k_cache),
+                                         ("v", ragged.v_cache, individual.v_cache))}
                 row_checks = {
                     "logits": compare(output[row:row+1, -1], independent[:, -1]),
-                    "k": compare(ragged.k_cache[:, row:row+1, :pos], individual.k_cache[:, :, :pos]),
-                    "v": compare(ragged.v_cache[:, row:row+1, :pos], individual.v_cache[:, :, :pos]),
+                    "kv_comparable": {"ok": all(c["max_abs"] is not None for c in raw.values())},
                     "previous_embedding": compare(None if ragged.prev_embedding is None else ragged.prev_embedding[row:row+1],
                                                   individual.prev_embedding),
                 }
-                ragged_checks.append({"prefill_order": list(order), "row": row, "position": pos, "checks": row_checks})
+                where = {"prefill_order": list(order), "row": row, "position": pos}
+                ragged_checks.append({**where, "checks": row_checks})
+                raw_ragged.append({**where, **raw})
     ordinary.reset()
     checks["ordinary_reset"] = {"ok": ordinary.prev_embedding is None and ordinary.cache_seqlens.tolist() == [0]}
-    checks["ordinary_reused_after_reset"] = compare(model(ids, kv_cache=ordinary), expected)
+    checks["ordinary_reused_after_reset"] = compare(
+        ordinary_integrity.forward(model, ids, ordinary, ordinary_shadow, [0]), expected
+    )
     return {"ordinary": checks, "ragged": ragged_checks, "cache_shape": list(ordinary.k_cache.shape),
+            "cache_integrity": {"ordinary": ordinary_integrity.report(), "ragged": ragged_integrity.report()},
+            "cross_shape_kv": {"numeric_qualification": "unverified", "ordinary": raw_ordinary, "ragged": raw_ragged},
             "last_ragged_positions": ragged.cache_seqlens.tolist(), "additional_model_paths": extras}, ragged_counts
 
 
-def _engine_parity(model, tokenizer, ids):
+def _engine_parity(model, tokenizer, ids, *, greedy_only=False):
     from nanochat import engine
     from nanochat.compute import generation_flops
     import torch
@@ -367,26 +538,32 @@ def _engine_parity(model, tokenizer, ids):
     def generate_multi(max_tokens):
         forward = model.forward
         physical_rows = []
+        consumed_columns = []
 
         def observe(ids, *args, **kwargs):
             cache = kwargs.get("kv_cache")
             if cache is not None and cache.ragged:
                 physical_rows.append(ids.shape[0] * ids.shape[1])
+                consumed_columns.append(ids)
             return forward(ids, *args, **kwargs)
 
         with patch.object(model, "forward", observe):
             result, steps = runner.generate_multi(prompts, max_tokens=max_tokens, temperature=0)
-        return result, steps, physical_rows
+        return result, steps, physical_rows, consumed_columns
 
-    def compare(prompts, caps):
-        expected, lengths, masks = [], [], []
+    def compare():
+        expected, tokens, lengths, masks = [], [], [], []
         for prompt, cap in zip(prompts, caps):
             columns = list(runner.generate(prompt, max_tokens=cap, temperature=0))
             expected.append([[col[0] for col, _ in columns if col[0] not in (end, bos)]])
+            tokens.append([col[0] for col, _ in columns])
             lengths.append(len(columns))
             masks.append([mask[0] for _, mask in columns])
-        actual, steps, rows = generate_multi(caps)
-        return {"ok": (actual, steps) == (expected, lengths) and rows == [len(prompts)] * max(steps),
+        actual, steps, rows, columns = generate_multi(caps)
+        consumed = torch.cat(columns, dim=1).tolist() if columns else []
+        token_match = [row[:n] for row, n in zip(consumed, steps)] == tokens
+        return {"ok": (actual, steps) == (expected, lengths) and rows == [len(prompts)] * max(steps) and token_match,
+                "active_tokens_match_including_terminals": token_match,
                 "logical_columns": steps, "physical_ragged_decode_rows": sum(rows),
                 "logical_decode_rows": sum(steps),
                 "logical_generation_flops": sum(generation_flops(model, len(prompt), 1, n)
@@ -394,7 +571,9 @@ def _engine_parity(model, tokenizer, ids):
                 "streaming_forced_columns": [mask.count(0) for mask in masks],
                 "results": actual}
 
-    greedy = compare(prompts, caps)
+    greedy = compare()
+    if greedy_only:
+        return greedy
     # Script the token choices to test both terminal IDs and a safe constant
     # calculator expression. The engine still runs every model forward.
     py_start, py_end = special("<|python_start|>"), special("<|python_end|>")
@@ -415,7 +594,7 @@ def _engine_parity(model, tokenizer, ids):
                      for p, cap in zip(prompts, (len(first), 2))])
 
     streaming = run_script(False)
-    result, steps, physical_rows = run_script(True)
+    result, steps, physical_rows, _ = run_script(True)
     tool_tokens = [py_start, *expression, py_end, output_start, *answer, output_end]
     expected_masks = [1] * (len(expression) + 2) + [0] * (len(answer) + 2) + [1]
     scripted = {
@@ -474,6 +653,9 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
                                      cache_starts=[context-1])
                 parity, ragged = _parity(model, ids, make_cache, atol, rtol)
                 parity["engine"] = _engine_parity(model, tokenizer, ids) if tokenizer is not None else None
+        if tokenizer is not None:
+            with torch.inference_mode():
+                parity["engine"]["native_greedy"] = _engine_parity(model, tokenizer, ids, greedy_only=True)
     finally:
         for module, was_training in saved_modes.items():
             module.training = was_training
@@ -507,8 +689,9 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
     missed_windows = sorted({w for w in windows if 0 <= w < cfg.sequence_len and w + 2 > length})
     ordinary_ok = all(c["ok"] for c in parity["ordinary"].values())
     ragged_ok = all(c["ok"] for row in parity["ragged"] for c in row["checks"].values())
+    integrity_ok = all(c["ok"] for checks in parity["cache_integrity"].values() for c in checks.values())
     engine = parity["engine"]
-    ok = (ordinary_ok and ragged_ok and training["loss"] is not None and training["finite_gradients"]
+    ok = (ordinary_ok and ragged_ok and integrity_ok and training["loss"] is not None and training["finite_gradients"]
           and all(c["unreconciled_flops"] == 0 and c["measured_matmul_flops"] > 0
                   and len(c["sdpa_calls"]) == len(windows)
                   and all(a["matches_independent_causal_window"] for a in c["sdpa_calls"])
@@ -538,7 +721,11 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
                   "official_matmul_parameters": model.num_matmul_params(),
                   "prefill_multiply_active_weight_uses_per_position": prefill["shape_projection_flops"] / (2 * length)},
         "runtime": {"device": str(device), "dtype": str(COMPUTE_DTYPE), "torch": str(torch.__version__),
+                    "device_name": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+                    "cuda_compute_capability": torch.cuda.get_device_capability(device) if device.type == "cuda" else None,
                     "backend": "math SDPA", "seed": seed, "length": length, "decode_context": context,
+                    "native_engine_backend": (None if engine is None else
+                                              "FA3" if flash_attention.USE_FA3 else "automatic SDPA"),
                     "flop_tolerance": tolerance, "logit_atol": atol, "logit_rtol": rtol},
         "counts": counts, "training": training, "parity": parity,
         "ledger_semantics": {"stage_flops_per_padded_position": model.estimate_flops(),

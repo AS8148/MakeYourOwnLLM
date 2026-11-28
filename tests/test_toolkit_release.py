@@ -295,6 +295,50 @@ class ReleaseTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, error):
                     self._audit()
 
+    def test_sft_charge_uses_actual_rows_and_model_context_rate(self):
+        for model_context in (8, 16):
+            with self.subTest(model_context=model_context):
+                model_config = {"sequence_len": model_context, "n_embd": 4}
+                unit = 12 + 48 * model_context
+                layout = self.layout  # SFT always uses length-eight rows.
+                positions = 2 * 2 * layout["sequence_len"]
+                charge = positions * unit
+                parent = deepcopy(self.metadata)
+                parent["model_config"] = model_config
+                parent["compute_ledger"]["stages"][0]["tokens"] = 4 * 2 * model_context
+                write_json(self.meta_path, parent)
+                stage = {"stage": "sft", "parent": self.ident, "model_tag": "readout", "step": 2, "uid": "b" * 32,
+                         "tokens": positions, "flops": charge, "data": {"sft": {"v9": "c" * 64}}, "mixture": "v9:1"}
+                terminal = {"step": 2, "model_config": model_config, "max_seq_len": 8, "device_batch_size": 1,
+                            "batch_size": 2, "total_batch_size": 16,
+                            "compute_ledger": {"stages": [*parent["compute_ledger"]["stages"], stage],
+                                               "train_flops": parent["compute_ledger"]["train_flops"] + charge}}
+                meta = write_json(self.base / "meta_000002.json", terminal)
+                descriptors = [{"checkpoint_id": self.ident, "checkpoint": str(self.model_path),
+                                "checkpoint_sha256": r.sha256(self.model_path), "metadata": str(self.meta_path),
+                                "metadata_sha256": r.sha256(self.meta_path)},
+                               {"checkpoint_id": "sft:readout:2", "checkpoint_sha256": "e" * 64,
+                                "metadata_sha256": r.sha256(meta), "layout": layout}]
+                child = descriptors[-1]
+                model_pin, meta_pin = child["checkpoint_sha256"], child["metadata_sha256"]
+                observed, _ = r._stage_files(self.base, descriptors, terminal, (model_pin, meta_pin), package_terminal=True)
+                estimator = write_json(self.base / "readout-estimator.json", {
+                    "schema_version": 1, "tool": "runtime", "source_revision": "rev", "status": "ok",
+                    "checkpoint": {"stage": "sft", "tag": "readout", "step": 2, "model_sha256": model_pin,
+                                   "meta_sha256": meta_pin},
+                    "model": {"config": model_config, "official_matmul_parameters": 2, "windows_left_distance": [-1]},
+                    "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 4 * unit,
+                                "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
+                    "ledger_semantics": {"stage_flops_per_padded_position": unit},
+                })
+                child["estimator"] = {"receipt": str(estimator), "receipt_sha256": r.sha256(estimator)}
+                self.assertEqual(r._compute_proof(self.base, stage, child, "rev", observed[-1], terminal, self.seal),
+                                 {"flops": charge, "padded_positions": 32, "flops_per_padded_position": unit})
+                if model_context != layout["sequence_len"]:
+                    child["layout"] = layout | {"sequence_len": model_context}
+                    with self.assertRaisesRegex(ValueError, "stage layout disagrees with charged positions"):
+                        r._stage_files(self.base, descriptors, terminal, (model_pin, meta_pin), package_terminal=True)
+
     def test_extra_policy_and_symlink_reject_artifact(self):
         extra = self.policy / "model_000005.pt"
         extra.touch()
@@ -773,7 +817,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changes executable or undeclared inputs"):
             self.verify_source(development, git("rev-parse", "HEAD").decode(), root=repo)
 
-    def _audit_stage(self, tag, step, charge, parent=None, *, mixture="v9", **flags):
+    def _audit_stage(self, tag, step, charge, parent=None, *, mixture="v9", model_context=None, **flags):
         folder = self.base / tag
         folder.mkdir()
         kind = "sft" if parent else "base"
@@ -787,8 +831,11 @@ class ReleaseTests(unittest.TestCase):
                  "data": {"sft" if parent else "pretrain": {"fixture": "a" * 64}}}
         if parent:
             stage["parent"] = parent["checkpoint_id"]
+        model_config = self.metadata["model_config"]
+        if model_context is not None:
+            model_config = model_config | {"sequence_len": model_context}
         metadata = write_json(folder / f"meta_{step:06d}.json", {
-            "step": step, "model_config": self.metadata["model_config"],
+            "step": step, "model_config": model_config,
             "user_config": {"num_iterations": step, **({"mixture": mixture} if parent else {}), **flags},
             "compute_ledger": {"stages": [*ledger, stage], "train_flops": sum(row["flops"] for row in ledger) + charge},
         })
@@ -805,7 +852,7 @@ class ReleaseTests(unittest.TestCase):
         name = terminal["checkpoint_id"].split(":")[1]
         protocol = {key: self.seal[key] for key in ("tokenizer_sha256", "token_bytes_sha256")}
         binding = {"schema_version": 1, "action": action, "run_id": name, "source_revision": "rev", "lock_sha256": r.SEAL_SHA256,
-                   "seed": 42, "model_config": self.metadata["model_config"], "reference_checkpoint_id": reference, "selection_bound": True}
+                   "seed": 42, "model_config": metadata["model_config"], "reference_checkpoint_id": reference, "selection_bound": True}
         binding.update(candidate="C0", layout={"device": "cpu", "dtype": "float32", "backend": "PyTorch SDPA", "world_size": 1})
         hashes = {"manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
         plan = {**binding, **protocol, "scope": "resolved_plan_not_execution_evidence", "effective_pt_cap_flops": cap, "stages": []}
@@ -904,6 +951,15 @@ class ReleaseTests(unittest.TestCase):
         chosen = self._audit_origin([pa, a], reference=b["checkpoint_id"], cap=1100, action="train")
         self.assertEqual(self._reference(chosen, self._audit_origin([pb, b], cap=1100, action="train")),
                          {"invalid_reason": "different_matched_controls"})
+
+    def test_fixed_sft_rows_do_not_authorize_an_audit_pair_across_model_contexts(self):
+        short_pt = self._audit_stage("short-context-pt", 4, 1000, model_context=8)
+        long_pt = self._audit_stage("long-context-pt", 5, 1050, model_context=16)
+        short_sft = self._audit_stage("short-context-sft", 2, 200, short_pt, model_context=8, max_seq_len=8)
+        long_sft = self._audit_stage("long-context-sft", 2, 300, long_pt, model_context=16, max_seq_len=8)
+        chosen = self._audit_origin([long_pt, long_sft], reference=short_sft["checkpoint_id"], cap=1100, action="train")
+        control = self._audit_origin([short_pt, short_sft], cap=1100, action="train")
+        self.assertEqual(self._reference(chosen, control), {"invalid_reason": "different_matched_controls"})
 
     def test_audit_preflight_rejects_tokenizer_scorer_layout_and_no_pair_before_launch(self):
         from scripts.diagnostics.diagnosis import fixed_source_sha256

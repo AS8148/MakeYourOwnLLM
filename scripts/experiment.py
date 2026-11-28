@@ -43,7 +43,9 @@ CANDIDATES = {
     "C11": {"depth": 12, "aspect_ratio": 64, "laplacian_heads": 3},
 }
 STAGES = rl_accounting.CHECKPOINT_DIRS
-PT_BATCH = 512
+DEFAULT_MODEL_CONTEXT = 1024
+PT_TOKENS_PER_UPDATE = 524288
+PT_BATCH = PT_TOKENS_PER_UPDATE // DEFAULT_MODEL_CONTEXT
 SFT_BATCH = 32
 COMPLEMENT = "focused_tinygsm_complement_v9"
 COVERAGE_WEIGHT = "0.0047651042242467939"
@@ -55,10 +57,10 @@ LINEAGE = ("candidate", "seed", "layout", "lineage_cap_flops")
 CHECKPOINT_BINDING = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
 ACTION_FIELDS = {
     "prepare": (("workers", "prepare_rl"), ()),
-    "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id", "selection_bound")),
-    "sft": ((*LINEAGE, "parent", "sft", "reference_checkpoint_id"), ("selection_bound",)),
+    "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id", "selection_bound", "model_context")),
+    "sft": ((*LINEAGE, "parent", "sft", "reference_checkpoint_id"), ("selection_bound", "model_context")),
     "evaluate": (("layout", "checkpoint", "development"), ("reference_checkpoint_id", "strata_prerun", "strata_preruns")),
-    "rl": ((*LINEAGE, "parent", "rl", "reference_checkpoint_id"), ()),
+    "rl": ((*LINEAGE, "parent", "rl", "reference_checkpoint_id"), ("model_context",)),
 }
 APPROVAL_CHECKS = {
     "prepare": {"fresh_cache_and_storage"},
@@ -189,13 +191,13 @@ def _recipe_command(evidence):
 
 
 @cache
-def _model(candidate):
+def _model(candidate, model_context=DEFAULT_MODEL_CONTEXT):
     # Planning must not initialize CUDA's optional kernel downloader or materialize weights.
     with patch.dict(os.environ, OFFLINE | {"CUDA_VISIBLE_DEVICES": ""}), redirect_stdout(sys.stderr):
         import torch
         from nanochat.gpt import GPT, build_model_config, build_scaling_reference_config, model_architecture_argv
 
-        spec = {"head_dim": 128, "max_seq_len": 1024, "window_pattern": "L"} | CANDIDATES[candidate]
+        spec = {"head_dim": 128, "max_seq_len": model_context, "window_pattern": "L"} | CANDIDATES[candidate]
         config = build_model_config(**spec)
         reference_config = build_scaling_reference_config(config, aspect_ratio=spec["aspect_ratio"])
         with torch.device("meta"):
@@ -256,9 +258,14 @@ def _accumulation(batch, micro, world, minimum):
     return accumulation
 
 
+def _stage_seq_len(plan, flags):
+    # PT rows span the model context; SFT passes an independently chosen row length.
+    return flags.get("max_seq_len", plan["model_config"]["sequence_len"])
+
+
 def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data, flags, parent=None, architecture=(),
                     observe=None, save_every=-1):
-    positions = batch * plan["model_config"]["sequence_len"] * steps
+    positions = batch * _stage_seq_len(plan, flags) * steps
     module = "scripts.base_train" if stage == "base" else "scripts.chat_sft"
     if observe is not None:
         _fields(observe, (), ("telemetry", "consumed_max_steps"))
@@ -296,27 +303,29 @@ def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data
 
 def _sft_exposure(plan, options, parent_stage, *, priced_cap=None):
     _fields(options, ("tag", "recipe", "device_batch_size", "load_optimizer"),
-            ("steps", "cap_flops", "rl_cost", "v9_replay", "complement_train_count", "mixture", "init_lr_frac", "observe"))
+            ("steps", "cap_flops", "rl_cost", "v9_replay", "complement_train_count", "mixture", "init_lr_frac",
+             "observe", "max_seq_len"))
     require(len(options.keys() & {"steps", "cap_flops", "rl_cost"}) == 1,
             "SFT needs exactly one of steps, cap_flops or a pinned rl_cost")
     require(("rl_cost" in options) == (priced_cap is not None) and ("v9_replay" not in options or priced_cap is not None),
             "rl_cost and v9_replay are only allowed for an RL-priced extra SFT fork")
+    model_context = plan["model_config"]["sequence_len"]
+    seq_len = _int(options.get("max_seq_len", model_context), "sft.max_seq_len", 2)
+    require(seq_len <= model_context, "sft.max_seq_len cannot exceed the model context")
     if "steps" in options:
-        return _int(options["steps"], "SFT steps"), None
+        return _int(options["steps"], "SFT steps"), None, seq_len
     require(parent_stage == "sft", "initial SFT must specify its exposure in exact steps")
     cap = priced_cap if priced_cap is not None else _int(options["cap_flops"], "incremental SFT cap_flops")
     require(cap <= CAP, "incremental SFT cap exceeds strict course cap")
-    per_update = _flops_per_update(plan, SFT_BATCH)
+    # Native SFT prices actual padded positions at the parent model's rate,
+    # not the rate of a hypothetical model configured at the SFT row length.
+    per_update = plan["flops_per_position"] * seq_len * SFT_BATCH
     steps, shortfall = divmod(cap, per_update)
-    return _int(steps, "affordable SFT steps"), shortfall
-
-
-def _flops_per_update(plan, batch):
-    return plan["flops_per_position"] * plan["model_config"]["sequence_len"] * batch
+    return _int(steps, "affordable SFT steps"), shortfall, seq_len
 
 
 def _sft(plan, options, lock, parent, exposure, *, v9_copies=None):
-    steps, shortfall = exposure
+    steps, shortfall, seq_len = exposure
     tag, micro = _tag(options["tag"]), options["device_batch_size"]
     source, parent_tag, parent_step = _identity(parent)
     load = options["load_optimizer"]
@@ -330,7 +339,7 @@ def _sft(plan, options, lock, parent, exposure, *, v9_copies=None):
         mixture = ",".join([mixture] * v9_copies)
     require(source in ("base", "sft") and tag != parent_tag, "SFT needs a distinct output tag and an explicit base/SFT parent")
     flags = dict(source=source, model_tag=parent_tag, model_step=parent_step, output_tag=tag, mixture=mixture,
-                 max_seq_len=plan["model_config"]["sequence_len"], matrix_lr=0.02, load_optimizer=load,
+                 max_seq_len=seq_len, matrix_lr=0.02, load_optimizer=load,
                  init_lr_frac=float(init_lr_frac), warmup_ratio=0.0, warmdown_ratio=0.5, final_lr_frac=0.0,
                  val_every=-1, eval_every=200, eval_tokens=10 * 524288)
     stage = _training_stage(plan, "sft", tag=tag, steps=steps, batch=SFT_BATCH, micro=micro, accumulation=accumulation,
@@ -347,14 +356,16 @@ def _train(plan, manifest, lock, architecture, decay):
     tag = _tag(pt["tag"])
     sft_options = manifest["sft"]
     exposure = _sft_exposure(plan, sft_options, "base")
-    sft_steps, _ = exposure
-    per_update = _flops_per_update(plan, PT_BATCH)
+    sft_steps, _, sft_seq_len = exposure
+    pt_batch = PT_TOKENS_PER_UPDATE // plan["model_config"]["sequence_len"]
+    rate = plan["flops_per_position"]
+    per_update = rate * PT_TOKENS_PER_UPDATE
     if "steps" in pt:
         steps, budget = _int(pt["steps"], "PT steps"), None
     else:
         if "from_lineage_cap" in pt:
             require(pt["from_lineage_cap"] is True, "from_lineage_cap must be true")
-            budget = plan["lineage_cap_flops"] - sft_steps * _flops_per_update(plan, SFT_BATCH)
+            budget = plan["lineage_cap_flops"] - sft_steps * sft_seq_len * SFT_BATCH * rate
         else:
             budget = _int(pt["cap_flops"], "PT cap_flops")
             require(budget <= CAP, "PT cap exceeds strict course cap")
@@ -362,7 +373,7 @@ def _train(plan, manifest, lock, architecture, decay):
     save_every = _int(pt["save_every"], "pt.save_every") if "save_every" in pt else -1
     require(save_every < steps, "pt.save_every must schedule a save strictly before the terminal PT step")
     micro = pt["device_batch_size"]
-    accumulation = _accumulation(PT_BATCH, micro, plan["layout"]["world_size"], 1)
+    accumulation = _accumulation(pt_batch, micro, plan["layout"]["world_size"], 1)
     matrix_optimizer = pt.get("matrix_optimizer", "muon")
     require(matrix_optimizer in ("muon", "adamw"), "pt.matrix_optimizer must be muon or adamw")
     if matrix_optimizer == "adamw":
@@ -383,7 +394,7 @@ def _train(plan, manifest, lock, architecture, decay):
     flags = dict(model_tag=tag, seed=plan["seed"], mixture=str(MIXTURE), matrix_lr=lr,
                  scalar_lr=0.5, warmup_steps=40, warmdown_ratio=float(warmdown_ratio), final_lr_frac=0.05,
                  eval_every=250, eval_tokens=20 * 524288, sample_every=-1, **optimizer_flags)
-    base = _training_stage(plan, "base", tag=tag, steps=steps, batch=PT_BATCH, micro=micro, accumulation=accumulation,
+    base = _training_stage(plan, "base", tag=tag, steps=steps, batch=pt_batch, micro=micro, accumulation=accumulation,
                            architecture=architecture, flags=flags, data={"pretrain": lock["sources"]["pretrain"]},
                            observe=pt.get("observe"), save_every=save_every)
     sft = _sft(plan, sft_options, lock, base["checkpoint_id"], exposure)
@@ -486,7 +497,7 @@ def _rl_sft_cost(plan, root, slot):
 
 
 def _stage_layout(plan, stage):
-    return {"seq_len": plan["model_config"]["sequence_len"], "microbatch": stage["user_config"]["device_batch_size"],
+    return {"seq_len": _stage_seq_len(plan, stage["user_config"]), "microbatch": stage["user_config"]["device_batch_size"],
             "world_size": plan["layout"]["world_size"], "accumulation": stage["accumulation"]}
 
 
@@ -694,7 +705,10 @@ def resolve(manifest, *, root=ROOT, revision=None):
     require(type(seed) is int and -(2**63) <= seed < 2**64, "seed must be a supported torch initialization integer")
     line_cap = _int(manifest["lineage_cap_flops"], "lineage_cap_flops")
     require(line_cap <= CAP, "lineage_cap_flops exceeds strict course cap")
-    config, flops, architecture, decay = _model(candidate)
+    model_context = _int(manifest.get("model_context", DEFAULT_MODEL_CONTEXT), "model_context", 2)
+    require(PT_TOKENS_PER_UPDATE % model_context == 0, "model_context must divide the fixed PT token batch")
+    config, flops, architecture, decay = (_model(candidate) if model_context == DEFAULT_MODEL_CONTEXT
+                                           else _model(candidate, model_context))
     plan.update(candidate=candidate, seed=seed, model_config=config, flops_per_position=flops, lineage_cap_flops=line_cap)
     if action == "train":
         _train(plan, manifest, lock, architecture, decay)
@@ -948,7 +962,7 @@ def _checked_stage(plan, stage, base, parent_meta, pretrain_mixture):
     total = inherited + stage["flops"]
     require(type(meta["step"]) is int and meta["step"] == step and meta["model_config"] == plan["model_config"]
             and ledger["stages"][:-1] == expected_prefix
-            and meta["max_seq_len"] == plan["model_config"]["sequence_len"]
+            and meta["max_seq_len"] == _stage_seq_len(plan, stage["user_config"])
             and meta["batch_size"] == stage["user_config"]["batch_size"]
             and meta["device_batch_size"] == stage["user_config"]["device_batch_size"]
             and meta["total_batch_size"] * step == tail["tokens"] == stage["positions"]

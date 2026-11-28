@@ -64,7 +64,7 @@ def _workload(plan):
 
 
 def _resolve_branch(base, slot, revision, cache):
-    from ..experiment import resolve
+    from ..experiment import _stage_layout, resolve
 
     spec = _cached_receipt(base, slot, cache)
     require(spec.get("source_revision") == revision, "spending manifest must pin the round source revision")
@@ -79,6 +79,8 @@ def _resolve_branch(base, slot, revision, cache):
     return {"manifest_sha256": slot["receipt_sha256"], "plan_sha256": digest_json(plan),
             "run_id": plan["run_id"], "candidate": plan["candidate"], "seed": plan["seed"],
             "evidence_dir": plan["evidence_dir"], "cache_dir": plan["cache_dir"],
+            "training_geometry": {"model_context_tokens": plan["model_config"]["sequence_len"],
+                                  "sft_sequence_tokens": _stage_layout(plan, sft)["seq_len"]},
             "checkpoint_ids": [pt["checkpoint_id"], sft["checkpoint_id"]], "layout": plan["layout"],
             "controls": plan_controls(plan), "pt_cap_flops": plan["effective_pt_cap_flops"],
             "pt_flops": pt["flops"], "pt_positions": pt["positions"],
@@ -128,6 +130,8 @@ def quote_action(base, action, proposal, ladder, history, records, revision, pan
         require(all(b["layout"] == branches[0]["layout"] for b in branches)
                 and all(b["pt_cap_flops"] == branches[0]["pt_cap_flops"] for b in branches),
                 "proposed bundle needs a common planned layout and nominal cap")
+        require(all(b["training_geometry"] == branches[0]["training_geometry"] for b in branches),
+                "proposed ladder bundle needs matching model contexts and SFT row lengths")
         position = proposal["rung_index"]
         horizon = ("pt_cap_flops", "pt_flops", "pt_positions")
         observed_layout = observed_protocol = None
