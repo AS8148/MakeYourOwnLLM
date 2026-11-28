@@ -2,11 +2,15 @@
 
 from bisect import insort
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from functools import partial
 from operator import itemgetter
 import hashlib
+import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from . import decision as official
 from .decision import count, digest, require, text
@@ -87,19 +91,39 @@ def _focused_tokenizer_sha256():
     return _pinned_object(root / "configs/data/focused.lock.json", SEAL_SHA256)["tokenizer_sha256"]
 
 
-def _renderer(path, pin):
+def _trusted_tokenizer(path, pin):
     import pickle
 
-    from nanochat.inference import MeteredLM
     from nanochat.tokenizer import RustBPETokenizer
 
     require(pin == _focused_tokenizer_sha256(), "item strata require the exact trusted focused-lock tokenizer")
     # Deserialize only the exact reviewed tokenizer bytes, not any caller-supplied hash match.
-    tokenizer = RustBPETokenizer(pickle.loads(_pinned_bytes(path, pin)), "<|bos|>")
-    meter = SimpleNamespace(tokenizer=tokenizer)
+    return RustBPETokenizer(pickle.loads(_pinned_bytes(path, pin)), "<|bos|>")
+
+
+@contextmanager
+def _cpu_offline_imports():
+    import torch
+
+    # FA3 detection runs at import time. Hide CUDA even if PyTorch has already initialized it.
+    with (patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1",
+                                  "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}),
+          patch.object(torch.cuda, "is_available", return_value=False)):
+        yield
+
+
+def _chat_renderer(tokenizer):
+    with _cpu_offline_imports():
+        from nanochat.inference import MeteredLM
+    return partial(MeteredLM.render_chat, SimpleNamespace(tokenizer=tokenizer))
+
+
+def _renderer(path, pin):
+    tokenizer = _trusted_tokenizer(path, pin)
+    render_chat = _chat_renderer(tokenizer)
 
     def render(question):
-        tokens = len(MeteredLM.render_chat(meter, question))
+        tokens = len(render_chat(question))
         # render_for_completion caps the priming conversation at 2048 and then adds assistant_start.
         truncated = tokens == 2049 and len(tokenizer.encode(question)) + 3 > 2048
         return tokens, truncated
@@ -157,6 +181,12 @@ def load(base, slot, panel, revision, *, tables=None):
             and count(contrast.get("min_items")) and contrast["min_items"] >= 2
             and (axis not in {"carry", "conditional"} or (low, high) == (0, 1)),
             "invalid predeclared item-strata contrast")
+    require("loop_examples_sha256" not in plan or axis == "operation_count" and digest(plan["loop_examples_sha256"]),
+            "loop examples require an operation-count contrast and a SHA-256 pin")
+    if "max_relative_flop_gap" in plan:
+        gap = plan["max_relative_flop_gap"]
+        require(axis == "operation_count" and official.number(gap) and gap < 1,
+                "relative FLOP gap must be predeclared in [0, 1) for an operation-count contrast")
     pairs = plan["pairs"]
     require(isinstance(pairs, list) and pairs and all(type(pair.get("seed")) is int and pair["seed"] in (42, 137, 271)
             and official.checkpoint_id(pair.get("reference")) and official.checkpoint_id(pair.get("candidate"))
@@ -239,7 +269,7 @@ def matches_launch(arm, binding):
             and (context is None or count(context) and context > 0))
 
 
-def compare_seed(members, arms, rows, seed, slots, base):
+def compare_seed(members, arms, rows, seed, slots, base, *, include_items=False):
     from .diagnosis import _MAX_REPLAY_BATCHES, _MAX_TARGETS
 
     # One distinct native replay batch at most per target.
@@ -247,6 +277,7 @@ def compare_seed(members, arms, rows, seed, slots, base):
     launches = tuple(str((base / slot["launch"]["receipt"]).resolve()) for slot in slots)
     reference, candidate = arms
     left, right = rows
+    items = [] if include_items else None
     lengths = {"reference": reference["model_context_tokens"], "candidate": candidate["model_context_tokens"]}
     layout = candidate["layout"]
     cells = {tier: {"n": 0, "wins": 0, "losses": 0, "context_headroom_limited": 0, "renderer_truncated": 0,
@@ -264,6 +295,9 @@ def compare_seed(members, arms, rows, seed, slots, base):
             transitions[key[0]][f"{official._failure(old)} -> {official._failure(new)}"] += 1
             continue
         tier, value, n, truncated = member
+        if items is not None:
+            items.append(dict(_identity(key), tier=tier, value=value, prompt_tokens=n, renderer_truncated=truncated,
+                              reference_correct=old["correct"], candidate_correct=new["correct"]))
         output_a, output_b = official._output_state(old), official._output_state(new)
         failure_a, failure_b = official._failure(old, output_a), official._failure(new, output_b)
         transition = f"{failure_a} -> {failure_b}"
@@ -297,7 +331,8 @@ def compare_seed(members, arms, rows, seed, slots, base):
             cell["context_headroom_limited"] = None
         for field in ("output_transitions", "failure_transitions"):
             cell[field] = dict(cell[field])
-    return {"seed": seed, "cells": cells, "model_context_tokens": lengths, "layout": layout,
+    return {"seed": seed, "cells": cells, **({"items": sorted(items, key=official._key)} if items is not None else {}),
+            "model_context_tokens": lengths, "layout": layout,
             "target_replay_scope": "single_rank_launch_replay_subject_to_diagnose_checks" if layout["world_size"] == 1
             else "archived_rows_only_single_rank_replay_not_available"}, transitions
 
@@ -323,6 +358,7 @@ def report(plan, binding, seeds):
             "chronology": {"declared_at_utc": plan["declared_at_utc"], "operator_attested_before_outcomes": True,
                            "matched_archived_launch_bindings": True, "independent_chronology_proven": False},
             "contrast_id": plan["contrast_id"], "contrast": contrast, "status": status, "candidate_loss_tier": direction,
+            **{field: plan[field] for field in ("loop_examples_sha256", "max_relative_flop_gap") if field in plan},
             "seeds": seeds, "limitations": "Within one official subset. Unknown annotations stay separate. "
             "Extraction and standalone syntax are not execution evidence. Context headroom is a cap calculation, "
             "not an observed termination. Opposite directions warrant localization, not causal attribution or promotion."}
