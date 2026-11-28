@@ -311,7 +311,7 @@ class ExposureTests(unittest.TestCase):
             args.expect = "difference"
             different = _run_replay(args)
             self.assertEqual(different["status"], "ok")
-            self.assertTrue(different["fresh_consumed_comparison"])  # Full observation, not a parity pass.
+            self.assertTrue(different["fresh_consumed_comparison"])
             self.assertEqual(different["comparison"]["result"], "mismatch")
             self.assertEqual(different["comparison"]["first_mismatch"], {"batch": 2, "rank": 1, "fields": ["y"]})
 
@@ -660,7 +660,7 @@ class ExposureTests(unittest.TestCase):
             self.assertEqual(emitted["follow_up"]["recommendation"], "localize_emitted_prefix_divergence")
             args.left_consumed_receipt, args.right_consumed_receipt = [lr], [rr]
             diverged = _run_exposure_match(args)
-            self.assertEqual(diverged["status"], "ok")  # observations are valid, not a parity pass
+            self.assertEqual(diverged["status"], "ok")  # A complete observation can record a mismatch.
             self.assertTrue(diverged["matched_flops"]["within_tolerance"])
             self.assertTrue(diverged["shared_prefix"]["complete"])
             self.assertEqual(diverged["shared_prefix"]["comparison"]["first_mismatch"],

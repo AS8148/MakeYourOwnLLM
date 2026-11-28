@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -10,7 +11,7 @@ from types import SimpleNamespace
 
 from .decision import (
     CAP, RELEASED_SHA256, _FILE_IDENTITY_FIELDS, _artifact, _artifact_bytes, _artifact_object, _check_suite, _decode, _equal_number,
-    _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count, digest, digest_json, macro,
+    _RECORDER_FLAGS, _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count, digest, digest_json, macro,
     number, read_official_rows, require, sha256, text, validate_official,
 )
 
@@ -21,10 +22,17 @@ RUNNER_PATH = "runs/experiment.sh"
 STAGES = {"base_train": "base", "sft": "sft", "rl": "rl"}
 STAGE_SOURCES = {"base": "pretrain", "sft": "sft", "rl": "rl"}
 _COMPLIANCE_SCOPE = "verified_pinned_release_compliance_violation"
+_A100_FAILURE_SCOPE = "verified_frozen_package_a100_resource_failure"
+_A100_OBSERVATION_SCOPE = "independent_offline_a100_package_observation"
+_A100_SECONDS = 7200
+_A100_MIN_MEMORY_BYTES = 80_000_000_000
+_RELEASE_ONLY_PATHS = {RUNNER_PATH, "README.md", "docs/experiment-plan.md", "docs/diagnostic-toolbox.md"}
+_CHECKPOINT_PINS = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
+_OBSERVATION_FLAGS = (_RECORDER_FLAGS - {"save_every"}) | {"run", "telemetry_update_elements"}
 
 
 class _ComplianceViolation(ValueError):
-    """An observed violation in a package, not a missing or invalid evidence pin."""
+    """A violation observed in the package itself. Missing or invalid evidence cannot establish one."""
 
 
 def _compliance(condition, message):
@@ -54,6 +62,14 @@ def _read_seal(path):
     raw = path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == SEAL_SHA256, "focused lock differs from the plan")
     return _json_object(raw, path)
+
+
+def _selection_tokenizer_pins(cache):
+    from .decision import _cached_receipt
+
+    lock = _cached_receipt(Path(__file__).resolve().parents[2],
+                           {"receipt": "configs/data/focused.lock.json", "receipt_sha256": SEAL_SHA256}, cache)
+    return {key: lock[key] for key in TOKENIZER.values()}
 
 
 def _package_json(raw, name):
@@ -265,13 +281,276 @@ def _stage_files(base, entries, terminal, selected, *, package_terminal=False, w
         inputs = meta.get("user_config")
         results.append({"checkpoint_id": ident, "checkpoint_sha256": row["checkpoint_sha256"],
                         "metadata_sha256": row["metadata_sha256"], "model_config": meta["model_config"], "layout": layout,
-                        "training_inputs": {k: v for k, v in inputs.items() if k != "run"} if inputs is not None else None})
+                        "training_inputs": {k: v for k, v in inputs.items() if k not in _OBSERVATION_FLAGS}
+                        if inputs is not None else None})
         saved_metadata.append(meta)
     return results, saved_metadata
 
 
+def _verify_stage_observers(base, descriptors, stages, metadata, revision):
+    from .exposure import Layout, _consumed_capture
+
+    for descriptor, stage, meta in zip(descriptors, stages, metadata, strict=True):
+        args = meta.get("user_config") or {}
+        consumed, telemetry = descriptor.get("consumed_receipts"), descriptor.get("telemetry")
+        require(bool(args.get("consumed_receipts")) == bool(consumed) and bool(args.get("telemetry")) == bool(telemetry),
+                f"observer pins do not cover the recorded launch: {stage['checkpoint_id']}")
+        if not consumed and not telemetry:
+            continue
+        kind, tag, step_text = stage["checkpoint_id"].split(":")
+        run = args.get("diagnostics_run_id")
+        layout = stage["layout"]
+        require(kind in ("base", "sft") and text(run) and layout is not None, "observer needs the native training layout and run")
+        step = int(step_text)
+        observer_evidence = {}
+        if consumed:
+            shape = Layout(layout["sequence_len"], layout["microbatch_size"], layout["world_size"], layout["accumulation"])
+            require(isinstance(consumed, list) and len(consumed) == shape.world_size, "expected every pinned consumed rank")
+            boundary, _ = _consumed_capture(
+                (_artifact_object(base, {"receipt": pin["path"], "receipt_sha256": pin["sha256"]}, "receipt") for pin in consumed),
+                layout=shape, stage=kind, run_id=run, revision=revision,
+                checkpoint={"step": step, "model_sha256": stage["checkpoint_sha256"], "meta_sha256": stage["metadata_sha256"]})
+            require(boundary["start_step"] == 0, "reproduction observer does not cover the fresh stage")
+            observer_evidence["consumed_sha256"] = [pin["sha256"] for pin in consumed]
+        if telemetry:
+            payload = _artifact_bytes(base, {"metrics": telemetry["path"], "metrics_sha256": telemetry["sha256"]}, "metrics")
+            samples = [_decode(line.decode("utf-8")) for line in payload.splitlines() if line.strip()]
+            launch_ids, indices = set(), set()
+            for sample in samples:
+                index = sample.get("loop_index")
+                require(sample.get("schema_version") == 1 and sample.get("tool") == "telemetry"
+                        and sample.get("scope") == "measured" and sample.get("source_revision") == revision
+                        and sample.get("run_id") == run and sample.get("checkpoint_tag") == tag
+                        and sample.get("stage") == ("base_train" if kind == "base" else "sft")
+                        and sample.get("world_size") == layout["world_size"] and text(sample.get("launch_id"))
+                        and count(index) and index <= step and args["telemetry_start"] <= index < args["telemetry_start"] + args["telemetry_steps"]
+                        and sample.get("record_type") == ("terminal" if index == step else "step") and index not in indices,
+                        f"telemetry does not bind its native stage: {stage['checkpoint_id']}")
+                launch_ids.add(sample["launch_id"])
+                indices.add(index)
+            require(len(launch_ids) == 1, "telemetry must contain samples from one native launch")
+            observer_evidence["telemetry_sha256"] = telemetry["sha256"]
+        stage["observer_evidence"] = observer_evidence
+
+
+def _audit_endpoint(base, origin, record, revision, cache, weight_pins):
+    """Authenticate the development endpoint without reopening any evaluation output."""
+    from .decision import _cached_receipt
+
+    result = _cached_receipt(base, origin, cache)
+    attempt = _artifact_object(base, origin, "attempt")
+    plan = attempt["plan"]
+    require(attempt.get("scope") == "attempt_not_completion_evidence"
+            and result.get("schema_version") == 1 and result.get("scope") == "completed_explicit_experiment_launch"
+            and result.get("action") in ("train", "sft", "rl") and result.get("lock_sha256") == SEAL_SHA256
+            and plan.get("scope") == "resolved_plan_not_execution_evidence"
+            and all(digest(result.get(k)) and result[k] == attempt.get(k) for k in ("manifest_sha256", "approval_sha256"))
+            and all(plan.get(k) == result.get(k) for k in ("schema_version", "action", "run_id", "cache_dir",
+                    "source_revision", "lock_sha256", "candidate", "seed", "layout", "model_config",
+                    "reference_checkpoint_id", "selection_bound"))
+            and result["source_revision"] == revision and type(result["seed"]) is int and result["seed"] == 42
+            and all(plan.get(k) == record["source_and_tokenizer"].get(k) for k in ("tokenizer_sha256", "token_bytes_sha256")),
+            "audit endpoint does not bind the completed runner, preregistered plan and scorer inputs")
+    descriptors = origin["stages"]
+    require(isinstance(descriptors, list) and descriptors, "missing actual stage archives for paired audit")
+    terminal = _artifact_object(base, descriptors[-1], "metadata")
+    stages, metadata = _stage_files(base, descriptors, terminal, None, weight_pins=weight_pins)
+    scored = stages[-1]
+    require((scored["checkpoint_id"], scored["checkpoint_sha256"], scored["metadata_sha256"]) ==
+            (record["checkpoint_id"], record["checkpoint_sha256"], record["checkpoint_metadata_sha256"])
+            and (terminal["model_config"] == plan["model_config"])
+            and _equal_number(terminal["compute_ledger"]["train_flops"], record["lineage_flops"]),
+            "audit endpoint archives do not bind the scored checkpoint and lineage")
+    layout, observed_layout = plan["layout"], result["runtime_layout"]
+    require(all(observed_layout.get(k) == v for k, v in (
+                ("device_type", layout["device"]), ("world_size", layout["world_size"]),
+                ("dtype", f"torch.{layout['dtype']}"), ("backend", layout["backend"]))),
+            "audit training runtime layout differs from the preregistered plan")
+    require(text(plan.get("candidate")) and count(plan["model_config"].get("sequence_len"))
+            and plan["model_config"]["sequence_len"] > 0, "audit plan lacks a resolved recipe and sequence layout")
+    planned = plan.get("stages", [])
+    action = result["action"]
+    require(action == "rl" or [row["checkpoint_id"] for row in planned] ==
+            [row["checkpoint_id"] for row in result["checkpoints"]], "audit stage plan differs from the completed runner result")
+    checkpoint_pins = {row["checkpoint_id"]: row for row in result["checkpoints"]}
+    require(len(checkpoint_pins) == len(result["checkpoints"]) and scored["checkpoint_id"] in checkpoint_pins,
+            "audit archives lack the exact scored result checkpoint")
+    plan_stages = {row["checkpoint_id"]: row for row in planned}
+    for archived, meta in zip(stages, metadata, strict=True):
+        ident = archived["checkpoint_id"]
+        if ident not in checkpoint_pins:
+            continue
+        ck = checkpoint_pins[ident]
+        tail = meta["compute_ledger"]["stages"][-1]
+        require(all(archived[k] == ck[k] for k in _CHECKPOINT_PINS)
+                and _equal_number(meta["compute_ledger"]["train_flops"], ck["lineage_flops"]),
+                "audit stage archive differs from the completed runner result")
+        if action != "rl":
+            planned_stage = plan_stages[ident]
+            flags = planned_stage["user_config"]
+            require(type(flags["num_iterations"]) is int and tail["step"] == flags["num_iterations"]
+                    and count(planned_stage.get("accumulation")) and planned_stage["accumulation"] > 0
+                    and count(planned_stage["positions"]) and tail["tokens"] == planned_stage["positions"]
+                    and count(planned_stage["flops"]) and tail["flops"] == planned_stage["flops"]
+                    and tail["data"] == planned_stage["data"]
+                    and tail.get("parent") == planned_stage["parent"]
+                    and all(meta.get("user_config", {}).get(k) == v for k, v in flags.items()),
+                    "audit stage archive differs from the preregistered endpoint")
+    parent = plan.get("parent")
+    if action in ("sft", "rl"):
+        require(isinstance(parent, dict) and len(stages) >= 2
+                and all(stages[-2][k] == parent.get(k) for k in _CHECKPOINT_PINS)
+                and _equal_number(metadata[-2]["compute_ledger"]["train_flops"], parent.get("lineage_flops")),
+                "audit intervention archive differs from the runner's exact parent")
+    return plan | {"runtime_layout": observed_layout}, stages, terminal["compute_ledger"]["stages"]
+
+
+def _audit_stage_controls(stage, *, pretraining=False):
+    branch_ids = {"model_tag", "model_step", "output_tag"}
+    if pretraining:
+        branch_ids.add("num_iterations")
+    return {key: value for key, value in stage["user_config"].items()
+            if key not in _OBSERVATION_FLAGS | branch_ids | {"save_every"}}
+
+
+def _audit_layout_matches(left, right):
+    return all(left[key] == right[key] for key in ("layout", "runtime_layout"))
+
+
+def _audit_train_controls(left, right, stage_count):
+    if not _audit_layout_matches(left, right) or left["model_config"]["sequence_len"] != right["model_config"]["sequence_len"]:
+        return False
+    for index, (a, b) in enumerate(zip(left["stages"][:stage_count], right["stages"][:stage_count], strict=True)):
+        if (a["data"], a["accumulation"]) != (b["data"], b["accumulation"]):
+            return False
+        flags_a, flags_b = (_audit_stage_controls(s, pretraining=index == 0) for s in (a, b))
+        if index == 0 and left["candidate"] != right["candidate"]:
+            # The runner adjusts raw Muon decay for the planned matrix geometry.
+            flags_a.pop("weight_decay", None)
+            flags_b.pop("weight_decay", None)
+        changes = {k for k in flags_a.keys() | flags_b.keys() if flags_a.get(k) != flags_b.get(k)}
+        if not changes:
+            continue
+        if index != 0 or left["candidate"] != right["candidate"]:
+            return False
+        # Registered PT schedule/LR probes and the calibrated AdamW-vs-Muon comparison.
+        if changes in ({"warmdown_ratio"}, {"matrix_lr"}):
+            continue
+        if "matrix_optimizer" in changes and changes <= {"matrix_optimizer", "matrix_lr", "matrix_weight_decay", "weight_decay"}:
+            continue
+        return False
+    return True
+
+
+def _audit_sft_sibling_controls(left, right):
+    a, b = left["stages"][-1], right["stages"][-1]
+    if not _audit_layout_matches(left, right) or (a["positions"], a["accumulation"]) != (b["positions"], b["accumulation"]):
+        return False
+    flags_a, flags_b = (_audit_stage_controls(stage) for stage in (a, b))
+    changes = {k for k in flags_a.keys() | flags_b.keys() if flags_a.get(k) != flags_b.get(k)}
+    if a["data"] != b["data"]:
+        changes.add("mixture")
+    # A same-parent probe may replace exactly one of the roster, initial LR, or optimizer-state rule.
+    return not changes or changes in ({"mixture"}, {"init_lr_frac"}, {"load_optimizer"})
+
+
+def _audit_reference(base, selected, reference, origins, revision, cache, weight_pins):
+    """Verify the selected checkpoint's matched reference. An absent pair leaves the ranking intact."""
+    if selected is None or reference is None or reference["eligible"] is not True:
+        return None
+    require(reference["checkpoint_sha256"] == selected["reference_checkpoint_sha256"],
+            "matched reference is not the preregistered checkpoint bytes")
+    candidate, control = (row["checkpoint_id"] for row in (selected, reference))
+    if not all({"attempt", "attempt_sha256", "stages"} <= origins[ident].keys() for ident in (candidate, control)):
+        return None
+    try:
+        plan, stages, ledger = _audit_endpoint(base, origins[candidate], selected, revision, cache, weight_pins)
+        ref_plan, ref_stages, ref_ledger = _audit_endpoint(base, origins[control], reference, revision, cache, weight_pins)
+        if plan["action"] == ref_plan["action"] == "train":
+            for launch in (plan, ref_plan):
+                bound = launch["effective_pt_cap_flops"]
+                pt_plan = launch["stages"][0]
+                unit = pt_plan["flops"] // pt_plan["user_config"]["num_iterations"]
+                require(bound is None or count(bound) and pt_plan["flops"] <= bound < pt_plan["flops"] + unit,
+                        "audit PT archive differs from the resolved planned cap")
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        # The scored checkpoint, result origin, and any selection-facing stage pins were already checked by _trial.
+        return {"invalid_reason": "audit_archives_unusable"}
+    require(plan["reference_checkpoint_id"] == control, "audit reference differs from the preregistered runner plan")
+    if plan["action"] == ref_plan["action"] == "train":
+        cap, ref_cap = plan["effective_pt_cap_flops"], ref_plan["effective_pt_cap_flops"]
+        pt, ref_pt = ledger[0], ref_ledger[0]
+        if not (plan.get("parent") is None and ref_plan.get("parent") is None
+                and pt.get("init_from") is None and ref_pt.get("init_from") is None
+                and candidate.split(":")[0] == control.split(":")[0]
+                and len(stages) == len(ref_stages) and len(stages) in (1, 2)
+                and cap == ref_cap and (cap is not None or (pt["step"], pt["tokens"]) == (ref_pt["step"], ref_pt["tokens"]))
+                and (len(stages) == 1 or (ledger[-1]["step"], ledger[-1]["tokens"]) ==
+                     (ref_ledger[-1]["step"], ref_ledger[-1]["tokens"]))):
+            return {"invalid_reason": "different_planned_rung"}
+        if not _audit_train_controls(plan, ref_plan, len(stages)):
+            return {"invalid_reason": "different_matched_controls"}
+        basis = "same_planned_rung"
+    else:
+        def intervention_control(action, branch, branch_ledger, other, other_ledger):
+            if action == "train":
+                return False
+            # RL names its exact SFT parent; an SFT intervention can instead name a sibling.
+            def shared(index):
+                return (len(other) >= -index and all(branch[-2][k] == other[index][k] for k in _CHECKPOINT_PINS)
+                        and branch_ledger[:-1] == (other_ledger if index == -1 else other_ledger[:-1]))
+
+            if shared(-1):
+                return "exact_parent_control"
+            if action == "sft" and other[-1]["checkpoint_id"].startswith("sft:") and shared(-2):
+                return "sft_siblings"
+            return None
+
+        relationship = (intervention_control(plan["action"], stages, ledger, ref_stages, ref_ledger)
+                        or intervention_control(ref_plan["action"], ref_stages, ref_ledger, stages, ledger))
+        if not relationship:
+            return {"invalid_reason": "different_parent"}
+        if relationship == "sft_siblings" and not _audit_sft_sibling_controls(plan, ref_plan):
+            return {"invalid_reason": "different_matched_controls"}
+        basis = "same_parent"
+    endpoints = {}
+    for role, ident, archive in (("candidate", candidate, stages), ("reference", control, ref_stages)):
+        endpoints[role] = {k: origins[ident][k] for k in ("receipt_sha256", "attempt_sha256")}
+        endpoints[role]["stages"] = [{k: stage[k] for k in _CHECKPOINT_PINS} for stage in archive]
+    return {"basis": basis, "checkpoint_id": control, "endpoints": endpoints}
+
+
+def _frozen_audit_trial(freeze, identity):
+    edge = freeze.get("audit_reference_evidence") or {}
+    winner, reference = freeze.get("selected_checkpoint"), freeze.get("audit_reference")
+    require(freeze.get("audit_reference_status") == "authenticated_pair"
+            and checkpoint_id(winner) and checkpoint_id(reference) and winner != reference
+            and edge.get("checkpoint_id") == reference and edge.get("basis") in ("same_planned_rung", "same_parent"),
+            "invalid development freeze or no authenticated pair for audit")
+    choices = {}
+    for role, ident in (("candidate", winner), ("reference", reference)):
+        rows = [row for row in freeze["trials"] if row["checkpoint_id"] == ident]
+        require(isinstance(edge.get("endpoints"), dict) and isinstance(edge["endpoints"].get(role), dict),
+                "frozen audit lacks a bound archive")
+        endpoint = edge["endpoints"][role]
+        require(isinstance(endpoint.get("stages"), list) and endpoint["stages"], "frozen audit lacks a terminal archive")
+        terminal = endpoint["stages"][-1]
+        require(len(rows) == 1 and rows[0]["eligible"] is True and ident in freeze["eligible_order"]
+                and endpoint["receipt_sha256"] == rows[0]["origin_receipt_sha256"]
+                and digest(endpoint["receipt_sha256"]) and digest(endpoint["attempt_sha256"])
+                and (terminal["checkpoint_id"], terminal["checkpoint_sha256"], terminal["metadata_sha256"])
+                == (ident, rows[0]["checkpoint_sha256"], rows[0]["checkpoint_metadata_sha256"]),
+                "frozen audit archive differs from its selected trial")
+        choices[ident] = rows[0]
+    require(choices[winner]["reference_checkpoint_id"] == reference
+            and choices[winner]["reference_checkpoint_sha256"] == choices[reference]["checkpoint_sha256"],
+            "frozen audit reference differs from the selected trial's preregistered control")
+    require(identity in choices, "checkpoint or layout is not the frozen audit pair")
+    return choices[identity]
+
+
 def _recorded_eval(base, entry, model, ident, checkpoint_sha256, metadata_sha256, panel,
-                   totals, revision, seal, freeze_sha, data_flops=None, *, reproduction_sha=None):
+                   totals, revision, seal, freeze_sha, data_flops=None, *, reproduction_sha=None, protocol=None):
     require(entry.get("checkpoint_sha256") == checkpoint_sha256, "official evaluation checkpoint hash mismatch")
     layout = _layout(entry["layout"])
     rows_pin = entry.get("rows_sha256")
@@ -284,6 +563,9 @@ def _recorded_eval(base, entry, model, ident, checkpoint_sha256, metadata_sha256
     require(launch["before"]["tokenizer"]["sha256"] == seal["tokenizer_sha256"]
             and launch["before"]["token_bytes"]["sha256"] == seal["token_bytes_sha256"],
             "official evaluator used a tokenizer or token-byte map outside the release seal")
+    if protocol is not None:
+        require(_scorer_protocol(launch["before"], launch["fixed_source_sha256"]) == protocol,
+                "full-suite evaluator differs from the frozen scorer or tokenizer")
     summary = _artifact_object(base, entry, "summary")
     actual = summary.get("model")
     require(launch.get("resolved_model") == actual, "release result differs from the bound evaluator launch target")
@@ -302,6 +584,7 @@ def _recorded_eval(base, entry, model, ident, checkpoint_sha256, metadata_sha256
     result = {"macro": float(macro(counts)), "counts": counts, "layout": layout, "summary_sha256": entry["summary_sha256"],
               "rows_sha256": entry["rows_sha256"], "launch_sha256": entry["launch"]["receipt_sha256"],
               "editable_model_sha256": launch["editable_model_sha256"],
+              "scorer_sources_sha256": digest_json(launch["fixed_source_sha256"]),
               "stdout_sha256": launch["stdout_sha256"], "evaluation_seconds_rounded": None,
               "process_elapsed_seconds": launch.get("process_elapsed_seconds")}
     stdout_entry = entry if entry.get("stdout") is not None else launch
@@ -342,6 +625,19 @@ def _wall_time(base, slot, revision, checkpoint_sha, run_id):
             "accounting": "Individual observed phases; overlapping intervals are not added."}
 
 
+def _a100_grader_layout(layout):
+    """Match the stock single-device offline grader layout, without probing CUDA."""
+    if not isinstance(layout, dict):
+        return False
+    device = layout.get("device")
+    # SM80 defaults to BF16; the stock attention loader falls back to SDPA without a cached FA3 kernel.
+    return (layout.get("device_type") == "cuda" and type(layout.get("world_size")) is int and layout["world_size"] == 1
+            and type(layout.get("batch_size")) is int and layout["batch_size"] == 256
+            and layout.get("dtype") == "torch.bfloat16" and layout.get("backend") == "PyTorch SDPA"
+            and isinstance(device, str) and re.search(r"\bMIG\b", device, re.I) is None
+            and re.search(r"\bA100\b(?:[- ](?:SXM4|PCIe))?[- ]+80\s*GB\b", device, re.I) is not None)
+
+
 def _check_runtime(base, config, package_eval, revision, checkpoint_sha, run_id):
     if config is None:
         return {"status": "not_observed", "offline": None, "a100_qualification": None}
@@ -357,7 +653,7 @@ def _check_runtime(base, config, package_eval, revision, checkpoint_sha, run_id)
     flags = [record.get(k) for k in ("network_off", "external_caches_absent", "secrets_absent")]
     require(False not in flags, "package acceptance was not offline/isolated")
     offline = True if all(flags) else None
-    on_a100 = re.search(r"\bA100\b.*\b80\s*GB\b", package_eval["layout"]["device"], re.I) is not None
+    layout = package_eval["layout"]
     elapsed = package_eval["evaluation_seconds_rounded"]
     peak = record.get("peak_reserved_bytes")
     capacity = record.get("device_memory_bytes")
@@ -370,19 +666,66 @@ def _check_runtime(base, config, package_eval, revision, checkpoint_sha, run_id)
         process_elapsed = record.get("process_elapsed_seconds")
     require(process_elapsed is None or (number(process_elapsed) and process_elapsed > 0
             and (elapsed is None or elapsed <= process_elapsed + 0.5)), "invalid end-to-end process elapsed time")
-    if (on_a100 and package_eval["layout"]["world_size"] == 1 and offline and elapsed is not None
-            and process_elapsed is not None and peak and capacity):
-        qualification = {"public_workload_under_two_hours": process_elapsed < 7200,
+    if (_a100_grader_layout(layout) and text(layout.get("torch_version")) and offline and elapsed is not None
+            and process_elapsed is not None and peak and capacity and capacity >= _A100_MIN_MEMORY_BYTES):
+        qualification = {"public_workload_under_two_hours": process_elapsed < _A100_SECONDS,
                          "public_workload_memory_headroom_bytes": capacity - peak, "hidden_workload_timing": None}
     status = "partial" if qualification is None else "ok" if qualification["public_workload_under_two_hours"] else "failed"
-    return {"status": status, "offline": offline, "layout": package_eval["layout"], "peak_reserved_bytes": peak,
+    return {"status": status, "offline": offline, "layout": layout, "peak_reserved_bytes": peak,
             "device_memory_bytes": capacity, "process_elapsed_seconds": process_elapsed,
             "a100_qualification": qualification, "receipt_sha256": config["receipt_sha256"]}
 
 
-def _freeze(base, config, identity, checkpoint_sha, metadata_sha, development):
+def _scorer_protocol(snapshot, fixed_sources):
+    return {"scorer_sources_sha256": digest_json(fixed_sources),
+            "tokenizer_sha256": snapshot["tokenizer"]["sha256"],
+            "token_bytes_sha256": snapshot["token_bytes"]["sha256"]}
+
+
+def _a100_failure(base, expected, slot):
+    """Check the independent observer's report of a hard resource stop on the A100 attempt."""
+    layout = _layout(expected["layout"])
+    require(_a100_grader_layout(layout) and text(layout.get("torch_version")),
+            "failure observation requires the exact offline A100-80GB grader layout")
+    observed = _artifact_object(base, slot, "receipt")
+    require(observed.get("schema_version") == 1 and observed.get("scope") == _A100_OBSERVATION_SCOPE
+            and all(observed.get(k) == v for k, v in expected.items())
+            and text(observed.get("operator")) and text(observed.get("observer"))
+            and observed["operator"] != observed["observer"]
+            and observed.get("cuda_capability") == [8, 0] and count(observed.get("device_memory_bytes"))
+            and observed["device_memory_bytes"] >= _A100_MIN_MEMORY_BYTES
+            and all(observed.get(k) is True for k in ("network_off", "external_caches_absent", "secrets_absent",
+                                                     "stock_full_package_invocation", "evaluation_started",
+                                                     "clean_release_checkout", "exclusive_gpu", "dtype_override_absent",
+                                                     "attention_override_absent")),
+            "independent failure observation does not bind the exact offline grader-path package and attempt")
+    elapsed = observed.get("process_elapsed_seconds")
+    require(number(elapsed) and elapsed > 0 and observed.get("deadline_seconds") == _A100_SECONDS,
+            "invalid A100 resource failure timing")
+    reason = observed.get("termination")
+    require((reason == "deadline_exceeded" and elapsed >= _A100_SECONDS)
+            or (reason == "torch.cuda.OutOfMemoryError" and elapsed <= _A100_SECONDS),
+            "only an independently observed A100 deadline or CUDA out-of-memory stop qualifies")
+    observation_path = (base / slot["receipt"]).resolve()
+    for field in ("process_log", "environment_log"):
+        _artifact(observation_path.parent, observed, field)
+        require(observed[f"{field}_sha256"] != hashlib.sha256(b"").hexdigest(), f"empty A100 failure {field}")
+    return {"termination": reason, "process_elapsed_seconds": elapsed, "layout": layout,
+            "observation": {"receipt": str(observation_path), "receipt_sha256": slot["receipt_sha256"]}}
+
+
+def _failure_identity(source_revision, release_revision, identity, checkpoint_sha, metadata_sha, freeze_sha,
+                      full_panel_sha, package_files_sha, layout):
+    return {"source_revision": source_revision, "release_revision": release_revision, "checkpoint_id": identity,
+            "checkpoint_sha256": checkpoint_sha, "metadata_sha256": metadata_sha, "freeze_sha256": freeze_sha,
+            "panel_sha256": full_panel_sha, "package_files_sha256": package_files_sha,
+            "seal_sha256": SEAL_SHA256, "layout": layout}
+
+
+def _freeze(base, config, identity, checkpoint_sha, metadata_sha, development, *, full_panel_sha=None, freeze=None):
     slot = config["freeze"]
-    freeze = _artifact_object(base, slot, "receipt")
+    if freeze is None:
+        freeze = _artifact_object(base, slot, "receipt")
     require(freeze.get("schema_version") == 1 and freeze.get("tool") == "after-round"
             and freeze.get("status") in ("ok", "partial") and freeze.get("source_revision") == config["source_revision"]
             and freeze.get("panel_sha256") == development and checkpoint_id(freeze.get("selected_checkpoint")),
@@ -392,16 +735,42 @@ def _freeze(base, config, identity, checkpoint_sha, metadata_sha, development):
     if identity != winner:
         require(identity == freeze.get("compliance_fallback_checkpoint"),
                 "package does not contain the frozen development winner")
+        require(freeze["eligible_order"][:2] == [winner, identity], "frozen fallback is not the next eligible checkpoint")
         require("compliance_failure" in config, "frozen fallback requires the winner's pinned failed release audit")
         failure = _artifact_object(base, config["compliance_failure"], "receipt")
         winner_rows = [row for row in freeze["trials"] if row["checkpoint_id"] == winner]
         require(failure.get("schema_version") == 1 and failure.get("tool") == "release-audit"
-                and failure.get("status") == "failed" and failure.get("scope") == _COMPLIANCE_SCOPE
-                and text(failure.get("failed_check"))
+                and failure.get("status") == "failed" and failure.get("scope") == _A100_FAILURE_SCOPE
                 and failure.get("source_revision") == config["source_revision"] and failure.get("checkpoint_id") == winner
-                and len(winner_rows) == 1 and failure.get("checkpoint_sha256") == winner_rows[0]["checkpoint_sha256"]
+                and digest(full_panel_sha) and failure.get("panel_sha256") == full_panel_sha and len(winner_rows) == 1
+                and winner_rows[0].get("eligible") is True
+                and failure.get("checkpoint_sha256") == winner_rows[0]["checkpoint_sha256"]
                 and failure.get("metadata_sha256") == winner_rows[0]["checkpoint_metadata_sha256"]
-                and failure.get("freeze_sha256") == slot["receipt_sha256"], "fallback lacks a bound, failed winner compliance receipt")
+                and failure.get("freeze_sha256") == slot["receipt_sha256"], "fallback lacks a bound, failed winner A100 receipt")
+        stages, charges = failure.get("stage_ids"), failure.get("independent_compute_by_checkpoint")
+        require(failure.get("strict_cap_verified") is True and isinstance(stages, list) and stages and stages[-1] == winner
+                and isinstance(charges, dict) and len(stages) == len(charges) and set(stages) == charges.keys()
+                and all(checkpoint_id(stage) and isinstance(proof, dict) and number(proof.get("flops")) and proof["flops"] > 0
+                        for stage, proof in charges.items())
+                and sum(proof["flops"] for proof in charges.values()) <= CAP
+                and _equal_number(sum(proof["flops"] for proof in charges.values()), winner_rows[0].get("lineage_flops")),
+                "failed winner lacks a reconciled independent strict-cap proof")
+        files = failure["files"]
+        step = int(winner.rsplit(":", 1)[1])
+        weights, metadata = f"policy/model_{step:06d}.pt", f"policy/meta_{step:06d}.json"
+        require(set(files) == TOP_FILES | {weights, metadata} | {f"policy/tokenizer/{name}" for name in TOKENIZER}
+                and all(digest(pin) for pin in files.values())
+                and files[weights] == failure["checkpoint_sha256"] and files[metadata] == failure["metadata_sha256"]
+                and failure.get("package_files_sha256") == digest_json(files) and failure.get("seal_sha256") == SEAL_SHA256
+                and digest(failure.get("release_manifest_sha256")),
+                "failed winner audit does not bind its exact verified package")
+        _verify_release_source(config["source_revision"], failure.get("release_revision"))
+        _verify_tagged_runner(failure["release_revision"], files["experiment.sh"])
+        expected = _failure_identity(config["source_revision"], failure["release_revision"], winner,
+                                     failure["checkpoint_sha256"], failure["metadata_sha256"], slot["receipt_sha256"],
+                                     full_panel_sha, digest_json(files), failure["a100_failure"]["layout"])
+        require(failure["a100_failure"] == _a100_failure(base, expected, failure["a100_failure"]["observation"]),
+                "failed winner audit differs from the independent resource failure observation")
         failure_sha = config["compliance_failure"]["receipt_sha256"]
     entries = [row for row in freeze["trials"] if row["checkpoint_id"] == identity]
     require(identity in freeze["eligible_order"] and len(entries) == 1 and entries[0].get("eligible") is True
@@ -409,6 +778,27 @@ def _freeze(base, config, identity, checkpoint_sha, metadata_sha, development):
             and entries[0]["checkpoint_metadata_sha256"] == metadata_sha,
             "package checkpoint or metadata hash differs from the frozen choice")
     return dict(entries[0], compliance_failure_sha256=failure_sha)
+
+
+def _authorize_full(args, revision, snapshot, official_sources, frozen_panels, identity):
+    slot = {"receipt": args.freeze, "receipt_sha256": args.freeze_sha256}
+    freeze = _artifact_object(Path(), slot, "receipt")
+    development = freeze.get("source_revision")
+    if args.submission is not None or revision != development:
+        _verify_release_source(development, revision)
+        _verify_release_checkout(revision)
+        if args.submission is not None:
+            _verify_tagged_runner(revision, sha256(_package_path(args.submission, "experiment.sh")))
+    config = {"source_revision": development, "freeze": slot}
+    if getattr(args, "compliance_failure", None) is not None:
+        config["compliance_failure"] = {"receipt": args.compliance_failure, "receipt_sha256": args.compliance_failure_sha256}
+    trial = _freeze(Path(), config, identity, snapshot["checkpoint"]["sha256"], snapshot["metadata"]["sha256"],
+                    frozen_panels["development"]["panel_sha256"], full_panel_sha=frozen_panels["full"]["panel_sha256"],
+                    freeze=freeze)
+    protocol = trial.get("source_and_tokenizer")
+    if protocol is not None:
+        require(_scorer_protocol(snapshot, official_sources) == protocol,
+                "full-suite scorer or tokenizer differs from the development freeze")
 
 
 def _generation_flops(model, group):
@@ -480,14 +870,47 @@ def _compute_proof(base, stage, descriptor, revision, observed, meta, seal, pare
     return proof
 
 
-def _verify_tagged_runner(revision, expected):
-    require(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) is not None, "expected a pinned runner commit")
+def _verify_tagged_runner(revision, expected, *, root=None):
+    require(_git_commit(revision), "expected a pinned runner commit")
+    root = Path(__file__).resolve().parents[2] if root is None else root
     try:
         contents = subprocess.check_output(["git", "show", f"{revision}:{RUNNER_PATH}"],
-                                           cwd=Path(__file__).resolve().parents[2], stderr=subprocess.DEVNULL)
+                                           cwd=root, stderr=subprocess.DEVNULL,
+                                           env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
     except subprocess.CalledProcessError as exc:
         raise ValueError(f"tagged revision does not contain {RUNNER_PATH}") from exc
     require(hashlib.sha256(contents).hexdigest() == expected, "packaged runner differs from the tagged revision")
+
+
+def _git_commit(revision):
+    return isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", revision) is not None
+
+
+def _verify_release_source(development, release, *, root=None):
+    """Require the release commit to descend from development and change only allowed release files."""
+    require(_git_commit(development) and _git_commit(release), "expected exact development and release commits")
+    root = Path(__file__).resolve().parents[2] if root is None else root
+    options = {"cwd": root, "stderr": subprocess.DEVNULL, "env": dict(os.environ, GIT_NO_REPLACE_OBJECTS="1")}
+    try:
+        subprocess.check_output(["git", "merge-base", "--is-ancestor", development, release], **options)
+        changed = subprocess.check_output(
+            ["git", "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", development, release, "--"],
+            **options).decode("utf-8").split("\0")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise ValueError("release commit must descend from the archived development commit") from exc
+    require(all(path in _RELEASE_ONLY_PATHS or
+                (path.startswith("runs/release-evidence/") and PurePosixPath(path).suffix in {".json", ".jsonl", ".log"})
+                for path in changed if path), "release commit changes executable or undeclared inputs")
+
+
+def _verify_release_checkout(revision):
+    from scripts.experiment import _source_gate
+
+    root = Path(__file__).resolve().parents[2]
+    _source_gate(root, revision)
+    modified = subprocess.check_output(["git", "diff", "--name-only", "HEAD", "--", "configs", "pyproject.toml",
+                                        "uv.lock", RUNNER_PATH], cwd=root)
+    require(not modified, "release checkout has uncommitted runner, dependency or config changes")
 
 
 def _release(args, *, reproduction_config=None, report_compliance=False, weight_pins=None):
@@ -495,6 +918,7 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
     config = _json_object(manifest_raw, args.manifest) if manifest_raw is not None else reproduction_config
     identity = config.get("checkpoint_id")
     source_revision = config.get("source_revision")
+    release_revision = config.get("release_revision")
     require(config.get("schema_version") == 1 and checkpoint_id(identity) and text(source_revision), "invalid release manifest")
     seal = _read_seal(args.seal)
     require(all(seal["repository_inputs"]["files"].get(f"data/val/{name}") == expected
@@ -510,7 +934,8 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
     model_digest = pins[model.relative_to(root).as_posix()]
     metadata_digest = pins[metadata.relative_to(root).as_posix()]
     base = args.manifest.parent
-    frozen_trial = _freeze(base, config, identity, model_digest, metadata_digest, frozen["panels"]["development"]["panel_sha256"])
+    frozen_trial = _freeze(base, config, identity, model_digest, metadata_digest,
+                           frozen["panels"]["development"]["panel_sha256"], full_panel_sha=panel["panel_sha256"])
     try:
         package_data, data_card = _verify_package(root, (model, metadata), pins, seal)
         terminal = _package_json(raw_meta, metadata.name)
@@ -525,6 +950,12 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
                         source_revision=source_revision, freeze_sha256=config["freeze"]["receipt_sha256"],
                         release_manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(), failed_check=str(error))
     require(_equal_number(frozen_trial.get("lineage_flops"), lineage_flops), "package ledger differs from the development freeze")
+    needs_release_commit = {"package_evaluation", "fresh_reproduction", "a100_failure"} & config.keys()
+    require(not needs_release_commit or release_revision is not None, "release evidence requires a pinned release commit")
+    if release_revision is not None:
+        _verify_release_source(source_revision, release_revision)
+        _verify_tagged_runner(release_revision, pins["experiment.sh"])
+    protocol = frozen_trial.get("source_and_tokenizer")
     missing = []
     lineage = None
     if "stages" in config:
@@ -545,18 +976,34 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
                 "independent charge verification exceeds the strict 3e18 FLOP cap")
     if not cap_verified:
         missing.append("independent_lineage_charge_verification")
+    if "a100_failure" in config:
+        require(report_compliance and frozen_trial["compliance_failure_sha256"] is None
+                and not ({"package_evaluation", "runtime", "fresh_reproduction"} & config.keys()),
+                "a hard A100 failure must be separate from package score and reproduction evidence")
+        require(cap_verified and "frozen_stage_files_and_layout" not in missing,
+                "a hard A100 failure requires independent strict-cap verification and all stage layouts")
+        expected = _failure_identity(source_revision, release_revision, identity, model_digest, metadata_digest,
+                                     config["freeze"]["receipt_sha256"], panel["panel_sha256"], digest_json(pins),
+                                     config["a100_layout"])
+        observation = _a100_failure(base, expected, config["a100_failure"])
+        return _receipt(args, "release-audit", _A100_FAILURE_SCOPE, status="failed", files=pins,
+                        release_manifest_sha256=hashlib.sha256(manifest_raw).hexdigest(), strict_cap_verified=True,
+                        stage_ids=stages, independent_compute_by_checkpoint=charge_proofs,
+                        a100_failure=observation, **{k: v for k, v in expected.items() if k != "layout"})
     original_evaluation = package_evaluation = None
     package_score_comparison = None
     if "selected_evaluation" in config:
+        selected_revision = config["selected_evaluation"].get("source_revision", source_revision)
+        require(selected_revision in (source_revision, release_revision), "selected score does not use a verified source")
         original_evaluation, original_rows = _recorded_eval(
             base, config["selected_evaluation"], identity, identity, model_digest, metadata_digest,
-            panel, totals, source_revision, seal, config["freeze"]["receipt_sha256"])
+            panel, totals, selected_revision, seal, config["freeze"]["receipt_sha256"], protocol=protocol)
     else:
         missing.append("prepackage_official_full_evaluation")
     if "package_evaluation" in config:
         package_evaluation, package_rows = _recorded_eval(
             base, config["package_evaluation"], root / "policy", identity, model_digest, metadata_digest,
-            panel, totals, source_revision, seal, config["freeze"]["receipt_sha256"], data_flops)
+            panel, totals, release_revision, seal, config["freeze"]["receipt_sha256"], data_flops, protocol=protocol)
         if original_evaluation:
             same_layout = original_evaluation["layout"] == package_evaluation["layout"]
             if same_layout:
@@ -565,7 +1012,7 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
                                         "macro_delta": package_evaluation["macro"] - original_evaluation["macro"]}
     else:
         missing.append("package_official_full_evaluation")
-    runtime = _check_runtime(base, config.get("runtime"), package_evaluation, source_revision, model_digest, args.run_id) if package_evaluation else None
+    runtime = _check_runtime(base, config.get("runtime"), package_evaluation, release_revision, model_digest, args.run_id) if package_evaluation else None
     require(package_evaluation is not None or "runtime" not in config, "runtime receipt supplied without package evaluation")
     if runtime is None or runtime["offline"] is not True:
         missing.append("offline_package_acceptance")
@@ -578,7 +1025,7 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
     if "fresh_reproduction" in config:
         fresh = config["fresh_reproduction"]
         _artifact(base, fresh, "runner_log")
-        require(fresh["runner_log_sha256"] != hashlib.sha256().hexdigest() and fresh.get("source_revision") == source_revision
+        require(fresh["runner_log_sha256"] != hashlib.sha256().hexdigest() and fresh.get("source_revision") == release_revision
                 and fresh.get("runner_sha256") == pins["experiment.sh"] and fresh.get("seal_sha256") == SEAL_SHA256
                 and fresh.get("fresh_cache") is True, "fresh runner receipt does not bind the frozen runner and seal")
         fresh_terminal = _artifact_object(base, fresh["stages"][-1], "metadata")
@@ -587,8 +1034,10 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
         fresh_uids = {row["uid"] for row in fresh_terminal["compute_ledger"]["stages"]}
         require(old_uids.isdisjoint(fresh_uids), "fresh runner reuses original ledger stage IDs")
         _assert_semantic(terminal, fresh_terminal)
-        fresh_stages, _ = _stage_files(base, fresh["stages"], fresh_terminal, None, weight_pins=weight_pins)
+        fresh_stages, fresh_metadata = _stage_files(base, fresh["stages"], fresh_terminal, None, weight_pins=weight_pins)
+        _verify_stage_observers(base, fresh["stages"], fresh_stages, fresh_metadata, release_revision)
         if lineage is not None:
+            _verify_stage_observers(base, config["stages"], lineage, metadata_by_stage, source_revision)
             for original, reproduced in zip(lineage, fresh_stages):
                 for key in ("model_config", "layout", "training_inputs"):
                     if original[key] is not None and reproduced[key] is not None:
@@ -596,19 +1045,17 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
         if any(stage["layout"] is None for stage in fresh_stages):
             missing.append("fresh_stage_layout")
         fresh_sha = fresh_stages[-1]["checkpoint_sha256"]
-        # Bind the scoring authorization to the exact proof rather than to the
-        # mutable outer manifest, which acquires the evaluation receipt later.
+        # Hash the reproduction proof itself. The outer manifest will change
+        # when it receives the evaluation receipt.
         authorized = (lineage is not None and original_evaluation is not None
                       and all(old["layout"] is not None and new["layout"] is not None
                               and (old["checkpoint_id"].startswith("rl:") or
                                    (old["training_inputs"] and new["training_inputs"]))
                               for old, new in zip(lineage, fresh_stages, strict=True)))
-        if authorized:
-            _verify_tagged_runner(source_revision, pins["experiment.sh"])
         reproduction_sha = digest_json({
             "freeze_sha256": config["freeze"]["receipt_sha256"],
             "compliance_failure_sha256": frozen_trial["compliance_failure_sha256"],
-            "source_revision": source_revision, "runner_sha256": pins["experiment.sh"],
+            "source_revision": source_revision, "release_revision": release_revision, "runner_sha256": pins["experiment.sh"],
             "runner_log_sha256": fresh["runner_log_sha256"], "seal_sha256": SEAL_SHA256,
             "original": lineage, "fresh": fresh_stages, "parity_rule": chosen_rule,
             "selected_launch_sha256": original_evaluation["launch_sha256"],
@@ -619,7 +1066,8 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
             require(reproduction_sha is not None, "fresh score lacks a verified original and fresh lineage/layout authorization")
             evaluation, rows = _recorded_eval(
                 base, fresh["evaluation"], identity, identity, fresh_sha, fresh_stages[-1]["metadata_sha256"],
-                panel, totals, source_revision, seal, config["freeze"]["receipt_sha256"], reproduction_sha=reproduction_sha)
+                panel, totals, release_revision, seal, config["freeze"]["receipt_sha256"],
+                reproduction_sha=reproduction_sha, protocol=protocol)
             if original_evaluation:
                 require(evaluation["layout"] == original_evaluation["layout"]
                         and evaluation["editable_model_sha256"] == original_evaluation["editable_model_sha256"],
@@ -640,7 +1088,7 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
     return _receipt(args, "release-audit", _COMPLIANCE_SCOPE if runtime_failure else "derived_from_pinned_files_and_independent_receipts",
                     status="failed" if runtime_failure else "partial" if missing else "ok",
                     **({"failed_check": "offline A100 public workload did not finish in under two hours"} if runtime_failure else {}),
-                    source_revision=source_revision, freeze_sha256=config["freeze"]["receipt_sha256"],
+                    source_revision=source_revision, release_revision=release_revision, freeze_sha256=config["freeze"]["receipt_sha256"],
                     checkpoint_id=identity, checkpoint_sha256=model_digest, metadata_sha256=metadata_digest,
                     panel_sha256=panel["panel_sha256"], files=pins, lineage_flops=lineage_flops, data_flops=data_flops,
                     compute_by_stage=totals, stage_ids=stages, lineage=lineage, parity_rule=chosen_rule,
@@ -651,16 +1099,17 @@ def _release(args, *, reproduction_config=None, report_compliance=False, weight_
                     reproduced=reproduction, missing_evidence=missing)
 
 
-def _authorize_reproduction(args, revision, snapshot, layout, editable_model_sha256):
+def _authorize_reproduction(args, revision, snapshot, layout, official_sources):
     manifest = args.reproduction_manifest.resolve()
     slot = {"manifest": manifest, "manifest_sha256": args.reproduction_manifest_sha256}
     config = _artifact_object(Path(), slot, "manifest")
-    require(config.get("source_revision") == revision and config["freeze"]["receipt_sha256"] == args.freeze_sha256
+    require(config.get("release_revision") == revision and config["freeze"]["receipt_sha256"] == args.freeze_sha256
             and config["checkpoint_id"] == args.model and "fresh_reproduction" in config,
             "reproduction manifest does not bind the frozen winner and source")
     base = manifest.parent
     require((base / config["freeze"]["receipt"]).resolve() == args.freeze.resolve(),
             "reproduction manifest and launch name different freeze receipts")
+    _verify_release_checkout(revision)
     fresh = config["fresh_reproduction"]
     require("evaluation" not in fresh, "authorize from the preregistered reproduction manifest, before its evaluation")
     terminal = fresh["stages"][-1]
@@ -672,10 +1121,10 @@ def _authorize_reproduction(args, revision, snapshot, layout, editable_model_sha
     require(snapshot["tokenizer"]["sha256"] == seal["tokenizer_sha256"]
             and snapshot["token_bytes"]["sha256"] == seal["token_bytes_sha256"],
             "fresh evaluation tokenizer or token-byte map differs from the release seal")
-    # Package-runtime evidence is not part of authorizing a fresh scorer launch.
+    # Authorize the scorer from reproduction evidence; package runtime is checked separately.
     inputs = {k: value for k, value in config.items() if k not in {"package_evaluation", "runtime", "wall_time"}}
-    # Within this prelaunch check, the terminal weights already have a verified
-    # snapshot. Earlier stages and the separate postlaunch snapshot still hash.
+    # Reuse the verified snapshot for terminal weights. Still hash earlier
+    # stages and take a separate postlaunch snapshot.
     weights = snapshot["checkpoint"]
     weight_pins = {(Path(weights["path"]), weights["sha256"]): tuple(weights[k] for k in _FILE_IDENTITY_FIELDS)}
     report = _release(SimpleNamespace(manifest=manifest, package=args.reproduction_package, seal=args.reproduction_seal,
@@ -683,8 +1132,9 @@ def _authorize_reproduction(args, revision, snapshot, layout, editable_model_sha
                       weight_pins=weight_pins)
     proof = report["reproduced"]["authorization_sha256"]
     require(digest(proof) and report["selected_evaluation"]["layout"] == layout
-            and report["selected_evaluation"]["editable_model_sha256"] == editable_model_sha256,
-            "fresh reproduction requires verified lineage, training layout/inputs and the original evaluator layout/model source")
+            and report["selected_evaluation"]["editable_model_sha256"] == official_sources["nanochat/gpt.py"]
+            and report["selected_evaluation"]["scorer_sources_sha256"] == digest_json(official_sources),
+            "fresh reproduction requires verified lineage, training layout/inputs and the original evaluator layout/source")
     return proof
 
 

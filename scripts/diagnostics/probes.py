@@ -379,7 +379,7 @@ def _rl_command(args):
 
 @dataclass(frozen=True)
 class LoopOutput:
-    """Optional sparse stats returned by a loaded graph's diagnostic_loop_logits hook.
+    """Logits and optional stats from the loaded graph's diagnostic_loop_logits hook.
 
     `logits` is the LM output after the executed slots, including any configured
     suffix. The legacy RMS array contains shared-block visits only. `logical_visits`
@@ -394,7 +394,7 @@ class LoopOutput:
 
 
 def compare_loop(model, examples, device, *, tolerance=1e-5):
-    """Run an explicit, inference-only one/two-pass ablation of the same frozen token examples."""
+    """Compare one and two passes on the same frozen token examples without training."""
     import torch
     import torch.nn.functional as F
 
@@ -437,7 +437,7 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
                 torch.cuda.synchronize(device)
             for passes in (1, 2):
                 start = perf_counter()
-                # Both arms start from the same frozen values, even for in-place graph extensions.
+                # Clone the tokens in case an in-place hook would change the other arm's inputs.
                 output = hook(tokens.clone(), passes=passes, **metrics_kwargs)
                 if device.type == "cuda":
                     torch.cuda.synchronize(device)
@@ -458,7 +458,7 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
             stock_error = (stock.float() - full.float()).abs().max()
             a, b = logits
             n = targets.numel()
-            # Normalized log probabilities ignore additive per-position shifts (identical distributions).
+            # Adding the same value to all logits at a position leaves its probabilities unchanged.
             pa, pb = a.log_softmax(dim=-1), b.log_softmax(dim=-1)
             x, y = a.argmax(dim=-1), b.argmax(dim=-1)
             hit_a, hit_b = x == targets, y == targets

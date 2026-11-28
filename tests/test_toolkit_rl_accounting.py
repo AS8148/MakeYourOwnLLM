@@ -1,6 +1,6 @@
-"""Synthetic scalar inputs exercise the real observer/writer and release verifier.
+"""Exercise the observer, writer, and release verifier with synthetic scalars.
 
-No torch, rollout, optimizer, reward execution, or dataset access is involved.
+The fixtures need no PyTorch, rollouts, optimizer, reward execution, or datasets.
 """
 
 from contextlib import ExitStack
@@ -104,7 +104,7 @@ class FullRLAccountingTest(unittest.TestCase):
                 + 16 * sum(count_token(s) for s in range(prompt + 1, prompt + decode + 1)))
 
     def capture(self):
-        """Drive the real callback at actual fixed-source anchors using only lengths."""
+        """Drive the observer callback at the stock source anchors with synthetic lengths."""
         rank_rollout = [sum(self.generation_charge(p, d) for p, d in zip(prompts, decode))
                         for prompts, decode, _, _ in self.rank_geometry]
         rank_policy = [self.UNIT * sum(item[3]) for item in self.rank_geometry]
@@ -134,7 +134,7 @@ class FullRLAccountingTest(unittest.TestCase):
                 emit(observer, "start", ddp_rank=rank, ddp_world_size=self.WORLD, budget=self.budget,
                      data_fingerprints=self.data, parent_ledger=parent_ledger, output_tag="candidate", rl=rl, model=model)
             for step in range(1, self.STEPS + 1):
-                # Independent integer schedule for the fixture's integer domain budgets.
+                # Compute the fixture's schedule independently with integer cross-products.
                 if domains["code"] >= self.budget["code"] or (domains["math"] < self.budget["math"]
                         and domains["math"] * self.budget["code"] <= domains["code"] * self.budget["math"]):
                     domain = "math"
@@ -305,7 +305,7 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertEqual(unobserved["domains"], {d: dict.fromkeys(accounting.CREDIT_FIELDS) for d in accounting.DOMAINS})
 
     def test_verified_credit_binds_exact_ledger_and_metadata_in_round_consumer(self):
-        # Keep the real capture/reducer path; give math zero centered advantage.
+        # Give math zero centered advantage and run the normal capture and reduction.
         def zero_math_advantages(records):
             for row in records:
                 if row[1] == "math":
@@ -329,7 +329,7 @@ class FullRLAccountingTest(unittest.TestCase):
                 path = self.base / f"{item['tool']}.json"
                 path.write_bytes(accounting._encode(item))
                 trial["evidence"][item["tool"]] = {"receipt": path.name, "receipt_sha256": accounting.sha256_file(path)}
-            result, _ = decision._trial(self.base, trial, self.launch["source_revision"], {}, set(), {})
+            result, _ = decision._trial(self.base, trial, self.launch["source_revision"], {}, {})
             return result
 
         record = reduce_round(probe)
@@ -538,7 +538,7 @@ class FullRLAccountingTest(unittest.TestCase):
             contents = (accounting.ROOT / name).read_bytes()
             target.write_bytes(contents + b"\n# unauthorized stable edit\n" if name == edited else contents)
             committed[name] = accounting.sha256_file(target)
-        # A project revision with matching checkout bytes must not establish course parity.
+        # The edited file matches its project commit but still fails the course pin.
         with patch.object(accounting, "ROOT", project), patch.object(accounting, "_committed_sources", return_value=committed):
             with self.assertRaisesRegex(ValueError, "scripts/chat_rl.py"):
                 accounting._origin(self.launch, capture=True)

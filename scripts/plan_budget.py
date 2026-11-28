@@ -18,8 +18,8 @@ Examples (run from starter_kit/):
     python -m scripts.plan_budget --plan configs/plans/example.json  # several stages or data sources
     python -m scripts.plan_budget --depth 16 --print-plan > my_plan.json   # start a plan file from the flags
 
-Every report ends with training flags and data_flops values. Explicit step counts carry through;
-token targets and remaining FLOPs buy whole optimizer steps, rounded down.
+Every report ends with training flags and data_flops values. It preserves explicit step counts
+and rounds down to whole optimizer steps when given a token target or the remaining FLOPs.
 
 Training FLOPs are estimate_flops() * tokens (~ 6*N per token plus attention, N = matmul params). SFT counts
 every row of every batch (padding included): steps * batch_size * sequence length. RL (a fixed pipeline, nanochat/rl.py) is planned
@@ -148,7 +148,7 @@ def cost(plan, budget=TOTAL_BUDGET_FLOPS):
 
 
 def training_flags(plan, report):
-    """(label, command, note) for each stage projected by the report."""
+    """Return (label, command, note) for each projected training stage."""
     lines, started = [], set()
     for stage, flops in report["stage_flops"]:
         name, kind = stage["model"], stage.get("stage", "pretraining")

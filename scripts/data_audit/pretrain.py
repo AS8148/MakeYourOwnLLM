@@ -248,7 +248,8 @@ def _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, er
                                 continue
                         sample = _excerpt(locator, text, state, flags, metadata)
                         if slot < sample_size:
-                            # Keep full text only for selected, bounded-size documents. The excerpt is always bounded.
+                            # Excerpts are bounded. Keep full text only for samples
+                            # within the character limit.
                             entry = (sample, text if key is not None and len(text) <= _TOKEN_CHAR_LIMIT else None, key)
                             if slot == len(pool):
                                 pool.append(entry)
@@ -301,7 +302,7 @@ def _create_index(db):
 def _init_worker(args, tokenizer, scratch):
     global _worker_inputs
     _worker_inputs = args, tokenizer, scratch
-    # Shard processes provide parallelism; do not also fan out Arrow per process.
+    # Run shards in separate processes; cap Arrow at one CPU and one I/O thread per process.
     pa.set_cpu_count(1)
     pa.set_io_thread_count(1)
 
@@ -326,7 +327,7 @@ def _run_workers(jobs, workers, args, tokenizer, scratch, errors):
                     futures.append(pool.submit(_scan_private_index, job))
                 wait(futures, return_when=FIRST_EXCEPTION)
             finally:
-                # Leave running tasks to finish but do not start more after a hard failure.
+                # After a hard failure, cancel queued jobs and let running jobs finish.
                 for future in futures:
                     future.cancel()
     except (BrokenProcessPool, OSError) as exc:
@@ -341,7 +342,7 @@ def _parallel_rows(scratch, shard_ids):
             db = stack.enter_context(closing(sqlite3.connect(scratch / f"{shard_id}.sqlite3")))
             db.execute("PRAGMA cache_size=-256")
             streams.append(db.execute("SELECT digest,shard,n,first_row,second_row FROM exact ORDER BY digest,shard"))
-        # All keys are already ordered in each private index; merge without a second corpus-sized index.
+        # Each private index yields sorted rows, so a streaming merge avoids a second corpus-sized index.
         yield from merge(*streams)
 
 
@@ -543,7 +544,7 @@ def audit(args: argparse.Namespace) -> dict:
         by_registry = reports[source["registry"]]
         source.update(_summary([by_registry[shard] for shard in source["selected_shard_indices"]]))
         if source["status"] == "complete" and source["requested_num_shards"] <= 0:
-            source["status"] = "partial"  # We did not query remote inventory.
+            source["status"] = "partial"  # The local cache cannot establish the remote shard count.
 
     clone_groups, clone_examples = 0, []
     for group in clones.values():

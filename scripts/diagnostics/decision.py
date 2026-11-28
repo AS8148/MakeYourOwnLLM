@@ -19,8 +19,8 @@ from itertools import accumulate
 
 
 COURSE_REVISION = "a5c7c4a7b1d650e1f2e990788f28ffd1d75088e0"
-# SHA-256 of the Git blobs at COURSE_REVISION (not the current project HEAD).
-# Editable training/model source is deliberately not part of this whitelist.
+# These SHA-256 pins come from Git blobs at COURSE_REVISION.
+# Editable training and model files are outside this list.
 _COURSE_FILES = {
     "scripts/evaluate.py": "64d3586e44c0359567092f17886f46c3a2cb32216da6aef93fc4e7e4f3b06911",
     "scripts/chat_rl.py": "04631564490ed70077c56ad12d6eaac7bbd47834d8bb66d02264768adf8fe7f2",
@@ -253,7 +253,7 @@ def _artifact(base, entry, field, *, weight_pins=None):
     if weight_pins is None:
         require(sha256(path) == expected, f"artifact digest mismatch: {path}")
     else:
-        # Bind the current file, not just the path or the digest claimed in a receipt.
+        # Reuse a cached digest only if the current file's identity still matches.
         key = path.resolve(), expected
         actual, identity = _stable_sha256(path, expected, weight_pins.get(key))
         require(actual == expected, f"artifact digest mismatch: {path}")
@@ -392,8 +392,8 @@ def _quantile(ordered, p):
 
 
 def _bootstrap(membership, pairs):
-    # For each item, collapse matched seeds to the paired mean. Resampling those
-    # sums is exactly reusing the same sampled ID in every arm and seed.
+    # Sum the paired differences across seeds for each item. Sampling these
+    # sums keeps the same item in every arm and seed of a draw.
     rng = random.Random(BOOTSTRAP_SEED)
     subset_draws = {}
     for subset, ids in membership.items():
@@ -558,32 +558,30 @@ def _capture_eval(args):
                 "runtime layout differs from plan; no automatic backend or dtype fallback")
     reproduction_sha = None
     if args.panel == "audit":
+        from .release import _frozen_audit_trial, _scorer_protocol
+
         require(args.submission is None, "audit evaluates the explicitly chosen checkpoint or reference")
         freeze = _pinned_receipt(Path(args.freeze), args.freeze_sha256, kind="artifact")
         require(freeze.get("tool") == "after-round" and freeze.get("schema_version") == 1
-                and freeze.get("source_revision") == revision
-                and freeze.get("panel_sha256") == frozen["panels"]["development"]["panel_sha256"]
-                and freeze.get("audit_reference") is not None,
+                and freeze.get("status") in ("ok", "partial") and freeze.get("source_revision") == revision
+                and freeze.get("panel_sha256") == frozen["panels"]["development"]["panel_sha256"],
                 "invalid development freeze for audit")
-        allowed = {freeze["selected_checkpoint"], freeze["audit_reference"]}
-        require(ident in allowed and any(row["checkpoint_id"] == ident and row["eligible"]
-                and row["checkpoint_sha256"] == before["checkpoint"]["sha256"] and row["checkpoint_layout"] == layout
-                and row["checkpoint_metadata_sha256"] == before["metadata"]["sha256"]
-                for row in freeze["trials"]), "checkpoint or layout is not the frozen audit pair")
+        endpoint = _frozen_audit_trial(freeze, ident)
+        require(endpoint["checkpoint_sha256"] == before["checkpoint"]["sha256"] and endpoint["checkpoint_layout"] == layout
+                and endpoint["checkpoint_metadata_sha256"] == before["metadata"]["sha256"],
+                "checkpoint or layout is not the frozen audit pair")
+        require(all(before[key]["path"] == str(files[key].absolute()) for key in _EVAL_ARTIFACT_PINS)
+                and endpoint.get("source_and_tokenizer") == _scorer_protocol(before, official_sources),
+                "audit scorer or tokenizer differs from the frozen development protocol")
     elif args.panel == "full":
         if reproduction is not None:
             from .release import _authorize_reproduction
 
-            reproduction_sha = _authorize_reproduction(args, revision, before, layout, official_sources["nanochat/gpt.py"])
+            reproduction_sha = _authorize_reproduction(args, revision, before, layout, official_sources)
         else:
-            from .release import _freeze
+            from .release import _authorize_full
 
-            freeze_config = {"source_revision": revision, "freeze": {"receipt": args.freeze, "receipt_sha256": args.freeze_sha256}}
-            if getattr(args, "compliance_failure", None) is not None:
-                freeze_config["compliance_failure"] = {"receipt": args.compliance_failure,
-                                                       "receipt_sha256": args.compliance_failure_sha256}
-            _freeze(Path(), freeze_config, ident, before["checkpoint"]["sha256"], before["metadata"]["sha256"],
-                    frozen["panels"]["development"]["panel_sha256"])
+            _authorize_full(args, revision, before, official_sources, frozen["panels"], ident)
     paths = [args.summary.resolve(), args.rows.resolve(), args.stdout.resolve()]
     if args.output is not None:
         paths.append(args.output.resolve())
@@ -773,6 +771,7 @@ def _diagnoses(path, panel_sha256, arms, source_revision, opponents):
             regressions.setdefault(checkpoint, Counter()).update(observed)
         items.append({"checkpoint_sha256": checkpoint, "family": row["family"], "subset": row["subset"], "id": row["id"],
                       "parity": trace["parity"], "generation_parity": gen_parity, "scorer_parity": score_parity,
+                      "parity_reason": trace.get("parity_reason"),
                       "observed_labels": observed, "paired_regression": regressed,
                       "archived_assembled_syntax_error": _observed_label("syntax_error", evidence, row["family"]),
                       "execution_failure_origin": ((evidence.get("execution") or {}).get("failure_origin")
@@ -1040,11 +1039,12 @@ def _validated_loop_probe(probe):
 
 def _trial_origin(base, trial, arm, stage, revision, cache):
     """Bind a selection-facing score to the completed runner's seed and reference."""
-    from .release import SEAL_SHA256
+    from .release import SEAL_SHA256, _selection_tokenizer_pins
 
     slot = trial.get("origin")
-    require(isinstance(slot, dict) and set(slot) == {"receipt", "receipt_sha256"},
-            "scored trial requires an origin pin for the completed runner result")
+    origin_pins = {"receipt", "receipt_sha256"}
+    require(isinstance(slot, dict) and set(slot) in (origin_pins, origin_pins | {"attempt", "attempt_sha256", "stages"}),
+            "scored trial requires a completed runner origin and, for paired audit, its attempt and stage archive pins")
     result = _cached_receipt(base, slot, cache)
     action = result.get("action")
     valid_stages = {"train": ("base", "sft"), "sft": ("sft",), "rl": ("rl",)}
@@ -1060,6 +1060,9 @@ def _trial_origin(base, trial, arm, stage, revision, cache):
     pins = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
     require(sum(all(ck.get(k) == arm[k] for k in pins) for ck in result["checkpoints"]) == 1,
             "trial origin lacks the scored checkpoint and metadata binding")
+    protocol = arm.get("source_and_tokenizer") or {}
+    require(all(protocol.get(key) == expected for key, expected in _selection_tokenizer_pins(cache).items()),
+            "development score tokenizer or token-byte map differs from the focused lock")
     reference = result.get("reference_checkpoint_id")
     require((action == "train" and result.get("selection_bound") is True)
             or (action in ("sft", "rl") and checkpoint_id(reference)),
@@ -1110,7 +1113,7 @@ def _fresh_replay_comparison(replay, comparison, stage, run_id):
             and (stage == "rl" or replay["run_id"] == run_id))
 
 
-def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, weight_pins=None):
+def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
     from .strata import next_evidence as strata_evidence
     from .rl_accounting import CREDIT_SCOPE
 
@@ -1124,7 +1127,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
             (checkpoint_id(reference_id) and reference_id != ident and digest(reference_sha) and reference_sha != checkpoint_sha),
             "invalid preregistered reference")
     evidence = trial["evidence"]
-    supported = {"runtime", "loop-probe", "exposure-pt", "exposure-sft", "telemetry", "replay", "paired-eval", "rl-probe", "release-audit"}
+    supported = {"runtime", "loop-probe", "exposure-pt", "exposure-sft", "telemetry", "replay", "paired-eval", "rl-probe"}
     require(evidence.keys() <= supported, "unknown diagnostic evidence slot")
     evidence_slots = sorted(evidence.items())
     receipts = {}
@@ -1138,6 +1141,10 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
         if tool == "replay" and stage == "rl":
             bound_id, bound_sha = slot.get("checkpoint_id"), slot.get("checkpoint_sha256")
             require(checkpoint_id(bound_id) and digest(bound_sha), "RL requires a pinned PT/SFT checkpoint for D04")
+        elif tool == "telemetry" and "checkpoint_id" in slot:
+            bound_id, bound_sha = slot["checkpoint_id"], slot.get("checkpoint_sha256")
+            require(checkpoint_id(bound_id) and digest(bound_sha) and
+                    (bound_id != ident or bound_sha == checkpoint_sha), "invalid D03 stage checkpoint pin")
         bound_stage, bound_tag, bound_step = bound_id.split(":")
         ck_hash = observed.get("checkpoint_sha256", ck.get("model_sha256"))
         require(ck_hash is None or ck_hash == bound_sha, f"{tool} checkpoint hash mismatch")
@@ -1145,16 +1152,20 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
                     for k, v in (("stage", bound_stage), ("tag", bound_tag), ("step", int(bound_step)))),
                 f"{tool} checkpoint identity mismatch")
         require(observed.get("checkpoint_id") in (None, bound_id), f"{tool} checkpoint ID mismatch")
-        expected_stage = {"exposure-pt": "base", "exposure-sft": "sft", "replay": bound_stage}.get(tool, stage)
+        expected_stage = {"exposure-pt": "base", "exposure-sft": "sft", "replay": bound_stage,
+                          "telemetry": bound_stage}.get(tool, stage)
         observed_stage = observed.get("stage")
         if tool == "telemetry" and observed_stage == "base_train":
             observed_stage = "base"
-        require(observed_stage in (None, expected_stage) or
-                (tool == "telemetry" and stage == "rl" and observed_stage in ("base", "sft")), f"{tool} stage mismatch")
-        if tool == "telemetry" and observed_stage == stage:
-            tag = ident.split(":")[1]
-            require(all(row.get("checkpoint_tag") in (None, tag) for row in observed.get("steps", [])),
-                    "telemetry checkpoint tag mismatch")
+        require(observed_stage in (None, expected_stage), f"{tool} stage mismatch")
+        if tool == "telemetry" and observed.get("scope") == "measured":
+            require(observed_stage == bound_stage and text(observed.get("launch_id"))
+                    and all(sample.get("checkpoint_tag") == bound_tag
+                            and count(sample.get("loop_index")) and sample["loop_index"] < int(bound_step)
+                            for sample in observed.get("steps", []))
+                    and all(sample.get("checkpoint_tag") == bound_tag and sample.get("loop_index") == int(bound_step)
+                            for sample in observed.get("terminal", [])),
+                    "D03 telemetry checkpoint tag or boundary mismatch")
         if "completed_updates" in slot:
             actual = observed.get("completed_updates")
             if actual is None and observed.get("steps"):
@@ -1162,7 +1173,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
             require(actual == slot["completed_updates"], f"{tool} completed boundary mismatch")
         receipts[tool] = observed
         if observed["status"] == "failed":
-            if tool in ("runtime", "exposure-pt", "exposure-sft", "replay", "release-audit"):
+            if tool in ("runtime", "exposure-pt", "exposure-sft", "replay"):
                 exclusions.append(f"{tool}_failure")
             else:
                 findings.append(f"{tool}_failure")
@@ -1227,7 +1238,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
         if (observed.get("checkpoint") or {}).get("model_sha256") is None:
             missing.append(f"{tool}_checkpoint_binding")
     paired = receipts.get("paired-eval")
-    score = flops = origin_sha = None
+    score = flops = origin_sha = candidate_recipe = None
     if paired:
         require(paired.get("panel") == "development" and paired.get("panel_sha256") == panel["panel_sha256"],
                 "after-round accepts only the frozen development scores")
@@ -1244,6 +1255,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
         metadata_sha = arm.get("metadata_sha256")
         require(digest(metadata_sha), "D05 launch receipt lacks checkpoint metadata binding")
         origin_sha = _trial_origin(base, trial, arm, stage, source_revision, cache)
+        candidate_recipe = _cached_receipt(base, trial["origin"], cache).get("candidate")
         if runtime_checkpoint.get("meta_sha256") is None:
             missing.append("runtime_metadata_binding")
         else:
@@ -1275,21 +1287,21 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
             score = None
     scored_evidence = paired if paired and paired["status"] == "ok" and paired.get("source_revision") == source_revision else None
     item_strata = strata_evidence(trial, scored_evidence, row if scored_evidence else None)
-    diagnosed_regressions = ((scored_evidence or {}).get("diagnoses") or {}).get("regression_label_counts", {}).get(checkpoint_sha, {})
+    diagnoses = (scored_evidence or {}).get("diagnoses") or {}
+    diagnosed_regressions = diagnoses.get("regression_label_counts", {}).get(checkpoint_sha, {})
+    code_regression_traces = [item for item in diagnoses.get("items", []) if item["checkpoint_sha256"] == checkpoint_sha
+                              and item["family"] == "code" and item["paired_regression"]]
+    paired_macro_change = None
+    if scored_evidence and ref:
+        difference = score - macro(ref["counts"])
+        paired_macro_change = {"delta": float(difference), "material": abs(difference) * 100 >= 1,
+                               "receipt_sha256": evidence["paired-eval"]["receipt_sha256"]}
     findings.extend(f"trace_{label}" for label in diagnosed_regressions)
     loop = _loop_evidence(base, evidence.get("loop-probe"), receipts.get("loop-probe"), runtime_checkpoint)
     if loop is not None:
         findings.append(f"loop_{loop['effect']}")
     elif "loop-probe" in receipts:
         missing.append("authenticated_loop_effect")
-    release = receipts.get("release-audit")
-    if release and flops is not None and release.get("lineage_flops") is not None:
-        require(_equal_number(release["lineage_flops"], flops), "D07 lineage FLOPs differ from D05")
-    if ident in released_stage_ids:
-        if release is None:
-            missing.append("release-audit")
-    if any(point.get("overflow") is True for point in receipts.get("telemetry", {}).get("steps", [])):
-        findings.append("observed_update_overflow")
     verified_credit = (rl_bound and rl.get("scope") == CREDIT_SCOPE and rl.get("trajectory_credit") == "observed"
                        and digest((rl.get("sources", {}).get("accounting") or {}).get("sha256"))
                        and rl.get("source_revision") == source_revision
@@ -1331,6 +1343,9 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
     if stage == "rl" and rl.get("status") == "failed":
         exclusions.append("rl_accounting_mismatch")
     lineage_pins = {}
+    telemetry_slot = evidence.get("telemetry") or {}
+    telemetry_id = telemetry_slot.get("checkpoint_id", ident)
+    telemetry_origin_run = trial["run_id"] if telemetry_id == ident else None
     prefix_indices = None
     for pin in trial.get("stage_pins", []):
         stage_id = pin["checkpoint_id"]
@@ -1340,7 +1355,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
             for i, s in enumerate(ledger_stages[:-1], 1):
                 kind = "base" if s["stage"] == "base_train" else s["stage"]
                 prefix_indices.setdefault(f"{kind}:{s['model_tag']}:{s['step']}", i)
-        require(stage_id in prefix_indices, "pinned exposure endpoint is not in the trial lineage")
+        require(stage_id in prefix_indices, "pinned stage endpoint is not in the trial lineage")
         prefix = ledger_stages[:prefix_indices[stage_id]]
         model_file = _artifact(base, pin, "checkpoint", weight_pins=weight_pins)
         meta_file = base / pin["metadata"]
@@ -1348,11 +1363,39 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
         require(model_file.name == f"model_{step:06d}.pt" and meta_file.name == f"meta_{step:06d}.json"
                 and model_file.resolve().parent == meta_file.resolve().parent, "stage evidence does not name a paired checkpoint")
         stage_meta = _artifact_object(base, pin, "metadata")
-        require(stage_meta["compute_ledger"]["stages"] == prefix, "pinned exposure endpoint metadata differs from the child ledger prefix")
+        require(stage_meta["compute_ledger"]["stages"] == prefix, "pinned stage endpoint metadata differs from the child ledger prefix")
         lineage_pins[stage_id] = {"model_sha256": pin["checkpoint_sha256"], "meta_sha256": pin["metadata_sha256"]}
+        if stage_id == telemetry_id:
+            saved_config = stage_meta.get("user_config") or {}
+            telemetry_origin_run = saved_config.get("diagnostics_run_id") or saved_config.get("run")
+            require(lineage_pins[stage_id]["model_sha256"] == telemetry_slot["checkpoint_sha256"],
+                    "D03 stage checkpoint bytes differ from the ancestor pin")
     if paired:
         lineage_pins[ident] = {"model_sha256": checkpoint_sha, "meta_sha256": arm["metadata_sha256"]}
-    # Telemetry/credit/release qualification drive claims and spending; absence is not an automatic score veto.
+    telemetry = receipts.get("telemetry") or {}
+    if telemetry_id != ident:
+        require(telemetry_id in lineage_pins and digest(telemetry_slot.get("metadata_sha256"))
+                and telemetry_slot["metadata_sha256"] == lineage_pins[telemetry_id]["meta_sha256"],
+                "D03 telemetry requires the exact pinned ancestor model and metadata")
+        require(text(telemetry_origin_run) and telemetry_origin_run == telemetry.get("source_run_id")
+                and telemetry_origin_run == telemetry["run_id"], "D03 telemetry run differs from the pinned ancestor")
+    update_observations = []
+    if telemetry.get("scope") == "measured" and telemetry.get("source_revision") == source_revision:
+        for point in telemetry.get("steps", []):
+            observed = [("observed_update_overflow", None)] if point.get("overflow") is True else []
+            for sample in point.get("rank_zero_tensor_samples", []):
+                nonfinite = sample.get("grad_nonfinite_elements")
+                if count(nonfinite) and nonfinite > 0:
+                    observed.append(("observed_sampled_nonfinite_gradient", sample["group"]))
+                # D03 reports a null norm when a sampled delta's L2 reduction
+                # is nonfinite. That alone doesn't identify nonfinite parameters.
+                if count(sample.get("elements")) and sample["elements"] > 0 and "delta_l2" in sample and sample["delta_l2"] is None:
+                    observed.append(("observed_sampled_nonfinite_update_norm", sample["group"]))
+            for finding, group in observed:
+                findings.append(finding)
+                update_observations.append({"finding": finding, "checkpoint_id": telemetry_id,
+                                            "loop_index": point["loop_index"], "group": group})
+    # Missing telemetry or credit limits claims and spending without automatically vetoing the score.
     selection_needs = {"legal", "reproducible", "selected_path_admitted", "runtime", "replay",
                        "runtime_checkpoint_binding", "runtime_metadata_binding", "replay_checkpoint_binding", "replay_lineage_binding",
                        "fresh_consumed_replay_match", "rl_ledger_binding", "paired-eval"}
@@ -1364,6 +1407,10 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
         "loop_evidence": loop,
         "item_strata": item_strata,
         "typed_regression_counts": diagnosed_regressions,
+        "code_regression_traces": code_regression_traces,
+        "paired_macro_change": paired_macro_change,
+        "candidate_recipe": candidate_recipe,
+        "update_observations": update_observations,
         "receipt_sha256": {tool: slot["receipt_sha256"] for tool, slot in evidence_slots},
         "origin_receipt_sha256": origin_sha,
         "checkpoint_layout": arm["layout"] if paired else None,
@@ -1375,13 +1422,14 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, we
 
 
 _RECORDER_FLAGS = {"diagnostics_run_id", "telemetry", "telemetry_start", "telemetry_steps",
-                   "consumed_receipts", "consumed_max_steps"}
+                   "consumed_receipts", "consumed_max_steps", "consumed_terminal_only", "save_every"}
 _MATERIAL_MACRO_DELTA = .01
 
 
 def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
     """Join the scored terminal checkpoint to its completed fresh PT→SFT runner plan."""
     from .release import SEAL_SHA256
+    from .spending import plan_controls
 
     result = _cached_receipt(base, slot, cache)
     attempt = _cached_receipt(base, {"receipt": slot["attempt"], "receipt_sha256": slot["attempt_sha256"]}, cache)
@@ -1453,16 +1501,9 @@ def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
         "pt_positions": pt["positions"], "sft_positions": sft["positions"], "sft_flops": sft["flops"],
         "lineage_flops": scored["lineage_flops"], "stage_bindings": stage_bindings,
         "receipt_sha256": slot["receipt_sha256"], "attempt_sha256": slot["attempt_sha256"],
-        "training_layout": training_layout,
+        "training_layout": training_layout, "planned_layout": planned_layout,
         "protocol": [arm["layout"], arm["source_and_tokenizer"]],
-        # Shapes and the runner's shape-adjusted raw decay are role-specific. Shared flags are nominal,
-        # not equality of effective LRs after the model's width scaling.
-        "shape_and_decay": [plan["model_config"], pt["user_config"].get("weight_decay")],
-        "pt_controls": [plan["model_config"]["sequence_len"], pt["data"], pt["accumulation"],
-                        {k: v for k, v in pt["user_config"].items()
-                         if k not in _RECORDER_FLAGS | {"model_tag", "num_iterations", "seed", "weight_decay"}}],
-        "sft_controls": [sft["positions"], sft["data"], sft["accumulation"], {k: v for k, v in sft["user_config"].items()
-                         if k not in _RECORDER_FLAGS | {"model_tag", "model_step", "output_tag"}}],
+        **plan_controls(plan),
     }
 
 
@@ -1479,7 +1520,7 @@ def _spending_pair_exposure(base, pair, revision):
             layouts[role] = layout
             require(isinstance(pins, list) and len(pins) <= layout.world_size, "invalid runner consumed rank pins")
             try:
-                # Unlike small JSON reports, don't retain all batch digests across ladder rungs in the cache.
+                # Load rank receipts here without caching batch digests across rungs.
                 captures[role] = _consumed_capture(
                     (_pinned_receipt(base / pin["path"], pin["sha256"]) for pin in pins),
                     layout=layout, stage=kind, run_id=stage["run_id"], revision=revision, checkpoint=stage,
@@ -1504,27 +1545,27 @@ def _spending_pair_exposure(base, pair, revision):
 
 
 def _spending_calibration(ladder, history):
-    reasons = []
+    incomplete = []
     if ladder is None:
         return {"status": "missing", "reasons": ["ladder_not_declared"]}
     declared = [*ladder["cheap_rung_ids"], ladder["anchor_rung_id"]]
     observed = [r["rung_id"] for r in history]
     missing = [r for r in declared if r not in observed]
     if missing:
-        reasons.append("missing_completed_rungs")
-    elif observed[:len(declared)] != declared:
-        reasons.append("declared_rung_order_differs")
+        incomplete.append("missing_completed_rungs")
+    completed_declared = [r for r in declared if r in observed]
+    if observed[:len(completed_declared)] != completed_declared:
+        return {"status": "unresolved", "reasons": ["declared_rung_order_differs"]}
     missing_endpoints = {r["rung_id"]: sorted(r["seed_deltas"].keys() - r["endpoints"].keys()) for r in history
                          if r["endpoints"].keys() != r["seed_deltas"].keys()}
     if missing_endpoints:
-        reasons.append("missing_completed_endpoints")
-    if reasons:
-        return {"status": "missing" if missing or missing_endpoints else "unresolved",
-                "reasons": reasons, "missing_rung_ids": missing, "missing_endpoint_seeds": missing_endpoints}
-
+        incomplete.append("missing_completed_endpoints")
     reasons = set()
     seen_ids, seen_weights = set(), set()
-    first_pair = history[0]["endpoints"][42]
+    first_pair = next((r["endpoints"][42] for r in history if 42 in r["endpoints"]), None)
+    if first_pair is None:
+        return {"status": "missing", "reasons": incomplete,
+                "missing_rung_ids": missing, "missing_endpoint_seeds": missing_endpoints}
     reference = first_pair["reference"]
     shape_and_decay = {role: endpoint["shape_and_decay"] for role, endpoint in first_pair.items()}
     missing_exposure = {}
@@ -1533,7 +1574,9 @@ def _spending_calibration(ladder, history):
     previous_pt = {}
     for rung in history:
         rung_caps = set()
-        seed_42 = rung["endpoints"][42]
+        seed_42 = rung["endpoints"].get(42)
+        if not rung["endpoints"]:
+            continue
         for seed, pair in rung["endpoints"].items():
             for stage, exposure in rung["consumed_exposures"][seed].items():
                 result = exposure["common_prefix"]["result"]
@@ -1557,12 +1600,13 @@ def _spending_calibration(ladder, history):
                 seen_ids.update(ids)
                 seen_weights.update(weights)
                 rung_caps.add(arm["pt_cap_flops"])
-                if any(arm[k] != seed_42[role][k] for k in ("pt_flops", "pt_positions")):
+                if seed_42 and any(arm[k] != seed_42[role][k] for k in ("pt_flops", "pt_positions")):
                     reasons.add("pt_endpoint_differs_by_seed")
-        for role, arm in seed_42.items():
-            if role in previous_pt and any(arm[k] <= previous_pt[role][k] for k in ("pt_flops", "pt_positions")):
-                reasons.add("realized_pt_horizon_not_increasing")
-        previous_pt = seed_42
+        if seed_42:
+            for role, arm in seed_42.items():
+                if role in previous_pt and any(arm[k] <= previous_pt[role][k] for k in ("pt_flops", "pt_positions")):
+                    reasons.add("realized_pt_horizon_not_increasing")
+            previous_pt = seed_42
         if len(rung_caps) != 1 or None in rung_caps:
             reasons.add("matching_pt_cap_not_observed")
         else:
@@ -1575,14 +1619,18 @@ def _spending_calibration(ladder, history):
     if nonmatching_exposure:
         reasons.add("unmatched_consumed_stage_exposure")
     if reasons:
-        return {"status": "missing" if missing_exposure and not nonmatching_exposure and len(reasons) == 1 else "unresolved",
-                "reasons": sorted(reasons), "missing_exposure": missing_exposure,
+        return {"status": "missing" if reasons == {"missing_consumed_stage_exposure"} else "unresolved",
+                "reasons": [*incomplete, *sorted(reasons)], "missing_exposure": missing_exposure,
+                "missing_rung_ids": missing, "missing_endpoint_seeds": missing_endpoints,
                 "nonmatching_exposure": nonmatching_exposure}
     deltas = [rung["seed_deltas"][42] for rung in history]
     if min(deltas) < 0 < max(deltas):
         return {"status": "reversed", "reasons": ["seed_42_direction_reversed"]}
     if any(delta == 0 for delta in deltas):
         return {"status": "unresolved", "reasons": ["seed_42_direction_unresolved"]}
+    if incomplete:
+        return {"status": "missing", "reasons": incomplete,
+                "missing_rung_ids": missing, "missing_endpoint_seeds": missing_endpoints}
     gain = deltas[0] > 0
     last_cheap, anchor = history[len(declared) - 2:len(declared)]
     adjacent = anchor["rung_index"] == last_cheap["rung_index"] + 1
@@ -1604,9 +1652,11 @@ def _spending_calibration(ladder, history):
                            "A longer PT arm may still differ in coverage or repeats; stage charges are not compared for equality."}
 
 
-def _spending(base, config, panel, revision, cache):
+def _spending(base, config, panel, revision, cache, records, *, full_panel, audit_panel):
+    from .spending import _utc_now, quote_action
+
     if config is None:
-        return None
+        return None, _spend_next(None)
     planned = config["planned_seeds"]
     require(isinstance(planned, list) and planned and planned[0] == 42
             and all(type(seed) is int and seed in (42, 137, 271) for seed in planned)
@@ -1620,6 +1670,8 @@ def _spending(base, config, panel, revision, cache):
                 and ladder["reference_candidate"] != ladder["candidate"], "invalid predeclared cheap-to-anchor ladder")
     history = []
     rung_ids = set()
+    trials = {row["checkpoint_id"]: row for row in records}
+    blocked = set()
     for slot in config["history"]:
         receipt = _cached_receipt(base, slot, cache)
         require(receipt.get("tool") == "paired-eval" and receipt.get("schema_version") == 1 and receipt.get("status") == "ok"
@@ -1642,6 +1694,10 @@ def _spending(base, config, panel, revision, cache):
             for role in ("reference", "candidate"):
                 arm = row[role]
                 require(arm is not None and checkpoint_id(arm.get("checkpoint_id")), "spending needs two scored arms")
+                trial = trials.get(arm["checkpoint_id"])
+                if trial and (trial["exclusions"] or any(trial.get(key) != arm.get(pin) for key, pin in (
+                        ("checkpoint_sha256", "checkpoint_sha256"), ("checkpoint_metadata_sha256", "metadata_sha256")))):
+                    blocked.add(arm["checkpoint_id"])
                 counts = arm["counts"]
                 require(counts.keys() == panel["counts"].keys() and all(
                     type(value.get("n")) is int and value["n"] == panel["counts"][subset]
@@ -1664,37 +1720,49 @@ def _spending(base, config, panel, revision, cache):
                     role: _spending_endpoint(base, pair[role], seed_rows[seed][role], seed, ladder[recipe], revision, cache)
                     for role, recipe in (("reference", "reference_candidate"), ("candidate", "candidate"))
                 }
+                for arm in bound_pair.values():
+                    ancestor = trials.get(arm["pt_checkpoint_id"])
+                    if ancestor and (ancestor["exclusions"] or ancestor["checkpoint_sha256"] != arm["pt_checkpoint_sha256"]):
+                        blocked.add(arm["pt_checkpoint_id"])
                 endpoints[seed] = bound_pair
                 consumed_exposures[seed] = _spending_pair_exposure(base, bound_pair, revision)
         history.append({"rung_id": rung_id, "rung_index": index, "seed_deltas": completed,
                         "macro_delta": macro_effect["delta"], "item_interval_95": [low, high],
                         "receipt_sha256": slot["receipt_sha256"], "endpoints": endpoints, "consumed_exposures": consumed_exposures})
     calibration = _spending_calibration(ladder, history)
+    actions = config.get("actions", [])
+    require(isinstance(actions, list), "spending actions must be a list")
+    registry = []
+    for action in actions:
+        require(isinstance(action, dict) and action.get("kind") in {"complete_rung", "replicate", "higher_rung"}
+                and text(action.get("rung_id")) and count(action.get("rung_index"))
+                and _planned_seed_set(action.get("seeds"), planned), "invalid spending action declaration")
+        declaration = {k: action[k] for k in ("kind", "rung_id", "rung_index", "seeds")}
+        declaration["seeds"] = sorted(declaration["seeds"])
+        extra_recipe = action.get("additional_candidate")
+        if extra_recipe is not None:
+            require(action["kind"] == "replicate" and ladder is not None and text(extra_recipe)
+                    and extra_recipe not in (ladder["reference_candidate"], ladder["candidate"]),
+                    "an additional arm requires an explicitly preregistered same-rung triad")
+            declaration["additional_candidate"] = extra_recipe
+        require(declaration not in registry, "duplicate spending action")
+        registry.append(declaration)
+    as_of = _utc_now()
+    evidence = {"contrast_id": config["contrast_id"], "planned_seeds": planned, "history": history,
+                "ladder": ladder, "calibration": calibration, "registered_actions": registry,
+                "excluded_contrast_checkpoints": sorted(blocked), "as_of_utc": as_of.isoformat()}
+    manual = config.get("manual_estimate")
+    if manual is not None:
+        evidence["manual_estimates_only"] = {"scope": "not_executable_spending_evidence", "estimate": manual}
+    decision = _spend_next(evidence, lambda index, proposal: quote_action(
+        base, actions[index], proposal, ladder, history, records, revision, panel["panel_sha256"], cache,
+        full_panel=full_panel["panel_sha256"], audit_panel=audit_panel["panel_sha256"], as_of=as_of))
     for rung in history:
         for pair in rung["endpoints"].values():
             for arm in pair.values():
                 for private in ("protocol", "shape_and_decay", "pt_controls", "sft_controls", "stage_bindings"):
                     del arm[private]
-    reserve = config.get("reserve")
-    if reserve is not None:
-        require(all(number(reserve.get(k)) for k in ("available_gpu_hours", "available_calendar_hours")),
-                "reserve needs available GPU hours and calendar hours after release")
-    next_rung = config.get("next_rung")
-    if next_rung is not None:
-        require(text(next_rung.get("rung_id")) and next_rung["rung_id"] not in rung_ids
-                and _planned_seed_set(next_rung.get("seeds"), planned), "invalid proposed higher-rung seed set")
-    quotes, used = [], set()
-    for quote in config.get("quotes", []):
-        require(quote.get("contrast_id") == config["contrast_id"] and text(quote.get("rung_id"))
-                and _planned_seed_set(quote.get("seeds"), planned) and number(quote.get("gpu_hours"))
-                and number(quote.get("calendar_hours")) and quote["calendar_hours"] > 0, "invalid matched-bundle quote")
-        key = (quote["rung_id"], frozenset(quote["seeds"]))
-        require(key not in used, "duplicate action-specific bundle quote")
-        used.add(key)
-        quotes.append(quote)
-    return {"contrast_id": config["contrast_id"], "planned_seeds": planned, "history": history,
-            "ladder": ladder, "calibration": calibration,
-            "reserve_after_release": reserve, "quotes": quotes, "next_rung": next_rung}
+    return evidence, decision
 
 
 def _planned_seed_set(seeds, planned):
@@ -1702,54 +1770,110 @@ def _planned_seed_set(seeds, planned):
             and len(set(seeds)) == len(seeds))
 
 
-def _spend_next(spending):
+def _spend_next(spending, quote_action=None):
+    def unresolved(action, **details):
+        return {"branch": "spending_unresolved", "action": action, **details}
+
     if not spending:
-        return {"branch": "spending_unresolved", "action": "Declare the matched cheap rungs, anchor, seeds and priced release reserve."}
+        return unresolved("Declare the matched cheap rungs, anchor, seeds and receipt-backed resource calendar.")
+    if spending.get("excluded_contrast_checkpoints"):
+        return unresolved("Repair or explain the scientific integrity failure on the named contrast endpoints.",
+                          blocker_checkpoints=spending["excluded_contrast_checkpoints"])
     calibration = spending["calibration"]
-    if calibration["status"] == "reversed":
+    status, reasons = calibration["status"], calibration.get("reasons", [])
+    if status == "reversed":
         return {"branch": "spending_ladder_reversed", "action": "Do not spend on the cheap signal. Localize the development "
                 "direction reversal by subset and inspect matched exposure before another rung."}
-    if calibration["status"] not in {"supported", "directional_only"}:
-        return {"branch": "spending_unresolved", "action": "Resolve the named cheap-to-anchor calibration evidence before "
-                "buying another rung; a single completed result cannot establish transfer."}
-    latest = spending["history"][-1]
-    two = spending["history"][-2:]
-    if len(two) == 2 and two[1]["rung_index"] == two[0]["rung_index"] + 1 and all(
-            r["item_interval_95"][1] < -_MATERIAL_MACRO_DELTA for r in two):
-        return {"branch": "stop_further_spending", "action": "Both adjacent calibrated rungs rule out a loss smaller than one macro point; do not buy another rung for this contrast."}
-    replicated_gain = (sum(v > 0 for v in latest["seed_deltas"].values()) >= 2
-                       and latest["item_interval_95"][0] > 0 and latest["macro_delta"] >= _MATERIAL_MACRO_DELTA)
-    if replicated_gain and calibration["status"] == "supported" and calibration["direction"] == "candidate_gain":
-        proposed = spending["next_rung"]
-        if proposed is None:
-            return {"branch": "spending_unresolved", "action": "Preregister and price the next independently scheduled matched-FLOP rung."}
-        branch = "consider_matched_higher_rung"
-        action = "The resolved cheap-to-anchor comparison and a replicated, material gain support the specifically priced matched rung."
+    history = spending["history"]
+    by_rung = {r["rung_id"]: r for r in history}
+    ladder = spending.get("ladder")
+    if ladder is None:
+        return unresolved("Declare the primary ladder before using a cheap signal to prioritize later spending.")
+    declared = [*ladder["cheap_rung_ids"], ladder["anchor_rung_id"]]
+    adjacent_ids = declared[-2:]
+    if "last_cheap_and_anchor_not_adjacent" in reasons or (
+            all(r in by_rung for r in adjacent_ids)
+            and by_rung[adjacent_ids[1]]["rung_index"] != by_rung[adjacent_ids[0]]["rung_index"] + 1):
+        return unresolved("The last cheap rung and anchor are not adjacent; neither another seed nor a higher rung can repair that calibration gap.",
+                          blocker_rung_ids=adjacent_ids)
+    if status in {"supported", "directional_only"}:
+        two = history[-2:]
+        if len(two) == 2 and two[1]["rung_index"] == two[0]["rung_index"] + 1 and all(
+                r["item_interval_95"][1] < -_MATERIAL_MACRO_DELTA for r in two):
+            return {"branch": "stop_further_spending", "action": "Both adjacent calibrated rungs rule out a loss smaller than one macro point; do not buy another rung for this contrast."}
+
+    planned = spending["planned_seeds"]
+    declarations = spending.get("registered_actions", [])
+    proposed = []
+    if status == "missing" and reasons == ["missing_completed_rungs"]:
+        kind, branch = "complete_rung", "matched_rung_completion"
+        targets = [r for r in [*adjacent_ids, *declared[:-2]] if r in calibration["missing_rung_ids"]]
+        for target in targets:
+            declared_position = declared.index(target)
+            for index, spec in enumerate(declarations):
+                if (spec["kind"], spec["rung_id"], spec["seeds"]) != (kind, target, [42]):
+                    continue
+                position = spec["rung_index"]
+                if not all((position < row["rung_index"]) == (declared_position <
+                            (declared.index(row["rung_id"]) if row["rung_id"] in declared else len(declared)))
+                           and position != row["rung_index"] for row in history):
+                    continue
+                other = next((r for r in adjacent_ids if r != target and r in by_rung), None)
+                if target in adjacent_ids and other and position != by_rung[other]["rung_index"] + (1 if target == adjacent_ids[1] else -1):
+                    continue
+                proposed.append((index, spec))
+        advice = "Complete the named missing independently scheduled rung with the exact registered seed-42 pair."
+    elif status in {"supported", "directional_only"}:
+        latest = history[-1]
+        replicated_gain = (sum(v > 0 for v in latest["seed_deltas"].values()) >= 2
+                           and latest["item_interval_95"][0] > 0 and latest["macro_delta"] >= _MATERIAL_MACRO_DELTA)
+        if status == "supported" and calibration["direction"] == "candidate_gain" and replicated_gain:
+            kind, branch = "higher_rung", "consider_matched_higher_rung"
+            targets = []
+            proposed = [(i, spec) for i, spec in enumerate(declarations) if spec["kind"] == kind
+                        and spec["rung_id"] not in by_rung and spec["rung_id"] not in declared
+                        and spec["rung_index"] == latest["rung_index"] + 1 and 42 in spec["seeds"]]
+            advice = "The calibrated ladder and replicated gain support this exact independently scheduled higher rung."
+        else:
+            kind, branch = "replicate", "matched_replication"
+            targets = calibration["unresolved_rung_ids"] if status == "directional_only" else [latest["rung_id"]]
+            for target in targets:
+                rung = by_rung[target]
+                for seed in planned:
+                    if seed not in rung["seed_deltas"]:
+                        proposed.extend((i, spec) for i, spec in enumerate(declarations) if spec["kind"] == kind
+                                        and spec["rung_id"] == target and spec["rung_index"] == rung["rung_index"]
+                                        and spec["seeds"] == [seed])
+            if targets and all(not (set(planned) - by_rung[r]["seed_deltas"].keys()) for r in targets):
+                return {"branch": "no_preregistered_replication_remaining", "blocker_rung_ids": targets,
+                        "action": "Report the seed spread and item uncertainty on the blocking rung; do not substitute a different rung."}
+            advice = "Buy only a paired new seed at the blocking rung; resampling items is not training-seed replication."
     else:
-        left = [seed for seed in spending["planned_seeds"] if seed not in latest["seed_deltas"]]
-        if not left:
-            return {"branch": "no_preregistered_replication_remaining", "action": "Report completed seed spread and conditional item uncertainty; do not run an unregistered replicate or inspect audit results."}
-        if (replicated_gain and calibration["status"] == "directional_only"
-                and latest["rung_id"] not in calibration["unresolved_rung_ids"]):
-            return {"branch": "spending_unresolved", "action": "The latest gain does not resolve the weak cheap-to-anchor "
-                    "comparison. More seeds at this rung cannot fill that gap; report both intervals without promoting."}
-        proposed = {"rung_id": latest["rung_id"], "seeds": left[:1]}
-        branch = "matched_replication"
-        action = "Run this preregistered seed at the same rung with the same layout and controls; item resampling is not seed replication."
-    proposal = dict(proposed, contrast_id=spending["contrast_id"])
-    quote = next((q for q in spending["quotes"] if q["rung_id"] == proposed["rung_id"]
-                  and set(q["seeds"]) == set(proposed["seeds"])), None)
-    reserve = spending["reserve_after_release"]
-    if quote is None or reserve is None:
-        return {"branch": "spending_unresolved", "proposal": proposal,
-                "action": "Price this exact contrast, rung and seed set against the remaining release reserve."}
-    if any(quote[f"{unit}_hours"] > reserve[f"available_{unit}_hours"] for unit in ("gpu", "calendar")):
-        return {"branch": "matched_bundle_unaffordable", "proposal": proposal, "quote": quote,
-                "action": "The proposed matched bundle does not fit; keep the release reserve intact and report the existing evidence."}
-    result = {"branch": branch, "proposal": proposal, "quote": quote, "action": action}
-    if branch == "matched_replication":
-        result["seed"] = proposed["seeds"][0]
-    return result
+        return unresolved("Resolve the named calibration evidence before spending; another run cannot replace missing or invalid receipts.")
+    blocker = {"kind": kind, "rung_ids": targets, "contrast_id": spending["contrast_id"]}
+    if kind == "higher_rung":
+        blocker["rung_index"] = history[-1]["rung_index"] + 1
+        blocker["required_seed"] = 42
+    elif kind == "complete_rung":
+        blocker["required_seed"] = 42
+    else:
+        blocker["unused_seeds_by_rung"] = {r: [seed for seed in planned if seed not in by_rung[r]["seed_deltas"]]
+                                           for r in targets}
+    rejected = []
+    for index, spec in proposed:
+        proposal = spec | {"contrast_id": spending["contrast_id"]}
+        quote = quote_action(index, proposal) if quote_action else {"status": "unpriced"}
+        if quote["status"] == "affordable":
+            result = {"branch": branch, "proposal": proposal, "quote": quote, "action": advice}
+            if kind == "replicate":
+                result["seed"] = proposal["seeds"][0]
+            return result
+        rejected.append({"proposal": proposal, "quote": quote})
+    if rejected and all(row["quote"]["status"] == "unaffordable" for row in rejected):
+        return {"branch": "matched_bundle_unaffordable", **rejected[0], "unapproved_actions": rejected,
+                "action": "No qualifying bundle fits; keep the staged release and restart reserve intact."}
+    return unresolved("No affordable, receipt-backed registered action addresses the blocker. Do not launch.",
+                      discriminating_action=blocker, unapproved_actions=rejected)
 
 
 def _matched_exposures(base, slots, records, revision, cache):
@@ -1803,10 +1927,11 @@ def _matched_exposures(base, slots, records, revision, cache):
     return reports
 
 
-def _next_experiment(records, spending, focus, exposures=()):
-    missing = {flag for trial in records for flag in trial["missing_evidence"]}
+def _next_experiment(records, focus, exposures=()):
+    subjects = [focus] if focus else records
+    missing = {flag for trial in subjects for flag in trial.get("missing_evidence", [])}
     findings = set(focus["findings"]) if focus else set()
-    exclusions = {flag for trial in records for flag in trial["exclusions"]}
+    exclusions = {flag for trial in subjects for flag in trial.get("exclusions", [])}
     if exclusions.intersection({"runtime_failure", "exposure-pt_failure", "exposure-sft_failure", "replay_failure", "rl_accounting_mismatch"}):
         return {"branch": "parity_failure", "action": "Reproduce the mismatching graph, pinned inputs or completed boundary on a bounded matched run before changing a recipe."}
     if ("fresh_consumed_replay_mismatch" in exclusions or "observed_emitted_tensor_divergence" in findings
@@ -1816,16 +1941,12 @@ def _next_experiment(records, spending, focus, exposures=()):
                              "runtime_metadata_binding", "replay_checkpoint_binding", "replay_lineage_binding",
                              "fresh_consumed_replay_match", "exposure-pt_source_binding", "exposure-sft_source_binding"}):
         return {"branch": "parity_unresolved", "action": "Collect the missing strict reload, frozen stream and actual-layout exposure receipts before attributing a difference to the recipe."}
-    if "observed_update_overflow" in findings:
-        return {"branch": "update_instability", "action": "Confirm group/target/scaler evidence on the matched boundary; if persistent, pair matrix LR 0.01 versus 0.02 at the same calibrated rung."}
     relevant = [report for report in exposures if focus
                 and any(arm["trial"] == focus["checkpoint_id"] for arm in report["endpoints"].values())]
     for follow_up, branch, action in (
         ("localize_consumed_prefix_divergence", "matched_exposure_divergence",
          "Resolve the first exact consumed difference at the common boundary before attributing the result to extra positions."),
-        ("matched_position_contrast", "matched_position_contrast",
-         "Independently schedule both graphs to the common shorter consumed-position endpoint; hold source order, packing "
-         "and masks fixed to isolate graph from longer-horizon coverage and repeats."),
+        # A position follow-up is considered after investigating response fit and coverage.
         ("verify_consumed_before_follow_up", "matched_exposure_unresolved",
          "Collect exact consumed receipts and the common-prefix checkpoint boundary for both arms; "
          "emitted rows alone do not justify a position-matched follow-up."),
@@ -1833,6 +1954,95 @@ def _next_experiment(records, spending, focus, exposures=()):
         match = next((report for report in relevant if report["follow_up"] == follow_up), None)
         if match is not None:
             return {"branch": branch, "exposure_receipt_sha256": match["receipt_sha256"], "action": action}
+    if findings & {"observed_update_overflow", "observed_sampled_nonfinite_gradient", "observed_sampled_nonfinite_update_norm"}:
+        observations = focus.get("update_observations", [])
+        stages = {row["checkpoint_id"].split(":")[0] for row in observations}
+        contrast = ("For persistent PT evidence, price the same-rung matrix LR 0.01 versus 0.02 contrast."
+                    if stages == {"base"} else
+                    "For persistent SFT evidence, price a same-parent initial-LR contrast with the optimizer-state rule fixed."
+                    if stages == {"sft"} else
+                    "Choose any follow-up for the stage that actually shows the symptom.")
+        return {"branch": "update_instability", "observations": observations,
+                "action": "Check sampled groups, target loss and scaler calls at the affected stage boundary; "
+                          "the observation is not proof of a score cause. " + contrast}
+    if "trace_test_assertion_failure" in findings:
+        return {"branch": "code_test_contract_regression", "action": "Inspect matched failed assertions by requested API and edge-case stratum; hold framing and extraction fixed while testing targeted correctness coverage."}
+    if findings & {"trace_execution_timeout", "trace_execution_exception", "trace_memory_limit_reported"}:
+        return {"branch": "code_execution_regression", "action": "Compare the same frozen development items for exception type or resource-limit evidence under the unchanged isolated scorer before choosing a coverage intervention."}
+    if "trace_observed_generation_cap" in findings:
+        return {"branch": "response_fit_regression", "action": "Compare exact decode caps and D02 supervised answer-ending and crop counts on the traced regressions. If the rosters separate the measured supervision problem, price same-parent V9 versus coverage at 127 updates before graph work; a cap alone does not identify the cause."}
+    if "trace_syntax_error" in findings:
+        return {"branch": "code_syntax_regression", "action": "Separate invalid generated syntax from extracted fences and fixed test assembly; use the recorded syntax locations to select a targeted structured-output comparison."}
+    if findings & {"trace_parser_precedence", "trace_missing_extractable_answer", "trace_unterminated_code_fence", "trace_empty_extracted_program"}:
+        return {"branch": "observed_extraction_regression", "action": "Compare target answer/fence markers and archived traces on the same development prompts, without changing the extractor. If D02 confirms a supervised coverage or response-fit deficit that the roster addresses, price the same-parent masked V9 versus coverage pair before graph work."}
+    strata = focus.get("item_strata") if focus else None
+    traces = (focus or {}).get("code_regression_traces", [])
+    replay_limited = (focus or {}).get("checkpoint_layout") or {}
+    blocked = replay_limited.get("world_size", 1) != 1 or any(
+        item["parity"] == "drift" or (item.get("parity_reason") or "").endswith("_not_supported") for item in traces)
+    if strata and strata["status"] == "opposite_directions":
+        single_rank = not blocked and strata["target_replay_scope"] == "single_rank_launch_replay_subject_to_diagnose_checks"
+        action = ("Inspect the predeclared loss tier's keyed failed rows with bounded diagnose"
+                  + (" and matched native replay when eligible" if single_rank else " in archive-only mode")
+                  + "; separate extraction/syntax from other failures before choosing a matched mechanism follow-up.")
+        return {"branch": "localize_predeclared_stratum_regression", "action": action, "evidence": strata}
+    if "more_malformed_extracted_code" in findings:
+        return {"branch": "code_output_regression", "code_regression_traces": traces,
+                "action": "Inspect archived output with fixed rendering and D02 loss-mask and crop evidence. "
+                          "Test a supervised response-fit or coverage deficit before changing architecture."}
+    if "more_parseable_code_boolean_failures" in findings:
+        action = ("Inspect the archived extraction/assembly and retain the per-item parity reasons; distributed or drifted "
+                  "replay cannot establish the underlying failure." if blocked else
+                  "Inspect archived extraction/assembly and any exact whole-batch/scorer evidence already recorded; "
+                  "leave cases without exact evidence unresolved.")
+        return {"branch": "code_scorer_failure_unresolved", "code_regression_traces": traces,
+                "action": action + " Parseable output alone cannot diagnose semantic failure."}
+    if any(f.endswith("_no_positive_lr_credit_intersection") for f in findings):
+        return {"branch": "rl_credit_unobserved_in_updates", "action": "Compare the frozen same-parent no-RL control and inspect the post-debit LR boundary before committing more RL budget."}
+    def clean_match(report):
+        comparison = report["shared_prefix"]["comparison"]
+        return (report["status"] == "ok" and comparison["result"] == "match"
+                and comparison["inputs_identical"] is True)
+
+    by_id = {record["checkpoint_id"]: record for record in records} if relevant else {}
+    for report in relevant:
+        arms = {by_id[endpoint["trial"]].get("candidate_recipe"): endpoint
+                for endpoint in report["endpoints"].values()}
+        action = ("Price the independently scheduled shorter consumed-position contrast; hold source order, "
+                  "packing and V9 masks fixed to separate the graph package from the longer exposure and cooling schedule.")
+        pin = {"exposure_receipt_sha256": report["receipt_sha256"]}
+        if arms.keys() in ({"C0", "C8"}, {"C0", "C3"}):
+            if report["stage"] != "base" or not clean_match(report) or not report["matched_flops"]["within_tolerance"]:
+                continue
+            if "C8" in arms:
+                if arms["C8"]["padded_positions"] > arms["C0"]["padded_positions"]:
+                    return {"branch": "intentional_allocation_tail", **pin,
+                            "action": "Report the intentional C8 tail by source, crops and repeats beside the paired "
+                                      "development outcomes; a share shift does not warrant a new C8 schedule."}
+                continue
+            if arms["C3"]["padded_positions"] <= arms["C0"]["padded_positions"]:
+                continue
+            edge = {endpoint["trial"] for endpoint in arms.values()}
+            sft_match = next((other for other in relevant if other["stage"] == "sft" and clean_match(other)
+                              and {endpoint["trial"] for endpoint in other["endpoints"].values()} == edge
+                              and len({endpoint["padded_positions"] for endpoint in other["endpoints"].values()}) == 1), None)
+            if not sft_match:
+                return {"branch": "matched_exposure_unresolved", **pin,
+                        "action": "Verify the matching consumed V9 masks for these exact C0/C3 endpoints before a graph follow-up."}
+            c0, c3 = (by_id[arms[recipe]["trial"]] for recipe in ("C0", "C3"))
+            if not (c0["eligible"] is True and c3["eligible"] is True):
+                continue
+            pin["sft_exposure_receipt_sha256"] = sft_match["receipt_sha256"]
+            for left, right in ((c3, c0), (c0, c3)):
+                change = left["paired_macro_change"]
+                if left["reference_checkpoint_id"] == right["checkpoint_id"] and change and change["material"]:
+                    return {"branch": "matched_position_contrast", **pin, "score_trigger": change, "action": action}
+            return {"branch": "c3_position_trigger_unresolved", **pin,
+                    "action": "No material paired macro move is bound here. Apply the experiment plan's preregistered "
+                              "subset or measured native KV bottleneck trigger before pricing a C3 position contrast."}
+        if report["follow_up"] == "matched_position_contrast":
+            return {"branch": "matched_position_contrast", **pin,
+                    "action": "Independently schedule both graphs to the shorter consumed endpoint, holding source order, packing and masks fixed."}
     if "loop_mixed_target_flips" in findings:
         return {"branch": "loop_mixed_target_flips", "action": "Separate wrong-to-correct and correct-to-wrong targets by frozen composition stratum on the same checkpoint before another recurrent rung; this is not greedy evidence."}
     if "loop_no_distribution_change_within_tolerance" in findings:
@@ -1849,53 +2059,39 @@ def _next_experiment(records, spending, focus, exposures=()):
     if "loop_worsened_frozen_target_nll" in findings:
         return {"branch": "loop_second_pass_degradation", "action": "Localize the teacher-forced mismatch by stratum and compare against a same-cost non-recurrent control; do not infer a greedy score decline."}
     if "loop_improved_frozen_target_nll" in findings:
-        return {"branch": "loop_second_pass_signal", "action": "Test the signal on the preregistered matched-FLOP official greedy contrast; lower frozen-target NLL does not prove a score gain."}
-    if "trace_test_assertion_failure" in findings:
-        return {"branch": "code_test_contract_regression", "action": "Inspect matched failed assertions by requested API and edge-case stratum; hold framing and extraction fixed while testing targeted correctness coverage."}
-    if findings & {"trace_execution_timeout", "trace_execution_exception", "trace_memory_limit_reported"}:
-        return {"branch": "code_execution_regression", "action": "Compare the same frozen development items for exception type or resource-limit evidence under the unchanged isolated scorer before choosing a coverage intervention."}
-    if "trace_observed_generation_cap" in findings:
-        return {"branch": "response_fit_regression", "action": "Compare effective decode caps and supervised answer-ending positions on the traced development regressions before choosing a length or coverage contrast."}
-    if "trace_syntax_error" in findings:
-        return {"branch": "code_syntax_regression", "action": "Separate invalid generated syntax from extracted fences and fixed test assembly; use the recorded syntax locations to select a targeted structured-output comparison."}
-    if findings & {"trace_parser_precedence", "trace_missing_extractable_answer", "trace_unterminated_code_fence", "trace_empty_extracted_program"}:
-        return {"branch": "observed_extraction_regression", "action": "Compare target answer/fence markers and raw traces on the same development prompts without changing the fixed extractor."}
-    strata = focus.get("item_strata") if focus else None
-    if strata and strata["status"] == "opposite_directions":
-        single_rank = strata["target_replay_scope"] == "single_rank_launch_replay_subject_to_diagnose_checks"
-        action = ("Inspect the predeclared loss tier's keyed failed rows with bounded diagnose"
-                  + (" and matched native replay when eligible" if single_rank else " in archive-only mode")
-                  + "; separate extraction/syntax from other failures before choosing a matched mechanism follow-up.")
-        return {"branch": "localize_predeclared_stratum_regression", "action": action, "evidence": strata}
-    if "more_malformed_extracted_code" in findings:
-        return {"branch": "code_output_regression", "action": "Pair fixed rendering and loss-mask exposure with a bounded development decode trace; test response fit or truncation before changing architecture."}
-    if "more_parseable_code_boolean_failures" in findings:
-        return {"branch": "code_scorer_failure_unresolved", "action": "On prespecified development regressions, compare official replay outcomes with separately recorded assertion, exception and timeout evidence. Parseable output alone cannot diagnose semantic failure."}
-    if any(f.endswith("_no_positive_lr_credit_intersection") for f in findings):
-        return {"branch": "rl_credit_unobserved_in_updates", "action": "Compare the frozen same-parent no-RL control and inspect the post-debit LR boundary before committing more RL budget."}
+        if focus.get("paired_macro_change") is not None:
+            return {"branch": "loop_second_pass_signal",
+                    "action": "Use the experiment plan's exact same-item hypotheses receipt to compare archived greedy "
+                              "flips against both controls with the keyed second-pass NLL. Localize disagreement rather "
+                              "than ordering a generic greedy contrast again."}
+        return {"branch": "loop_second_pass_signal", "action": "Use the preregistered matched-FLOP development controls if available; lower frozen-target NLL does not prove a greedy score gain."}
     if missing:
         return {"branch": "missing_evidence", "action": "Collect the named missing receipts under the same layout and pinned inputs before claiming a mechanism or buying another rung."}
-    return _spend_next(spending)
+    return {"branch": "no_diagnostic_follow_up", "action": "No additional diagnostic is indicated by the bound evidence."}
 
 
 def _after_round(args):
+    from .release import _audit_reference
+
     config = read_object(args.round)
     require(config.get("schema_version") == 1 and text(config.get("source_revision")), "invalid round schema or revision")
     frozen, _ = build_partitions(args.released)
     panel = frozen["panels"]["development"]
     require(config.get("panel_sha256") == panel["panel_sha256"], "round development panel mismatch")
     require(isinstance(config.get("trials"), list) and config["trials"], "preregister at least one trial")
+    require(not {"runner_smoke", "packaged_checkpoints", "compliance_failure", "a100_failure"} & config.keys(),
+            "post-freeze release evidence is not a development ranking input")
     result = []
     ids = set()
-    released_ids = set(config.get("packaged_checkpoints", []))
+    origins = {}
     cache, weight_pins = {}, {}
     for trial in config["trials"]:
-        record, score = _trial(args.round.parent, trial, config["source_revision"], panel, released_ids, cache,
+        record, score = _trial(args.round.parent, trial, config["source_revision"], panel, cache,
                                weight_pins=weight_pins)
         require(record["checkpoint_id"] not in ids, "duplicate preregistered checkpoint")
         ids.add(record["checkpoint_id"])
+        origins[record["checkpoint_id"]] = trial.get("origin") or {}
         result.append((record, score))
-    require(released_ids <= ids, "packaged checkpoint not among preregistered checkpoints")
     protocols = [(r["checkpoint_layout"], r["source_and_tokenizer"]) for r, _ in result if r["checkpoint_layout"] is not None]
     require(not protocols or all(protocol == protocols[0] for protocol in protocols),
             "trial evaluation layout, scorer bytes or tokenizer bytes differ")
@@ -1907,7 +2103,8 @@ def _after_round(args):
     eligible = sorted((pair for pair in result if pair[0]["eligible"]), key=rank_key)
     records = [r for r, _ in result]
     exposures = _matched_exposures(args.round.parent, config.get("exposure_matches", []), records, config["source_revision"], cache)
-    spending = _spending(args.round.parent, config.get("spending"), panel, config["source_revision"], cache)
+    spending, next_spend = _spending(args.round.parent, config.get("spending"), panel, config["source_revision"], cache,
+                                     records, full_panel=frozen["panels"]["full"], audit_panel=frozen["panels"]["audit"])
     provisional = eligible[0][0] if eligible else None
     unresolved = any(r["eligible"] is False and (s is None or not eligible or rank_key((r, s)) < rank_key(eligible[0]))
                      for r, s in result)
@@ -1915,18 +2112,23 @@ def _after_round(args):
     selected = provisional["checkpoint_id"] if provisional and not unresolved else None
     ref = provisional["reference_checkpoint_id"] if selected else None
     reference = next((r for r in records if r["checkpoint_id"] == ref), None)
-    if reference is not None:
-        require(reference["checkpoint_sha256"] == provisional["reference_checkpoint_sha256"],
-                "matched reference is not the preregistered checkpoint bytes")
-    audit_reference = ref if reference is not None and reference["eligible"] else None
+    audit_edge = _audit_reference(args.round.parent, provisional if selected else None, reference, origins,
+                                  config["source_revision"], cache, weight_pins) or {}
+    audit_reference = audit_edge.get("checkpoint_id")
+    invalid_reason = audit_edge.get("invalid_reason")
+    audit_status = ("authenticated_pair" if audit_reference else "invalid" if invalid_reason else
+                    "no_frozen_winner" if not selected else "no_reference_registered" if ref is None else
+                    "reference_unavailable_or_ineligible" if reference is None or reference["eligible"] is not True
+                    else "reference_archives_unavailable")
     fallback = config.get("compliance_fallback_checkpoint")
     if fallback is not None:
         require(fallback in ids, "unregistered compliance fallback")
-    frozen_fallback = fallback if selected and fallback in eligible_ids and fallback != selected else None
+    next_eligible = eligible_ids[1] if selected and len(eligible_ids) > 1 else None
+    frozen_fallback = fallback if fallback == next_eligible else None
     focus_id = config.get("diagnose_checkpoint", selected)
     focus = next((row for row in records if row["checkpoint_id"] == focus_id), None)
     require(focus_id is None or focus is not None, "unregistered diagnosis checkpoint")
-    experiment = _next_experiment(records, spending, focus, exposures)
+    experiment = _next_experiment(records, focus, exposures)
     experiment["focus_checkpoint"] = focus_id
     experiment["evidence_receipts"] = {row["checkpoint_id"]: row["receipt_sha256"] for row in records}
     status = "failed" if all(r["exclusions"] for r in records) else (
@@ -1937,8 +2139,12 @@ def _after_round(args):
         source_revision=config["source_revision"], trials=records,
         eligible_order=eligible_ids,
         best_verified_checkpoint=provisional["checkpoint_id"] if provisional else None,
-        selected_checkpoint=selected, audit_reference=audit_reference, compliance_fallback_checkpoint=frozen_fallback,
-        spending_evidence=spending, matched_exposure_evidence=exposures, next_experiment=experiment,
+        selected_checkpoint=selected, audit_reference=audit_reference, audit_reference_status=audit_status,
+        audit_reference_evidence=audit_edge if audit_reference else None, audit_reference_invalid_reason=invalid_reason,
+        compliance_fallback_checkpoint=frozen_fallback,
+        compliance_fallback_status=("frozen_next_eligible" if frozen_fallback else
+                                    "not_preregistered" if fallback is None else "not_next_eligible"),
+        spending_evidence=spending, next_spend=next_spend, matched_exposure_evidence=exposures, next_experiment=experiment,
         selection_rule="Seed 42 exact development subset macro; ties by realized FLOPs then stable checkpoint ID. No unmeasured hardware tie-break.",
     )
 
@@ -1969,7 +2175,7 @@ def register(subparsers):
     paired.add_argument("--diagnosis", type=Path)
     paired.set_defaults(handler=_paired)
 
-    next_round = subparsers.add_parser("after-round", help="synthesize bound evidence and propose one next experiment")
+    next_round = subparsers.add_parser("after-round", help="synthesize bound evidence, diagnosis and a separate spending decision")
     next_round.add_argument("--released", type=Path, default=Path("data/val"))
     next_round.add_argument("--round", type=Path, required=True)
     next_round.set_defaults(handler=_after_round)
@@ -1992,7 +2198,7 @@ def register(subparsers):
     official.add_argument("--stdout", type=Path, required=True)
     official.add_argument("--freeze", type=Path)
     official.add_argument("--freeze-sha256")
-    official.add_argument("--compliance-failure", type=Path, help="failed release-audit receipt authorizing the frozen fallback for full acceptance")
+    official.add_argument("--compliance-failure", type=Path, help="verified winner A100 resource-stop receipt authorizing the frozen fallback")
     official.add_argument("--compliance-failure-sha256")
     official.add_argument("--reproduction-manifest", type=Path, help="preregistered release manifest with verified fresh stage files")
     official.add_argument("--reproduction-manifest-sha256")

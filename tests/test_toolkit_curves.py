@@ -55,7 +55,7 @@ class CheckpointCurvesTest(unittest.TestCase):
         docs = {"fineweb": ["aé", "b", "web web"] * 360, "catalog_finemath_a": ["2+2=4", "3", "é"] * 360,
                 "catalog_finemath_missing": [], "catalog_codeparrot_a": ["x = 1", "# é", "pass"] * 32}
         for alias, rows in docs.items():
-            # Only the alias is linked. There are no training files at all, even though their logical pins are declared.
+            # Link only the built alias. The fixture declares training pins but supplies no training files.
             alias_dir = root / "built" / alias
             alias_dir.mkdir(parents=True)
             (self.cache / "data").mkdir(exist_ok=True)
@@ -99,7 +99,7 @@ class CheckpointCurvesTest(unittest.TestCase):
         return path, json.loads(path.read_bytes())["freeze"]
 
     def _checkpoint(self, tag, step, *, planned=4, charged_delta=0, diagnostic=True,
-                    seed=42, world=1, micro=2):
+                    seed=42, world=1, micro=2, resume=-1):
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed if type(seed) is int else 42)
             model = GPT(self.config)
@@ -119,7 +119,8 @@ class CheckpointCurvesTest(unittest.TestCase):
                                   run="dummy", model_tag=tag, step=step, tokens=total_batch * step,
                                   data={"pretrain": self.fingerprints}, mixture=mixture, init_from="")
         meta = {"step": step, "user_config": {"run": "dummy", "diagnostics_run_id": f"registered-{tag}" if diagnostic else None,
-                "model_tag": tag, "num_iterations": planned, "seed": seed, "device_batch_size": micro},
+                "model_tag": tag, "num_iterations": planned, "seed": seed, "device_batch_size": micro,
+                "resume_from_step": resume},
                 "max_seq_len": self.config.sequence_len, "world_size": world, "device_batch_size": micro,
                 "model_config": asdict(self.config), "batch_size": 2, "total_batch_size": total_batch,
                 "parent_ledger": parent, "compute_ledger": ledger, "mixture": mixture,
@@ -151,7 +152,7 @@ class CheckpointCurvesTest(unittest.TestCase):
             self.assertEqual(main(["--run-id", args.run_id, "--output", str(output), "checkpoint-curve",
                                    "--manifest", str(args.manifest), "--manifest-sha256", args.manifest_sha256,
                                    "--device", args.device, "--dtype", args.dtype]), 0)
-        self.assertEqual(evaluate.call_count, 4)  # shared exact point is measured once
+        self.assertEqual(evaluate.call_count, 4)  # Evaluate the checkpoint shared by both curves once.
         self.assertEqual(pack.call_count, 1)
         report = json.loads(output.read_bytes())
         left, right = report["arms"]
@@ -198,6 +199,27 @@ class CheckpointCurvesTest(unittest.TestCase):
         change = report["arms"][1]["observed_endpoint_change"]
         self.assertEqual(change["disposition"], "independent_schedules_descriptive_only")
         self.assertIn("accumulation", change["training_comparison"]["mismatched_fields"])
+
+    def test_in_place_resume_stays_visible_but_cannot_establish_a_continuous_schedule(self):
+        freeze, _ = self._freeze()
+        before, _ = self._checkpoint("interrupted", 1)
+        after, _ = self._checkpoint("interrupted", 3, resume=2)
+        clean, _ = self._checkpoint("uninterrupted", 3)
+        report = curves._run(self._registration(freeze, [before, after], [clean]))
+        left = report["arms"][0]
+        self.assertEqual(left["trajectory"], "interrupted_schedule")
+        self.assertEqual([point["resumed_from_step"] for point in left["points"]], [None, 2])
+        change = left["observed_endpoint_change"]
+        self.assertEqual(change["disposition"], "interrupted_schedule_descriptive_only")
+        exact, = report["alignment"]["exact_pairs"]
+        self.assertEqual(exact["training_comparison"]["status"], "descriptive_only_interrupted_trajectory")
+        self.assertEqual(exact["training_comparison"]["mismatched_fields"], [])
+        self.assertEqual(exact["completed_flops"], left["points"][1]["completed_flops"])
+        self.assertEqual(set(exact["right_minus_left_bpb"]), {"web", "math", "python"})
+        self.assertIn("bpb", left["points"][1]["domains"]["web"])
+        invalid, _ = self._checkpoint("invalid", 1, resume=2)
+        with self.assertRaisesRegex(ValueError, "invalid native resume boundary"):
+            curves._run(self._registration(freeze, [invalid], [clean]))
 
     def test_invalid_native_seed_has_a_distinct_error(self):
         _, _, mixture, fingerprints = curves._freeze(self.cache, self.geometry)

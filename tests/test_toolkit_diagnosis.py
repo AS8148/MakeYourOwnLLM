@@ -313,9 +313,10 @@ class DiagnosisTests(unittest.TestCase):
         evidence = decision._diagnoses(args.output, self.panel["panel_sha256"], {sha: (arm, rows)}, self.revision, opponents)
         consumed = {record["id"]: record for record in evidence["items"]}
         self.assertEqual(consumed[bad["id"]]["drift"]["first_mismatch"], mismatch)
+        self.assertEqual(consumed[bad["id"]]["parity_reason"], "official_batch_drift")
         self.assertEqual(consumed[bad["id"]]["observed_labels"], [])
         findings = [f"trace_{label}" for label in evidence["regression_label_counts"][sha]]
-        self.assertEqual(decision._next_experiment([], {}, {"findings": findings})["branch"], "response_fit_regression")
+        self.assertEqual(decision._next_experiment([], {"findings": findings})["branch"], "response_fit_regression")
 
 
 if __name__ == "__main__":

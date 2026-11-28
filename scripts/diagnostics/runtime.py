@@ -1,4 +1,4 @@
-"""Bounded diagnostics on the actual GPT graph; no optimizer step is taken."""
+"""Measure a GPT graph on bounded inputs without stepping an optimizer."""
 
 from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from time import perf_counter
 from unittest.mock import patch
 
 
@@ -16,6 +17,10 @@ from unittest.mock import patch
 # Ragged parity seeds its longer row at length - 2, so observing an omitted
 # old key in that row's first measured decode requires length >= 259.
 _MAX_PROBE_LENGTH = 259
+
+_EVAL_BATCH_SIZE = 256
+_EVAL_MAX_NEW_TOKENS = 512
+_MAX_FEASIBILITY_DECODE_ITERATIONS = 8
 
 
 def sha256_file(path):
@@ -254,8 +259,8 @@ def _parity(model, ids, make_cache, atol, rtol):
     split = n // 2
     changed[:, split:] = (changed[:, split:] + 1) % model.config.vocab_size
     future = _rows_close(model(changed)[:, :split], expected[:, :split], atol, rtol)
-    # Keep only four scalars per cached position, not a second sequence of
-    # vocabulary logits. Read back the whole bounded position table once.
+    # Read back one table of four scalars per cached position instead of a
+    # second sequence of vocabulary logits.
     step_checks = []
     shape_mismatches = {}
     for i in range(n):
@@ -390,8 +395,8 @@ def _engine_parity(model, tokenizer, ids):
                 "results": actual}
 
     greedy = compare(prompts, caps)
-    # Exercise both terminal IDs and the calculator state machine with a safe constant
-    # expression. Script *selection* only; all engine forwards still execute this model.
+    # Script the token choices to test both terminal IDs and a safe constant
+    # calculator expression. The engine still runs every model forward.
     py_start, py_end = special("<|python_start|>"), special("<|python_end|>")
     output_start, output_end = special("<|output_start|>"), special("<|output_end|>")
     expression, answer = tokenizer.encode("1+1"), tokenizer.encode("2")
@@ -426,7 +431,7 @@ def _engine_parity(model, tokenizer, ids):
 
 
 def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
-    """Exercise a materialized GPT-compatible graph; preserves its training mode and .grad fields."""
+    """Probe a materialized GPT-compatible graph and preserve its training mode and .grad fields."""
     import torch
     from torch.nn.attention import SDPBackend, sdpa_kernel
     from nanochat import flash_attention
@@ -547,7 +552,7 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
 
 
 def provision_model(config, device, seed):
-    """Construct exact GPTConfig through the training initialization path, then activate cache-sensitive weights."""
+    """Initialize the exact training graph, then activate weights that expose cache errors."""
     import torch
     from nanochat.gpt import GPT, GPTConfig
 
@@ -569,8 +574,8 @@ def provision_model(config, device, seed):
         model.to_empty(device=device)
         model.init_weights()
         with torch.no_grad():
-            # Stock fresh outputs are zero, hiding broken attention and smear cache behavior.
-            # Perturb only provisioned weights; never alter a loaded or injected model.
+            # Fresh zero outputs can hide attention and smear cache bugs.
+            # Perturb only the weights this function initializes.
             for block in model.transformer.h:
                 if hasattr(block.attn, "c_proj"):
                     block.attn.c_proj.weight.normal_(std=0.25 / math.sqrt(cfg.n_embd))
@@ -578,52 +583,60 @@ def provision_model(config, device, seed):
     return model
 
 
-def _run(args):
-    import torch
+def _load_runtime_checkpoint(spec, device, *, validate_config=None):
     from nanochat.checkpoint_manager import build_model, checkpoint_dir_of
     from nanochat.common import get_base_dir
     from nanochat.gpt import GPTConfig
+
+    stage, separator, rest = spec.partition(":")
+    tag, _, step_string = rest.rpartition(":")
+    if not separator or stage not in {"base", "sft", "rl"} or not tag or Path(tag).name != tag or tag in {".", ".."} or not step_string.isdecimal():
+        raise ValueError("checkpoint must be an explicit STAGE:TAG:STEP")
+    step = int(step_string)
+    root = Path(checkpoint_dir_of(stage, tag))
+    meta_path, model_path = root / f"meta_{step:06d}.json", root / f"model_{step:06d}.pt"
+    inputs = {"meta_sha256": meta_path, "model_sha256": model_path,
+              "tokenizer_sha256": Path(get_base_dir()) / "tokenizer/tokenizer.pkl"}
+    identities = _input_identities(inputs)
+    meta_bytes = meta_path.read_bytes()
+    metadata = json.loads(meta_bytes)
+    ledger_stages = metadata.get("compute_ledger", {}).get("stages", [])
+    terminal = ledger_stages[-1] if ledger_stages else {}
+    metadata_step = metadata.get("step")
+    if stage == "rl" and "step" not in metadata and terminal.get("stage") == "rl" and terminal.get("model_tag") == tag:
+        metadata_step = terminal.get("step")
+    config_keys = set(metadata["model_config"])
+    config_fields = set(GPTConfig.__dataclass_fields__)
+    legacy_defaults = {"window_pattern", "mlp_type", "shared_depth", "mid_depth_read", "full_depth_cycle", "laplacian_heads"}
+    if (type(metadata_step) is not int or metadata_step != step
+            or not config_fields - legacy_defaults <= config_keys <= config_fields):
+        raise ValueError("checkpoint step/config is inconsistent or not fully resolved")
+    if validate_config is not None:
+        validate_config(metadata["model_config"])
+    digests = {"meta_sha256": sha256(meta_bytes).hexdigest(),
+               "model_sha256": sha256_file(model_path),
+               "tokenizer_sha256": sha256_file(inputs["tokenizer_sha256"])}
+    with redirect_stdout(sys.stderr):
+        model, tokenizer, _ = build_model(root, step, device, phase="eval")
+    if _input_identities(inputs) != identities:
+        raise ValueError("Checkpoint or tokenizer changed while sealing the loaded graph")
+    checkpoint = {"stage": stage, "tag": tag, "step": step, **digests,
+                  "compute_ledger": metadata.get("compute_ledger"),
+                  "layout": {key: metadata.get(key) for key in ("max_seq_len", "batch_size", "device_batch_size", "total_batch_size")}}
+    return model, tokenizer, checkpoint
+
+
+def _run(args):
+    import torch
     from nanochat.tokenizer import RustBPETokenizer
 
     device = torch.device(args.device)
     checkpoint = None
     tokenizer = None
     if args.checkpoint:
-        stage, separator, rest = args.checkpoint.partition(":")
-        tag, _, step_string = rest.rpartition(":")
-        if not separator or stage not in {"base", "sft", "rl"} or not tag or Path(tag).name != tag or tag in {".", ".."} or not step_string.isdecimal():
-            raise ValueError("checkpoint must be an explicit STAGE:TAG:STEP")
-        step = int(step_string)
-        root = Path(checkpoint_dir_of(stage, tag))
-        meta_path, model_path = root / f"meta_{step:06d}.json", root / f"model_{step:06d}.pt"
-        inputs = {"meta_sha256": meta_path, "model_sha256": model_path,
-                  "tokenizer_sha256": Path(get_base_dir()) / "tokenizer/tokenizer.pkl"}
-        identities = _input_identities(inputs)
-        meta_bytes = meta_path.read_bytes()
-        metadata = json.loads(meta_bytes)
-        ledger_stages = metadata.get("compute_ledger", {}).get("stages", [])
-        terminal = ledger_stages[-1] if ledger_stages else {}
-        metadata_step = metadata.get("step")
-        if stage == "rl" and "step" not in metadata and terminal.get("stage") == "rl" and terminal.get("model_tag") == tag:
-            metadata_step = terminal.get("step")
-        config_keys = set(metadata["model_config"])
-        config_fields = set(GPTConfig.__dataclass_fields__)
-        legacy_defaults = {"window_pattern", "mlp_type", "shared_depth", "mid_depth_read", "full_depth_cycle", "laplacian_heads"}
-        if (type(metadata_step) is not int or metadata_step != step
-                or not config_fields - legacy_defaults <= config_keys <= config_fields):
-            raise ValueError("checkpoint step/config is inconsistent or not fully resolved")
         if args.tokenizer_dir:
             raise ValueError("a cached checkpoint must use the fixed cache tokenizer")
-        digests = {"meta_sha256": sha256(meta_bytes).hexdigest(),
-                   "model_sha256": sha256_file(model_path),
-                   "tokenizer_sha256": sha256_file(inputs["tokenizer_sha256"])}
-        with redirect_stdout(sys.stderr):
-            model, tokenizer, _ = build_model(root, step, device, phase="eval")
-        if _input_identities(inputs) != identities:
-            raise ValueError("Checkpoint or tokenizer changed while sealing the loaded graph")
-        checkpoint = {"stage": stage, "tag": tag, "step": step, **digests,
-                      "compute_ledger": metadata.get("compute_ledger"),
-                      "layout": {key: metadata.get(key) for key in ("max_seq_len", "batch_size", "device_batch_size", "total_batch_size")}}
+        model, tokenizer, checkpoint = _load_runtime_checkpoint(args.checkpoint, device)
         origin = {"type": "official_strict_checkpoint_load"}
     else:
         config_bytes = Path(args.config).read_bytes()
@@ -649,6 +662,231 @@ def _run(args):
             "checkpoint": checkpoint, "origin": origin, **result}
 
 
+class _FeasibilityTokenizer:
+    """Reserved engine IDs; the probe never tokenizes strings or returns generated text."""
+    specials = {f"<|{name}|>": i for i, name in enumerate(
+        ("bos", "assistant_end", "python_start", "python_end", "output_start", "output_end"))}
+
+    def encode_special(self, name):
+        return self.specials[name]
+
+    def get_bos_token_id(self):
+        return self.specials["<|bos|>"]
+
+
+def _eval_workload(groups, iterations):
+    if not 1 <= iterations <= _MAX_FEASIBILITY_DECODE_ITERATIONS:
+        raise ValueError(f"--decode-iterations must be in [1, {_MAX_FEASIBILITY_DECODE_ITERATIONS}]")
+    if (any(rows < 1 or prompt < 1 or not 1 <= allowance <= _EVAL_MAX_NEW_TOKENS
+            for rows, prompt, allowance in groups)
+            or sum(rows for rows, _, _ in groups) != _EVAL_BATCH_SIZE
+            or len({prompt for _, prompt, _ in groups}) < 2):
+        raise ValueError("groups must describe 256 rows of mixed positive prompt lengths and allowances in [1, 512]")
+    longest_prompt = max(prompt for _, prompt, _ in groups)
+    largest_allowance = max(allowance for _, _, allowance in groups)
+    if iterations > largest_allowance:
+        raise ValueError("decode iterations exceed every row's allowance")
+    return {"batch_size": _EVAL_BATCH_SIZE, "num_samples": 1,
+            "groups": [{"rows": rows, "prompt_tokens": prompt, "output_allowance": allowance}
+                       for rows, prompt, allowance in groups],
+            "decode_iterations": iterations,
+            "dense_cache_sequence_len": longest_prompt + largest_allowance + 1}
+
+
+def _validate_eval_context(workload, config):
+    from nanochat.compute import INFERENCE_TOKENS_PER_PROBLEM
+
+    context = min(config["sequence_len"], INFERENCE_TOKENS_PER_PROBLEM)
+    if any(g["prompt_tokens"] + g["output_allowance"] > context for g in workload["groups"]):
+        raise ValueError("each row's prompt plus allowance must fit the model context and official token budget")
+    if config["vocab_size"] <= 6:
+        raise ValueError("model vocabulary cannot represent the synthetic tokens")
+
+
+def _probe_eval_feasibility(model, workload):
+    import torch
+    from nanochat import engine
+
+    cfg, device, dtype = model.config, model.get_device(), engine.COMPUTE_DTYPE
+    groups = workload["groups"]
+    # Keep the actual batch and independent maxima even though only a few columns run.
+    prompts = [[0] + [6] * (g["prompt_tokens"] - 1) for g in groups for _ in range(g["rows"])]
+    allowances = [g["output_allowance"] for g in groups for _ in range(g["rows"])]
+    cap = workload["decode_iterations"]
+    shape = [cfg.n_layer, workload["batch_size"], workload["dense_cache_sequence_len"],
+             cfg.n_kv_head, cfg.n_embd // cfg.n_head]
+    cache = {"planned_shape_per_k_or_v": shape,
+             "planned_k_plus_v_bytes": 2 * math.prod(shape) * (torch.finfo(dtype).bits // 8),
+             "observed_shape_per_k_or_v": None, "observed_k_plus_v_bytes": None}
+    cuda = device.type == "cuda"
+    phase_names = ("ragged_cache_allocation", "prefill", "decode")
+    phases = {name: {"status": "not_observed", "elapsed_seconds": None,
+                     "iterations": 0, "attempted_iterations": 0,
+                     "device_free_bytes_at_start": None,
+                     "peak_allocated_bytes": None, "peak_reserved_bytes": None}
+              for name in phase_names}
+    phase, start, failure = None, None, None
+    stock_cache, original_forward = engine.KVCache, model.forward
+
+    def finish(status):
+        nonlocal phase, start
+        row = phases[phase]
+        row["status"] = status
+        if cuda:
+            torch.cuda.synchronize(device)
+        row["elapsed_seconds"] = perf_counter() - start
+        if cuda:
+            row["peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+            row["peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
+        phase, start = None, None
+
+    def begin(name):
+        nonlocal phase, start
+        if phase is not None:
+            finish("ok")
+        elif cuda:
+            torch.cuda.synchronize(device)
+        if cuda:
+            torch.cuda.reset_peak_memory_stats(device)
+            phases[name]["device_free_bytes_at_start"] = torch.cuda.mem_get_info(device)[0]
+        phase, start = name, perf_counter()
+
+    def allocate_cache(**kwargs):
+        nonlocal failure
+        if not kwargs.get("ragged"):
+            phases["prefill"]["attempted_iterations"] += 1
+            return stock_cache(**kwargs)
+        actual = [kwargs[k] for k in ("num_layers", "batch_size", "seq_len", "num_heads", "head_dim")]
+        if actual != shape or kwargs["dtype"] != dtype or kwargs["device"] != device:
+            raise RuntimeError("fixed engine requested cache geometry different from the planned workload")
+        begin("ragged_cache_allocation")
+        row = phases[phase]
+        row["attempted_iterations"] += 1
+        try:
+            kv = stock_cache(**kwargs)
+        except torch.OutOfMemoryError:
+            failure = "ragged_cache_allocator_oom"
+            raise
+        row["iterations"] += 1
+        cache["observed_shape_per_k_or_v"] = list(kv.k_cache.shape)
+        cache["observed_k_plus_v_bytes"] = kv.k_cache.nbytes + kv.v_cache.nbytes
+        begin("prefill")
+        return kv
+
+    def observe_forward(*args, **kwargs):
+        if phase == "decode":
+            phases[phase]["attempted_iterations"] += 1
+        row = phases[phase]
+        result = original_forward(*args, **kwargs)
+        row["iterations"] += 1
+        return result
+
+    def inert_sample(*args, **kwargs):
+        if phase == "prefill":
+            begin("decode")
+        return terminal if phases["decode"]["iterations"] + 1 == cap else ordinary
+
+    try:
+        with torch.inference_mode():
+            ordinary = torch.full((1, 1), 6, dtype=torch.long, device=device)
+            terminal = torch.full((1, 1), 1, dtype=torch.long, device=device)
+            model.eval()
+            with (patch.object(engine, "KVCache", allocate_cache),
+                  patch.object(engine, "sample_next_token", inert_sample),
+                  patch.object(model, "forward", observe_forward)):
+                _, steps = engine.Engine(model, _FeasibilityTokenizer()).generate_multi(
+                    prompts, num_samples=1, max_tokens=allowances, temperature=0.0)
+            finish("ok")
+            expected = [min(cap, allowance) for allowance in allowances]
+            if (steps != expected or phases["prefill"]["iterations"] != workload["batch_size"]
+                    or phases["decode"]["iterations"] != cap or cache["observed_shape_per_k_or_v"] != shape
+                    or cache["observed_k_plus_v_bytes"] != cache["planned_k_plus_v_bytes"]):
+                raise RuntimeError("fixed engine observations did not match the planned workload")
+    except (RuntimeError, OSError, AssertionError) as exc:
+        kind = failure or ("phase_oom" if isinstance(exc, torch.OutOfMemoryError) and phase else "infrastructure")
+        failure_info = {"kind": kind, "phase": phase, "message": str(exc)}
+        if phase is not None:
+            try:
+                finish("failed")
+            except RuntimeError as measurement_error:
+                failure_info["measurement_error"] = str(measurement_error)
+        return cache, phases, failure_info
+    return cache, phases, None
+
+
+def _run_eval_feasibility(args):
+    import re
+    import torch
+
+    workload = _eval_workload(args.group, args.decode_iterations)
+    if any(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE")):
+        raise ValueError("Run the single-GPU feasibility diagnostic outside a distributed job")
+    limits = ["One cold synthetic engine batch; no suite, solver, scorer, programs, or greedy sampling.",
+              "Inert tokens bound observed decode; times apply only to this workload and observed layout.",
+              "CUDA peaks measure the PyTorch allocator, not total device usage; non-CUDA peaks are unknown.",
+              "Backend identifies the stock attention dispatch (FA3 or PyTorch SDPA), not the individual SDPA kernels.",
+              "Does not estimate full-suite time, grant launch/release approval, or replace public A100 acceptance."]
+    timing = {"layout": None, "workload": workload, "phases": None}
+    target = {"device": "NVIDIA A100-80GB", "device_type": "cuda", "world_size": 1,
+              "dtype": "torch.bfloat16", "batch_size": _EVAL_BATCH_SIZE,
+              "native_evaluation_time_limit_seconds": 7200, "hardware_observed": None,
+              "backend": None}
+    result = {"schema_version": 1, "run_id": args.run_id, "tool": "eval-feasibility",
+              "scope": "prospective synthetic fixed ragged engine feasibility", "status": "not_observed",
+              "source_revision": source_revision(), "target": target, "timing": timing, "limits": limits,
+              "cache": None, "failure": None, "checkpoint": None, "origin": None, "model_config": None}
+    if args.device == "cuda" and not torch.cuda.is_available():
+        limits.append("The target A100-80GB hardware and backend remain unknown.")
+        result["failure"] = {"kind": "infrastructure", "phase": "device_initialization",
+                             "message": "requested CUDA device is unavailable"}
+        return result
+    with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), redirect_stdout(sys.stderr):
+        from .decision import _official_layout
+
+        device = torch.device("cuda", 0) if args.device == "cuda" else torch.device("cpu")
+        try:
+            observed = _official_layout(args.device, 1)
+            if device.type == "cuda":
+                observed["device_memory_bytes"] = torch.cuda.get_device_properties(device).total_memory
+                observed["device_free_bytes_before_model"] = torch.cuda.mem_get_info(device)[0]
+        except (RuntimeError, OSError) as exc:
+            result["failure"] = {"kind": "infrastructure", "phase": "device_initialization", "message": str(exc)}
+            return result
+        timing["layout"] = observed
+        if (device.type == "cuda" and observed["device_memory_bytes"] >= 80_000_000_000
+                and re.search(r"\bA100\b.*\b80\s*GB\b", observed["device"], re.I)
+                and not re.search(r"\bMIG\b", observed["device"], re.I)):
+            target["hardware_observed"] = observed["device"]
+            if observed["dtype"] == target["dtype"]:
+                target["backend"] = observed["backend"]
+        if target["backend"] is None:
+            limits.append("The target A100-80GB BF16 backend remains unknown; this is not target-layout evidence.")
+        try:
+            if args.checkpoint:
+                result["origin"] = {"type": "official_strict_checkpoint_load", "requested": args.checkpoint}
+                model, _, result["checkpoint"] = _load_runtime_checkpoint(
+                    args.checkpoint, device, validate_config=lambda config: _validate_eval_context(workload, config))
+            else:
+                config_bytes = Path(args.config).read_bytes()
+                config = json.loads(config_bytes)
+                _validate_eval_context(workload, config)
+                result["origin"] = {"type": "resolved_config_provisioned", "config_sha256": sha256(config_bytes).hexdigest(),
+                                    "seed": args.seed}
+                model = provision_model(config, device, args.seed)
+        except (RuntimeError, OSError, AssertionError) as exc:
+            result["failure"] = {"kind": "model_provisioning_oom" if isinstance(exc, torch.OutOfMemoryError)
+                                 else "infrastructure", "phase": "model_provisioning", "message": str(exc)}
+            return result
+        result["model_config"] = asdict(model.config)
+        result["cache"], timing["phases"], result["failure"] = _probe_eval_feasibility(model, workload)
+    failure = result["failure"]
+    if failure is None:
+        result["status"] = "ok" if target["backend"] is not None else "partial"
+    elif failure["kind"] in {"ragged_cache_allocator_oom", "phase_oom"}:
+        result["status"] = "failed"
+    return result
+
+
 def register(subparsers):
     parser = subparsers.add_parser("runtime", help="Measure actual-graph matmuls and cache/greedy parity")
     source = parser.add_mutually_exclusive_group(required=True)
@@ -665,6 +903,19 @@ def register(subparsers):
     fa3.add_argument("--config", type=Path, required=True, help="JSON object containing the plan's resolved C10 model_config")
     fa3.add_argument("--world-size", type=int, default=1, help="Intended homogeneous launch world size (probe runs on one GPU)")
     fa3.set_defaults(handler=_run_fa3_window)
+
+    feasibility = subparsers.add_parser("eval-feasibility", help="Try the fixed 256-row ragged evaluator cache on inert tokens")
+    source = feasibility.add_mutually_exclusive_group(required=True)
+    source.add_argument("--config", type=Path, help="JSON object with the exact resolved GPTConfig")
+    source.add_argument("--checkpoint", help="Explicit base|sft|rl:tag:step (strict load)")
+    feasibility.add_argument("--device", default="cuda", choices=("cuda", "cpu"))
+    feasibility.add_argument("--group", action="append", type=int, nargs=3, required=True,
+                             metavar=("ROWS", "PROMPT_TOKENS", "OUTPUT_ALLOWANCE"),
+                             help="Synthetic row group with post-metering allowance; repeat to total 256 rows")
+    feasibility.add_argument("--decode-iterations", type=int, default=2,
+                             help=f"Observed decode columns, at most {_MAX_FEASIBILITY_DECODE_ITERATIONS} (default: 2)")
+    feasibility.add_argument("--seed", type=int, default=42, help="Seed for a provisioned graph")
+    feasibility.set_defaults(handler=_run_eval_feasibility)
 
 
 def _independent_window_attention(q, k, v, *, causal, window_size):
@@ -707,8 +958,8 @@ def _window_cache_checks(model, ids, *, left, atol, rtol):
         return _rows_close(actual, expected, atol, rtol)
 
     with torch.inference_mode():
-        # Gold logits come from uncached execution over exactly the same token
-        # prefixes by causality, without invoking any cache or fallback logic.
+        # By causality, the uncached forward gives the reference logits for
+        # every prefix without exercising either cache or fallback logic.
         with patch.object(flash_attn, "flash_attn_func", _independent_window_attention):
             reference = model(ids)
         selected = slice(left - 1, None)
@@ -750,8 +1001,8 @@ def _run_fa3_window(args):
         raise ValueError("Run FA3 qualification outside an existing distributed job")
     if not torch.cuda.is_available():
         raise ValueError("FA3 qualification requires BF16 CUDA and stock FA3; SDPA is not a qualification fallback")
-    # In a fresh CLI process, only allow the stock backend loader to use a
-    # locally installed/cached FA3 kernel. This probe requires no downloads.
+    # In a fresh CLI process, restrict the stock loader to installed or
+    # cached FA3 kernels so the probe runs offline.
     with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), redirect_stdout(sys.stderr):
         from nanochat.common import COMPUTE_DTYPE
         from nanochat.flash_attention import HAS_FA3, USE_FA3
@@ -789,8 +1040,8 @@ def _run_fa3_window(args):
     model.eval()
     ids = torch.randint(cfg.vocab_size, (2, left + 4), generator=rng, device=device)
     atol, rtol = 0.003, 0.02
-    # Isolate the cutoff as well: conspicuous old values make a one-key mask
-    # error visible even if the randomly initialized model's logits hide it.
+    # Large values just outside the window expose a one-key mask error
+    # that the randomly initialized model's logits might hide.
     with torch.inference_mode():
         q = torch.zeros((1, left + 3, cfg.n_head, cfg.n_embd // cfg.n_head),
                         dtype=COMPUTE_DTYPE, device=device)

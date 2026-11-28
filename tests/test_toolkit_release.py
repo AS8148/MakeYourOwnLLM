@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -73,7 +74,7 @@ class ReleaseTests(unittest.TestCase):
         self.seal_path = write_json(self.base / "seal.json", self.seal)
         self.manifest = self.base / "frozen.json"
         self.panel = "e" * 64
-        self.config = {"schema_version": 1, "source_revision": "rev", "checkpoint_id": self.ident,
+        self.config = {"schema_version": 1, "source_revision": "rev", "release_revision": "release", "checkpoint_id": self.ident,
                        "panel_sha256": self.panel, "parity_rule": "exact_item_outcomes",
                        "files": self._pins()}
         self.development_panel = "d" * 64
@@ -87,7 +88,10 @@ class ReleaseTests(unittest.TestCase):
         p = patch.object(r, "SEAL_SHA256", r.sha256(self.seal_path))
         q = patch.object(r, "build_partitions", return_value=({"panels": {
             "full": {"panel_sha256": self.panel}, "development": {"panel_sha256": self.development_panel}}}, {}))
-        for replacement in (p, q):
+        self.verify_source = r._verify_release_source
+        self.verify_runner = r._verify_tagged_runner
+        for replacement in (p, q, patch.object(r, "_verify_release_source"), patch.object(r, "_verify_tagged_runner"),
+                            patch.object(r, "_verify_release_checkout")):
             replacement.start()
             self.addCleanup(replacement.stop)
 
@@ -118,30 +122,104 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
             self._command()
 
-    def test_only_actual_frozen_package_violations_can_authorize_fallback(self):
+    def _a100_observation(self, winner, files, termination="deadline_exceeded"):
+        layout = {"batch_size": 256, "world_size": 1, "device": "NVIDIA A100-SXM4-80GB",
+                  "device_type": "cuda", "backend": "PyTorch SDPA", "dtype": "torch.bfloat16", "torch_version": "2.9"}
+        expected = r._failure_identity("rev", "release", winner["checkpoint_id"], winner["checkpoint_sha256"],
+                                       winner["checkpoint_metadata_sha256"], self.config["freeze"]["receipt_sha256"],
+                                       self.panel, r.digest_json(files), layout)
+        record = dict(expected, schema_version=1, scope=r._A100_OBSERVATION_SCOPE, operator="operator", observer="reviewer",
+                      network_off=True, external_caches_absent=True, secrets_absent=True,
+                      stock_full_package_invocation=True, evaluation_started=True, clean_release_checkout=True, exclusive_gpu=True,
+                      cuda_capability=[8, 0], device_memory_bytes=80 << 30, dtype_override_absent=True, attention_override_absent=True,
+                      termination=termination, deadline_seconds=7200,
+                      process_elapsed_seconds=7200 if termination == "deadline_exceeded" else 17)
+        for field in ("process_log", "environment_log"):
+            log = self.base / f"{field}.log"
+            log.write_text(f"synthetic independent {field}\n", encoding="utf-8")
+            record[field], record[f"{field}_sha256"] = str(log), r.sha256(log)
+        path = write_json(self.base / "observer.json", record)
+        return expected, {"receipt": str(path), "receipt_sha256": r.sha256(path)}
+
+    def _pin_independent_charge(self):
+        charge = 64 * 204
+        ledger = self.metadata["compute_ledger"]
+        ledger["train_flops"] = ledger["stages"][0]["flops"] = charge
+        write_json(self.meta_path, self.metadata)
+        self.config["files"] = self._pins()
+        model_sha, meta_sha = r.sha256(self.model_path), r.sha256(self.meta_path)
+        self.freeze["trials"][0].update(checkpoint_metadata_sha256=meta_sha, lineage_flops=charge)
+        self._pin_freeze()
+        estimator = write_json(self.base / "independent-charge.json", {
+            "schema_version": 1, "tool": "runtime", "source_revision": "rev", "status": "ok",
+            "checkpoint": {"stage": "base", "tag": "frozen", "step": 4, "model_sha256": model_sha, "meta_sha256": meta_sha},
+            "model": {"config": self.metadata["model_config"], "official_matmul_parameters": 2, "windows_left_distance": [4]},
+            "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 816,
+                        "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
+            "ledger_semantics": {"stage_flops_per_padded_position": 204},
+        })
+        self.config["stages"] = [{"checkpoint_id": self.ident, "checkpoint_sha256": model_sha, "metadata_sha256": meta_sha,
+                                  "layout": self.layout, "estimator": {"receipt": str(estimator), "receipt_sha256": r.sha256(estimator)}}]
+
+    def test_only_bound_a100_timeout_or_oom_on_the_frozen_winner_authorizes_fallback(self):
         fallback = "base:fallback:2"
         self.freeze["compliance_fallback_checkpoint"] = fallback
         self.freeze["eligible_order"].append(fallback)
         self.freeze["trials"].append({"checkpoint_id": fallback, "checkpoint_sha256": "1" * 64,
                                       "checkpoint_metadata_sha256": "2" * 64, "eligible": True})
         self._pin_freeze()
-        (self.policy / "unexpected.pt").touch()
-        result = self._command()
-        self.assertEqual((result["scope"], result["status"]), (r._COMPLIANCE_SCOPE, "failed"))
-        self.assertEqual(result["failed_check"], "unexpected or missing policy entry")
-        failure_path = write_json(self.base / "failure.json", result)
-        self.config["compliance_failure"] = {"receipt": str(failure_path), "receipt_sha256": r.sha256(failure_path)}
-        bound = r._freeze(self.base, self.config, fallback, "1" * 64, "2" * 64, self.development_panel)
-        self.assertEqual(bound["compliance_failure_sha256"], r.sha256(failure_path))
-        write_json(failure_path, dict(result, scope="contradicted_pinned_release_attempt"))
-        self.config["compliance_failure"]["receipt_sha256"] = r.sha256(failure_path)
-        with self.assertRaisesRegex(ValueError, "fallback lacks a bound, failed winner compliance receipt"):
-            r._freeze(self.base, self.config, fallback, "1" * 64, "2" * 64, self.development_panel)
-        replacement = write_json(self.base / "replacement-failure.json", result)
-        with replace_after_binary_read(failure_path, replacement), \
-                self.assertRaisesRegex(ValueError, "fallback lacks a bound, failed winner compliance receipt"):
-            r._freeze(self.base, self.config, fallback, "1" * 64, "2" * 64, self.development_panel)
-        self.assertFalse(replacement.exists())
+        failure_path = self.base / "failure.json"
+
+        def authorize(receipt):
+            write_json(failure_path, receipt)
+            config = dict(self.config, compliance_failure={"receipt": str(failure_path), "receipt_sha256": r.sha256(failure_path)})
+            return r._freeze(self.base, config, fallback, "1" * 64, "2" * 64, self.development_panel,
+                             full_panel_sha=self.panel)
+
+        winner = self.freeze["trials"][0]
+        extra = self.policy / "unexpected.pt"
+        extra.touch()
+        defect = self._command()
+        self.assertEqual((defect["scope"], defect["status"]), (r._COMPLIANCE_SCOPE, "failed"))
+        with self.assertRaisesRegex(ValueError, "fallback lacks a bound, failed winner A100 receipt"):
+            authorize(defect)
+        extra.unlink()
+        expected, slot = self._a100_observation(winner, self.config["files"])
+        self.config.update(a100_layout=expected["layout"], a100_failure=slot)
+        with self.assertRaisesRegex(ValueError, "requires independent strict-cap verification"):
+            self._command()
+        self._pin_independent_charge()
+        ranking = self.freeze_path.read_bytes()
+        for termination in ("deadline_exceeded", "torch.cuda.OutOfMemoryError"):
+            with self.subTest(termination=termination):
+                expected, slot = self._a100_observation(winner, self.config["files"], termination)
+                self.config.update(a100_layout=expected["layout"], a100_failure=slot)
+                receipt = self._command()
+                self.assertEqual((receipt["scope"], receipt["status"]), (r._A100_FAILURE_SCOPE, "failed"))
+                self.assertEqual(receipt["a100_failure"]["termination"], termination)
+                self.assertNotIn("package_evaluation", receipt)
+                self.assertTrue(receipt["strict_cap_verified"])
+                self.assertEqual(authorize(receipt)["compliance_failure_sha256"], r.sha256(failure_path))
+                with self.assertRaisesRegex(ValueError, "fallback lacks a bound, failed winner A100 receipt"):
+                    authorize(dict(receipt, freeze_sha256="f" * 64))
+                with self.assertRaisesRegex(ValueError, "reconciled independent strict-cap proof"):
+                    authorize(dict(receipt, strict_cap_verified=False))
+                with self.assertRaisesRegex(ValueError, "exact verified package"):
+                    authorize(dict(receipt, files=dict(receipt["files"], **{"data_card.json": "f" * 64})))
+                wrong_layout = dict(expected["layout"], backend="different")
+                with self.assertRaisesRegex(ValueError, "exact offline A100-80GB grader layout"):
+                    authorize(dict(receipt, a100_failure=dict(receipt["a100_failure"], layout=wrong_layout)))
+        self.assertEqual(self.freeze_path.read_bytes(), ranking)
+        self.freeze["eligible_order"].insert(1, "base:second:2")
+        self._pin_freeze()
+        with self.assertRaisesRegex(ValueError, "not the next eligible checkpoint"):
+            authorize(receipt)
+        self.freeze["eligible_order"].pop(1)
+        self._pin_freeze()
+        expected, slot = self._a100_observation(winner, self.config["files"], "nonzero_exit")
+        self.config.update(a100_layout=expected["layout"], a100_failure=slot)
+        with self.assertRaisesRegex(ValueError, "only an independently observed A100"):
+            self._command()
         self.model_path.write_bytes(b"other model with the same claimed pins")
         with self.assertRaisesRegex(ValueError, "package digest mismatch"):
             self._command()
@@ -257,7 +335,7 @@ class ReleaseTests(unittest.TestCase):
         fresh.mkdir()
         fresh_model = fresh / self.model_path.name
         fresh_meta = fresh / self.meta_path.name
-        fresh_model.write_bytes(self.model_path.read_bytes())  # Exact bytes are possible, but not proof on their own.
+        fresh_model.write_bytes(self.model_path.read_bytes())  # Identical weights still require independent run evidence.
         reproduced = deepcopy(self.metadata)
         recreated = reproduced["compute_ledger"]["stages"][0]
         recreated.update(uid="b" * 32, finished_at="2026-03-03T10:00:00+00:00", run="fresh")
@@ -270,7 +348,7 @@ class ReleaseTests(unittest.TestCase):
         fresh_stage = dict(stage, checkpoint=str(fresh_model), metadata=str(fresh_meta), metadata_sha256=r.sha256(fresh_meta))
         self.config["fresh_reproduction"] = {"stages": [fresh_stage], "runner_log": str(runner_log),
             "runner_log_sha256": r.sha256(runner_log), "runner_sha256": self.config["files"]["experiment.sh"],
-            "seal_sha256": r.SEAL_SHA256, "source_revision": "rev", "fresh_cache": True}
+            "seal_sha256": r.SEAL_SHA256, "source_revision": "release", "fresh_cache": True}
         receipt = self._audit()
         self.assertTrue(receipt["reproduced"]["semantic_ledger_matches"])
         self.assertFalse(receipt["reproduced"]["official_parity_checked"])
@@ -293,6 +371,70 @@ class ReleaseTests(unittest.TestCase):
         write_json(fresh_meta, reproduced)
         fresh_stage["metadata_sha256"] = r.sha256(fresh_meta)
         with self.assertRaisesRegex(ValueError, "fresh stage ledger differs"):
+            self._audit()
+
+    def _capture_pins(self, directory, stage, revision, run):
+        model, metadata = (stage[f"{key}_sha256"] for key in ("checkpoint", "metadata"))
+        layout = {"seq_len": 8, "microbatch": 1, "world_size": 1, "accumulation": 2}
+        capture = write_json(directory / "consumed.json", {
+            "schema_version": 1, "basis": "consumed", "stage": "base", "layout": layout, "run_id": run,
+            "source_revision": revision, "completed_step": 4, "start_step": 0, "rank": 0,
+            "checkpoint_meta_sha256": metadata, "checkpoint_model_sha256": model, "inputs_sha256": "f" * 64,
+            "batch_digests": {str(i): {"x": "a" * 64, "y": "b" * 64, "mask": None} for i in range(1, 9)},
+        })
+        telemetry = write_json(directory / "metrics.jsonl", {
+            "schema_version": 1, "tool": "telemetry", "scope": "measured", "stage": "base_train",
+            "source_revision": revision, "run_id": run, "checkpoint_tag": "frozen", "world_size": 1,
+            "launch_id": f"synthetic-{run}", "loop_index": 1, "record_type": "step",
+        })
+        return {"consumed_receipts": [{"path": str(capture), "sha256": r.sha256(capture)}],
+                "telemetry": {"path": str(telemetry), "sha256": r.sha256(telemetry)}}
+
+    def test_fresh_observer_destinations_do_not_change_inputs_but_each_capture_must_bind(self):
+        fresh = self.base / "different-destination"
+        fresh.mkdir()
+        fresh_model = fresh / self.model_path.name
+        fresh_model.write_bytes(b"fresh weights")
+        fresh_meta = fresh / self.meta_path.name
+        old = self.metadata
+        newer = deepcopy(old)
+        newer["compute_ledger"]["stages"][0]["uid"] = "b" * 32
+        for meta, directory, run in ((old, self.base, "original"), (newer, fresh, "fresh")):
+            meta["user_config"].update(consumed_receipts=str(directory / "consumed"), diagnostics_run_id=run,
+                                       telemetry=str(directory / "metrics.jsonl"), telemetry_start=1, telemetry_steps=1)
+        write_json(self.meta_path, old)
+        self.config["files"] = self._pins()
+        self.freeze["trials"][0]["checkpoint_metadata_sha256"] = r.sha256(self.meta_path)
+        self._pin_freeze()
+        original_stage = {"checkpoint_id": self.ident, "checkpoint_sha256": r.sha256(self.model_path),
+                          "metadata_sha256": r.sha256(self.meta_path), "layout": self.layout}
+        original_stage.update(self._capture_pins(self.base, original_stage, "rev", "original"))
+        self.config["stages"] = [original_stage]
+        fresh_stage = {"checkpoint_id": self.ident, "checkpoint": str(fresh_model), "checkpoint_sha256": r.sha256(fresh_model),
+                       "metadata": str(fresh_meta), "layout": self.layout}
+
+        def refresh():
+            write_json(fresh_meta, newer)
+            fresh_stage["metadata_sha256"] = r.sha256(fresh_meta)
+            fresh_stage.update(self._capture_pins(fresh, fresh_stage, "release", "fresh"))
+
+        refresh()
+        log = fresh / "runner.log"
+        log.write_text("independent synthetic runner\n", encoding="utf-8")
+        self.config["fresh_reproduction"] = {"stages": [fresh_stage], "runner_log": str(log), "runner_log_sha256": r.sha256(log),
+            "runner_sha256": self.config["files"]["experiment.sh"], "seal_sha256": r.SEAL_SHA256,
+            "source_revision": "release", "fresh_cache": True}
+        result = self._audit()["reproduced"]
+        self.assertTrue(result["semantic_ledger_matches"])
+        self.assertIn("observer_evidence", result["stages"][0])
+        newer["user_config"]["matrix_lr"] = .01
+        refresh()
+        with self.assertRaisesRegex(ValueError, "fresh stage training_inputs differs"):
+            self._audit()
+        newer["user_config"]["matrix_lr"] = .02
+        refresh()
+        fresh_stage["consumed_receipts"] = original_stage["consumed_receipts"]
+        with self.assertRaisesRegex(ValueError, "consumed receipt identity, provenance or checkpoint boundary differs"):
             self._audit()
 
     def test_strict_budget_and_fixed_rl_integral_float_tokens(self):
@@ -343,7 +485,7 @@ class ReleaseTests(unittest.TestCase):
         panel = {"panel_sha256": self.panel, "membership": membership,
                  "file_sha256": {path.name: r.sha256(path) for path in suite.iterdir()}}
 
-        def evaluation(label, model, device, correct, cd):
+        def evaluation(label, model, device, correct, cd, *, layout=None):
             rows_path = self.base / f"{label}.jsonl"
             rows = [{"family": s.split("/")[0], "subset": s.split("/")[1], "id": s,
                      "correct": correct, "tokens": 22, "flops": 30, "over_allowance": False,
@@ -363,14 +505,15 @@ class ReleaseTests(unittest.TestCase):
             stdout.write_text("Evaluation time: 17s\n", encoding="utf-8")
             entry = {"checkpoint_sha256": r.sha256(self.model_path), "summary": str(summary_path),
                      "summary_sha256": r.sha256(summary_path), "rows": str(rows_path), "rows_sha256": r.sha256(rows_path),
-                     "suite_dir": str(suite), "layout": {"batch_size": 256, "world_size": 1, "device": device,
-                                                       "backend": "math", "dtype": "float32"}}
+                     "suite_dir": str(suite), "layout": layout or {"batch_size": 256, "world_size": 1, "device": device,
+                                                                  "backend": "math", "dtype": "float32"}}
             metadata_sha = r.sha256(self.meta_path)
             snapshot = {"checkpoint": {"sha256": entry["checkpoint_sha256"]}, "metadata": {"sha256": metadata_sha},
                         "tokenizer": {"sha256": self.seal["tokenizer_sha256"]},
                         "token_bytes": {"sha256": self.seal["token_bytes_sha256"]}}
             launch = write_json(self.base / f"{label}-launch.json", {
-                "tool": "official-eval", "schema_version": 1, "status": "ok", "source_revision": "rev", "panel_sha256": self.panel,
+                "tool": "official-eval", "schema_version": 1, "status": "ok", "panel_sha256": self.panel,
+                "source_revision": "release" if label.startswith("packaged") else "rev",
                 "fixed_source_sha256": sources, "suite_file_sha256": panel["file_sha256"],
                 "course_revision": COURSE_REVISION, "protected_course_sha256": check_course_files(EVALUATOR_COURSE_PATHS),
                 "editable_model_sha256": sources["nanochat/gpt.py"], "panel": "full", "freeze_sha256": self.config["freeze"]["receipt_sha256"],
@@ -397,9 +540,11 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "official item outcomes differ"):
                 self._audit()
 
-    def _a100_evaluation(self, seconds):
+    def _a100_evaluation(self, seconds, **layout_overrides):
         panel, _, evaluation = self._full_evaluation_fixture()
-        package_eval = evaluation("packaged", str(self.policy), "A100 80GB", True, 15)
+        layout = {"batch_size": 256, "world_size": 1, "device": "NVIDIA A100-SXM4-80GB", "device_type": "cuda",
+                  "dtype": "torch.bfloat16", "backend": "PyTorch SDPA", "torch_version": "2.9"} | layout_overrides
+        package_eval = evaluation("packaged", str(self.policy), layout["device"], True, 15, layout=layout)
         launch = package_eval["launch"]
         launch_path = Path(launch["receipt"])
         write_json(launch_path, dict(decision.read_object(launch_path), process_elapsed_seconds=seconds))
@@ -408,7 +553,7 @@ class ReleaseTests(unittest.TestCase):
         environment = self.base / "environment.log"
         environment.write_text("offline A100 runtime fixture\n", encoding="utf-8")
         runtime = write_json(self.base / "runtime.json", {
-            "scope": "measured", "source_revision": "rev", "run_id": "frozen",
+            "scope": "measured", "source_revision": "release", "run_id": "frozen",
             "network_off": True, "external_caches_absent": True, "secrets_absent": True,
             "device_memory_bytes": 80 << 30, "peak_reserved_bytes": 10 << 30,
             "environment_log": str(environment), "environment_log_sha256": r.sha256(environment),
@@ -438,6 +583,27 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(result["status"], "partial")
         self.assertEqual(result["runtime"]["process_elapsed_seconds"], 7190)
         self.assertTrue(result["runtime"]["a100_qualification"]["public_workload_under_two_hours"])
+
+    def test_successful_off_layout_a100_score_and_timing_are_not_qualification(self):
+        panel, package_eval, _ = self._a100_evaluation(78, backend="FA3")
+        with patch.object(r, "build_partitions", return_value=({"panels": {
+                "full": panel, "development": {"panel_sha256": self.development_panel}}}, {})):
+            result = self._command()
+        self.assertEqual(result["package_evaluation"]["macro"], 1)
+        self.assertEqual(result["runtime"]["layout"], package_eval["layout"])
+        self.assertEqual(result["runtime"]["process_elapsed_seconds"], 78)
+        self.assertEqual(result["runtime"]["peak_reserved_bytes"], 10 << 30)
+        self.assertIsNone(result["runtime"]["a100_qualification"])
+        self.assertIn("a100_public_workload_qualification", result["missing_evidence"])
+
+    def test_grade_layout_rejects_mig_wrong_geometry_dtype_and_non_cuda(self):
+        _, package_eval, _ = self._a100_evaluation(78)
+        layout = package_eval["layout"]
+        self.assertTrue(r._a100_grader_layout(layout))
+        for change in ({"world_size": 2}, {"batch_size": 255}, {"device_type": "cpu"}, {"dtype": "torch.float32"},
+                       {"device": "NVIDIA A100-SXM4-80GB MIG 7g.80gb"}, {"device": "NVIDIA A100-SXM4-40GB"}):
+            with self.subTest(change=change):
+                self.assertFalse(r._a100_grader_layout(layout | change))
 
     def test_official_outputs_are_consumed_from_their_verified_snapshots(self):
         panel, package_eval, launch_path = self._a100_evaluation(7190)
@@ -479,12 +645,18 @@ class ReleaseTests(unittest.TestCase):
                         self._pin_freeze()
                         selected = fixture_eval("selected-fallback", self.ident, "CPU", True, 0)
                         self.config["selected_evaluation"] = selected
+                    winner_files = dict(self.config["files"], **{"policy/model_000004.pt": winner["checkpoint_sha256"],
+                                                                 "policy/meta_000004.json": winner["checkpoint_metadata_sha256"]})
+                    expected, slot = self._a100_observation(winner, winner_files)
+                    observation = r._a100_failure(self.base, expected, slot)
                     failure = write_json(self.base / f"{label}-failure.json", {
-                        "schema_version": 1, "tool": "release-audit", "status": "failed", "source_revision": "rev",
-                        "scope": r._COMPLIANCE_SCOPE, "failed_check": "synthetic package violation",
-                        "checkpoint_id": winner["checkpoint_id"], "checkpoint_sha256": winner["checkpoint_sha256"],
-                        "metadata_sha256": winner["checkpoint_metadata_sha256"] if label == "fallback" else "3" * 64,
-                        "freeze_sha256": self.config["freeze"]["receipt_sha256"],
+                        "schema_version": 1, "tool": "release-audit", "status": "failed",
+                        "scope": r._A100_FAILURE_SCOPE, "release_manifest_sha256": "3" * 64,
+                        "files": winner_files, "a100_failure": observation,
+                        "strict_cap_verified": True, "stage_ids": [winner["checkpoint_id"]],
+                        "independent_compute_by_checkpoint": {winner["checkpoint_id"]: {"flops": winner["lineage_flops"]}},
+                        **{k: v for k, v in expected.items() if k != "layout"},
+                        "metadata_sha256": winner["checkpoint_metadata_sha256"] if label == "fallback" else "4" * 64,
                     })
                     self.config["compliance_failure"] = {"receipt": str(failure), "receipt_sha256": r.sha256(failure)}
                 directory = self.base / label
@@ -499,7 +671,7 @@ class ReleaseTests(unittest.TestCase):
                 metadata = write_json(directory / self.meta_path.name, fresh_metadata)
                 log = directory / "runner.log"
                 log.write_text("independent fresh runner fixture\n", encoding="utf-8")
-                fresh = {"source_revision": "rev", "fresh_cache": True, "runner_sha256": self.config["files"]["experiment.sh"],
+                fresh = {"source_revision": "release", "fresh_cache": True, "runner_sha256": self.config["files"]["experiment.sh"],
                          "runner_log": str(log), "runner_log_sha256": r.sha256(log), "seal_sha256": r.SEAL_SHA256,
                          "stages": [{"checkpoint_id": self.ident, "checkpoint": str(model), "checkpoint_sha256": r.sha256(model),
                                      "metadata": str(metadata), "metadata_sha256": r.sha256(metadata), "layout": self.layout}]}
@@ -525,9 +697,8 @@ class ReleaseTests(unittest.TestCase):
 
                 with (patch.object(d, "build_partitions", return_value=(panels, {})),
                       patch.object(r, "build_partitions", return_value=(panels, {})),
-                      patch("scripts.diagnostics.runtime.source_revision", return_value="rev"),
+                      patch("scripts.diagnostics.runtime.source_revision", return_value="release"),
                       patch.object(d, "_official_target", return_value=(self.ident, files)),
-                      patch.object(r, "_verify_tagged_runner") as tagged_runner,
                       patch.object(d, "_official_layout", return_value=selected["layout"]),
                       patch.object(d, "_stream_sha256", wraps=d._stream_sha256) as read,
                       patch.object(d.subprocess, "run", side_effect=evaluator) as launch):
@@ -537,15 +708,15 @@ class ReleaseTests(unittest.TestCase):
                         launch.assert_not_called()
                         continue
                     if label == "false-fallback":
-                        with self.assertRaisesRegex(ValueError, "fallback lacks a bound, failed winner compliance receipt"):
+                        with self.assertRaisesRegex(ValueError, "fallback lacks a bound, failed winner A100 receipt"):
                             d._capture_eval(arguments)
                         launch.assert_not_called()
                         continue
                     result = d._capture_eval(arguments)
                     launch.assert_called_once()
-                    # Read the scored weights before and after launch, not again during authorization.
+                    # The before/after snapshots account for both reads; authorization reuses the first.
                     self.assertEqual(sum(call.args[0].name == str(model) for call in read.call_args_list), 2)
-                    tagged_runner.assert_called_once_with("rev", self.config["files"]["experiment.sh"])
+                    r._verify_tagged_runner.assert_called_with("release", self.config["files"]["experiment.sh"])
                     self.assertEqual(result["metadata_sha256"], r.sha256(metadata))
                     proof = result["reproduction_authorization_sha256"]
                     self.assertTrue(r.digest(proof))
@@ -557,7 +728,7 @@ class ReleaseTests(unittest.TestCase):
                     self.assertTrue(self._audit()["reproduced"]["official_parity_checked"])
                     with self.assertRaisesRegex(ValueError, "reproduction-only scores cannot enter paired"):
                         d._arm(directory, dict(fresh["evaluation"], checkpoint=str(model), checkpoint_id=self.ident,
-                                             run_id=label), panel, "rev")
+                                             run_id=label), panel, "release")
         self.assertEqual(len(authorizations), 3)
 
     def test_tagged_runner_compares_original_git_blob_not_working_copy(self):
@@ -565,10 +736,264 @@ class ReleaseTests(unittest.TestCase):
         revision = "a" * 40
         pin = hashlib.sha256(original).hexdigest()
         with patch.object(r.subprocess, "check_output", return_value=original) as read_git:
-            r._verify_tagged_runner(revision, pin)
+            self.verify_runner(revision, pin)
             self.assertEqual(read_git.call_args.args[0], ["git", "show", f"{revision}:runs/experiment.sh"])
             with self.assertRaisesRegex(ValueError, "packaged runner differs"):
-                r._verify_tagged_runner(revision, "b" * 64)
+                self.verify_runner(revision, "b" * 64)
+
+    def test_only_release_runner_and_declared_non_inputs_may_change_after_development(self):
+        repo = self.base / "repo"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                            "-c", "commit.gpgsign=false", *args], cwd=repo).strip()
+
+        git("init", "-q")
+        model = repo / "model.py"
+        model.write_text("original model inputs\n", encoding="utf-8")
+        git("add", model.name)
+        git("commit", "-qm", "development")
+        development = git("rev-parse", "HEAD").decode()
+        runner = repo / r.RUNNER_PATH
+        runner.parent.mkdir()
+        runner.write_text("#!/bin/bash\n", encoding="utf-8")
+        git("add", r.RUNNER_PATH)
+        git("commit", "-qm", "archive release runner")
+        release = git("rev-parse", "HEAD").decode()
+        self.verify_source(development, release, root=repo)
+        self.verify_runner(release, r.sha256(runner), root=repo)
+        with self.assertRaisesRegex(ValueError, "must descend"):
+            self.verify_source(release, development, root=repo)
+        model.write_text("changed model inputs\n", encoding="utf-8")
+        git("add", model.name)
+        git("commit", "-qm", "change executable training inputs")
+        with self.assertRaisesRegex(ValueError, "changes executable or undeclared inputs"):
+            self.verify_source(development, git("rev-parse", "HEAD").decode(), root=repo)
+
+    def _audit_stage(self, tag, step, charge, parent=None, *, mixture="v9", **flags):
+        folder = self.base / tag
+        folder.mkdir()
+        kind = "sft" if parent else "base"
+        ident = f"{kind}:{tag}:{step}"
+        model = folder / f"model_{step:06d}.pt"
+        model.write_bytes(tag.encode())
+        ledger = [] if parent is None else decision.read_object(Path(parent["metadata"]))["compute_ledger"]["stages"]
+        stage = {"stage": "sft" if parent else "base_train", "model_tag": tag, "step": step,
+                 "uid": hashlib.md5(tag.encode(), usedforsecurity=False).hexdigest(), "tokens": step * 16, "flops": charge,
+                 "mixture": {mixture if parent else "fineweb": 1},
+                 "data": {"sft" if parent else "pretrain": {"fixture": "a" * 64}}}
+        if parent:
+            stage["parent"] = parent["checkpoint_id"]
+        metadata = write_json(folder / f"meta_{step:06d}.json", {
+            "step": step, "model_config": self.metadata["model_config"],
+            "user_config": {"num_iterations": step, **({"mixture": mixture} if parent else {}), **flags},
+            "compute_ledger": {"stages": [*ledger, stage], "train_flops": sum(row["flops"] for row in ledger) + charge},
+        })
+        return {"checkpoint_id": ident, "checkpoint": str(model), "checkpoint_sha256": r.sha256(model),
+                "metadata": str(metadata), "metadata_sha256": r.sha256(metadata)}
+
+    def _audit_origin(self, archives, reference=None, cap=None, action=None):
+        trail = []
+        for pin in archives:
+            metadata = decision.read_object(Path(pin["metadata"]))
+            trail.append((pin, metadata["compute_ledger"], metadata["user_config"]))
+        terminal, ledger, _ = trail[-1]
+        action = action or ("sft" if len(trail) > 1 else "train")
+        name = terminal["checkpoint_id"].split(":")[1]
+        protocol = {key: self.seal[key] for key in ("tokenizer_sha256", "token_bytes_sha256")}
+        binding = {"schema_version": 1, "action": action, "run_id": name, "source_revision": "rev", "lock_sha256": r.SEAL_SHA256,
+                   "seed": 42, "model_config": self.metadata["model_config"], "reference_checkpoint_id": reference, "selection_bound": True}
+        binding.update(candidate="C0", layout={"device": "cpu", "dtype": "float32", "backend": "PyTorch SDPA", "world_size": 1})
+        hashes = {"manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
+        plan = {**binding, **protocol, "scope": "resolved_plan_not_execution_evidence", "effective_pt_cap_flops": cap, "stages": []}
+        if action == "sft":
+            plan["parent"] = trail[0][0] | {"lineage_flops": trail[0][1]["train_flops"]}
+        endpoints = trail if action == "train" else trail[-1:]
+        for pin, stage_ledger, flags in endpoints:
+            row = stage_ledger["stages"][-1]
+            plan["stages"].append({"checkpoint_id": pin["checkpoint_id"], "positions": row["tokens"], "flops": row["flops"],
+                                   "data": row["data"], "parent": row.get("parent"), "user_config": flags, "accumulation": 2})
+        attempt = write_json(self.base / f"{name}-attempt.json", {**hashes, "scope": "attempt_not_completion_evidence", "plan": plan})
+        result = write_json(self.base / f"{name}-result.json", {
+            **binding, **hashes, "scope": "completed_explicit_experiment_launch",
+            "runtime_layout": {"device_type": "cpu", "dtype": "torch.float32", "backend": "PyTorch SDPA", "world_size": 1},
+            "checkpoints": [pin | {"lineage_flops": stage_ledger["train_flops"]} for pin, stage_ledger, _ in endpoints],
+        })
+        record = {"checkpoint_id": terminal["checkpoint_id"], "checkpoint_sha256": terminal["checkpoint_sha256"],
+                  "checkpoint_metadata_sha256": terminal["metadata_sha256"], "lineage_flops": ledger["train_flops"],
+                  "source_and_tokenizer": protocol, "eligible": True}
+        origin = {"receipt": str(result), "receipt_sha256": r.sha256(result), "attempt": str(attempt),
+                  "attempt_sha256": r.sha256(attempt), "stages": archives}
+        return record, origin
+
+    def _reference(self, chosen, control):
+        winner, origin = chosen
+        ref, ref_origin = control
+        winner["reference_checkpoint_sha256"] = ref["checkpoint_sha256"]
+        return r._audit_reference(self.base, winner, ref, {winner["checkpoint_id"]: origin,
+                                  ref["checkpoint_id"]: ref_origin}, "rev", {}, {})
+
+    def test_reference_authenticates_equal_planned_cap_not_equal_pt_steps_or_realized_flops(self):
+        candidate = self._audit_stage("candidate", 4, 1000)
+        control = self._audit_stage("control", 5, 1050)
+        reference = self._audit_origin([control], cap=1100)
+        chosen = self._audit_origin([candidate], reference=control["checkpoint_id"], cap=1100)
+        proof = self._reference(chosen, reference)
+        self.assertEqual(proof["basis"], "same_planned_rung")
+        self.assertEqual(proof["endpoints"]["reference"]["stages"][-1]["metadata_sha256"], control["metadata_sha256"])
+        mismatched = self._audit_origin([control], cap=1110)
+        self.assertEqual(self._reference(chosen, mismatched), {"invalid_reason": "different_planned_rung"})
+        winner, origin = chosen
+        ref, ref_origin = mismatched
+        winner["reference_checkpoint_id"] = ref["checkpoint_id"]
+        for row in (winner, ref):
+            row.update(checkpoint_layout=None, receipt_sha256={}, missing_evidence=[], exclusions=[])
+        round_manifest = write_json(self.base / "round.json", {
+            "schema_version": 1, "source_revision": "rev", "panel_sha256": self.development_panel,
+            "trials": [{"origin": origin}, {"origin": ref_origin}],
+        })
+        with (patch.object(decision, "build_partitions", return_value=({"panels": {
+                  "development": {"panel_sha256": self.development_panel}, "full": {"panel_sha256": self.panel}}}, {})),
+              patch.object(decision, "_trial", side_effect=[(winner, 1), (ref, 0)]),
+              patch.object(decision, "_next_experiment", return_value={})):
+            freeze = decision._after_round(SimpleNamespace(round=round_manifest, released=self.base, run_id="freeze"))
+        self.assertEqual(freeze["selected_checkpoint"], winner["checkpoint_id"])
+        self.assertEqual(freeze["eligible_order"], [winner["checkpoint_id"], ref["checkpoint_id"]])
+        self.assertIsNone(freeze["audit_reference"])
+        self.assertEqual(freeze["audit_reference_status"], "invalid")
+        self.assertEqual(freeze["audit_reference_invalid_reason"], "different_planned_rung")
+        Path(ref_origin["attempt"]).write_text("unusable optional attempt\n", encoding="utf-8")
+        with (patch.object(decision, "build_partitions", return_value=({"panels": {
+                  "development": {"panel_sha256": self.development_panel}, "full": {"panel_sha256": self.panel}}}, {})),
+              patch.object(decision, "_trial", side_effect=[(winner, 1), (ref, 0)]),
+              patch.object(decision, "_next_experiment", return_value={})):
+            without_archive = decision._after_round(SimpleNamespace(round=round_manifest, released=self.base, run_id="freeze"))
+        self.assertEqual(without_archive["selected_checkpoint"], freeze["selected_checkpoint"])
+        self.assertEqual(without_archive["eligible_order"], freeze["eligible_order"])
+        self.assertEqual(without_archive["audit_reference_invalid_reason"], "audit_archives_unusable")
+        Path(origin["receipt"]).write_text("tampered required result\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "receipt digest mismatch"):
+            decision._trial_origin(self.base, {"origin": origin}, {}, "base", "rev", {})
+        mismatched[0]["eligible"] = False
+        self.assertIsNone(self._reference(chosen, mismatched))
+
+    def test_reference_requires_exact_archived_parent_of_sft_siblings(self):
+        base = self._audit_stage("base", 4, 1000)
+        other_base = self._audit_stage("wrong-parent", 4, 1000)
+        candidate = self._audit_stage("extra-sft", 2, 200, base)
+        control = self._audit_stage("baseline-sft", 2, 200, base, mixture="coverage")
+        wrong = self._audit_stage("wrong-sft", 2, 200, other_base)
+        winner = self._audit_origin([base, candidate], reference=control["checkpoint_id"])
+        reference = self._audit_origin([base, control])
+        self.assertEqual(self._reference(winner, reference)["basis"], "same_parent")
+        winner = self._audit_origin([base, candidate], reference=wrong["checkpoint_id"])
+        self.assertEqual(self._reference(winner, self._audit_origin([other_base, wrong])), {"invalid_reason": "different_parent"})
+        candidate_path = Path(candidate["checkpoint"])
+        candidate_path.write_bytes(b"changed archived stage")
+        self.assertEqual(self._reference(winner, self._audit_origin([other_base, wrong])),
+                         {"invalid_reason": "audit_archives_unusable"})
+
+    def test_equal_rung_does_not_authenticate_a_different_sft_roster(self):
+        pa = self._audit_stage("base-a", 4, 1000)
+        pb = self._audit_stage("base-b", 5, 1050)
+        a = self._audit_stage("v9", 2, 200, pa)
+        b = self._audit_stage("coverage", 2, 200, pb, mixture="coverage")
+        chosen = self._audit_origin([pa, a], reference=b["checkpoint_id"], cap=1100, action="train")
+        self.assertEqual(self._reference(chosen, self._audit_origin([pb, b], cap=1100, action="train")),
+                         {"invalid_reason": "different_matched_controls"})
+
+    def test_audit_preflight_rejects_tokenizer_scorer_layout_and_no_pair_before_launch(self):
+        from scripts.diagnostics.diagnosis import fixed_source_sha256
+
+        audit_panel, suite, _ = self._full_evaluation_fixture()
+        panels = {"panels": {"audit": audit_panel, "development": {"panel_sha256": self.development_panel}}}
+        files = {"checkpoint": self.model_path, "metadata": self.meta_path, "tokenizer": self.tokenizer / "tokenizer.pkl",
+                 "token_bytes": self.tokenizer / "token_bytes.pt"}
+        layout = {"batch_size": 256, "world_size": 1, "device": "cpu:x", "backend": "PyTorch SDPA", "dtype": "torch.float32"}
+        trial = self.freeze["trials"][0]
+        protocol = r._scorer_protocol(decision._snapshot(files), fixed_source_sha256())
+        reference = "base:reference:4"
+        trial.update(checkpoint_layout=layout, source_and_tokenizer=protocol, origin_receipt_sha256="1" * 64,
+                     reference_checkpoint_id=reference, reference_checkpoint_sha256="3" * 64)
+        control = dict(trial, checkpoint_id=reference, checkpoint_sha256="3" * 64, checkpoint_metadata_sha256="4" * 64,
+                       origin_receipt_sha256="2" * 64)
+        self.freeze["trials"].append(control)
+        self.freeze["eligible_order"].append(reference)
+        endpoints = {role: {"receipt_sha256": row["origin_receipt_sha256"], "attempt_sha256": "5" * 64,
+                            "stages": [{"checkpoint_id": row["checkpoint_id"], "checkpoint_sha256": row["checkpoint_sha256"],
+                                        "metadata_sha256": row["checkpoint_metadata_sha256"]}]}
+                     for role, row in (("candidate", trial), ("reference", control))}
+        self.freeze.update(audit_reference=reference, audit_reference_status="authenticated_pair",
+                           audit_reference_evidence={"checkpoint_id": reference, "basis": "same_planned_rung", "endpoints": endpoints})
+        args = SimpleNamespace(execute=True, isolated_offline=True, world_size=1, model=self.ident, submission=None,
+                               checkpoint_id=None, suite=suite, released=suite, panel="audit", freeze=self.freeze_path,
+                               expect_checkpoint_sha256=r.sha256(self.model_path), run_id="audit", device_type="cpu", output=None,
+                               summary=self.base / "audit-summary", rows=self.base / "audit-rows", stdout=self.base / "audit.log")
+        with (patch.object(decision, "build_partitions", return_value=(panels, {})),
+              patch("scripts.diagnostics.runtime.source_revision", return_value="rev"),
+              patch.object(decision, "_official_target", return_value=(self.ident, files)),
+              patch.object(decision, "_official_layout", return_value=layout),
+              patch.object(decision.subprocess, "run", return_value=SimpleNamespace(returncode=99)) as launch):
+            def capture():
+                self._pin_freeze()
+                args.freeze_sha256 = r.sha256(self.freeze_path)
+                decision._capture_eval(args)
+
+            for field in ("tokenizer_sha256", "token_bytes_sha256", "scorer_sources_sha256"):
+                trial["source_and_tokenizer"] = protocol | {field: "f" * 64}
+                with self.assertRaisesRegex(ValueError, "scorer or tokenizer differs"):
+                    capture()
+            trial["source_and_tokenizer"] = protocol
+            trial["checkpoint_layout"] = dict(layout, world_size=2)
+            with self.assertRaisesRegex(ValueError, "checkpoint or layout is not"):
+                capture()
+            trial["checkpoint_layout"] = layout
+            edge = self.freeze.pop("audit_reference_evidence")
+            with self.assertRaisesRegex(ValueError, "no authenticated pair"):
+                capture()
+            self.freeze["audit_reference_evidence"] = edge
+            endpoints["reference"]["stages"][0]["metadata_sha256"] = "f" * 64
+            with self.assertRaisesRegex(ValueError, "frozen audit archive differs"):
+                capture()
+            endpoints["reference"]["stages"][0]["metadata_sha256"] = control["checkpoint_metadata_sha256"]
+            launch.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "official evaluator exited 99"):
+                capture()
+            launch.assert_called_once()
+
+    def test_post_freeze_d07_receipts_are_not_a_development_ranking_input(self):
+        request = {"checkpoint_id": self.ident, "checkpoint_sha256": r.sha256(self.model_path), "run_id": "ranking",
+                   "evidence": {"release-audit": {"status": "failed", "scope": r._A100_FAILURE_SCOPE}}}
+        with self.assertRaisesRegex(ValueError, "unknown diagnostic evidence slot"):
+            decision._trial(self.base, request, "rev", {}, {})
+        round_manifest = write_json(self.base / "round.json", {
+            "schema_version": 1, "source_revision": "rev", "panel_sha256": self.development_panel,
+            "trials": [request], "runner_smoke": {"status": "failed"},
+        })
+        with (patch.object(decision, "build_partitions", return_value=({"panels": {
+                  "development": {"panel_sha256": self.development_panel}, "full": {"panel_sha256": self.panel}}}, {})),
+              self.assertRaisesRegex(ValueError, "not a development ranking input")):
+            decision._after_round(SimpleNamespace(round=round_manifest, released=self.base, run_id="ranking"))
+
+    def test_next_eligible_is_the_only_freezable_named_fallback(self):
+        ids = ["base:winner:4", "base:runner-up:4", "base:third:4"]
+        rows = [{"checkpoint_id": ident, "eligible": True, "lineage_flops": 1000, "reference_checkpoint_id": None,
+                 "checkpoint_layout": None, "receipt_sha256": {}, "missing_evidence": [], "exclusions": []} for ident in ids]
+        for fallback, expected in ((ids[2], None), (ids[1], ids[1])):
+            with self.subTest(fallback=fallback):
+                request = write_json(self.base / "round.json", {
+                    "schema_version": 1, "source_revision": "rev", "panel_sha256": self.development_panel,
+                    "trials": [{} for _ in rows], "compliance_fallback_checkpoint": fallback,
+                })
+                with (patch.object(decision, "build_partitions", return_value=({"panels": {
+                          "development": {"panel_sha256": self.development_panel}, "full": {"panel_sha256": self.panel}}}, {})),
+                      patch.object(decision, "_trial", side_effect=list(zip(rows, (.9, .7, .6), strict=True))),
+                      patch.object(decision, "_next_experiment", return_value={})):
+                    freeze = decision._after_round(SimpleNamespace(round=request, released=self.base, run_id="freeze"))
+                self.assertEqual(freeze["eligible_order"], ids)
+                self.assertEqual(freeze["selected_checkpoint"], ids[0])
+                self.assertEqual(freeze["compliance_fallback_checkpoint"], expected)
 
     def test_closed_form_rollout_matches_independent_exact_loop(self):
         from nanochat.compute import generation_flops

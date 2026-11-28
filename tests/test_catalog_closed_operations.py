@@ -104,7 +104,7 @@ class ClosedOperations(unittest.TestCase):
         self.assertTrue(keep_closed_magicoder(positive, positive))
         self.assertFalse(keep_remaining_magicoder(positive, positive))
         wrong = conversation(CALENDAR, CALENDAR_ANSWER.replace('and (y % 100 != 0 or y % 400 == 0)', 'and y % 400 == 0'))
-        self.assertIsNone(closed_magicoder_contract(wrong))  # both displayed examples still agree
+        self.assertIsNone(closed_magicoder_contract(wrong))  # The incorrect rule still passes both displayed examples.
         self.assertFalse(keep_closed_magicoder(wrong, wrong))
         self.assertTrue(keep_remaining_magicoder(wrong, wrong))
         extra_leap_year = conversation(CALENDAR, CALENDAR_ANSWER.replace('\n```', ' or y % 400 == 201\n```'))

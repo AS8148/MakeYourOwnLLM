@@ -184,7 +184,7 @@ def _flip(left, right):
 
 
 def _training_origin(base, slot, arm, recipe, revision, cache):
-    """Read the runner evidence that binds an archived score to its actual paid stages."""
+    """Verify which training stages and charges produced the checkpoint behind an archived score."""
     from .release import SEAL_SHA256
 
     result = official._cached_receipt(base, slot, cache)
@@ -210,7 +210,7 @@ def _training_origin(base, slot, arm, recipe, revision, cache):
     with strata._cpu_offline_imports():
         from scripts.experiment import _model
 
-        expected_config, _, _, nominal_decay = _model(recipe)  # Canonical runner geometry; no checkpoint or model forward.
+        expected_config, _, _, nominal_decay = _model(recipe)  # Resolve the runner's graph without a checkpoint or forward pass.
     runtime = result["runtime_layout"]
     layout, actual_seed = result["layout"], result["seed"]
     require(type(actual_seed) is int and count(layout["world_size"]) and layout["world_size"] > 0
@@ -242,7 +242,7 @@ def _training_origin(base, slot, arm, recipe, revision, cache):
             raw_decay = flags.get("weight_decay")
             if flags.get("matrix_optimizer", "muon") == "muon":
                 checks["runner_scaled_muon_decay"] = raw_decay == nominal_decay
-                skip = skip | {"weight_decay"}  # Compare the native shape-adjusted policy, not raw knobs.
+                skip = skip | {"weight_decay"}  # Each graph has its own verified shape-adjusted decay.
         controls.append({"stage": kind, "data": stage["data"], "positions": stage["positions"], "accumulation": accum,
                          "policy": {k: v for k, v in flags.items() if k not in skip}})
         if index == scored[0]:

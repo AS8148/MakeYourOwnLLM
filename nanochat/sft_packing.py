@@ -17,7 +17,10 @@ def sft_data_generator_bos_bestfit(
     split, dataset, tokenizer, *, seq_len, microbatch, rank, world_size,
     accumulation, num_iterations, device, state, buffer_size=100,
 ):
-    """Pack whole rendered conversations, pad if none fits, and shift targets and mask."""
+    """Pack whole rendered conversations and pad the row when none fits.
+
+    Shift the targets and loss mask by one position relative to the inputs.
+    """
     assert split in {"train", "val"}, "split must be 'train' or 'val'"
     dataset_size = len(dataset)
     assert dataset_size > 0
@@ -86,7 +89,7 @@ def sft_data_generator_bos_bestfit(
         np.copyto(inputs.numpy(), batch_array[:, :-1], casting="unsafe")
         target_array = targets.numpy()
         np.copyto(target_array, batch_array[:, 1:])
-        # Shift the mask with Y so the first padding zero masks that transition.
+        # The first padding zero masks the target at the transition into padding.
         ignored = np.asarray(mask_rows, dtype=np.bool_)[:, 1:]
         np.logical_not(ignored, out=ignored)
         np.copyto(target_array, np.int64(-1), where=ignored)

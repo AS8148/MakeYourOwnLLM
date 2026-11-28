@@ -1,4 +1,4 @@
-"""Tiny post-admission integration; synthetic artifacts are never launch evidence."""
+"""Exercise the training chain after admission with synthetic artifacts."""
 
 from dataclasses import asdict
 from hashlib import sha256
@@ -75,7 +75,7 @@ def _fixture(base):
     return tokenizer, pins
 
 
-def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer):
+def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer, save_every=-1):
     from nanochat.gpt import GPT, build_model_config, model_architecture_argv
 
     architecture = dict(depth=12, aspect_ratio=4, head_dim=12, max_seq_len=CONTEXT,
@@ -98,7 +98,7 @@ def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer):
         plan, "base", tag=PT_TAG, steps=PT_STEPS, **layout, architecture=model_architecture_argv(**architecture),
         flags=dict(model_tag=PT_TAG, seed=SEED, mixture=f"{PT_SOURCE}:1", warmup_steps=0,
                    eval_every=PT_STEPS, eval_tokens=CONTEXT, sample_every=-1, **matrix_policy),
-        data={"pretrain": pins["pretrain"]},
+        data={"pretrain": pins["pretrain"]}, save_every=save_every,
     )
     sft = experiment._training_stage(
         plan, "sft", tag=SFT_TAG, steps=SFT_STEPS, **layout, parent=pt["checkpoint_id"],
@@ -162,7 +162,7 @@ class Step4TrainingChainTest(unittest.TestCase):
         self.assertEqual(totals["padded_input_positions"], positions)
         self.assertEqual(totals["padded_target_positions"], positions)
         if prefetch:
-            # The cap flags the last consumed batch. The extra fetched batch never joins that boundary.
+            # The cap marks the last consumed batch, before the extra prefetched batch.
             self.assertEqual(rank["first_stop_flag_batch"], batches)
             self.assertEqual(stream["stock_sft_completed_loop_steps_inferred"], steps)
             self.assertEqual(set(digests) - keys, {str(batches + 1)})
@@ -306,6 +306,35 @@ class Step4TrainingChainTest(unittest.TestCase):
     def test_adamw_pt_to_fresh_sft(self):
         self._assert_stock_pt_to_sft(None, tuple(range(12)), matrix_optimizer="adamw")
 
+    def test_scheduled_pt_interior_is_saved_without_an_extra_consumed_seal(self):
+        with TemporaryDirectory(prefix="nanochat-pt-interior-") as tmp:
+            root = Path(tmp).resolve()
+            base, evidence = root / "cache", root / "evidence"
+            evidence.mkdir()
+            with patch.dict(os.environ, ENV | {"NANOCHAT_BASE_DIR": str(base), "XDG_CACHE_HOME": str(root / "xdg")}):
+                tokenizer, pins = _fixture(base)
+                plan = _plan(base, evidence, tokenizer.get_vocab_size(), pins, None,
+                             matrix_optimizer="muon", save_every=1)
+                stage = plan["stages"][0]
+                plan["stages"] = [stage]
+                _write(evidence / "recipe.json", {"status": "passed",
+                       "exposure": {"status": "passed", "pretrain_weights": [[PT_SOURCE, 1.0]]}})
+                (terminal,) = experiment._train_action(plan, {"sft": {"recipe": "locked-aliases"}},
+                                                       experiment.ROOT, experiment._environment(plan), base, evidence, {})
+                files = base / "base_checkpoints" / PT_TAG
+                self.assertTrue((files / "model_000001.pt").is_file())
+                meta = _read(files / "meta_000001.json")
+                self.assertEqual((meta["step"], meta["user_config"]["num_iterations"]), (1, PT_STEPS))
+                self.assertEqual(meta["compute_ledger"]["train_flops"], stage["flops"] // PT_STEPS)
+                self.assertEqual(terminal["lineage_flops"], stage["flops"])
+                self.assertEqual(terminal["checkpoint_id"], f"base:{PT_TAG}:{PT_STEPS}")
+                consumed = list((evidence / "base-consumed").glob("*.json"))
+                self.assertEqual([path.name for path in consumed], [f"consumed_base_{PT_STEPS:06d}_rank0.json"])
+                receipt = _read(consumed[0])
+                self.assertEqual((receipt["start_step"], receipt["completed_step"]), (0, PT_STEPS))
+                self.assertEqual(len(receipt["batch_digests"]), PT_STEPS * ACCUMULATION)
+                self.assertEqual(receipt["checkpoint_model_sha256"], terminal["checkpoint_sha256"])
+
     def _assert_stock_pt_to_sft(self, topology, owners, first_pass_slots=None, visit_counts=None, *, matrix_optimizer="muon"):
         threads = torch.get_num_threads()
         torch.set_num_threads(1)
@@ -320,7 +349,7 @@ class Step4TrainingChainTest(unittest.TestCase):
                 env = experiment._environment(plan)
                 verified = evidence / "recipe.json"
                 _write(verified, {"status": "passed", "exposure": {"status": "passed", "pretrain_weights": [[PT_SOURCE, 1.0]]}})
-                # Start after admission; the resolver still rejects this fixture as a real launch.
+                # This test starts after admission. A real launch must reject the fixture's lock.
                 with self.assertRaisesRegex(ValueError, "active focused recipe lock"):
                     experiment.resolve(dict(schema_version=1, run_id=RUN_ID, action="prepare", workers=1, prepare_rl=False,
                                             cache_dir=str(base), evidence_dir=str(evidence), lock_sha256=_digest(verified)),
