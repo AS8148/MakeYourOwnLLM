@@ -53,11 +53,11 @@ parser.add_argument("--source", type=str, default="base", help="where to load th
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--output-tag", type=str, default=None, help="tag of the output checkpoint directory (default: same as --model-tag)")
-parser.add_argument("--load-optimizer", type=int, default=1, help="warm-start optimizer from pretrained checkpoint (0=no, 1=yes)")
+parser.add_argument("--load-optimizer", type=int, default=1, help="load parent optimizer state and group settings, keeping SFT learning rates (0=no, 1=yes)")
 # Training horizon
-parser.add_argument("--num-iterations", type=int, default=-1, help="stop after this many steps (-1 = one full pass over the mixture; never more than one pass)")
+parser.add_argument("--num-iterations", type=int, default=-1, help="requested step cap (-1 = mixture-driven stop; prefetch can stop accumulation-one runs a step early)")
 # Batch sizes (default: inherit from pretrained checkpoint)
-parser.add_argument("--max-seq-len", type=int, default=None, help="max context length (default: inherit from pretrain)")
+parser.add_argument("--max-seq-len", type=int, default=None, help="SFT sequence length (2 to the parent model context; default: inherit from parent)")
 parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain)")
 parser.add_argument("--batch-size", type=int, default=None, help="sequences per optimization step, each of --max-seq-len tokens (default: inherit from pretrain)")
 # Optimization (default: inherit from pretrained checkpoint)
@@ -69,10 +69,10 @@ parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of it
 parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR as fraction of initial LR")
 # Evaluation and checkpointing
-parser.add_argument("--eval-every", type=int, default=200, help="evaluate val bpb every N steps (-1 = disable)")
-parser.add_argument("--eval-tokens", type=int, default=10*524288, help="number of tokens to evaluate val loss on")
+parser.add_argument("--eval-every", type=int, default=200, help="evaluate internal validation BPB every N steps (nonpositive = terminal only)")
+parser.add_argument("--eval-tokens", type=int, default=10*524288, help="packed positions per validation BPB pass, rounded down to a whole distributed microbatch")
 parser.add_argument("--val-every", type=int, default=0, help="score on the validation suite every N steps (0 = only at the end, -1 = never)")
-parser.add_argument("--val-max-problems", type=int, default=400, help="number of validation-suite problems used during training (random subset)")
+parser.add_argument("--val-max-problems", type=int, default=400, help="greedy validation suite subset size (fixed seed; nonpositive = use all)")
 parser.add_argument("--val-suite", type=str, default="data/val", help="validation suite directory")
 parser.add_argument("--save-every", type=int, default=-1, help="save a checkpoint every N steps (-1 = only at the end)")
 # Data mixture
@@ -110,25 +110,33 @@ parent_ledger = ledger_from_meta(meta)
 print0(f"Parent checkpoint training compute: {parent_ledger['train_flops']:.3e} FLOPs ({100 * parent_ledger['train_flops'] / TOTAL_BUDGET_FLOPS:.1f}% of budget)")
 
 # Inherit training hyperparameters from pretrained checkpoint (None = inherit, explicit value = override)
+def _inherit_parent_arg(name, fallback, source):
+    arg_val = getattr(args, name)
+    parent_val = source.get(name)
+    if arg_val is None:
+        resolved = parent_val if parent_val is not None else fallback
+        setattr(args, name, resolved)
+        print0(f"Inherited {name}={resolved} from parent checkpoint")
+    elif parent_val is not None and arg_val != parent_val:
+        print0(f"NOTE: --{name.replace('_', '-')}={arg_val} overrides parent value of {parent_val}")
+    else:
+        print0(f"Using {name}={arg_val}")
+
+
+parent_context = model.config.sequence_len
+_inherit_parent_arg("max_seq_len", parent_context, meta)
+if not 2 <= args.max_seq_len <= parent_context:
+    parser.error(f"--max-seq-len must be between 2 and the parent model context ({parent_context}); got {args.max_seq_len}")
+
 pretrain_user_config = meta.get("user_config", {})
 for name, fallback, source in [
-    ("max_seq_len",       meta.get("model_config", {}).get("sequence_len", 2048), meta),
     ("device_batch_size", 32,    meta),
     ("batch_size",        meta.get("total_batch_size", 524288) // meta.get("max_seq_len", 1024), meta), # sequences per step
     ("embedding_lr",      0.3,   pretrain_user_config),
     ("unembedding_lr",    0.004, pretrain_user_config),
     ("matrix_lr",         0.02,  pretrain_user_config),
 ]:
-    arg_val = getattr(args, name)
-    pretrain_val = source.get(name)
-    if arg_val is None:
-        resolved = pretrain_val if pretrain_val is not None else fallback
-        setattr(args, name, resolved)
-        print0(f"Inherited {name}={resolved} from pretrained checkpoint")
-    elif pretrain_val is not None and arg_val != pretrain_val:
-        print0(f"NOTE: --{name.replace('_', '-')}={arg_val} overrides pretrained value of {pretrain_val}")
-    else:
-        print0(f"Using {name}={arg_val}")
+    _inherit_parent_arg(name, fallback, source)
 
 orig_model = model
 model = torch.compile(model, dynamic=False)
@@ -146,13 +154,11 @@ print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {
 token_bytes = get_token_bytes(device=device)
 
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
-# Note that pretraining ramps weight_decay to zero by end of pretraining, so SFT continues with zero
+# Fresh SFT uses zero Muon decay; warm-start can carry the parent's saved decay.
 optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=0.0)
 
-# Optionally warm-start optimizer from pretrained checkpoint (momentum buffers etc.)
-# Note: load_state_dict overwrites param_group metadata (LRs, betas, etc.) with the
-# pretrained values. Since pretraining warmdown brings LRs to ~0, we must save and
-# restore our fresh SFT LRs after loading.
+# Warm-start loads both optimizer state and parameter-group settings from the parent.
+# Keep the fresh SFT group LRs instead of the parent's scheduled LRs.
 base_dir = get_base_dir()
 if args.load_optimizer:
     optimizer_data = load_optimizer_state(args.source, device, rank=ddp_rank, model_tag=args.model_tag, step=args.model_step)
@@ -162,9 +168,10 @@ if args.load_optimizer:
         del optimizer_data
         for group, base_lr in zip(optimizer.param_groups, base_lrs):
             group["lr"] = base_lr
-        print0("Loaded optimizer state from pretrained checkpoint (momentum buffers only, LRs reset)")
+        # Keep the log prefix used by the experiment runner's warm-start check.
+        print0(f"Loaded optimizer state from pretrained checkpoint (source={args.source}; saved state and group settings loaded, SFT LRs restored)")
     else:
-        print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer (slightly worse)")
+        print0("WARNING: optimizer checkpoint not found, starting with fresh optimizer")
 
 # GradScaler for fp16 training (bf16/fp32 don't need it)
 scaler = torch.amp.GradScaler() if COMPUTE_DTYPE == torch.float16 else None
@@ -179,7 +186,7 @@ for group in optimizer.param_groups:
 # SFT data mixture and DataLoader
 train_dataset, val_dataset, mixture_desc = build_sft_mixture(args.mixture)
 print0(f"Training mixture: {len(train_dataset):,} rows: {mixture_desc}")
-print0(f"Held-out val mixture (for val bpb): {len(val_dataset):,} rows")
+print0(f"Internal validation mixture (for BPB): {len(val_dataset):,} rows")
 
 # Validation-suite scoring (greedy decoding) for checkpoint selection
 val_items = []
@@ -245,6 +252,12 @@ if args.consumed_receipts is not None:
 while True:
     flops_so_far = num_flops_per_token * total_batch_size * step
     measured = telemetry is not None and telemetry.begin(step)
+
+    # The stop flag includes the prefetched batch. This can undershoot an
+    # explicit cap by one update at accumulation 1, or finish an accumulation
+    # window after nominal roster exhaustion. The runner requires accumulation
+    # >= 2 and the exact saved endpoint. Changing this boundary or the LR
+    # progress below requires requalifying emitted and consumed exposure.
 
     # Synchronize last_step across all ranks to avoid hangs in the distributed setting
     if ddp:

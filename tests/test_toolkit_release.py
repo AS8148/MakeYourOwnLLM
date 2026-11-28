@@ -142,7 +142,7 @@ class ReleaseTests(unittest.TestCase):
         return expected, {"receipt": str(path), "receipt_sha256": r.sha256(path)}
 
     def _pin_independent_charge(self):
-        charge = 64 * 204
+        charge = 64 * 252
         ledger = self.metadata["compute_ledger"]
         ledger["train_flops"] = ledger["stages"][0]["flops"] = charge
         write_json(self.meta_path, self.metadata)
@@ -154,9 +154,9 @@ class ReleaseTests(unittest.TestCase):
             "schema_version": 1, "tool": "runtime", "source_revision": "rev", "status": "ok",
             "checkpoint": {"stage": "base", "tag": "frozen", "step": 4, "model_sha256": model_sha, "meta_sha256": meta_sha},
             "model": {"config": self.metadata["model_config"], "official_matmul_parameters": 2, "windows_left_distance": [4]},
-            "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 816,
+            "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 1008,
                         "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
-            "ledger_semantics": {"stage_flops_per_padded_position": 204},
+            "ledger_semantics": {"stage_flops_per_padded_position": 252},
         })
         self.config["stages"] = [{"checkpoint_id": self.ident, "checkpoint_sha256": model_sha, "metadata_sha256": meta_sha,
                                   "layout": self.layout, "estimator": {"receipt": str(estimator), "receipt_sha256": r.sha256(estimator)}}]
@@ -279,19 +279,21 @@ class ReleaseTests(unittest.TestCase):
 
     def test_ledger_cost_must_match_checkpoint_graph_estimator(self):
         model_sha, meta_sha = r.sha256(self.model_path), r.sha256(self.meta_path)
-        rate = write_json(self.base / "runtime-estimator.json", {
-            "schema_version": 1, "tool": "runtime", "source_revision": "rev", "status": "ok",
-            "checkpoint": {"stage": "base", "tag": "frozen", "step": 4, "model_sha256": model_sha, "meta_sha256": meta_sha},
-            "model": {"config": self.metadata["model_config"], "official_matmul_parameters": 2, "windows_left_distance": [4]},
-            "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 816,
-                        "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
-            "ledger_semantics": {"stage_flops_per_padded_position": 204},
-        })
-        self.config["stages"] = [{"checkpoint_id": self.ident, "layout": self.layout,
-                                  "checkpoint_sha256": model_sha, "metadata_sha256": meta_sha,
-                                  "estimator": {"receipt": str(rate), "receipt_sha256": r.sha256(rate)}}]
-        with self.assertRaisesRegex(ValueError, "declared training FLOPs differ"):
-            self._audit()
+        for unit, error in ((204, "invalid independently observed estimator"), (252, "declared training FLOPs differ")):
+            with self.subTest(unit=unit):
+                rate = write_json(self.base / "runtime-estimator.json", {
+                    "schema_version": 1, "tool": "runtime", "source_revision": "rev", "status": "ok",
+                    "checkpoint": {"stage": "base", "tag": "frozen", "step": 4, "model_sha256": model_sha, "meta_sha256": meta_sha},
+                    "model": {"config": self.metadata["model_config"], "official_matmul_parameters": 2, "windows_left_distance": [4]},
+                    "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 4 * unit,
+                                "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
+                    "ledger_semantics": {"stage_flops_per_padded_position": unit},
+                })
+                self.config["stages"] = [{"checkpoint_id": self.ident, "layout": self.layout,
+                                          "checkpoint_sha256": model_sha, "metadata_sha256": meta_sha,
+                                          "estimator": {"receipt": str(rate), "receipt_sha256": r.sha256(rate)}}]
+                with self.assertRaisesRegex(ValueError, error):
+                    self._audit()
 
     def test_extra_policy_and_symlink_reject_artifact(self):
         extra = self.policy / "model_000005.pt"
@@ -853,8 +855,9 @@ class ReleaseTests(unittest.TestCase):
             "schema_version": 1, "source_revision": "rev", "panel_sha256": self.development_panel,
             "trials": [{"origin": origin}, {"origin": ref_origin}],
         })
-        with (patch.object(decision, "build_partitions", return_value=({"panels": {
-                  "development": {"panel_sha256": self.development_panel}, "full": {"panel_sha256": self.panel}}}, {})),
+        panels = {"panels": {"development": {"panel_sha256": self.development_panel},
+                             "full": {"panel_sha256": self.panel}, "audit": {"panel_sha256": "a" * 64}}}
+        with (patch.object(decision, "build_partitions", return_value=(panels, {})),
               patch.object(decision, "_trial", side_effect=[(winner, 1), (ref, 0)]),
               patch.object(decision, "_next_experiment", return_value={})):
             freeze = decision._after_round(SimpleNamespace(round=round_manifest, released=self.base, run_id="freeze"))
@@ -864,8 +867,7 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(freeze["audit_reference_status"], "invalid")
         self.assertEqual(freeze["audit_reference_invalid_reason"], "different_planned_rung")
         Path(ref_origin["attempt"]).write_text("unusable optional attempt\n", encoding="utf-8")
-        with (patch.object(decision, "build_partitions", return_value=({"panels": {
-                  "development": {"panel_sha256": self.development_panel}, "full": {"panel_sha256": self.panel}}}, {})),
+        with (patch.object(decision, "build_partitions", return_value=(panels, {})),
               patch.object(decision, "_trial", side_effect=[(winner, 1), (ref, 0)]),
               patch.object(decision, "_next_experiment", return_value={})):
             without_archive = decision._after_round(SimpleNamespace(round=round_manifest, released=self.base, run_id="freeze"))
@@ -980,14 +982,15 @@ class ReleaseTests(unittest.TestCase):
         ids = ["base:winner:4", "base:runner-up:4", "base:third:4"]
         rows = [{"checkpoint_id": ident, "eligible": True, "lineage_flops": 1000, "reference_checkpoint_id": None,
                  "checkpoint_layout": None, "receipt_sha256": {}, "missing_evidence": [], "exclusions": []} for ident in ids]
+        panels = {"panels": {"development": {"panel_sha256": self.development_panel},
+                             "full": {"panel_sha256": self.panel}, "audit": {"panel_sha256": "a" * 64}}}
         for fallback, expected in ((ids[2], None), (ids[1], ids[1])):
             with self.subTest(fallback=fallback):
                 request = write_json(self.base / "round.json", {
                     "schema_version": 1, "source_revision": "rev", "panel_sha256": self.development_panel,
                     "trials": [{} for _ in rows], "compliance_fallback_checkpoint": fallback,
                 })
-                with (patch.object(decision, "build_partitions", return_value=({"panels": {
-                          "development": {"panel_sha256": self.development_panel}, "full": {"panel_sha256": self.panel}}}, {})),
+                with (patch.object(decision, "build_partitions", return_value=(panels, {})),
                       patch.object(decision, "_trial", side_effect=list(zip(rows, (.9, .7, .6), strict=True))),
                       patch.object(decision, "_next_experiment", return_value={})):
                     freeze = decision._after_round(SimpleNamespace(round=request, released=self.base, run_id="freeze"))
@@ -998,13 +1001,15 @@ class ReleaseTests(unittest.TestCase):
     def test_closed_form_rollout_matches_independent_exact_loop(self):
         from nanochat.compute import generation_flops
 
-        windows, width, matmuls = [0, 1, 7, 64, 1024], 16, 213
-        model = {"config": {"n_embd": width}, "official_matmul_parameters": matmuls,
+        windows, width, matmuls = [-1, 0, 1, 7, 64, 1024], 16, 213
+        model = {"config": {"n_embd": width, "sequence_len": 1024}, "official_matmul_parameters": matmuls,
                  "windows_left_distance": windows}
+        def active_keys(context):
+            return context + sum(min(w, context) for w in (1, 2, 8, 65, 1024))
         baseline = SimpleNamespace(
             estimate_prefill_flops=lambda n: 2 * matmuls * n
-                         + 4 * width * sum(min(w, t) for w in windows for t in range(1, n + 1)),
-            estimate_decode_flops=lambda n: 2 * matmuls + 4 * width * sum(min(w, n) for w in windows),
+                         + 4 * width * sum(active_keys(t) for t in range(1, n + 1)),
+            estimate_decode_flops=lambda n: 2 * matmuls + 4 * width * active_keys(n),
         )
         for prompt in (1, 6, 7, 64, 1000):
             for steps in (0, 1, 7, 64, 256):

@@ -166,8 +166,23 @@ class RuntimeTests(unittest.TestCase):
         calls = report["counts"]["prefill"]["sdpa_calls"]
         self.assertEqual([call["logical_query_key_pairs"] for call in calls], [11, 21])
         self.assertEqual(report["counts"]["decode"]["sdpa_calls"][0]["k"][-2], 2)
-        self.assertGreater(report["counts"]["prefill"]["shape_dense_attention_flops"],
-                           report["counts"]["prefill"]["logical_attention_flops_including_current"])
+        counts = report["counts"]
+        projection = 2 * model.num_matmul_params()
+        qkav = 4 * model.config.n_embd
+        rate = 3 * (projection + qkav * (2 + model.config.sequence_len))
+        self.assertEqual(report["ledger_semantics"]["stage_flops_per_padded_position"], rate)
+        self.assertEqual(counts["train"]["official_estimate_flops"], 6 * rate)
+        self.assertEqual(counts["prefill"]["logical_attention_flops_including_current"], qkav * (11 + 21))
+        self.assertEqual(counts["prefill"]["official_estimate_flops"], 6 * projection + qkav * (11 + 21))
+        self.assertEqual(counts["decode"]["logical_attention_flops_including_current"], qkav * (2 + 4))
+        self.assertEqual(counts["decode"]["official_estimate_flops"], projection + qkav * (2 + 4))
+        for phase, projections in (("train", 18 * projection), ("prefill", 6 * projection), ("decode", projection)):
+            with self.subTest(phase=phase):
+                count = counts[phase]
+                self.assertEqual(count["short_shape_reconciled_estimate_flops"],
+                                 projections + count["shape_dense_attention_flops"])
+        self.assertGreater(counts["prefill"]["shape_dense_attention_flops"],
+                           counts["prefill"]["logical_attention_flops_including_current"])
 
     def test_checkpoint_receipt_binds_loaded_inputs_and_rejects_replacement(self):
         with TemporaryDirectory() as tmp:

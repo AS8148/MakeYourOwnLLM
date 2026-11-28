@@ -20,8 +20,9 @@ from scripts.diagnostics import decision, probes, release, rl_accounting as acco
 class FullRLAccountingTest(unittest.TestCase):
     CONFIG = {"sequence_len": 24, "n_embd": 8, "n_head": 2, "n_layer": 2}
     WINDOWS = [4, 24]
+    ATTENDED_KEYS = (5, 24)
     WEIGHTS = 120
-    UNIT = 6 * WEIGHTS + 12 * CONFIG["n_embd"] * sum(WINDOWS)
+    UNIT = 6 * WEIGHTS + 12 * CONFIG["n_embd"] * sum(ATTENDED_KEYS)
     STEPS, WORLD = 35, 2
     SAVE_EVERY = 34
 
@@ -98,7 +99,7 @@ class FullRLAccountingTest(unittest.TestCase):
 
     def generation_charge(self, prompt, decode):
         def count_token(context):
-            return 2 * self.WEIGHTS + 4 * self.CONFIG["n_embd"] * sum(min(w, context) for w in self.WINDOWS)
+            return 2 * self.WEIGHTS + 4 * self.CONFIG["n_embd"] * sum(min(w, context) for w in self.ATTENDED_KEYS)
 
         return (sum(count_token(s) for s in range(1, prompt + 1))
                 + 16 * sum(count_token(s) for s in range(prompt + 1, prompt + decode + 1)))

@@ -91,6 +91,9 @@ class DecisionTests(unittest.TestCase):
                     {"stage": "base_train", "model_tag": tag, "step": 2, "flops": flops,
                      "data": {"pretrain": {"fineweb": "a" * 64}}}]}}
 
+    def _seed_meta(self, tag, seed, **flags):
+        return self._base_meta(tag) | {"user_config": {"seed": seed, "resume_from_step": -1, "init_from": None} | flags}
+
     def _arm(self, tag, outcome, stage="base", metadata=None, swap_during_launch=False, full_authorization=None,
              strata_plan=None, row_changes=None, tokenizer_bytes=b"toy tokenizer pin", eval_expectations=None, tokenizer_link=False):
         directory = self.root / tag
@@ -268,8 +271,10 @@ class DecisionTests(unittest.TestCase):
     def test_seed_coupling_reuses_items_and_correct_macro_weights(self):
         changed = lambda s, j: s == "math/arithmetic" and j == 0
         receipt = self._pair([
-            {"seed": 42, "reference": self._arm("ref", lambda s, j: False), "candidate": self._arm("win", changed)},
-            {"seed": 137, "reference": self._arm("win137", changed), "candidate": self._arm("ref137", lambda s, j: False)},
+            {"seed": 42, "reference": self._arm("ref", lambda s, j: False, metadata=self._seed_meta("ref", None)),
+             "candidate": self._arm("win", changed, metadata=self._seed_meta("win", 42))},
+            {"seed": 137, "reference": self._arm("win137", changed, metadata=self._seed_meta("win137", 137)),
+             "candidate": self._arm("ref137", lambda s, j: False, metadata=self._seed_meta("ref137", 137))},
         ])
         self.assertAlmostEqual(receipt["seeds"][0]["macro_delta"], 1 / 12)
         self.assertNotAlmostEqual(receipt["seeds"][0]["macro_delta"], 1 / sum(self.panel["counts"].values()))
@@ -277,6 +282,72 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(receipt["seeds"][1]["subsets"]["math/arithmetic"]["losses"], 1)
         self.assertEqual(receipt["comparison"]["macro"], {"delta": 0, "item_interval_95": [0, 0]})
         self.assertEqual(receipt["comparison"]["training_seed_delta_range"], [-1 / 12, 1 / 12])
+        self.assertEqual(receipt["comparison"]["training_seed_provenance"], "standalone_metadata_diagnostic")
+        self.assertEqual([row["candidate"]["training_seed_binding"]["seed"] for row in receipt["seeds"]], [42, 137])
+
+    def test_distinct_weights_and_tags_do_not_prove_distinct_initialization_seeds(self):
+        reference = self._arm("control", lambda *_: False, metadata=self._seed_meta("control", 42))
+        candidate = self._arm("branch", lambda *_: True, metadata=self._seed_meta("branch", 42))
+        reference137 = self._arm("control137", lambda *_: False, metadata=self._seed_meta("control137", 137))
+        for saved, flags, error in ((42, {}, "declared initialization seed 137"),
+                                    (137, {"init_from": "branch:2"}, "resumed or inherited initialization"),
+                                    (137, {"resume_from_step": 1}, "resumed or inherited initialization")):
+            tag = f"branch137-{len(flags)}-{next(iter(flags), saved)}"
+            with self.subTest(seed=saved, flags=flags):
+                branch = self._arm(tag, lambda *_: True, metadata=self._seed_meta(tag, saved, **flags))
+                with self.assertRaisesRegex(ValueError, error):
+                    self._pair([{"seed": 42, "reference": reference, "candidate": candidate},
+                                {"seed": 137, "reference": reference137, "candidate": branch}])
+        diagnostic = self._pair([{"seed": 137, "reference": reference137, "candidate": candidate}])
+        self.assertIsNone(diagnostic["comparison"]["training_seed_delta_range"])
+        self.assertNotIn("training_seed_binding", diagnostic["seeds"][0]["candidate"])
+
+    def test_native_seed_binding_follows_fork_to_pinned_pt_metadata(self):
+        from scripts.diagnostics.release import SEAL_SHA256
+
+        model_config = {"sequence_len": 8}
+        pt = self._arm("native-pt", lambda *_: False,
+                       metadata=self._seed_meta("native-pt", 137) | {"model_config": model_config})
+        pt_ledger = d.read_object(Path(pt["metadata"]))["compute_ledger"]["stages"]
+
+        def sft(tag, parent, prefix):
+            return self._arm(tag, lambda *_: True, stage="sft", metadata={
+                "step": 2, "model_config": model_config,
+                "compute_ledger": {"train_flops": 100 * (len(prefix) + 1), "stages": prefix + [
+                    {"stage": "sft", "model_tag": tag, "step": 2, "flops": 100, "parent": parent["checkpoint_id"]}]},
+            })
+
+        def origin(action, arm, records, stages, parent=None, parent_origin=None, seed=137):
+            launch = d.read_object(Path(arm["launch"]["receipt"]))
+            shared = {"action": action, "run_id": arm["run_id"], "source_revision": REVISION, "schema_version": 1,
+                      "lock_sha256": SEAL_SHA256, "cache_dir": str(self.root), "seed": seed, "model_config": model_config}
+            pins = {"manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
+            plan = shared | {"scope": "resolved_plan_not_execution_evidence", "stages": stages, "parent": parent,
+                             **{f"{key}_sha256": launch["before"][key]["sha256"] for key in ("tokenizer", "token_bytes")}}
+            attempt = write_json(self.root / f"{arm['run_id']}-{seed}-attempt.json",
+                                 pins | {"scope": "attempt_not_completion_evidence", "plan": plan})
+            receipt = write_json(self.root / f"{arm['run_id']}-{seed}-result.json", pins | shared | {
+                "scope": "completed_explicit_experiment_launch", "checkpoints": [
+                    {k: row[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")} for row in records]})
+            return {"receipt": str(receipt), "receipt_sha256": d.sha256(receipt), "attempt": str(attempt),
+                    "attempt_sha256": d.sha256(attempt), "stages": records,
+                    **({"parent": parent_origin} if parent_origin is not None else {})}
+
+        readout = sft("native-readout", pt, pt_ledger)
+        fork = sft("native-fork", readout, d.read_object(Path(readout["metadata"]))["compute_ledger"]["stages"])
+
+        def fork_with_seed(seed):
+            train = origin("train", readout, [pt, readout], [
+                {"checkpoint_id": pt["checkpoint_id"], "parent": None, "user_config": {"seed": seed}},
+                {"checkpoint_id": readout["checkpoint_id"], "parent": pt["checkpoint_id"]}], seed=seed)
+            parent = readout | {"result_sha256": train["receipt_sha256"], "metadata_file": readout["metadata"]}
+            return fork | {"origin": origin("sft", fork, [fork], [
+                {"checkpoint_id": fork["checkpoint_id"], "parent": readout["checkpoint_id"]}], parent, train, seed)}
+
+        arm, _ = d._arm(self.root, fork_with_seed(137), self.panel, REVISION, seed=137)
+        self.assertEqual(arm["training_seed_binding"]["initialization_checkpoint"]["checkpoint_sha256"], pt["checkpoint_sha256"])
+        with self.assertRaisesRegex(ValueError, "declared initialization seed 42"):
+            d._arm(self.root, fork_with_seed(42), self.panel, REVISION, seed=42)
 
     def test_pinned_item_strata_expose_cancellation_and_select_only_a_diagnostic(self):
         import tiktoken
@@ -332,7 +403,7 @@ class DecisionTests(unittest.TestCase):
                    "strata": {"receipt": str(table_path), "receipt_sha256": d.sha256(table_path)},
                    "contrast": {"axis": "operation_count", "subset": subset, "low_max": 1, "high_min": 2, "min_items": 2}}
             plan = write_json(self.root / "prerun.json", doc)
-            metadata = lambda tag: self._base_meta(tag) | {"model_config": {"sequence_len": 2048}}
+            metadata = lambda tag, seed=42: self._seed_meta(tag, seed) | {"model_config": {"sequence_len": 2048}}
             extra_win = ("math/arithmetic", 0)
             ref = self._arm("control", lambda s, j: (s, j) in ((subset, 2), extra_win), metadata=metadata("control"),
                             strata_plan=plan, tokenizer_bytes=tokenizer_bytes)
@@ -340,10 +411,10 @@ class DecisionTests(unittest.TestCase):
                                   strata_plan=plan, tokenizer_bytes=tokenizer_bytes,
                                   row_changes=lambda s, j: {"extracted": "def solution(", "output": "def solution("}
                                   if (s, j) == (subset, 2) else {})
-            ref137 = self._arm("control137", lambda s, j: (s, j) == (subset, 2), metadata=metadata("control137"),
+            ref137 = self._arm("control137", lambda s, j: (s, j) == (subset, 2), metadata=metadata("control137", 137),
                                strata_plan=plan, tokenizer_bytes=tokenizer_bytes)
             candidate137 = self._arm("candidate137", lambda s, j: (s, j) in ((subset, 0), extra_win),
-                                     metadata=metadata("candidate137"), strata_plan=plan, tokenizer_bytes=tokenizer_bytes)
+                                     metadata=metadata("candidate137", 137), strata_plan=plan, tokenizer_bytes=tokenizer_bytes)
             pairs = [{"seed": 42, "reference": ref, "candidate": candidate},
                      {"seed": 137, "reference": ref137, "candidate": candidate137}]
             receipt = compare(plan, pairs)
@@ -676,8 +747,11 @@ class DecisionTests(unittest.TestCase):
                     pt_folder.mkdir()
                     pt_weights = pt_folder / f"model_{pt_steps:06d}.pt"
                     pt_weights.write_bytes(parent_id.encode())
-                    pt_meta = write_json(pt_folder / f"meta_{pt_steps:06d}.json",
-                                         {"step": pt_steps, "compute_ledger": {"train_flops": pt["flops"], "stages": [pt]}})
+                    pt_meta = write_json(pt_folder / f"meta_{pt_steps:06d}.json", {
+                        "step": pt_steps, "model_config": model_config,
+                        "user_config": stages[0]["user_config"] | {"resume_from_step": -1, "init_from": None},
+                        "compute_ledger": {"train_flops": pt["flops"], "stages": [pt]},
+                    })
                     checkpoints = [
                         {"checkpoint_id": parent_id, "lineage_flops": pt_steps * cost,
                          "metadata_sha256": d.sha256(pt_meta), "checkpoint_sha256": d.sha256(pt_weights)},
@@ -702,10 +776,15 @@ class DecisionTests(unittest.TestCase):
                     attempt_path = write_json(folder / "attempt.json", dict(pins, scope="attempt_not_completion_evidence", plan=plan))
                     slots[role] = {"receipt": str(result_path), "receipt_sha256": d.sha256(result_path),
                                    "attempt": str(attempt_path), "attempt_sha256": d.sha256(attempt_path)}
+                    arm["origin"] = slots[role] | {"stages": [
+                        checkpoints[0] | {"checkpoint": str(pt_weights), "metadata": str(pt_meta)},
+                    ]}
                 return ends, slots
 
             pairs = {seed: build_pair(seed) for seed in seeds}
             receipt = self._pair([{"seed": seed, **pairs[seed][0]} for seed in seeds], contrast_id="shape", rung_id=name)
+            if len(seeds) > 1:
+                self.assertEqual(receipt["comparison"]["training_seed_provenance"], "verified_native_ancestry")
             path = write_json(self.root / f"ladder-{name}-{direction}-{variant}.json", receipt)
             return ({"rung_id": name, "rung_index": index, "receipt": str(path), "receipt_sha256": d.sha256(path),
                      "endpoints": [slots for _, slots in pairs.values()]}, receipt, pairs[42][0])

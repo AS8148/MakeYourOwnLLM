@@ -264,12 +264,16 @@ def _training_stage(plan, stage, *, tag, steps, batch, micro, accumulation, data
         _fields(observe, (), ("telemetry", "consumed_max_steps"))
         evidence = Path(plan["evidence_dir"])
         if "telemetry" in observe:
-            window = _fields(observe["telemetry"], ("start", "steps"))
+            window = _fields(observe["telemetry"], ("start", "steps"), ("update_elements",))
             start = _int(window["start"], "telemetry start", 0)
             length = _int(window["steps"], "telemetry steps")
             require(start < steps and length <= 200, "telemetry window must start within planned updates and sample at most 200")
             flags |= dict(diagnostics_run_id=plan["run_id"], telemetry=str(evidence / f"{stage}-metrics.jsonl"),
                           telemetry_start=start, telemetry_steps=length)
+            if "update_elements" in window:
+                elements = _int(window["update_elements"], "telemetry update_elements", 0)
+                require(elements <= 4096, "telemetry update_elements must be at most 4096")
+                flags["telemetry_update_elements"] = elements
         if "consumed_max_steps" in observe:
             require(_int(observe["consumed_max_steps"], "consumed_max_steps") == steps,
                     "terminal consumed receipt requires consumed_max_steps equal to planned steps")

@@ -478,24 +478,24 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
         for module, was_training in saved_modes.items():
             module.training = was_training
     windows = [left for left, _ in model.window_sizes]
-    # Window distances are not the same convention as the official estimator's key counts.
-    def keys(left, plus):
-        return -1 if left < 0 else left + plus
+    # Independently convert native left distances to ledger key limits. The
+    # long-window convention stays capped at the model context.
+    key_limits = [left + (0 <= left < cfg.sequence_len) for left in windows]
     qkav = 4 * cfg.n_head * width
-    prefill_course = sum(qkav * causal_pairs(length, keys(w, 0)) for w in windows)
-    decode_course = sum(qkav * (context if w < 0 else min(context, w)) for w in windows)
+    prefill_logical = qkav * sum(causal_pairs(length, keys) for keys in key_limits)
+    decode_logical = qkav * sum(context if keys < 0 else min(context, keys) for keys in key_limits)
     train["official_estimate_flops"] = train_flops(model, length)
     train["short_shape_reconciled_estimate_flops"] = (train["official_estimate_flops"]
-        - 3 * qkav * length * sum(cfg.sequence_len if w < 0 else min(cfg.sequence_len, w) for w in windows)
+        - 3 * qkav * length * sum(cfg.sequence_len if keys < 0 else min(cfg.sequence_len, keys) for keys in key_limits)
         + train["shape_dense_attention_flops"])
     prefill["official_estimate_flops"] = model.estimate_prefill_flops(length)
     prefill["short_shape_reconciled_estimate_flops"] = (prefill["official_estimate_flops"]
-        - prefill_course + prefill["shape_dense_attention_flops"])
+        - prefill_logical + prefill["shape_dense_attention_flops"])
     decode["official_estimate_flops"] = model.estimate_decode_flops(context)
     decode["short_shape_reconciled_estimate_flops"] = (decode["official_estimate_flops"]
-        - decode_course + decode["shape_dense_attention_flops"])
-    prefill["logical_attention_flops_including_current"] = sum(qkav * causal_pairs(length, keys(w, 1)) for w in windows)
-    decode["logical_attention_flops_including_current"] = sum(qkav * (context if w < 0 else min(context, w+1)) for w in windows)
+        - decode_logical + decode["shape_dense_attention_flops"])
+    prefill["logical_attention_flops_including_current"] = prefill_logical
+    decode["logical_attention_flops_including_current"] = decode_logical
     counts = {"train": train, "prefill": prefill, "decode": decode, "ragged_decode": ragged}
     for count in counts.values():
         total = count["measured_matmul_flops"]
@@ -546,7 +546,7 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
             "position_denominator": "global rows per update × actual stage context × completed forward/backward loop steps (including masked, padded and scaler-skipped positions)",
             "rollout_denominator": "one prefill per prompt plus each prompt's active columns × sample rows; physical ragged work can include idle rows and dense masked keys",
             "not_accounted_by_matmul_counter": ["elementwise ops", "embedding lookups", "memory traffic", "optimizer work"],
-            "reconciliation": "Short-shape comparison substitutes only separately recorded dense attention work for the official attention term; production ledger is unchanged. Positive window is treated as an inclusive left distance by upstream attention, while official inference estimates use it as a key count.",
+            "reconciliation": "Short-shape comparison substitutes separately recorded dense attention work for the ledger attention term. Local windows count the current key as well as keys within the left radius; training uses the maximum retained width, while prefill and decode count causal pairs.",
             "excluded_from_chosen_lineage": ["exploration", "data-selection FLOPs", "evaluation", "wall time"]},
     }
 

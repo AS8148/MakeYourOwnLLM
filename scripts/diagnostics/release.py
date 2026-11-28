@@ -28,7 +28,7 @@ _A100_SECONDS = 7200
 _A100_MIN_MEMORY_BYTES = 80_000_000_000
 _RELEASE_ONLY_PATHS = {RUNNER_PATH, "README.md", "docs/experiment-plan.md", "docs/diagnostic-toolbox.md"}
 _CHECKPOINT_PINS = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
-_OBSERVATION_FLAGS = (_RECORDER_FLAGS - {"save_every"}) | {"run", "telemetry_update_elements"}
+_OBSERVATION_FLAGS = (_RECORDER_FLAGS - {"save_every"}) | {"run"}
 
 
 class _ComplianceViolation(ValueError):
@@ -801,16 +801,24 @@ def _authorize_full(args, revision, snapshot, official_sources, frozen_panels, i
                 "full-suite scorer or tokenizer differs from the development freeze")
 
 
+def _window_key_limit(left, sequence):
+    # Keep unbounded (-1) and course full-context limits; a local radius
+    # excludes the current position, which adds one retained key.
+    return left + (0 <= left < sequence)
+
+
 def _generation_flops(model, group):
     prompt, samples, steps = (group[k] for k in ("prompt_tokens", "samples", "decode_steps"))
     width = model["config"]["n_embd"]
+    sequence = model["config"]["sequence_len"]
     projections = 2 * model["official_matmul_parameters"]
     windows = model["windows_left_distance"]
-    require(all(count(n) for n in (prompt, samples, steps, width, projections))
-            and prompt > 0 and samples == 16 and steps <= 256 and width > 0 and projections > 0
-            and windows and all(count(w) for w in windows), "invalid official generation geometry")
+    require(all(count(n) for n in (prompt, samples, steps, sequence, width, projections))
+            and prompt > 0 and samples == 16 and steps <= 256 and sequence > 0 and width > 0 and projections > 0
+            and windows and all(type(w) is int and w >= -1 for w in windows), "invalid official generation geometry")
     pairs = 0
-    for window in windows:
+    for left in windows:
+        window = prompt + steps if left < 0 else _window_key_limit(left, sequence)
         w = min(window, prompt)
         pairs += w * (w + 1) // 2 + (prompt - w) * w
         ramp = max(0, min(steps, window - prompt))
@@ -838,7 +846,8 @@ def _compute_proof(base, stage, descriptor, revision, observed, meta, seal, pare
     windows = model["windows_left_distance"]
     require(all(count(n) and n > 0 for n in (sequence, width, weights)) and windows
             and all(type(w) is int and w >= -1 for w in windows), f"invalid recorded model geometry: {ident}")
-    graph_rate = 6 * weights + 12 * width * sum(sequence if w < 0 else min(sequence, w) for w in windows)
+    graph_rate = 6 * weights + 12 * width * sum(sequence if w < 0 else min(sequence, _window_key_limit(w, sequence))
+                                             for w in windows)
     train = estimator["counts"]["train"]
     require(number(unit) and unit == graph_rate and estimator["runtime"]["length"] * unit == train["official_estimate_flops"]
             and train.get("reconciled_within_tolerance") is True and train.get("unreconciled_flops") == 0,

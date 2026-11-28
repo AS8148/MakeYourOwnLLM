@@ -294,7 +294,7 @@ def _score_model(model, packed, streams):
     return results
 
 
-def _evaluate(path, pin, config, device, packed, streams):
+def _load_model(path, pin, config, device):
     import torch
     from nanochat.checkpoint_manager import _patch_missing_keys
     from nanochat.gpt import GPT, GPTConfig
@@ -306,7 +306,7 @@ def _evaluate(path, pin, config, device, packed, streams):
         stream.seek(0)
         weights = torch.load(stream, map_location=device, weights_only=True)
     config = GPTConfig(**config)
-    weights = {key.removeprefix("_orig_mod."): value.float() if device.type == "cpu" and value.dtype == torch.bfloat16
+    weights = {key.removeprefix("_orig_mod."): value.float() if device.type in {"cpu", "mps"} and value.dtype == torch.bfloat16
                else value for key, value in weights.items()}
     _patch_missing_keys(weights, config)
     with torch.device("meta"):
@@ -314,7 +314,11 @@ def _evaluate(path, pin, config, device, packed, streams):
     model.load_state_dict(weights, strict=True, assign=True)
     # The checkpoint supplies the weights; only the nonpersistent rotary buffers need initialization.
     model.cos, model.sin = model._precompute_rotary_embeddings(model.rotary_seq_len, config.n_embd // config.n_head)
-    return _score_model(model.eval(), packed, streams)
+    return model.eval()
+
+
+def _evaluate(path, pin, config, device, packed, streams):
+    return _score_model(_load_model(path, pin, config, device), packed, streams)
 
 
 def _training_comparison(left, right):
