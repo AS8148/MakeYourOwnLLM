@@ -57,7 +57,7 @@ LINEAGE = ("candidate", "seed", "layout", "lineage_cap_flops")
 CHECKPOINT_BINDING = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
 ACTION_FIELDS = {
     "prepare": (("workers", "prepare_rl"), ()),
-    "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id", "selection_bound", "model_context")),
+    "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id", "selection_bound", "model_context", "verification_launcher")),
     "sft": ((*LINEAGE, "parent", "sft", "reference_checkpoint_id"), ("selection_bound", "model_context")),
     "evaluate": (("layout", "checkpoint", "development"),
                  ("reference_checkpoint_id", "strata_prerun", "strata_preruns", "development_launcher")),
@@ -672,6 +672,15 @@ def resolve(manifest, *, root=ROOT, revision=None):
         plan["selection_bound"] = selection_bound
         if action == "train" and manifest.get("selection_bound") is False:
             plan["development_exploration_approval_available"] = True
+    if "verification_launcher" in manifest:
+        require(plan.get("development_exploration_approval_available") is True,
+                "verification launcher requires a train manifest with explicit selection_bound=false")
+        path, pin = _pin_path(root, manifest["verification_launcher"])
+        launcher = decision._launcher_policy(path, pin, label="verification launcher")
+        require(all(_disjoint(Path(item), target) for item in (launcher["path"], launcher["argv_prefix"][0])
+                    for target in (base, evidence, root / "data")),
+                "verification launcher policy/executable must stay outside cache, evidence and released data")
+        plan["verification_launcher"] = launcher
     if "reference_checkpoint_id" in manifest:
         _identity(manifest["reference_checkpoint_id"])
         plan["reference_checkpoint_id"] = manifest["reference_checkpoint_id"]
@@ -701,7 +710,7 @@ def resolve(manifest, *, root=ROOT, revision=None):
         launcher_args = {}
         if "development_launcher" in manifest:
             path, pin = _pin_path(root, manifest["development_launcher"])
-            launcher = decision._development_launcher(path, pin)
+            launcher = decision._launcher_policy(path, pin)
             require(all(_disjoint(Path(item), target) for item in (launcher["path"], launcher["argv_prefix"][0])
                         for target in (base, evidence, root / "data")),
                     "development launcher policy/executable must stay outside cache, evidence and released data")
@@ -834,7 +843,7 @@ class _Terminated(KeyboardInterrupt):
     pass
 
 
-def _run(root, env, argv, log):
+def _run(root, env, argv, log, *, stdin=None):
     start = perf_counter()
     child = pending = None
 
@@ -853,7 +862,7 @@ def _run(root, env, argv, log):
         with log.open("x", encoding="utf-8") as stream:
             if pending is not None:
                 raise _Terminated(pending)
-            child = subprocess.Popen(argv, cwd=root, env=env, stdout=stream, stderr=subprocess.STDOUT,
+            child = subprocess.Popen(argv, cwd=root, env=env, stdin=stdin, stdout=stream, stderr=subprocess.STDOUT,
                                      start_new_session=True)
             if pending is not None:
                 raise _Terminated(pending)
@@ -913,7 +922,7 @@ def _require_runtime_layout(requested, observed):
             "runtime layout differs from plan; no automatic backend or dtype fallback")
 
 
-def _verify_built(groups, base):
+def _verify_built(groups, base, *, records=None):
     """Check loader-visible payloads once against the locked logical-content digests."""
     from nanochat.datapipe import content_sha256
     from scripts.data_audit.built import _files, _fingerprint
@@ -932,13 +941,85 @@ def _verify_built(groups, base):
                     f"built output roster or logical fingerprint differs from the lock: {name}")
             for file, digest in declared.items():
                 payload = actual[file]
+                before = _verification_identity(payload) if records is not None else None
                 require(payload.resolve() == payload and content_sha256(str(payload)) == digest, f"built content digest mismatch: {payload}")
                 verified.append(str(payload))
+                if records is not None:
+                    require(_verification_identity(payload) == before, f"built input changed during verification: {payload}")
+                    records.append({"path": str(payload), "content_sha256": digest})
     return verified
 
 
-def _pretraining_admission(plan, root, base, evidence, built_paths, manifest_sha, approval_sha):
-    recipe, recipe_pin = _json_artifact(evidence / "recipe.json")
+def _verification_identity(path):
+    return str(path.resolve(strict=True)), decision._stat_identity(path.stat())
+
+
+def _verification_groups(plan):
+    groups = {}
+    for stage in plan["stages"]:
+        for kind, sources in stage["data"].items():
+            groups.setdefault(kind, {}).update(sources)
+    return groups
+
+
+def _verification_binding(attempt, attempt_path, attempt_pin, groups):
+    plan = attempt["plan"]
+    return {
+        "schema_version": 1, "scope": "verified_experiment_built_payloads",
+        "attempt": {"path": str(attempt_path), "sha256": attempt_pin},
+        "manifest_sha256": attempt["manifest_sha256"], "approval_sha256": attempt["approval_sha256"],
+        "groups": groups,
+        **{key: plan[key] for key in ("run_id", "source_revision", "lock_sha256", "cache_dir", "layout", "verification_launcher")},
+    }
+
+
+def _wrapped_verification(plan, attempt, attempt_path, attempt_pin, root, base, evidence, env, times):
+    launcher = plan["verification_launcher"]
+    policy_path = Path(launcher["path"])
+    policy_pin = launcher["sha256"]
+    native = _command("scripts._verify_experiment_inputs", attempt=attempt_path, attempt_sha256=attempt_pin)
+    argv = [*launcher["argv_prefix"], "--", *native]
+    recipe_path, built_path = evidence / "recipe.json", evidence / "built-verification.json"
+    require(all(not p.exists() and not p.is_symlink() for p in (recipe_path, built_path)),
+            "verification outputs must not already exist")
+    require(decision._launcher_policy(policy_path, policy_pin, label="verification launcher") == launcher,
+            "verification launcher changed since resolving the plan")
+    _write(evidence / "verification-launch.json", {"attempt": {"path": str(attempt_path), "sha256": attempt_pin},
+                                                   "argv": argv})
+    times["verification"] = _run(root, env | {"CUDA_VISIBLE_DEVICES": ""}, argv, evidence / "verification.log",
+                                 stdin=subprocess.DEVNULL)
+    require(decision._launcher_policy(policy_path, policy_pin, label="verification launcher") == launcher,
+            "verification launcher changed during input verification")
+    _digest(attempt_path, attempt_pin)
+    _source_gate(root, plan["source_revision"])
+    _recipe(root, plan["lock_sha256"])
+    _tokenizer(plan, base)
+    recipe, recipe_pin = _json_artifact(recipe_path)
+    built, built_pin = _json_artifact(built_path)
+    groups = _verification_groups(plan)
+    binding = _verification_binding(attempt, attempt_path, attempt_pin, groups)
+    recipe_binding = {"path": str(recipe_path), "sha256": recipe_pin}
+    require(all(built.get(key) == value for key, value in binding.items()) and built.get("recipe") == recipe_binding
+            and recipe.get("base_dir") == str(base) and recipe.get("release_lock") == str(LOCK),
+            "wrapped verification artifacts do not bind the exact attempt, cache and recipe")
+    roots = {base / ("data" if kind == "pretrain" else "data/sft") / name
+             for kind, sources in groups.items() for name in sources}
+    payloads = []
+    covered = set()
+    for row in built["payloads"]:
+        payload = Path(row["path"])
+        owner = next((directory for directory in roots if payload.is_relative_to(directory)), None)
+        require(owner is not None and payload.resolve(strict=True) == payload and payload.is_file()
+                and decision.digest(row["content_sha256"]), "invalid wrapped verification payload roster")
+        covered.add(owner)
+        payloads.append(str(payload))
+    require(covered == roots and len(set(payloads)) == len(payloads), "incomplete or repeated wrapped verification payload roster")
+    return payloads, {"path": str(built_path), "sha256": built_pin}, recipe_pin, argv
+
+
+def _pretraining_admission(plan, root, base, evidence, built_paths, manifest_sha, approval_sha, *,
+                           built_verification=None, expected_recipe_pin=None):
+    recipe, recipe_pin = _json_artifact(evidence / "recipe.json", expected_recipe_pin)
     raw = recipe["raw_inputs"]
     require(all(section["status"] == "passed" for section in (recipe, recipe["repository_inputs"], raw, recipe["exposure"])),
             "pretraining admission requires successful repository, raw and exposure verification")
@@ -956,18 +1037,22 @@ def _pretraining_admission(plan, root, base, evidence, built_paths, manifest_sha
         raw_paths.append({"path": str(staged), "canonical_path": str(canonical)})
     path = evidence / "pretrain-admission.json"
     recipe_binding = {"path": str(evidence / "recipe.json"), "sha256": recipe_pin}
-    _write(path, {"schema_version": 1, "scope": "verified_inputs_waiting_for_operator_pretraining_admission",
-                  "run_id": plan["run_id"], "source_revision": plan["source_revision"], "manifest_sha256": manifest_sha,
-                  "lock_sha256": plan["lock_sha256"],
-                  "approval_sha256": approval_sha, "recipe": recipe_binding,
-                  "raw_paths": raw_paths,
-                  "built_paths": [{"path": item, "canonical_path": item} for item in sorted(set(built_paths))]})
+    report = {"schema_version": 1, "scope": "verified_inputs_waiting_for_operator_pretraining_admission",
+              "run_id": plan["run_id"], "source_revision": plan["source_revision"], "manifest_sha256": manifest_sha,
+              "lock_sha256": plan["lock_sha256"], "approval_sha256": approval_sha, "recipe": recipe_binding,
+              "raw_paths": raw_paths,
+              "built_paths": [{"path": item, "canonical_path": item} for item in sorted(set(built_paths))]}
+    if built_verification is not None:
+        report["built_verification"] = built_verification
+    _write(path, report)
     pin = sha256(path)
     binding = {"path": str(path), "sha256": pin}
     print("PRETRAIN_ADMISSION_READY " + json.dumps(binding, separators=(",", ":")), flush=True)
     require(sys.stdin.buffer.read(1) == b"1", "pretraining admission requires the supervisor byte '1'; no training started")
     _digest(path, pin)
     _digest(Path(recipe_binding["path"]), recipe_pin)
+    if built_verification is not None:
+        _digest(Path(built_verification["path"]), built_verification["sha256"])
     return binding
 
 
@@ -1187,6 +1272,15 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *,
                 "resolved exploration opt-out differs from the approved manifest")
     require(not wait_for_pretraining or (exploratory and plan["action"] == "train"),
             "--wait-for-pretraining requires an explicit development exploration train approval")
+    verification_launcher = plan.get("verification_launcher")
+    verification_slot = manifest.get("verification_launcher")
+    require((verification_launcher is None) == (verification_slot is None),
+            "resolved verification launcher differs from the approved manifest")
+    if verification_launcher is not None:
+        require(wait_for_pretraining and exploratory, "verification launcher requires approved --wait-for-pretraining")
+        path, pin = _pin_path(root, verification_slot)
+        require((str(path), pin) == (verification_launcher["path"], verification_launcher["sha256"]),
+                "resolved verification launcher differs from the approved manifest")
     qualification = (_fa3_window_qualification(plan, approval.parent, reviewed["fa3_window"])
                      if _needs_fa3_window(plan) else None)
     action = plan["action"]
@@ -1240,22 +1334,27 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *,
         result["approval_scope"] = reviewed["scope"]
     if kernel_sha is not None:
         result["fa3_kernel_sha256"] = kernel_sha
-    if action in ("prepare", "train", "sft"):
+    built_verification = recipe_pin = None
+    if verification_launcher is not None:
+        built_paths, built_verification, recipe_pin, verify_argv = _wrapped_verification(
+            plan, attempt, attempt_path, attempt_pin, root, base, evidence, env, times)
+        result["input_verification"] = {"receipt": built_verification, "argv": verify_argv,
+                                        "attempt": {"path": str(attempt_path), "sha256": attempt_pin}}
+    elif action in ("prepare", "train", "sft"):
         for name, argv in plan["commands"].items():
             times[name] = _run(root, env, argv, evidence / f"{name}.log")
-        groups = decision.read_object(root / LOCK)["sources"] if action == "prepare" else {}
-        for stage in stages:
-            for kind, sources in stage["data"].items():
-                groups.setdefault(kind, {}).update(sources)
+        groups = decision.read_object(root / LOCK)["sources"] if action == "prepare" else _verification_groups(plan)
         hash_start = perf_counter()
         built_paths = _verify_built(groups, base)
         times["built_payload_hashes"] = perf_counter() - hash_start
-        if wait_for_pretraining:
-            wait_start = perf_counter()
-            result["pretrain_admission"] = _pretraining_admission(plan, root, base, evidence, built_paths, manifest_sha, approval_sha)
-            times["pretrain_admission_wait"] = perf_counter() - wait_start
-            _digest(attempt_path, attempt_pin)
-            _source_gate(root, plan["source_revision"])
+    if wait_for_pretraining:
+        wait_start = perf_counter()
+        result["pretrain_admission"] = _pretraining_admission(
+            plan, root, base, evidence, built_paths, manifest_sha, approval_sha,
+            built_verification=built_verification, expected_recipe_pin=recipe_pin)
+        times["pretrain_admission_wait"] = perf_counter() - wait_start
+        _digest(attempt_path, attempt_pin)
+        _source_gate(root, plan["source_revision"])
     if action == "prepare" and manifest["prepare_rl"]:
         names = dict.fromkeys(source for group in rl_accounting.SOURCES.values() for source in group)
         result["prepared_rl_source_fingerprints"] = _fixed_rl_manifest_pins(root, base, names)

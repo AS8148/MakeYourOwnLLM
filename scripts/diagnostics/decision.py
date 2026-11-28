@@ -510,23 +510,23 @@ SCORER_LAYOUT_PREFIX = "CS433_SCORER_LAYOUT "
 SCORER_LAYOUT_SCOPE = "operator_reviewed_launcher_pre_exec"
 
 
-def _development_launcher(path, pin):
+def _launcher_policy(path, pin, *, label="development launcher"):
     """Verify the operator-reviewed launch prefix, not its isolation or ancillary assets."""
     require(path.is_absolute() and path == path.resolve(strict=True) and path.is_file(),
-            "development launcher policy must be an absolute regular file without symlinks")
-    policy = _pinned_receipt(path, pin, kind="development launcher policy")
-    require(policy.keys() == {"argv_prefix", "executable_sha256"}, "invalid development launcher policy fields")
+            f"{label} policy must be an absolute regular file without symlinks")
+    policy = _pinned_receipt(path, pin, kind=f"{label} policy")
+    require(policy.keys() == {"argv_prefix", "executable_sha256"}, f"invalid {label} policy fields")
     prefix = policy["argv_prefix"]
     require(isinstance(prefix, list) and bool(prefix)
             and all(isinstance(arg, str) and "\0" not in arg and arg != "--" for arg in prefix),
-            "development launcher policy requires a literal argv prefix without the -- delimiter")
+            f"{label} policy requires a literal argv prefix without the -- delimiter")
     executable = Path(prefix[0])
     require(executable.is_absolute() and executable == executable.resolve(strict=True)
             and executable.is_file() and os.access(executable, os.X_OK),
-            "development launcher executable must be an absolute executable file without symlinks")
+            f"{label} executable must be an absolute executable file without symlinks")
     executable_pin = policy["executable_sha256"]
     require(digest(executable_pin) and _stable_sha256(executable)[0] == executable_pin,
-            "development launcher executable digest mismatch")
+            f"{label} executable digest mismatch")
     return {"path": str(path), "sha256": pin, **policy}
 
 
@@ -666,7 +666,7 @@ def _capture_eval(args):
                                 submission=None if args.submission is None else args.submission.resolve())
     launcher_fields = {}
     if launcher_path is not None:
-        launcher = _development_launcher(launcher_path, launcher_pin)
+        launcher = _launcher_policy(launcher_path, launcher_pin)
         launch = _development_launch_binding(launcher, command)
         launcher_fields = {"development_launcher": launch, "experiment_manifest_sha256": manifest_sha}
         command = launch["launch_argv"]
@@ -678,7 +678,7 @@ def _capture_eval(args):
     elapsed = time.perf_counter() - t0
     require(process.returncode == 0, f"official evaluator exited {process.returncode}; see {stdout}")
     if launcher_path is not None:
-        require(_development_launcher(launcher_path, launcher_pin) == launcher,
+        require(_launcher_policy(launcher_path, launcher_pin) == launcher,
                 "development launcher policy or executable changed during the official launch")
         observed = _launcher_scorer_layout(stdout, layout, expected_uuids)
         launcher_fields["scorer_layout_evidence"] = observed

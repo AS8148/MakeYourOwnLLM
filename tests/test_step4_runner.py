@@ -604,6 +604,95 @@ class RunnerTests(unittest.TestCase):
                 else:
                     self.assertFalse((evidence / "result.json").exists())
 
+    def test_wrapped_verification_uses_one_child_and_binds_receipt_before_admission(self):
+        launcher = self.tmp / "operator verifier"
+        launcher.write_bytes(b"synthetic executable; never launched")
+        launcher.chmod(0o700)
+        policy = self.tmp / "verify-policy.json"
+        policy_pin = write_json(policy, {"argv_prefix": [str(launcher), "literal arg"],
+                                         "executable_sha256": ex.sha256(launcher)})
+        spec = self.manifest | {"verification_launcher": {"path": str(policy), "sha256": policy_pin}}
+        with self.assertRaisesRegex(ValueError, "explicit selection_bound=false"):
+            render(spec)
+        spec["selection_bound"] = False
+        manifest_sha = "a" * 64
+        approval = self.tmp / "approval.json"
+        approval_sha = write_json(approval, {
+            "schema_version": 1, "scope": ex.DEVELOPMENT_EXPLORATION_SCOPE, "manifest_sha256": manifest_sha,
+            "operator": "Operator", "reviewer": "Reviewer", "basis": "Synthetic capped verification test",
+            "occupied_gpu_seconds": 1, "release_reserve_gpu_seconds": None,
+            "checks": dict.fromkeys(ex.DEVELOPMENT_EXPLORATION_CHECKS, True),
+        })
+        with patch.object(ex, "_run") as run:
+            with self.assertRaisesRegex(ValueError, "requires approved --wait-for-pretraining"):
+                ex.execute(render(spec), spec, manifest_sha, approval, approval_sha)
+            run.assert_not_called()
+        base = Path(spec["cache_dir"])
+        raw = base / "raw" / "shard.parquet"
+        raw.parent.mkdir(parents=True)
+        raw.touch()
+        for case in ("success", "wrong-attempt", "policy-drift"):
+            with self.subTest(case=case):
+                evidence = self.tmp / case
+                manifest = spec | {"evidence_dir": str(evidence)}
+                plan = render(manifest)
+                built_path = evidence / "built-verification.json"
+                raw_pin = "d" * 64
+                ready = io.StringIO()
+
+                def verify(_root, env, argv, log, *, stdin):
+                    self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
+                    self.assertEqual(stdin, subprocess.DEVNULL)
+                    self.assertEqual(log, evidence / "verification.log")
+                    attempt_path = evidence / "attempt.json"
+                    attempt = decision.read_object(attempt_path)
+                    attempt_pin = ex.sha256(attempt_path)
+                    self.assertEqual(argv, [str(launcher), "literal arg", "--", sys.executable, "-B", "-m",
+                                            "scripts._verify_experiment_inputs", "--attempt", str(attempt_path),
+                                            "--attempt-sha256", attempt_pin])
+                    self.assertEqual(decision.read_object(evidence / "verification-launch.json")["argv"], argv)
+                    recipe_path = evidence / "recipe.json"
+                    recipe_pin = write_json(recipe_path, {"status": "passed", "base_dir": str(base),
+                        "release_lock": str(ex.LOCK), "repository_inputs": {"status": "passed"},
+                        "raw_inputs": {"status": "passed", "files": {"raw/shard.parquet": {
+                            "status": "passed", "sha256": raw_pin, "observed_sha256": raw_pin}}},
+                        "exposure": {"status": "passed"}})
+                    groups = ex._verification_groups(plan)
+                    binding = ex._verification_binding(attempt, attempt_path, attempt_pin, groups)
+                    payloads = []
+                    for kind, sources in groups.items():
+                        for alias in sources:
+                            payload = base / ("data" if kind == "pretrain" else "data/sft") / alias / "payload"
+                            payload.parent.mkdir(parents=True, exist_ok=True)
+                            payload.touch()
+                            payloads.append({"path": str(payload), "content_sha256": "e" * 64})
+                    if case == "wrong-attempt":
+                        binding["attempt"]["sha256"] = "f" * 64
+                    write_json(built_path, binding | {"recipe": {"path": str(recipe_path), "sha256": recipe_pin},
+                                                     "payloads": payloads})
+                    if case == "policy-drift":
+                        launcher.write_bytes(b"changed")
+                    return 0.25
+
+                with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                        patch.object(ex, "_runtime_gate", return_value=({}, None)), patch.object(ex, "_run", side_effect=verify) as run, \
+                        patch.object(ex, "_verify_built") as host_scan, patch.object(ex, "_train_action", return_value=[]) as train, \
+                        patch.object(ex.sys, "stdin", buffer=io.BytesIO(b"1")), patch.object(ex.sys, "stdout", ready):
+                    if case == "success":
+                        result = ex.execute(plan, manifest, manifest_sha, approval, approval_sha, wait_for_pretraining=True)
+                        report = decision.read_object(Path(result["pretrain_admission"]["path"]))
+                        self.assertEqual(report["built_verification"], result["input_verification"]["receipt"])
+                        self.assertEqual(report["built_verification"]["sha256"], ex.sha256(built_path))
+                        train.assert_called_once()
+                    else:
+                        message = "bind the exact attempt" if case == "wrong-attempt" else "executable digest mismatch"
+                        with self.assertRaisesRegex(ValueError, message):
+                            ex.execute(plan, manifest, manifest_sha, approval, approval_sha, wait_for_pretraining=True)
+                        self.assertFalse(ready.getvalue())
+                        train.assert_not_called()
+                    host_scan.assert_not_called()
+                    run.assert_called_once()
+
     def _pinned_checkpoint(self, *, kind="sft", matrix_optimizer="muon"):
         """Make a synthetic checkpoint reference for render and provenance rejection tests."""
         plan = render(self.manifest)
