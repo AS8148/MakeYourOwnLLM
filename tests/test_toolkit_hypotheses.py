@@ -83,7 +83,7 @@ class HypothesesTests(unittest.TestCase):
                                                 "high_min": 3, "min_items": 2},
             **({"loop_examples_sha256": examples_sha256} if examples_sha256 else {})}) for ref in ("dense", "middle"))
 
-    def _training_slot(self, name, recipe, arm, model_config, fpp, decay, seed):
+    def _training_slot(self, name, recipe, arm, model_config, fpp, decay, seed, *, sft_sequence=None):
         from scripts.diagnostics.release import SEAL_SHA256
 
         binding = {"schema_version": 1, "action": "train", "run_id": name, "source_revision": fixtures.REVISION,
@@ -99,7 +99,10 @@ class HypothesesTests(unittest.TestCase):
             ("sft", 32, {"checkpoint_id": f"sft:{name}-sft:2", "checkpoint_sha256": "c" * 64, "metadata_sha256": "d" * 64},
              {"model_tag": name, "output_tag": f"{name}-sft", "model_step": 2, "mixture": "fixed_sft"}),
         ):
-            positions = 2 * model_config["sequence_len"] * batch
+            seq_len = (sft_sequence or model_config["sequence_len"]) if kind == "sft" else model_config["sequence_len"]
+            if kind == "sft":
+                flags["max_seq_len"] = seq_len
+            positions = 2 * seq_len * batch
             charge = positions * fpp
             stages.append({"checkpoint_id": ck["checkpoint_id"], "parent": checks[-1]["checkpoint_id"] if checks else None,
                            "positions": positions, "flops": charge, "accumulation": batch,
@@ -114,6 +117,22 @@ class HypothesesTests(unittest.TestCase):
         result = self._slot(f"{name}-result.json", binding | approvals | {"scope": "completed_explicit_experiment_launch",
                                                                        "runtime_layout": runtime, "checkpoints": checks})
         return result | {"attempt": attempt["receipt"], "attempt_sha256": attempt["receipt_sha256"]}
+
+    def test_native_sft_origin_binds_paid_rows_separately_from_graph(self):
+        from scripts.experiment import _model
+
+        graph, rate, _, decay = _model("C0")
+        context = graph["sequence_len"]
+        row_length = context // 2
+        arm = {"checkpoint_id": "base:short-rows:2", "checkpoint_sha256": "a" * 64, "metadata_sha256": "b" * 64}
+        origin = self._training_slot("short-rows", "C0", arm, graph, rate, decay, 42, sft_sequence=row_length)
+        terminal = d.read_object(self.root / origin["receipt"])["checkpoints"][-1] | {
+            "run_id": "short-rows", "source_and_tokenizer": {"tokenizer_sha256": self.tokenizer_pin,
+                                                       "token_bytes_sha256": hashlib.sha256(b"toy byte-map pin").hexdigest()}}
+        result, controls = hypotheses._training_origin(self.root, origin, terminal, "C0", fixtures.REVISION, {})
+        self.assertTrue(result["checks"]["registered_graph"])
+        self.assertEqual(controls[-1]["positions"], 2 * 32 * row_length)
+        self.assertEqual(result["lineage_flops"], 2 * (512 * context + 32 * row_length) * rate)
 
     def _recurrence_pairs(self, examples_pin=None, flop_gap=0, mixed_controls=False, *, middle_seed=42,
                           dense_wrong_graph=False):

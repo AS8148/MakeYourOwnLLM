@@ -58,6 +58,71 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(solo["stages"], first["stages"])
         self.assertEqual(solo["planned_lineage_flops"], first["planned_lineage_flops"])
 
+    def test_c0_context_pair_uses_one_nominal_lineage_cap_and_identical_sft_replay_geometry(self):
+        manifests = [decision.read_object(EXAMPLE.with_name(f"step4-c0-ctx{context}.json"))
+                     for context in (1024, 2048)]
+        plans = [render(manifest) for manifest in manifests]
+        short, long = plans
+        cap = 253_144_686_886_649_856
+        cases = (
+            (short, long, 1024, 616, 773_851_824, 322_961_408, 249_924_274_662_408_192,
+             3_220_412_224_241_664, cap, 0),
+            (long, short, 2048, 536, 887_098_032, 281_018_368, 249_290_841_208_651_776,
+             3_691_690_395_697_152, 252_982_531_604_348_928, 162_155_282_300_928),
+        )
+        for plan, other, context, updates, rate, pt_positions, pt_flops, sft_flops, actual, unused in cases:
+            with self.subTest(context=context):
+                pt, sft = plan["stages"]
+                self.assertFalse(plan["source_revision_pinned"])
+                self.assertTrue(plan["selection_bound"])
+                self.assertEqual((plan["candidate"], plan["seed"]), ("C0", 42))
+                self.assertEqual(plan["reference_checkpoint_id"], other["stages"][1]["checkpoint_id"])
+                self.assertEqual(plan["lineage_cap_flops"], cap)
+                self.assertEqual(plan["effective_pt_cap_flops"], cap - sft_flops)
+                self.assertEqual(plan["pt_shortfall_flops"], unused)
+                self.assertEqual(plan["planned_lineage_flops"], actual)
+                self.assertEqual(plan["flops_per_position"], rate)
+                self.assertEqual(plan["model_config"]["sequence_len"], context)
+                self.assertEqual(plan["model_config"]["window_pattern"], "L")
+                self.assertEqual(flag(pt["argv"], "max-seq-len"), str(context))
+                self.assertEqual(flag(pt["argv"], "batch-size"), str(524288 // context))
+                self.assertEqual(flag(pt["argv"], "num-iterations"), str(updates))
+                self.assertEqual(pt["positions"], pt_positions)
+                self.assertEqual(pt["flops"], pt_flops)
+                self.assertEqual(ex._stage_layout(plan, pt), {
+                    "seq_len": context, "microbatch": 2, "world_size": 1, "accumulation": 524288 // context // 2})
+                self.assertEqual(sft["parent"], pt["checkpoint_id"])
+                self.assertEqual(flag(sft["argv"], "load-optimizer"), "1")
+                self.assertEqual(flag(sft["argv"], "max-seq-len"), "1024")
+                self.assertEqual(flag(sft["argv"], "num-iterations"), "127")
+                self.assertEqual(sft["positions"], 4_161_536)
+                self.assertEqual(sft["flops"], sft_flops)
+                self.assertEqual(ex._stage_layout(plan, sft), {
+                    "seq_len": 1024, "microbatch": 2, "world_size": 1, "accumulation": 16})
+        self.assertEqual(short["layout"], long["layout"])
+        self.assertEqual(short["cache_dir"], long["cache_dir"])
+        self.assertNotEqual(short["run_id"], long["run_id"])
+        self.assertNotEqual(short["evidence_dir"], long["evidence_dir"])
+        self.assertEqual(len({stage["checkpoint_id"] for plan in plans for stage in plan["stages"]}), 4)
+        # The identical locked roster and SFT loader inputs fix the expected tensor/mask stream.
+        first, second = [plan["stages"][1] for plan in plans]
+        self.assertEqual(first["data"], second["data"])
+        excluded = {"model_step", "model_tag", "output_tag", "diagnostics_run_id", "consumed_receipts"}
+        self.assertEqual({k: v for k, v in first["user_config"].items() if k not in excluded},
+                         {k: v for k, v in second["user_config"].items() if k not in excluded})
+
+    def test_context_fields_validate_token_batch_and_native_sft_row_range(self):
+        for invalid, pattern in ((True, "integer >= 2"), (1, "integer >= 2"), (1536, "divide the fixed PT token batch")):
+            with self.subTest(context=invalid), self.assertRaisesRegex(ValueError, pattern):
+                render(self.manifest | {"model_context": invalid})
+        for invalid, pattern in ((True, "integer >= 2"), (1, "integer >= 2"), (2049, "exceed the model context")):
+            with self.subTest(sft_row=invalid), self.assertRaisesRegex(ValueError, pattern):
+                render(self.manifest | {"model_context": 2048, "sft": self.manifest["sft"] | {"max_seq_len": invalid}})
+        with self.assertRaisesRegex(ValueError, "global batch does not admit"):
+            render(self.manifest | {"model_context": 2048, "pt": self.manifest["pt"] | {"device_batch_size": 512}})
+        plan = render(self.manifest | {"model_context": 2048})
+        self.assertEqual(ex._stage_layout(plan, plan["stages"][1])["seq_len"], 2048)
+
     def test_timing_only_opt_out_has_no_tensor_capture(self):
         for stage in render(self.manifest | {"selection_bound": False})["stages"]:
             self.assertNotIn("--consumed-receipts", stage["argv"])
@@ -587,6 +652,26 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "each active official prepared stream"):
             render(follow)
 
+    def test_extra_sft_prices_short_rows_at_pinned_parent_model_context(self):
+        self.manifest["model_context"] = 2048
+        self.manifest["sft"]["max_seq_len"] = 1024
+        parent = self._pinned_checkpoint()
+        follow = {k: self.manifest[k] for k in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
+        update_flops = 887_098_032 * 32 * 1024
+        follow.update(action="sft", parent=parent, reference_checkpoint_id=parent["checkpoint_id"],
+                      sft=dict(tag="extra_short_sft", recipe="v9", device_batch_size=2, load_optimizer=1,
+                               max_seq_len=1024, cap_flops=2 * update_flops + 9))
+        with self.assertRaisesRegex(ValueError, "parent candidate, seed or model config differs"):
+            render(follow)
+        plan = render(follow | {"model_context": 2048})
+        (stage,) = plan["stages"]
+        self.assertEqual(plan["parent"]["model_config"]["sequence_len"], 2048)
+        self.assertEqual(stage["parent"], parent["checkpoint_id"])
+        self.assertEqual(stage["positions"], 2 * 32 * 1024)
+        self.assertEqual(stage["flops"], 2 * update_flops)
+        self.assertEqual(stage["shortfall_flops"], 9)
+        self.assertEqual(plan["planned_lineage_flops"], plan["parent"]["lineage_flops"] + 2 * update_flops)
+
     def test_rl_capture_pin_covers_the_preflight_bytes_checked_against_run_cap(self):
         parent = self._pinned_checkpoint()
         manifest = {k: self.manifest[k] for k in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
@@ -630,7 +715,7 @@ class RunnerTests(unittest.TestCase):
     def _rl_priced_sft(self):
         parent = self._pinned_checkpoint()
         context = render(self.manifest)
-        cap = 823 * 773851824 * 32768 + 9
+        cap = 823 * context["flops_per_position"] * 32768 + 9
         lineage = context["planned_lineage_flops"] + cap
         terminal = dict(checkpoint_id="rl:fixed_probe:3", checkpoint_sha256="c" * 64, metadata_sha256="d" * 64)
         result = {k: context[k] for k in ("schema_version", "source_revision", "cache_dir", "lock_sha256", "candidate",
@@ -648,6 +733,9 @@ class RunnerTests(unittest.TestCase):
         follow.update(action="sft", parent=parent, reference_checkpoint_id=parent["checkpoint_id"],
                       selection_bound=True, run_id="extra_v9", sft=dict(tag="extra_v9", recipe="v9",
                          device_batch_size=2, load_optimizer=1))
+        if "model_context" in self.manifest:
+            follow["model_context"] = self.manifest["model_context"]
+            follow["sft"]["max_seq_len"] = self.manifest["sft"]["max_seq_len"]
         return follow, result, accounting
 
     def _pin_rl_cost(self, follow, result, accounting, *, stem="fixture"):
@@ -739,6 +827,8 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(list(directory.iterdir()), [])
 
     def test_rl_cost_replay_stops_at_first_feasible_copy_or_reports_infeasible(self):
+        self.manifest["model_context"] = 2048
+        self.manifest["sft"]["max_seq_len"] = 1024
         follow, result, accounting = self._rl_priced_sft()
         plan = render(self._pin_rl_cost(follow, result, accounting))
         (stage,) = plan["stages"]
@@ -752,6 +842,7 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
             self.assertEqual(env["NANOCHAT_BASE_DIR"], plan["cache_dir"])
             self.assertIn("exposure-sft", argv)
+            self.assertEqual(flag(argv, "seq-len"), str(layout["seq_len"]))
             self.assertEqual(flag(argv, "max-batches"), str(sized + 1))
             self.assertEqual(log, Path(flag(argv, "output")).with_suffix(".log"))
             mixture = flag(argv, "mixture")

@@ -552,6 +552,13 @@ def _capture_eval(args):
             require(before[name]["path"] == str(files[name].absolute()), f"unsafe evaluation {name} path: {files[name]}")
             require(before[name]["sha256"] == pin, f"resolved evaluation {name} does not match the predeclared hash")
     strata_fields = strata_launch_binding(args, panel, revision, ident, before)
+    if args.panel == "development":
+        # Training row length is independent of the model's inference context.
+        metadata = _pinned_receipt(files["metadata"], before["metadata"]["sha256"], kind="checkpoint metadata")
+        context = (metadata.get("model_config") or {}).get("sequence_len")
+        row_length = metadata.get("max_seq_len") if ident.startswith(("base:", "sft:")) else None
+        strata_fields.update(model_context_tokens=context if count(context) and context > 0 else None,
+                             training_sequence_tokens=row_length if count(row_length) and row_length > 0 else None)
     layout = _official_layout(args.device_type, args.world_size)
     if bundled:
         require(all(layout[key] == value for key, value in requested.items()),
@@ -800,6 +807,7 @@ def _arm(base, entry, panel, revision, *, seed=None, origin_cache=None):
         "layout": entry["layout"], "run_id": entry["run_id"], "counts": counts, "macro": float(macro(counts)),
         "audit_freeze_sha256": launch.get("freeze_sha256"),
         "strata_binding": launch.get("strata_binding"), "model_context_tokens": launch.get("model_context_tokens"),
+        "training_sequence_tokens": launch.get("training_sequence_tokens"),
         **({"strata_bindings": launch["strata_bindings"]} if "strata_bindings" in launch else {}),
         "lineage_flops": flops, "meter": summary["summary"]["inference_tokens_per_problem"],
     }
@@ -1196,6 +1204,9 @@ def _trial_origin(base, trial, arm, stage, revision, cache):
     pins = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
     require(sum(all(ck.get(k) == arm[k] for k in pins) for ck in result["checkpoints"]) == 1,
             "trial origin lacks the scored checkpoint and metadata binding")
+    model_context = arm.get("model_context_tokens")
+    require(model_context is None or (result.get("model_config") or {}).get("sequence_len") == model_context,
+            "trial origin model context differs from the scored metadata")
     protocol = arm.get("source_and_tokenizer") or {}
     require(all(protocol.get(key) == expected for key, expected in _selection_tokenizer_pins(cache).items()),
             "development score tokenizer or token-byte map differs from the focused lock")
@@ -1550,6 +1561,8 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
         "receipt_sha256": {tool: slot["receipt_sha256"] for tool, slot in evidence_slots},
         "origin_receipt_sha256": origin_sha,
         "checkpoint_layout": arm["layout"] if paired else None,
+        "model_context_tokens": arm.get("model_context_tokens") if paired else None,
+        "training_sequence_tokens": arm.get("training_sequence_tokens") if paired else None,
         "checkpoint_metadata_sha256": arm["metadata_sha256"] if paired else None,
         "source_and_tokenizer": arm["source_and_tokenizer"] if paired else None,
         "lineage_checkpoint_pins": lineage_pins,
@@ -1564,6 +1577,7 @@ _MATERIAL_MACRO_DELTA = .01
 
 def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
     """Join the scored terminal checkpoint to its completed fresh PT→SFT runner plan."""
+    from ..experiment import _stage_layout
     from .release import SEAL_SHA256
     from .spending import plan_controls
 
@@ -1613,13 +1627,18 @@ def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
     for kind, stage, ck in zip(("base", "sft"), stages, checkpoints):
         flags = stage["user_config"]
         step = int(ck["checkpoint_id"].rsplit(":", 1)[1])
-        layout = Layout(plan["model_config"]["sequence_len"], flags["device_batch_size"],
-                        planned_layout["world_size"], stage["accumulation"])
+        layout = Layout(**_stage_layout(plan, stage))
         require(step > 0 and flags.get("num_iterations") == step
+                and (layout.seq_len == plan["model_config"]["sequence_len"] if kind == "base"
+                     else 1 < layout.seq_len <= plan["model_config"]["sequence_len"])
                 and flags["batch_size"] == layout.microbatch * layout.world_size * layout.accumulation
                 and stage["positions"] == step * layout.positions_per_step
                 and stage["flops"] == stage["positions"] * per_position,
                 "calibration schedule positions or stage charge differ from the resolved pricing")
+        if kind == "sft":
+            require(arm.get("model_context_tokens") in (None, plan["model_config"]["sequence_len"])
+                    and arm.get("training_sequence_tokens") in (None, layout.seq_len),
+                    "spending endpoint plan geometry differs from the scored metadata")
         stage_bindings[kind] = {"layout": layout, "run_id": result["run_id"], "step": step,
                                 "pins": ck.get("consumed_receipts", []), "positions": stage["positions"],
                                 "expected_charge": stage["flops"],
@@ -1647,6 +1666,14 @@ def _spending_pair_exposure(base, pair, revision):
     """Compare the native stage captures pinned by each completed runner launch."""
     from .exposure import _compare_fresh_captures, _consumed_capture
 
+    a, b = (pair[role]["stage_bindings"] for role in ("reference", "candidate"))
+    # The ladder cannot transfer even an identical SFT tensor stream across model contexts.
+    unmatched_geometry = None
+    if a["base"]["layout"].seq_len != b["base"]["layout"].seq_len:
+        unmatched_geometry = "different_model_context"
+    elif a["sft"]["layout"].seq_len != b["sft"]["layout"].seq_len:
+        unmatched_geometry = "different_sft_sequence_length"
+
     reports = {}
     for kind in ("base", "sft"):
         captures, layouts, arms = {}, {}, {}
@@ -1660,16 +1687,20 @@ def _spending_pair_exposure(base, pair, revision):
                 captures[role] = _consumed_capture(
                     (_pinned_receipt(base / pin["path"], pin["sha256"]) for pin in pins),
                     layout=layout, stage=kind, run_id=stage["run_id"], revision=revision, checkpoint=stage,
-                ) if len(pins) == layout.world_size else None
+                ) if unmatched_geometry is None and len(pins) == layout.world_size else None
             except FileNotFoundError:
                 captures[role] = None
             arms[role] = {k: stage[k] for k in ("checkpoint_id", "positions", "expected_charge", "realized_charge")}
             arms[role]["consumed_boundary"] = captures[role][0] if captures[role] is not None else None
             arms[role]["consumed_receipt_sha256"] = [pin["sha256"] for pin in pins]
         reference, candidate = arms["reference"], arms["candidate"]
-        comparison = (_compare_fresh_captures(captures["reference"], captures["candidate"],
-                                              layouts["reference"], layouts["candidate"])
-                      if all(capture is not None for capture in captures.values()) else {"result": "missing_capture"})
+        if unmatched_geometry is not None:
+            comparison = {"result": unmatched_geometry}
+        elif all(capture is not None for capture in captures.values()):
+            comparison = _compare_fresh_captures(captures["reference"], captures["candidate"],
+                                                 layouts["reference"], layouts["candidate"])
+        else:
+            comparison = {"result": "missing_capture"}
         common_positions = comparison.get("padded_positions")
         reports[kind] = {"arms": arms, "common_prefix": comparison,
                          "charge_delta": candidate["realized_charge"] - reference["realized_charge"],

@@ -175,6 +175,26 @@ class QuoteTests(unittest.TestCase):
         self.assertEqual(quote["reason"], "missing_resource_calendar")
         self.assertEqual([b["candidate"] for b in quote["branches"]], ["C0", "C1", "C9"])
 
+    def test_ladder_quote_matches_resolved_geometry_not_frozen_defaults(self):
+        cap = 250_000_000_000_000_000
+        proposal = registration("replicate", "anchor", 2, [137])
+        records = [{"checkpoint_id": "sft:archive:127", "checkpoint_layout": GPU, "eligible": False}]
+        for context, row_length, mismatch in ((2048, 1024, False), (1024, 1024, True), (2048, 2048, True)):
+            with self.subTest(context=context, row_length=row_length):
+                slots = []
+                for recipe, model_context, sft_length in (("C0", 2048, 1024), ("C1", context, row_length)):
+                    manifest = self.manifest(recipe, 137, cap, "geometry")
+                    manifest["model_context"] = model_context
+                    manifest["sft"]["max_seq_len"] = sft_length
+                    slots.append({"manifest": self.pin(manifest)})
+                branches = self.resolved(slots)
+                self.assertEqual(branches[0]["training_geometry"],
+                                 {"model_context_tokens": 2048, "sft_sequence_tokens": 1024})
+                quote = s.quote_action(self.root, {"branches": slots}, proposal, LADDER, [], records, REVISION, DEV, {})
+                self.assertEqual(quote["status"], "unpriced")
+                self.assertEqual(quote["reason"], "proposed ladder bundle needs matching model contexts and SFT row lengths"
+                                 if mismatch else "missing_resource_calendar")
+
     def timer(self, phase, workload, resource, layout, seconds, *, model_config=None):
         folder = self.root / f"timer-{self.counter}"
         folder.mkdir()

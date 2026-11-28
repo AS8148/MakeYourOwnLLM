@@ -65,12 +65,21 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(report["parity"]["cache_shape"], [2, 1, 6, 1, 24])
         self.assertTrue(report["parity"]["ordinary"]["one_token_prompt_and_all_decode_prefixes"]["ok"])
         self.assertTrue(report["parity"]["ordinary"]["one_token_prompt_logits"]["ok"])
+        integrity = report["parity"]["cache_integrity"]
+        for path in ("ordinary", "ragged"):
+            for check in ("cache_offsets", "past_k", "written_k", "untouched_k",
+                          "past_v", "written_v", "untouched_v", "attended_positions"):
+                self.assertTrue(integrity[path][check]["ok"], (path, check, integrity))
+        self.assertTrue(integrity["ragged"]["transferred_k"]["ok"])
+        self.assertTrue(integrity["ragged"]["transferred_v"]["ok"])
         self.assertEqual(report["parity"]["additional_model_paths"]["uncached_one_token"]["status"], "not_observed")
         self.assertEqual(report["parity"]["additional_model_paths"]["chunked_prefill_across_existing_prefix"]["status"], "not_observed")
         engine = report["parity"]["engine"]["scripted_tool_and_terminals"]
         self.assertEqual(engine["logical_columns"], [9, 1])
         self.assertEqual(engine["forced_columns"], 3)
         self.assertGreater(engine["physical_ragged_decode_rows"], sum(engine["logical_columns"]))
+        for check in ("greedy", "native_greedy"):
+            self.assertTrue(report["parity"]["engine"][check]["active_tokens_match_including_terminals"])
         json.dumps(report, allow_nan=False)
 
     def test_programmatic_injection_counts_an_additional_executed_projection(self):
@@ -131,6 +140,63 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(ordinary["one_token_prompt_and_all_decode_prefixes"]["first_mismatch_position"], 3)
         self.assertAlmostEqual(ordinary["one_token_prompt_and_all_decode_prefixes"]["max_abs"], 1, places=5)
         self.assertEqual(report["status"], "failed")
+
+    def test_cross_shape_values_are_measured_separately_from_exact_writes(self):
+        model = provision_model(config(), "cpu", 21)
+        attention = model.transformer.h[-1].attn
+        with torch.no_grad():
+            # Isolate a shape-dependent value residual from the output logits.
+            attention.c_proj.weight.zero_()
+        with attention.c_v.register_forward_hook(
+            lambda _module, args, out: out + 1 if args[0].shape[1] == 1 else out
+        ):
+            report = probe_model(model, length=6)
+        self.assertEqual(report["status"], "partial", report)
+        parity = report["parity"]
+        self.assertTrue(parity["cache_integrity"]["ordinary"]["written_v"]["ok"])
+        self.assertTrue(parity["cache_integrity"]["ragged"]["written_v"]["ok"])
+        value = parity["cross_shape_kv"]["ordinary"]["v"]
+        self.assertFalse(value["within_logit_tolerance"])
+        self.assertGreater(value["max_abs"], 0.5)
+        self.assertTrue(any(not row["v"]["within_logit_tolerance"] for row in parity["cross_shape_kv"]["ragged"]))
+
+    def test_externally_corrupted_cache_regions_fail_even_after_attention(self):
+        model = provision_model(config(), "cpu", 9)
+        original = model.forward
+
+        for region, index in (("past", 0), ("written", 1), ("untouched", 2)):
+            with self.subTest(region=region):
+                def corrupt(ids, targets=None, kv_cache=None, **kwargs):
+                    logits = original(ids, targets, kv_cache, **kwargs)
+                    if kv_cache is not None and not kv_cache.ragged and ids.shape[1] == 1 and kv_cache.get_pos() == 2:
+                        kv_cache.k_cache[0, 0, index].add_(1)
+                    return logits
+
+                with patch.object(model, "forward", side_effect=corrupt):
+                    report = probe_model(model, length=6)
+                self.assertEqual(report["status"], "failed")
+                self.assertFalse(report["parity"]["cache_integrity"]["ordinary"][f"{region}_k"]["ok"])
+                if region == "untouched":
+                    self.assertTrue(report["parity"]["ordinary"]["one_token_prompt_and_all_decode_prefixes"]["ok"])
+
+    def test_wrong_attended_values_fail_without_a_cache_write_error(self):
+        from nanochat import flash_attention
+
+        model = provision_model(config(), "cpu", 9)
+        original = flash_attention._sdpa_attention
+
+        def wrong_key_order(q, k, v, window_size, enable_gqa):
+            if q.shape[-2] == 1 and k.shape[-2] == 3:
+                k = k.roll(1, dims=-2)
+            return original(q, k, v, window_size, enable_gqa)
+
+        with patch.object(flash_attention, "_sdpa_attention", side_effect=wrong_key_order):
+            report = probe_model(model, length=6)
+        cache = report["parity"]["cache_integrity"]["ordinary"]
+        self.assertEqual(report["status"], "failed")
+        self.assertTrue(cache["written_k"]["ok"])
+        self.assertTrue(cache["attended_positions"]["ok"])
+        self.assertFalse(cache["attended_k"]["ok"])
 
     def test_mask_check_rejects_same_number_of_wrong_keys(self):
         from nanochat import flash_attention

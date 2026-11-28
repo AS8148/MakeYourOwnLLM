@@ -524,10 +524,12 @@ class DecisionTests(unittest.TestCase):
         run = arm["run_id"]
         stage = arm["checkpoint_id"].split(":", 1)[0]
         pin = {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")}
+        model_config = d.read_object(Path(arm["metadata"])).get("model_config")
         origin = {"schema_version": 1, "scope": "completed_explicit_experiment_launch",
                   "action": "rl" if stage == "rl" else "train", "run_id": run, "source_revision": REVISION,
                   "lock_sha256": SEAL_SHA256, "seed": 42, "checkpoints": [pin],
                   "manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
+        origin["model_config"] = model_config
         if stage != "rl":
             origin["selection_bound"] = True
         if ref:
@@ -699,10 +701,14 @@ class DecisionTests(unittest.TestCase):
                 ends, slots = {}, {"seed": seed}
                 for role, recipe, price in (("reference", "C0", 5), ("candidate", "C1", 6)):
                     tag = f"{name}-{direction}-{variant}-{recipe}-{seed}"
-                    model_config = {"n_layer": price, "sequence_len": 8}
-                    cost = price * 32
-                    pt_steps = cap // cost
-                    flops = (pt_steps + 2) * cost
+                    context = 16 if role == "candidate" and variant == "context" else 8
+                    sft_sequence = 4 if variant == "short_sft" or (role == "candidate" and variant == "sft_length") else 8
+                    model_config = {"n_layer": price, "sequence_len": context}
+                    pt_batch = 32
+                    pt_rows = pt_batch // context
+                    pt_cost, sft_cost = price * pt_batch, price * 4 * sft_sequence
+                    pt_steps = cap // pt_cost
+                    flops = pt_steps * pt_cost + 2 * sft_cost
                     parent_id = f"base:{tag}-pt:{pt_steps}"
                     sft_data = {"sft": {"v9": "a" * 64}}
                     different_lr = role == "candidate" and variant == "lr"
@@ -711,28 +717,30 @@ class DecisionTests(unittest.TestCase):
                     metadata = self._base_meta(tag, flops)
                     pt_data = metadata["compute_ledger"]["stages"][0]["data"]
                     pt = metadata["compute_ledger"]["stages"][0]
-                    pt.update(model_tag=f"{tag}-pt", step=pt_steps, flops=pt_steps * cost, tokens=pt_steps * 32)
+                    pt.update(model_tag=f"{tag}-pt", step=pt_steps, flops=pt_steps * pt_cost, tokens=pt_steps * pt_batch)
                     metadata["compute_ledger"]["stages"].append(
-                        {"stage": "sft", "model_tag": tag, "step": 2, "flops": 2 * cost, "data": sft_data,
-                         "tokens": 64, "parent": parent_id, "mixture": "v9:1"})
-                    metadata.update(model_config=model_config, batch_size=4, device_batch_size=micro, total_batch_size=32,
-                                    user_config={"mixture": "v9:1", "num_iterations": 2,
+                        {"stage": "sft", "model_tag": tag, "step": 2, "flops": 2 * sft_cost, "data": sft_data,
+                         "tokens": 8 * sft_sequence, "parent": parent_id, "mixture": "v9:1"})
+                    metadata.update(model_config=model_config, max_seq_len=sft_sequence, batch_size=4,
+                                    device_batch_size=micro, total_batch_size=4 * sft_sequence,
+                                    user_config={"mixture": "v9:1", "num_iterations": 2, "max_seq_len": sft_sequence,
                                                  "batch_size": 4, "device_batch_size": micro})
                     correct_role = "candidate" if direction > 0 else "reference" if direction < 0 else None
                     ends[role] = arm = self._arm(
                         tag, lambda s, j: role == correct_role and s == "math/arithmetic" and (variant != "noisy" or j == 0),
                         stage="sft", metadata=metadata)
                     stages = [
-                        {"checkpoint_id": parent_id, "positions": pt_steps * 32, "flops": pt_steps * cost,
-                         "accumulation": 2, "data": pt_data, "parent": None,
+                        {"checkpoint_id": parent_id, "positions": pt_steps * pt_batch, "flops": pt_steps * pt_cost,
+                         "accumulation": pt_rows // 2, "data": pt_data, "parent": None,
                          "user_config": {"matrix_lr": .01 if different_lr else .02,
                                          "weight_decay": .28 if role == "reference" else .31,
-                                         "batch_size": 4, "device_batch_size": 1,
+                                         "batch_size": pt_rows, "device_batch_size": 1,
                                          "model_tag": f"{tag}-pt", "num_iterations": pt_steps, "seed": seed}},
-                        {"checkpoint_id": arm["checkpoint_id"], "positions": 64, "flops": 2 * cost,
+                        {"checkpoint_id": arm["checkpoint_id"], "positions": 8 * sft_sequence, "flops": 2 * sft_cost,
                          "accumulation": sft_accumulation, "data": sft_data, "parent": parent_id,
                          "user_config": {"source": "base", "model_tag": f"{tag}-pt", "model_step": pt_steps, "output_tag": tag,
-                                         "num_iterations": 2, "batch_size": 4, "device_batch_size": micro, "mixture": "v9:1"}},
+                                         "num_iterations": 2, "max_seq_len": sft_sequence, "batch_size": 4,
+                                         "device_batch_size": micro, "mixture": "v9:1"}},
                     ]
                     fields = {"schema_version": 1, "action": "train", "source_revision": REVISION, "lock_sha256": SEAL_SHA256,
                               "run_id": tag, "cache_dir": str(self.root), "candidate": recipe, "seed": seed,
@@ -753,12 +761,13 @@ class DecisionTests(unittest.TestCase):
                         "compute_ledger": {"train_flops": pt["flops"], "stages": [pt]},
                     })
                     checkpoints = [
-                        {"checkpoint_id": parent_id, "lineage_flops": pt_steps * cost,
+                        {"checkpoint_id": parent_id, "lineage_flops": pt_steps * pt_cost,
                          "metadata_sha256": d.sha256(pt_meta), "checkpoint_sha256": d.sha256(pt_weights)},
                         {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")} | {"lineage_flops": flops},
                     ]
                     for kind, ck, stage in zip(("base", "sft"), checkpoints, stages):
-                        layout = Layout(8, stage["user_config"]["device_batch_size"], 2, stage["accumulation"])
+                        layout = Layout(context if kind == "base" else sft_sequence,
+                                        stage["user_config"]["device_batch_size"], 2, stage["accumulation"])
                         step = stage["user_config"]["num_iterations"]
                         ck["consumed_receipts"] = []
                         for rank in range(layout.world_size):
@@ -938,6 +947,35 @@ class DecisionTests(unittest.TestCase):
                 self.assertEqual(baseline["selected_checkpoint"], varied_ends["candidate"]["checkpoint_id"])
                 for field in ("selected_checkpoint", "audit_reference", "eligible_order"):
                     self.assertEqual(varied[field], baseline[field])
+        for variant, expected in (("context", "different_model_context"),
+                                  ("sft_length", "different_sft_sequence_length"), ("short_sft", "match")):
+            with self.subTest(geometry=variant):
+                low, _, _ = rung("cheap", 0, 800, 1, variant=variant)
+                mid, _, _ = rung("middle", 1, 1600, 1, variant=variant)
+                high, scores, endpoints = rung("anchor", 2, 3200, 1, variant=variant)
+                compared = compare_round(scores, [(endpoints["candidate"], endpoints["reference"]),
+                                                  (endpoints["reference"], endpoints["candidate"])],
+                                         spending=dict(spending, history=[low, mid, high]))
+                self.assertEqual(compared["selected_checkpoint"], endpoints["candidate"]["checkpoint_id"])
+                self.assertIsNone(compared["audit_reference"])
+                self.assertIsNone(compared["compliance_fallback_checkpoint"])
+                self.assertEqual([row["model_context_tokens"] for row in compared["trials"]],
+                                 [16 if variant == "context" else 8, 8])
+                self.assertEqual([row["training_sequence_tokens"] for row in compared["trials"]],
+                                 [8 if variant == "context" else 4, 4 if variant == "short_sft" else 8])
+                self.assertEqual([row["checkpoint_layout"] for row in compared["trials"]], [LAYOUT, LAYOUT])
+                evidence = compared["spending_evidence"]
+                self.assertEqual(evidence["calibration"]["status"], "supported" if expected == "match" else "unresolved")
+                stages = evidence["history"][-1]["consumed_exposures"][42]
+                for stage in stages.values():
+                    self.assertEqual(stage["common_prefix"]["result"], expected)
+                sft = stages["sft"]
+                self.assertEqual(sft["position_delta"], -32 if variant == "sft_length" else 0)
+                self.assertEqual(sft["charge_delta"], {"context": 64, "sft_length": -128, "short_sft": 32}[variant])
+                if variant == "context":
+                    with self.assertRaisesRegex(ValueError, "origin model context differs from the scored metadata"):
+                        self._round(scores, [(endpoints["candidate"], endpoints["reference"])], training_world_size=2,
+                                    origin_overrides={endpoints["candidate"]["run_id"]: {"model_config": {"sequence_len": 8}}})
         other_anchor, _, _ = rung("anchor", 2, 3200, 1, variant="different")
         bad = lambda run, tool, doc: doc.update(status="failed") if (run, tool) == (
             ends["reference"]["run_id"], "runtime") else None
