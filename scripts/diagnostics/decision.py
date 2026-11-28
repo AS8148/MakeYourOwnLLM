@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -69,12 +70,16 @@ DRAW_COUNT = 10_000
 BOOTSTRAP_SEED = 8128
 
 
-def sha256(path):
+def _stream_sha256(stream):
     h = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1 << 20), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        h.update(chunk)
     return h.hexdigest()
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return _stream_sha256(stream)
 
 
 def check_course_files(paths, *, root=None):
@@ -242,10 +247,17 @@ def _artifact_pin(entry, field):
     return expected
 
 
-def _artifact(base, entry, field):
+def _artifact(base, entry, field, *, weight_pins=None):
     path = base / entry[field]
     expected = _artifact_pin(entry, field)
-    require(sha256(path) == expected, f"artifact digest mismatch: {path}")
+    if weight_pins is None:
+        require(sha256(path) == expected, f"artifact digest mismatch: {path}")
+    else:
+        # Bind the current file, not just the path or the digest claimed in a receipt.
+        key = path.resolve(), expected
+        actual, identity = _stable_sha256(path, expected, weight_pins.get(key))
+        require(actual == expected, f"artifact digest mismatch: {path}")
+        weight_pins[key] = identity
     return path
 
 
@@ -442,19 +454,33 @@ def _official_target(args):
     }
 
 
+_FILE_IDENTITY_FIELDS = ("device_id", "inode", "bytes", "mtime_ns", "ctime_ns")
+
+
+def _stat_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _stable_sha256(path, expected=None, verified_identity=None):
+    info = path.stat()
+    require(stat.S_ISREG(info.st_mode), f"expected regular evaluation artifact: {path}")
+    before = _stat_identity(info)
+    with path.open("rb") as stream:
+        opened = os.fstat(stream.fileno())
+        require(stat.S_ISREG(opened.st_mode) and _stat_identity(opened) == before,
+                f"evaluation input changed while opening: {path}")
+        fingerprint = expected if before == verified_identity else _stream_sha256(stream)
+        require(_stat_identity(os.fstat(stream.fileno())) == before and _stat_identity(path.stat()) == before,
+                f"evaluation input changed while hashing: {path}")
+    return fingerprint, before
+
+
 def _snapshot(files):
     result = {}
     for name, path in files.items():
         path = path.resolve(strict=True)
-        require(path.is_file(), f"expected regular evaluation artifact: {path}")
-        begin = path.stat()
-        fingerprint = sha256(path)
-        end = path.stat()
-        require((begin.st_dev, begin.st_ino, begin.st_size, begin.st_mtime_ns, begin.st_ctime_ns)
-                == (end.st_dev, end.st_ino, end.st_size, end.st_mtime_ns, end.st_ctime_ns),
-                f"evaluation input changed while hashing: {path}")
-        result[name] = {"path": str(path), "sha256": fingerprint, "device_id": end.st_dev,
-                        "inode": end.st_ino, "bytes": end.st_size, "mtime_ns": end.st_mtime_ns, "ctime_ns": end.st_ctime_ns}
+        fingerprint, identity = _stable_sha256(path)
+        result[name] = {"path": str(path), "sha256": fingerprint, **dict(zip(_FILE_IDENTITY_FIELDS, identity, strict=True))}
     return result
 
 
@@ -470,10 +496,16 @@ def _official_layout(device_type, world_size):
         device = next(iter(devices))[0]
     else:
         require(world_size == 1, "fixed distributed evaluator requires CUDA")
+        if device_type == "mps":
+            require(torch.backends.mps.is_available(), "requested MPS backend is unavailable")
         device = f"{device_type}:{platform.machine()}"
     return {"batch_size": 256, "world_size": world_size, "backend": "FA3" if USE_FA3 else "PyTorch SDPA",
             "device": device, "device_type": device_type, "dtype": str(COMPUTE_DTYPE),
             "torch_version": str(torch.__version__)}
+
+
+_EVAL_ARTIFACT_PINS = ("metadata", "tokenizer", "token_bytes")
+_EVAL_LAYOUT_PINS = ("dtype", "backend")
 
 
 def _capture_eval(args):
@@ -482,6 +514,12 @@ def _capture_eval(args):
     require(args.world_size > 0 and not any(name in os.environ for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE")),
             "launch diagnostics outside an existing distributed worker")
     require((args.submission is None) == (args.checkpoint_id is None), "--checkpoint-id is required only with --submission")
+    pins = {name: getattr(args, f"expect_{name}_sha256", None) for name in _EVAL_ARTIFACT_PINS}
+    requested = {name: getattr(args, f"expect_{name}", None) for name in _EVAL_LAYOUT_PINS}
+    bundled = any(value is not None for value in (*pins.values(), *requested.values()))
+    if bundled:
+        require(all(map(digest, pins.values())) and all(map(text, requested.values())),
+                "runner evaluation expectations require metadata, tokenizer, token bytes, dtype and backend together")
     if args.panel != "development":
         require(args.freeze is not None and digest(args.freeze_sha256),
                 f"{args.panel} evaluation requires a pinned development freeze")
@@ -509,8 +547,15 @@ def _capture_eval(args):
     ident = args.model or args.checkpoint_id
     require(digest(args.expect_checkpoint_sha256) and before["checkpoint"]["sha256"] == args.expect_checkpoint_sha256,
             "resolved evaluation checkpoint does not match the predeclared weight hash")
+    if bundled:
+        for name, pin in pins.items():
+            require(before[name]["path"] == str(files[name].absolute()), f"unsafe evaluation {name} path: {files[name]}")
+            require(before[name]["sha256"] == pin, f"resolved evaluation {name} does not match the predeclared hash")
     strata_fields = strata_launch_binding(args, panel, revision, ident, before)
     layout = _official_layout(args.device_type, args.world_size)
+    if bundled:
+        require(all(layout[key] == value for key, value in requested.items()),
+                "runtime layout differs from plan; no automatic backend or dtype fallback")
     reproduction_sha = None
     if args.panel == "audit":
         require(args.submission is None, "audit evaluates the explicitly chosen checkpoint or reference")
@@ -1051,7 +1096,7 @@ def _fresh_replay_comparison(replay, comparison, stage, run_id):
             and (stage == "rl" or replay["run_id"] == run_id))
 
 
-def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
+def _trial(base, trial, source_revision, panel, released_stage_ids, cache, *, weight_pins=None):
     from .strata import next_evidence as strata_evidence
     from .rl_accounting import CREDIT_SCOPE
 
@@ -1123,7 +1168,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
                        and parent_tag == row["model_tag"] and int(parent_step) == row["step"]]
             require(len(matches) == 1, "D04 checkpoint is not in the RL lineage")
             parent_meta = base / parent_slot["metadata"]
-            parent_weights = _artifact(base, parent_slot, "checkpoint")
+            parent_weights = _artifact(base, parent_slot, "checkpoint", weight_pins=weight_pins)
             step = int(parent_step)
             require(parent_meta.name == f"meta_{step:06d}.json" and parent_weights.name == f"model_{step:06d}.pt"
                     and parent_meta.resolve().parent == parent_weights.resolve().parent
@@ -1283,7 +1328,7 @@ def _trial(base, trial, source_revision, panel, released_stage_ids, cache):
                 prefix_indices.setdefault(f"{kind}:{s['model_tag']}:{s['step']}", i)
         require(stage_id in prefix_indices, "pinned exposure endpoint is not in the trial lineage")
         prefix = ledger_stages[:prefix_indices[stage_id]]
-        model_file = _artifact(base, pin, "checkpoint")
+        model_file = _artifact(base, pin, "checkpoint", weight_pins=weight_pins)
         meta_file = base / pin["metadata"]
         step = prefix[-1]["step"]
         require(model_file.name == f"model_{step:06d}.pt" and meta_file.name == f"meta_{step:06d}.json"
@@ -1829,9 +1874,10 @@ def _after_round(args):
     result = []
     ids = set()
     released_ids = set(config.get("packaged_checkpoints", []))
-    cache = {}
+    cache, weight_pins = {}, {}
     for trial in config["trials"]:
-        record, score = _trial(args.round.parent, trial, config["source_revision"], panel, released_ids, cache)
+        record, score = _trial(args.round.parent, trial, config["source_revision"], panel, released_ids, cache,
+                               weight_pins=weight_pins)
         require(record["checkpoint_id"] not in ids, "duplicate preregistered checkpoint")
         ids.add(record["checkpoint_id"])
         result.append((record, score))
@@ -1920,6 +1966,10 @@ def register(subparsers):
     source.add_argument("--submission", type=Path)
     official.add_argument("--checkpoint-id", help="explicit selected stage:tag:step for --submission")
     official.add_argument("--expect-checkpoint-sha256", required=True)
+    for name in _EVAL_ARTIFACT_PINS:
+        official.add_argument(f"--expect-{name.replace('_', '-')}-sha256")
+    for name in _EVAL_LAYOUT_PINS:
+        official.add_argument(f"--expect-{name}")
     official.add_argument("--panel", choices=PANELS, required=True)
     official.add_argument("--released", type=Path, default=Path("data/val"))
     official.add_argument("--suite", type=Path, required=True)

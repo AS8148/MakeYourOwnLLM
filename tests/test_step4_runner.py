@@ -427,6 +427,14 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(flag(command, "run-id"), self.manifest["run_id"])
         self.assertEqual(flag(command, "strata-prerun"), str(strata))
         self.assertEqual(flag(command, "strata-prerun-sha256"), prerun_sha)
+        self.assertEqual(flag(command, "expect-checkpoint-sha256"), checkpoint["checkpoint_sha256"])
+        self.assertEqual(flag(command, "expect-metadata-sha256"), checkpoint["metadata_sha256"])
+        self.assertEqual(flag(command, "expect-tokenizer-sha256"), plan["tokenizer_sha256"])
+        self.assertEqual(flag(command, "expect-token-bytes-sha256"), plan["token_bytes_sha256"])
+        self.assertEqual(flag(command, "expect-dtype"), "torch.bfloat16")
+        self.assertEqual(flag(command, "expect-backend"), "PyTorch SDPA")
+        self.assertEqual(flag(command, "device-type"), "cuda")
+        self.assertEqual(flag(command, "world-size"), "1")
         with self.assertRaisesRegex(ValueError, "originating checkpoint"):
             render(evaluation | {"run_id": "different-origin"})
         self.assertNotIn("--execute", command)
@@ -449,6 +457,50 @@ class RunnerTests(unittest.TestCase):
         meta.write_text("{}", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             render(evaluation)
+
+    def test_development_execution_uses_one_native_capture_and_binds_its_layout(self):
+        evaluation, _ = self._development_evaluation(self._pinned_checkpoint())
+        manifest_sha = "a" * 64
+        approval = self.tmp / "approval.json"
+        approval_sha = write_json(approval, dict(
+            schema_version=1, scope="operator_attested_independent_launch_review", manifest_sha256=manifest_sha,
+            operator="Operator", reviewer="Reviewer", basis="Synthetic receipt test only",
+            checks=dict.fromkeys(ex.APPROVAL_CHECKS["evaluate"], True),
+            occupied_gpu_seconds=1, release_reserve_gpu_seconds=1,
+        ))
+        observed = dict(device_type="cuda", dtype="torch.bfloat16", backend="PyTorch SDPA", world_size=1,
+                        batch_size=256, device="fixture CUDA", torch_version="fixture torch")
+        for layout in (observed, observed | {"backend": "FA3"}):
+            with self.subTest(layout=layout):
+                plan = render(evaluation | {"evidence_dir": str(self.tmp / layout["backend"])})
+                evidence = Path(plan["evidence_dir"])
+                checkpoint = plan["checkpoint"]
+                snapshot = {name: {"sha256": plan[f"{name}_sha256"]} for name in ("tokenizer", "token_bytes")}
+
+                def capture(_root, _env, argv, log):
+                    self.assertEqual(argv, [*plan["commands"]["official"], "--execute", "--isolated-offline"])
+                    self.assertEqual(log, evidence / "capture.log")
+                    write_json(evidence / "official.json", {
+                        "tool": "official-eval", "status": "ok", "source_revision": REVISION, "run_id": plan["run_id"],
+                        "panel": "development", "panel_sha256": plan["development"]["panel_sha256"], "layout": layout,
+                        "before": snapshot, "after": snapshot, **{key: checkpoint[key] for key in ex.CHECKPOINT_BINDING},
+                    })
+                    return 0.25
+
+                with patch.object(ex, "_source_gate") as source_gate, patch.object(ex, "_tokenizer") as tokenizer, \
+                        patch.object(ex, "_run", side_effect=capture) as run:
+                    if layout == observed:
+                        result = ex.execute(plan, evaluation, manifest_sha, approval, approval_sha, isolated_offline=True)
+                        self.assertEqual(result["runtime_layout"], observed)
+                        self.assertEqual(result["phase_elapsed_seconds"], {"official": 0.25})
+                        self.assertEqual(result["official_eval"]["sha256"], ex.sha256(evidence / "official.json"))
+                        self.assertEqual(source_gate.call_count, 2)
+                        tokenizer.assert_called_once_with(plan, Path(plan["cache_dir"]))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "runtime layout differs from plan"):
+                            ex.execute(plan, evaluation, manifest_sha, approval, approval_sha, isolated_offline=True)
+                        self.assertFalse((evidence / "result.json").exists())
+                    run.assert_called_once()
 
     def test_development_passes_all_strata_pins_without_rescoring(self):
         checkpoint = self._pinned_checkpoint()

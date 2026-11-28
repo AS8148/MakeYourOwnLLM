@@ -100,6 +100,27 @@ def family_key(question):
     return sha256(question.strip().encode()).digest()
 
 
+def _aliased_ellipsis_return(fn):
+    """Prove a reachable final local return equals the literal Ellipsis object."""
+    if fn.args.kwonlyargs or getattr(fn, "type_params", ()):
+        return False
+    tail = fn.body[-1]
+    if not isinstance(tail, ast.Return) or not isinstance(tail.value, ast.Name):
+        return False
+    bindings = {}
+    for index in range(len(fn.body) - 1):
+        match fn.body[index]:
+            case ast.Pass() | ast.Expr(value=ast.Constant()):
+                continue
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Constant(value=val)) if name != "__debug__":
+                bindings[name] = val is Ellipsis
+            case ast.Assign(targets=[ast.Name(id=name)], value=ast.Name(id=source)) if name != "__debug__" and source in bindings:
+                bindings[name] = bindings[source]
+            case _:
+                return False
+    return bindings.get(tail.value.id, False)
+
+
 def _delivery_defect(q, program):
     if not program.strip():
         return 'empty_program'
@@ -135,6 +156,8 @@ def _delivery_defect(q, program):
             case ast.Return(value=ast.Constant(value=val)) if val is Ellipsis:
                 return 'no_numeric_result'
             case _:
+                if '...' in program and _aliased_ellipsis_return(fn):
+                    return 'no_numeric_result'
                 return None
     return 'no_numeric_result'
 
@@ -263,6 +286,8 @@ def quality(document, *, quantities=False, events=False, residual=False):
     if quantities or events or residual:
         parsed, status = quantity_evidence(question, response, events=events or residual)
         if parsed is not None:
+            if parsed.family == 'impossible_ordered_count_premise':
+                return parsed.family, 'reject'
             return parsed.family, _QUANTITY_GRADE[status]
     if residual and reason == 'no_closed_contract':
         reason, status = _residual_evidence(question, response)

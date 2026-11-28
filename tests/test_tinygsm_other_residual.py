@@ -24,6 +24,22 @@ def evidence(prompt, *lines, reason='no_closed_contract', prefix=''):
 
 
 class OtherContracts(unittest.TestCase):
+    def test_cylindrical_dimensions_are_not_a_rectangular_volume(self):
+        q = 'A cylindrical tank measures 10 cm by 4 cm by 4 cm. What is its volume?'
+        self.assertIsNone(geometry_claim(q))
+        self.assertEqual(geometry_claim(q.replace('cylindrical', 'rectangular'))[1], 160)
+
+    def test_wallet_possessor_binds_debits(self):
+        q = 'Ann had $40 in her wallet. He spent $10 on lunch. How much money does Ann have left?'
+        self.assertIsNone(money_claim(q))
+        self.assertEqual(money_claim(q.replace('He spent', 'She spent'))[1], 30)
+
+    def test_implicit_time_units_are_rounded_after_conversion(self):
+        q = 'A car travels at 60 km/h. How long will it take to travel 10 km? Round to one decimal place.'
+        self.assertEqual(evidence(q, 'return 10'), ('other_travel_duration', 'unit_ambiguous'))
+        self.assertEqual(evidence(q, 'return 12'), ('other_travel_duration', 'wrong'))
+        self.assertEqual(evidence(q, 'return .2'), ('other_travel_duration', 'literal_agreed'))
+
     def test_ages_bind_both_people_to_time(self):
         q = 'In five years, Kayla will be three times as old as Max. If Max is currently seven years old, how old is Kayla?'
         self.assertEqual(age_claim(q)[1], 31)

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 
@@ -22,7 +23,8 @@ def sft_data_generator_bos_bestfit(
     assert dataset_size > 0
     row_capacity = seq_len + 1
     bos_token = tokenizer.get_bos_token_id()
-    use_cuda = torch.device(device).type == "cuda"
+    device = torch.device(device)
+    use_cuda = device.type == "cuda"
     conv_buffer = []
     cursor = rank
     consumed = rank
@@ -78,12 +80,18 @@ def sft_data_generator_bos_bestfit(
             if consumed >= dataset_size:
                 state.last_step = True
 
-        batch_tensor = torch.tensor(rows, dtype=torch.long, pin_memory=use_cuda)
-        inputs = batch_tensor[:, :-1].to(device=device, dtype=torch.int32, non_blocking=use_cuda).contiguous()
-        targets = batch_tensor[:, 1:].to(device=device, dtype=torch.int64, non_blocking=use_cuda).contiguous()
-        # Shift the mask with the targets: its first padding zero already
-        # masks the transition from the last real token to the first pad.
-        mask_tensor = torch.tensor(mask_rows, dtype=torch.int8, pin_memory=use_cuda)
-        mask_targets = mask_tensor[:, 1:].to(device=device, non_blocking=use_cuda)
-        targets.masked_fill_(mask_targets == 0, -1)
+        batch_array = np.asarray(rows, dtype=np.int64)
+        inputs = torch.empty((microbatch, seq_len), dtype=torch.int32, device="cpu", pin_memory=use_cuda)
+        targets = torch.empty((microbatch, seq_len), dtype=torch.int64, device="cpu", pin_memory=use_cuda)
+        np.copyto(inputs.numpy(), batch_array[:, :-1], casting="unsafe")
+        target_array = targets.numpy()
+        np.copyto(target_array, batch_array[:, 1:])
+        # Shift the mask with Y so the first padding zero masks that transition.
+        ignored = np.asarray(mask_rows, dtype=np.bool_)[:, 1:]
+        np.logical_not(ignored, out=ignored)
+        np.copyto(target_array, np.int64(-1), where=ignored)
+        del target_array  # release the alias so pinned storage can be recycled after DMA
+        if device.type != "cpu":
+            inputs = inputs.to(device, non_blocking=use_cuda)
+            targets = targets.to(device, non_blocking=use_cuda)
         yield inputs, targets

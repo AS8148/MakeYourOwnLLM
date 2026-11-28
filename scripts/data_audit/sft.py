@@ -525,6 +525,35 @@ def check_raw_batch(source, conversations, context):
     return scan.counts, scan.tokens, results
 
 
+class _MaterializedColumn:
+    """Reuse Python values while exposing the stock formatter's scalar interface."""
+
+    __slots__ = ("values", "_value")
+
+    def __init__(self, column):
+        self.values = column.to_pylist()
+        self._value = None
+
+    def __getitem__(self, index):
+        # TinyGSM.get_example calls .as_py() immediately after indexing.
+        self._value = self.values[index]
+        return self
+
+    def as_py(self):
+        return self._value
+
+
+def _tinygsm_batch_rows(batch, task):
+    names = batch.schema.names
+    columns = {name: batch.column(i) for i, name in enumerate(names)}
+    if len(names) != 2 or len(columns) != 2:
+        # Leave missing or duplicate fields to the original Arrow/formatter path.
+        task.table = columns
+        return batch.to_pylist()
+    task.table = {name: _MaterializedColumn(column) for name, column in columns.items()}
+    return (dict(zip(names, values)) for values in zip(*(col.values for col in task.table.values()), strict=True))
+
+
 def format_raw_batches(path, source, split, task, field):
     import pyarrow.parquet as pq
 
@@ -536,10 +565,8 @@ def format_raw_batches(path, source, split, task, field):
     for batch in parquet.iter_batches(batch_size=BATCH_SIZE, columns=columns):
         counts = Counter(cache_rows=batch.num_rows)
         rows = []
-        if source == "tinygsm":
-            # TinyGSM.get_example reads Arrow scalars by column name and index.
-            task.table = {name: batch.column(i) for i, name in enumerate(batch.schema.names)}
-        for batch_index, row in enumerate(batch.to_pylist()):
+        raw_rows = _tinygsm_batch_rows(batch, task) if source == "tinygsm" else batch.to_pylist()
+        for batch_index, row in enumerate(raw_rows):
             locator = {"upstream_split": split, "path": str(path), "row_0_based": index}
             index += 1
             if eligibility_field:

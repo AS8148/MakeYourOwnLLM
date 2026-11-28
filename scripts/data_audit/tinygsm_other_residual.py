@@ -101,6 +101,7 @@ def other_evidence(question, response, reason):
             return _vector_evidence(response, vector)
         return None
     family, expected, unit, discrete, alternate = contract
+    exact_expected = expected
     if precision is not None:
         if isinstance(expected, PiMultiple):
             lo, hi = map(lambda bound: rounded_value(bound, precision), expected.interval())
@@ -136,9 +137,21 @@ def other_evidence(question, response, reason):
     if unit == 'USD' and ideal == expected * 100 and actual == float(ideal):
         return family, 'unit_ambiguous'
     if family in ('other_travel_duration', 'other_work_duration') and not unit[1]:
-        if any(_equals(actual, ideal, expected * _TIME_UNITS[unit[0]] / factor)
-               for alt, factor in _TIME_UNITS.items() if alt != unit[0]):
-            return family, 'unit_ambiguous'
+        for alt, factor in _TIME_UNITS.items():
+            if alt == unit[0]:
+                continue
+            value = exact_expected * _TIME_UNITS[unit[0]] / factor
+            rounded = value if precision is None else rounded_value(value, precision)
+            if rounded is not None:
+                if _equals(actual, ideal, rounded):
+                    return family, 'unit_ambiguous'
+            else:
+                # At an alternate-unit midpoint, either neighbor can only block rejection.
+                scale = 10**precision
+                below = math.floor(value * scale)
+                if (_equals(actual, ideal, F(below, scale))
+                        or _equals(actual, ideal, F(below + 1, scale))):
+                    return family, 'unit_ambiguous'
     if precision is None and not discrete and expected.denominator != 1 and (
         actual == ideal and ideal in (math.floor(expected), math.ceil(expected))
         or _rounding_compatible(actual, ideal, expected)

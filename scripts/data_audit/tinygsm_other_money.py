@@ -35,7 +35,7 @@ _STORE_DISCOUNT = re.compile(rf'(?:a|the) (?:store|shop|bookstore) (?:has|is hav
 _STORE_ASK = re.compile(rf'if (?:an? )?(?P<item>{_THING}) (?:originally costs|costs) {_MONEY}, (?P<ask>what .+\?)')
 _SALE_ASK = re.compile(rf'what (?:is|was|will be) the (?P<intent>sale price|discounted price|new price|final price|final cost)(?: of the (?P<item>{_THING}))?\?')
 _COMPOUND = re.compile(rf'after (?:an? )?(?P<a>{_PCT})% discount (?:followed by (?:an? )?(?P<b>{_PCT})% discount|is applied and (?:an? )?{_MONEY} (?:shipping|delivery) fee is added), (?P<ask>what .+\?)')
-_BALANCE_START = re.compile(rf'(?P<actor>{_ACTOR}) (?:has|had|started with) {_MONEY}(?: (?:in (?:their|his|her) (?P<account>wallet|bank account|savings account|piggy bank)|in cash))?')
+_BALANCE_START = re.compile(rf'(?P<actor>{_ACTOR}) (?:has|had|started with) {_MONEY}(?: (?:in (?P<possessive>their|his|her) (?P<account>wallet|bank account|savings account|piggy bank)|in cash))?')
 _BALANCE_EVENT = re.compile(rf'(?:then,? )?(?P<actor>{_ACTOR}) (?:then |also )?(?P<verb>spent|spends|received|receives) {_MONEY}(?: on (?P<note>{_THING}))?')
 _BALANCE_ASK = re.compile(rf'how much money (?:(?:does|did) (?P<a>{_ACTOR}) have (?:now|left)|will (?P<b>{_ACTOR}) have left)\?')
 _EARN = re.compile(rf'(?P<actor>{_ACTOR}) (?:earns|makes|gets paid|is paid|earned|was paid) {_MONEY} (?:per|each|an?) (?P<period>hour|day|week|month|year)(?: at (?:his|her) job)?')
@@ -247,14 +247,16 @@ def _balance(parts, ask):
     if len(parts) < 2 or not (m := _BALANCE_ASK.fullmatch(ask)) or not (base := _BALANCE_START.fullmatch(parts[0])):
         return None
     actor, value = base['actor'], _cash(base['cash'])
-    if actor in ('he', 'she') or not _bind(actor, m['a'] or m['b']):
+    pronoun = {'his': 'he', 'her': 'she', 'their': 'they'}.get(base['possessive'])
+    subjects = (actor, pronoun) if pronoun else (actor, 'he', 'she')
+    if actor in ('he', 'she') or (m['a'] or m['b']) not in subjects:
         return None
     if base['account'] in ('bank account', 'savings account'):
         # The ask refers to personal money, not the tracked account;
         # withdrawing from an account need not reduce personal money.
         return None
     for part in parts[1:]:
-        if (purchase := _ADDED.fullmatch(part)) and purchase['actor'] and _bind(actor, purchase['actor']):
+        if (purchase := _ADDED.fullmatch(part)) and purchase['actor'] in subjects:
             expense = _lines(purchase['lines'])
             if expense is None or expense > value:
                 return None
@@ -262,7 +264,7 @@ def _balance(parts, ask):
             continue
         for stage in part.split(' and '):
             event = _BALANCE_EVENT.fullmatch(stage)
-            if not event or not _bind(actor, event['actor']) or (event['note'] and _BAD_ITEM.search(event['note'])):
+            if not event or event['actor'] not in subjects or (event['note'] and _BAD_ITEM.search(event['note'])):
                 return None
             signed = -1 if event['verb'].startswith('spe') else 1
             value += signed * _cash(event['cash'])

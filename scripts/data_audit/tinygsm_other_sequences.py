@@ -32,6 +32,14 @@ _SIDE_ACCOUNT = re.compile(r'\b(?:his|her|their) (?P<account>bank account|checki
 _NOTE_SCOPE = re.compile(r'\b(?:or|if|either|before|would|will|could|should|some|remaining|per|every|each|total|then|later|only|instead|respectively|back|twice|times|he|she|they|which|who)\b')
 
 
+_NOTE_MONEY = re.compile(
+    r'\b(?:[0-9]+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|'
+    r'thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|'
+    r'sixty|seventy|eighty|ninety|hundred|thousand|million|billion|trillion|a)\b[ -]'
+    r'(?:us[ -])?(?:dollars?|cents?)\b'
+)
+
+
 def _person_ok(owner, pronoun, candidate):
     return candidate in (owner, 'he' if pronoun == 'his' else 'she' if pronoun == 'her' else 'they') if pronoun else candidate in (owner, 'he', 'she')
 
@@ -110,7 +118,8 @@ def _cash_sequence(question):
                     return None
                 pronoun = possessor
             elif note:
-                if _BAD_ITEM.search(note) or _NOTE_SCOPE.search(note) or _SIDE_ACCOUNT.search(note):
+                if (_BAD_ITEM.search(note) or _NOTE_SCOPE.search(note) or _SIDE_ACCOUNT.search(note)
+                        or _NOTE_MONEY.search(note)):
                     return None
                 if preposition not in (('on', 'for') if sign < 0 else ('for', 'from', 'as', 'on')):
                     return None

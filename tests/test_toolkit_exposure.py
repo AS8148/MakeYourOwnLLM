@@ -7,6 +7,8 @@ from itertools import islice
 import json
 import os
 from pathlib import Path
+from random import Random
+from struct import pack
 from tempfile import TemporaryDirectory
 from threading import Barrier, local
 import unittest
@@ -22,6 +24,7 @@ from scripts.diagnostics.exposure import (
     ConsumedReceipt, Layout, _pt_batches, _run_exposure_match, _run_replay, _sft_batches, batch_digest, compare_streams,
     open_consumed_writer, trace_batches, verify_consumed,
 )
+from scripts.diagnostics import exposure
 
 
 class PTTokens:
@@ -46,6 +49,35 @@ class SFTTokens:
 
 
 class ExposureTests(unittest.TestCase):
+    def test_diagnostic_pt_buffer_preserves_oldest_fit_and_crop(self):
+        rng = Random(8128)
+        index = exposure._PTBuffer()
+        reference = []
+        lengths = [1, 60, 60, 320, 1025, 2000, 2000, 10**9]
+
+        def add(n, length):
+            entry = (range(length), n)
+            index.append(entry)
+            reference.append(entry)
+
+        for n in range(1000):
+            add(n, lengths[n % len(lengths)])
+        for n in range(1000, 1200):
+            add(n, rng.choice(lengths))
+            remaining = rng.choice([1, 59, 60, 100, 321, 1024, 1025])
+            fitting = [i for i, (tokens, _) in enumerate(reference) if len(tokens) <= remaining]
+            pick = max(fitting, key=lambda i: len(reference[i][0])) if fitting else min(
+                range(len(reference)), key=lambda i: len(reference[i][0]))
+            self.assertEqual(index.take(remaining), reference.pop(pick))
+            self.assertEqual(len(index), len(reference))
+        # Drain to exercise removal/reinsertion of length bins and shortest crops.
+        while reference:
+            pick = min(range(len(reference)), key=lambda i: len(reference[i][0]))
+            self.assertEqual(index.take(0), reference.pop(pick))
+        self.assertFalse(list(index))
+        add(0, 60)
+        self.assertEqual(index.take(59), (range(60), 0))
+
     def test_real_stock_pt_refills_two_ranks_count_crop_and_shift(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"NANOCHAT_BASE_DIR": tmp}):
             root = Path(tmp) / "data/example/train"
@@ -159,6 +191,44 @@ class ExposureTests(unittest.TestCase):
         with patch.object(sft_packing, "sft_data_generator_bos_bestfit", corrupt):
             with self.assertRaisesRegex(ValueError, "shifted tokens/mask"):
                 trace([short] * 6)
+
+    def _assert_sft_staging(self, device):
+        dataset = [
+            {"ids": [0, 11, 12, 1, 40, 2], "mask": [0, 0, 0, 0, 1, 1]},
+            {"ids": [0, 13, 1, 3, 42, 4, 5, 43, 6, 2],
+             "mask": [0, 0, 0, 1, 1, 1, 0, 0, 0, 1]},
+            {"ids": [0, 21, 22, 1, 50, 2], "mask": [0, 0, 0, 0, 1, 1]},
+            {"ids": [0, 23, 1, 3, 52, 4, 5, 53, 6, 2],
+             "mask": [0, 0, 0, 1, 1, 1, 0, 0, 0, 1]},
+        ]
+        state = sft_packing.SFTPackingState()
+        batches = sft_packing.sft_data_generator_bos_bestfit(
+            "train", dataset, SFTTokens(), seq_len=8, microbatch=2, rank=0, world_size=1,
+            accumulation=2, num_iterations=2, device=device, state=state, buffer_size=1,
+        )
+        first = next(batches)
+        self.assertEqual(asdict(state), dict(last_step=False, approx_progress=0.25, current_epoch=1))
+        second = next(batches)
+        self.assertEqual(asdict(state), dict(last_step=True, approx_progress=0.5, current_epoch=2))
+        # Keep both batches alive while subsequent staging buffers can be reused.
+        for _ in range(8):
+            next(batches)
+        for (x, y), base in ((first, 10), (second, 20)):
+            self.assertEqual(x.dtype, torch.int32)
+            self.assertEqual(y.dtype, torch.int64)
+            self.assertEqual((x.device.type, y.device.type), (device, device))
+            self.assertTrue(x.is_contiguous() and y.is_contiguous())
+            self.assertEqual(x.tolist(), [[0, base + 1, base + 2, 1, base + 30, 2, 0, 0],
+                                          [0, base + 3, 1, 3, base + 32, 4, 5, base + 33]])
+            self.assertEqual(y.tolist(), [[-1, -1, -1, base + 30, 2, -1, -1, -1],
+                                          [-1, -1, 3, base + 32, 4, -1, -1, -1]])
+
+    def test_sft_staging_emits_contiguous_shifted_targets_on_cpu(self):
+        self._assert_sft_staging("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_sft_staging_keeps_pinned_cuda_copies_valid(self):
+        self._assert_sft_staging("cuda")
 
     def test_consumed_replay_compares_the_exact_checkpoint_prefix_of_reusable_traces(self):
         layout = Layout(4, 1, 2, 2)
@@ -283,6 +353,30 @@ class ExposureTests(unittest.TestCase):
         right["stream"]["per_rank"]["0"]["batch_digests"]["6"] = {}
         with self.assertRaisesRegex(ValueError, "malformed tensor digest"):
             compare_streams(left, right, through_batch=3)
+
+    def test_tensor_digest_uses_exact_little_endian_bytes_and_stage_sentinels(self):
+        layout = Layout(3, 1, 1, 1)
+        for stage, dtype, fmt, first in (("base", torch.int64, "q", 0), ("sft", torch.int32, "i", -1)):
+            with self.subTest(stage=stage):
+                x = torch.tensor([[0, 1, 256]], dtype=dtype)
+                y = torch.tensor([[first, 2, 1024]], dtype=torch.int64)
+                expected = {
+                    "x": sha256(f'["{dtype}",[1,3]]'.encode() + b"\0" + pack(f"<3{fmt}", 0, 1, 256)).hexdigest(),
+                    "y": sha256(b'["torch.int64",[1,3]]\0' + pack("<3q", first, 2, 1024)).hexdigest(),
+                    "mask": sha256(b'["torch.bool",[1,3]]\0\x00\x01\x01').hexdigest() if stage == "sft" else None,
+                }
+                self.assertEqual(batch_digest(x, y, stage=stage, layout=layout), expected)
+                with self.assertRaisesRegex(ValueError, "batch tensors must both have shape"):
+                    batch_digest(x[:, :0], y[:, :0], stage=stage, layout=layout)
+                with self.assertRaisesRegex(ValueError, "stock stage layout"):
+                    batch_digest(x.float(), y, stage=stage, layout=layout)
+                x[0, -1] = -1
+                with self.assertRaisesRegex(ValueError, "invalid input token or target sentinel"):
+                    batch_digest(x, y, stage=stage, layout=layout)
+                x[0, -1] = 256
+                y[0, -1] = first - 1
+                with self.assertRaisesRegex(ValueError, "invalid input token or target sentinel"):
+                    batch_digest(x, y, stage=stage, layout=layout)
 
     def test_immediate_tensor_digest_and_exact_all_rank_consumed_boundary(self):
         layout = Layout(3, 1, 2, 2)

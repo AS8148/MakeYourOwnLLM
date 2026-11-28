@@ -87,7 +87,7 @@ class DecisionTests(unittest.TestCase):
                      "data": {"pretrain": {"fineweb": "a" * 64}}}]}}
 
     def _arm(self, tag, outcome, stage="base", metadata=None, swap_during_launch=False, full_authorization=None,
-             strata_plan=None, row_changes=None, tokenizer_bytes=b"toy tokenizer pin"):
+             strata_plan=None, row_changes=None, tokenizer_bytes=b"toy tokenizer pin", eval_expectations=None, tokenizer_link=False):
         directory = self.root / tag
         directory.mkdir()
         checkpoint = directory / "model_000002.pt"
@@ -95,7 +95,12 @@ class DecisionTests(unittest.TestCase):
         metadata = metadata or self._base_meta(tag)
         meta_path = write_json(directory / "meta_000002.json", metadata)
         tokenizer, token_bytes = directory / "tokenizer.pkl", directory / "token_bytes.pt"
-        tokenizer.write_bytes(tokenizer_bytes)
+        if tokenizer_link:
+            real = directory / "real-tokenizer.pkl"
+            real.write_bytes(tokenizer_bytes)
+            tokenizer.symlink_to(real)
+        else:
+            tokenizer.write_bytes(tokenizer_bytes)
         token_bytes.write_bytes(b"toy byte-map pin")
         ident = f"{stage}:{tag}:2"
         panel_name = "full" if full_authorization else "development"
@@ -119,6 +124,12 @@ class DecisionTests(unittest.TestCase):
                                summary=directory / "captured.json", rows=directory / "captured.jsonl",
                                stdout=directory / "captured.log", output=None, run_id=tag, device_type="cpu",
                                expect_checkpoint_sha256=d.sha256(checkpoint), freeze_sha256=None)
+        if eval_expectations is not None:
+            vars(args).update({
+                "expect_metadata_sha256": d.sha256(meta_path), "expect_tokenizer_sha256": d.sha256(tokenizer),
+                "expect_token_bytes_sha256": d.sha256(token_bytes), "expect_dtype": LAYOUT["dtype"],
+                "expect_backend": LAYOUT["backend"],
+            } | eval_expectations)
         if strata_plan is not None:
             args.strata_prerun = strata_plan
             args.strata_prerun_sha256 = d.sha256(strata_plan)
@@ -185,6 +196,51 @@ class DecisionTests(unittest.TestCase):
             self._pair([{"seed": 42, "reference": None, "candidate": candidate}])
         with self.assertRaisesRegex(ValueError, "resolved evaluation inputs changed"):
             self._arm("during_launch", lambda s, j: True, swap_during_launch=True)
+
+    def test_runner_pins_are_checked_before_scoring(self):
+        self._arm("planned", lambda *_: True, eval_expectations={})
+        cases = (
+            ("metadata_sha256", "0" * 64, "metadata does not match"),
+            ("tokenizer_sha256", "0" * 64, "tokenizer does not match"),
+            ("token_bytes_sha256", "0" * 64, "token_bytes does not match"),
+            ("dtype", "unexpected", "runtime layout differs"),
+            ("backend", "unexpected", "runtime layout differs"),
+            ("backend", None, "expectations require"),
+        )
+        for i, (key, value, message) in enumerate(cases):
+            tag = f"bad-pins-{i}"
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, message):
+                self._arm(tag, lambda *_: True, eval_expectations={f"expect_{key}": value})
+            self.assertFalse((self.root / tag / "captured.log").exists())
+        with self.assertRaisesRegex(ValueError, "unsafe evaluation tokenizer path"):
+            self._arm("linked-tokenizer", lambda *_: True, eval_expectations={}, tokenizer_link=True)
+        self.assertFalse((self.root / "linked-tokenizer" / "captured.log").exists())
+
+    def test_weight_pin_rechecks_descriptor_before_reusing_bytes(self):
+        path = self.root / "model.pt"
+        path.write_bytes(b"weights")
+        pin = {"checkpoint": path.name, "checkpoint_sha256": d.sha256(path)}
+        cache = {}
+        verify = lambda entry: d._artifact(self.root, entry, "checkpoint", weight_pins=cache)
+        with patch.object(d, "_stream_sha256", wraps=d._stream_sha256) as read:
+            self.assertEqual(verify(pin), path)
+            self.assertEqual(verify(pin), path)
+            self.assertEqual(read.call_count, 1)
+            with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
+                verify(dict(pin, checkpoint_sha256="0" * 64))
+            other_path = self.root / "other.pt"
+            other_path.write_bytes(b"weights")
+            verify(dict(pin, checkpoint=other_path.name))
+            self.assertEqual(read.call_count, 3)
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
+                verify(pin)
+            other_path.replace(path)
+            verify(pin)
+            self.assertEqual(read.call_count, 5)
+            path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                verify(pin)
 
     def test_cumulative_histogram_bootstrap_preserves_fixed_seed_draws(self):
         membership = self.panel["membership"]
@@ -999,10 +1055,14 @@ class DecisionTests(unittest.TestCase):
                  "comparison_run_id": "comparison", "evidence": slots,
                  "origin": self._round_origin(child, parent),
                  "feasibility": {"legal": True, "reproducible": True, "selected_path_admitted": True}}
+        trial["stage_pins"] = [{k: parent[k] for k in
+                                ("checkpoint_id", "checkpoint", "checkpoint_sha256", "metadata", "metadata_sha256")}]
         config = {"schema_version": 1, "source_revision": REVISION, "panel_sha256": self.panel["panel_sha256"], "trials": [trial]}
         path = write_json(self.root / "round.json", config)
         args = SimpleNamespace(round=path, released=self.released, run_id="round")
-        report = d._after_round(args)
+        with patch.object(d, "_stream_sha256", wraps=d._stream_sha256) as read:
+            report = d._after_round(args)
+        self.assertEqual(sum(call.args[0].name == parent["checkpoint"] for call in read.call_args_list), 1)
         self.assertEqual(report["selected_checkpoint"], child["checkpoint_id"])
         self.assertNotIn("rl_ledger_binding", report["trials"][0]["missing_evidence"])
         self.assertIsNone(report["audit_reference"])  # The parent's separate feasibility was not supplied.

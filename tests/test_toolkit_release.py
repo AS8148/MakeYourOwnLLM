@@ -529,6 +529,7 @@ class ReleaseTests(unittest.TestCase):
                       patch.object(d, "_official_target", return_value=(self.ident, files)),
                       patch.object(r, "_verify_tagged_runner") as tagged_runner,
                       patch.object(d, "_official_layout", return_value=selected["layout"]),
+                      patch.object(d, "_stream_sha256", wraps=d._stream_sha256) as read,
                       patch.object(d.subprocess, "run", side_effect=evaluator) as launch):
                     if label == "wrong-lineage":
                         with self.assertRaisesRegex(ValueError, "fresh stage ledger differs"):
@@ -542,6 +543,8 @@ class ReleaseTests(unittest.TestCase):
                         continue
                     result = d._capture_eval(arguments)
                     launch.assert_called_once()
+                    # Read the scored weights before and after launch, not again during authorization.
+                    self.assertEqual(sum(call.args[0].name == str(model) for call in read.call_args_list), 2)
                     tagged_runner.assert_called_once_with("rev", self.config["files"]["experiment.sh"])
                     self.assertEqual(result["metadata_sha256"], r.sha256(metadata))
                     proof = result["reproduction_authorization_sha256"]

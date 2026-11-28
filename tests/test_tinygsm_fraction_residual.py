@@ -21,6 +21,13 @@ class ResidualFractions(unittest.TestCase):
         self.assertEqual(claim.family, family)
         self.assertIsNone(claim.expected)
 
+    def test_cutoff_does_not_place_untimed_debit(self):
+        facts = ('Sam has 24 cookies. On the first day, Sam ate half of them. '
+                 'On the second day, Sam ate half of the remaining cookies. ')
+        ask = 'How many cookies does Sam have left after 2 days?'
+        self.ambiguous(facts + 'Sam ate 2 cookies. ' + ask, 'residual_fractional_inventory')
+        self.exact(facts + 'On the second day, Sam ate 2 cookies. ' + ask, 'cookie', 4)
+
     def test_original_and_remaining_not_interchangeable(self):
         q = ('Mira baked 120 cookies for a bake sale. She sold 2/5 of the cookies, and sold 1/3 of the '
              'remaining cookies. How many cookies remain unsold?')

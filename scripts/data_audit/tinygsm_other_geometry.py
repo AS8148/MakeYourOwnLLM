@@ -197,7 +197,8 @@ def geometry_claim(question):
             value = {'side': side, 'perimeter': 4*side, 'area': side*side}.get(intent)
     elif figure == 'triangle' and labels == {'base', 'height'} and intent == 'area':
         value = values['base'] * values['height'] / 2
-    elif noun in ('box', 'prism', 'container', 'tank') and labels == {'length', 'width', 'height'} and intent == 'volume':
+    elif (not figure.startswith('cylindrical ') and noun in ('box', 'prism', 'container', 'tank')
+          and labels == {'length', 'width', 'height'} and intent == 'volume'):
         value = values['length'] * values['width'] * values['height']
     elif figure == 'cube' and labels == {'side'} and intent == 'volume':
         value = values['side'] ** 3

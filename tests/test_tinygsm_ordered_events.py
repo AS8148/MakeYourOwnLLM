@@ -3,6 +3,7 @@ import unittest
 
 from scripts.data_audit.tinygsm_full import family_key, quality
 from scripts.data_audit.tinygsm_quantity_proofs import quantity_claim, quantity_evidence
+from scripts.data_audit.tinygsm_retrace_overlay import quality as v9_quality
 from tasks.eval_suite import render_python_math_question
 
 
@@ -18,6 +19,29 @@ def doc(question, expr):
 class OrderedEvents(unittest.TestCase):
     def grade(self, q, expression, expected):
         self.assertEqual(quantity_evidence(q, program(expression), events=True)[1], expected)
+
+    def test_less_only_dispatch_and_impossible_owned_count(self):
+        q = 'Raja has 4 less apples than Lyra. If Lyra has 10 apples, how many apples does Raja have?'
+        self.assertEqual(v9_quality(doc(q, '10-4')), ('named_count_chain', 'computed_agreement'))
+        self.assertEqual(v9_quality(doc(q, '-6')), ('named_count_chain', 'reject'))
+        self.assertEqual(v9_quality(doc(q.replace('4 less', '44 less'), '10-44')),
+                         ('impossible_ordered_count_premise', 'reject'))
+        direction = q.replace('how many apples does Raja have?', 'how many more apples does Raja have than Lyra?')
+        self.assertEqual(v9_quality(doc(direction, '-4')), ('named_count_difference', 'unresolved'))
+        more = 'Lyra owns 50 more apples than Raja. If Lyra owns 30 apples, '
+        for ask, reason in (('how many apples does Mira own?', 'named_count_chain'),
+                            ('how many apples do Lyra and Mira own together?', 'named_count_total')):
+            self.assertEqual(v9_quality(doc(more + ask, '-20')), (reason, 'unresolved'))
+
+    def test_v9_literal_ellipsis_through_local_aliases(self):
+        d = doc('What is 10 times 3?', '30')
+        assistant = d['messages'][1]
+        assistant['content'] = '```python\ndef solution():\n    x = ...\n    y = x\n    x = 30\n    return y\n```'
+        self.assertEqual(v9_quality(d), ('no_numeric_result', 'reject'))
+        assistant['content'] = assistant['content'].replace('    return y', '    y = 30\n    return y')
+        self.assertNotEqual(v9_quality(d), ('no_numeric_result', 'reject'))
+        assistant['content'] = '```python\ndef solution():\n    x = ...\n    y = x\n    return unknown(y)\n```'
+        self.assertNotEqual(v9_quality(d), ('no_numeric_result', 'reject'))
 
     def test_count_graph_inverts_links_without_reordering_roles(self):
         q = ('Fiona has seven more beads than Idris. Idris has three times as many beads as Jules. '
