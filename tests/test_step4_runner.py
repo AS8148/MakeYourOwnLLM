@@ -458,6 +458,10 @@ class RunnerTests(unittest.TestCase):
             return ex._authorize(plan, digest, approval, key, allow_downloads=False, isolated_offline=False)
 
         self.assertEqual(validate(), doc)
+        no_reserve = doc | {"release_reserve_gpu_seconds": None}
+        with self.assertRaisesRegex(ValueError, "release_reserve_gpu_seconds must be an integer"):
+            validate(key=write_json(approval, no_reserve))
+        self.assertEqual(write_json(approval, doc), pin)
         with self.assertRaisesRegex(ValueError, "exact manifest"):
             validate(digest="d" * 64)
         doc["reviewer"] = "operator a"
@@ -469,6 +473,56 @@ class RunnerTests(unittest.TestCase):
         plan["source_revision_pinned"] = False
         with self.assertRaisesRegex(ValueError, "explicit source_revision"):
             validate()
+
+    def test_exploration_approval_requires_explicit_nonselection_and_local_budget(self):
+        manifest = deepcopy(self.manifest)
+        manifest["selection_bound"] = False
+        manifest["pt"]["observe"] = {"consumed_max_steps": 616}
+        manifest["sft"]["observe"] = {"consumed_max_steps": 127}
+        plan = render(manifest)
+        self.assertFalse(plan["selection_bound"])
+        self.assertEqual(plan["reference_checkpoint_id"], manifest["reference_checkpoint_id"])
+        self.assertEqual([flag(stage["argv"], "consumed-max-steps") for stage in plan["stages"]], ["616", "127"])
+        manifest_sha = "a" * 64
+        approval = self.tmp / "exploration-approval.json"
+        checks = (ex.APPROVAL_CHECKS["train"] - {"occupied_time_and_release_reserve"}) | {"occupied_local_time"}
+        receipt = dict(schema_version=1, scope="operator_attested_independent_development_exploration",
+                       manifest_sha256=manifest_sha, operator="Operator", reviewer="Independent reviewer",
+                       basis="Synthetic local development-only evidence", checks=dict.fromkeys(checks, True),
+                       occupied_gpu_seconds=7, release_reserve_gpu_seconds=None)
+
+        def authorize(draft, document=receipt):
+            return ex._authorize(draft, manifest_sha, approval, write_json(approval, document), allow_downloads=False,
+                                 isolated_offline=draft["action"] in ("rl", "evaluate"))
+
+        self.assertEqual(authorize(plan), receipt)
+        implicit = {k: v for k, v in manifest.items() if k not in {"selection_bound", "reference_checkpoint_id"}}
+        self.assertFalse(render(implicit)["selection_bound"])
+        for draft in (render(self.manifest), render(implicit), *(plan | {"action": action}
+                     for action in ("sft", "rl", "evaluate"))):
+            with self.assertRaisesRegex(ValueError, "train manifest with explicit selection_bound=false"):
+                authorize(draft)
+        for update, message in (({"occupied_gpu_seconds": 0}, "occupied_gpu_seconds must be an integer >= 1"),
+                                ({"release_reserve_gpu_seconds": 0}, "requires null release_reserve_gpu_seconds"),
+                                ({"checks": dict.fromkeys(ex.APPROVAL_CHECKS["train"], True)}, "checks are incomplete"),
+                                ({"manifest_sha256": "e" * 64}, "exact manifest bytes"),
+                                ({"reviewer": "operator"}, "independent launch review")):
+            with self.subTest(update=update), self.assertRaisesRegex(ValueError, message):
+                authorize(plan, receipt | update)
+
+        approval_sha = write_json(approval, receipt)
+        with self.assertRaisesRegex(ValueError, "opt-out differs from the approved manifest"):
+            ex.execute(plan, self.manifest, manifest_sha, approval, approval_sha)
+        with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                patch.object(ex, "_runtime_gate", return_value=({}, None)), patch.object(ex, "_run", return_value=0), \
+                patch.object(ex, "_verify_built"), patch.object(ex, "_train_action", return_value=[]):
+            result = ex.execute(plan, manifest, manifest_sha, approval, approval_sha)
+        attempt = decision.read_object(Path(plan["evidence_dir"]) / "attempt.json")
+        self.assertEqual(attempt["approval"], receipt)
+        self.assertEqual(result["approval_scope"], receipt["scope"])
+        self.assertEqual(attempt["approval_sha256"], result["approval_sha256"])
+        self.assertEqual(result["approval_sha256"], approval_sha)
+        self.assertFalse(result["selection_bound"])
 
     def _pinned_checkpoint(self, *, kind="sft", matrix_optimizer="muon"):
         """Make a synthetic checkpoint reference for render and provenance rejection tests."""
@@ -591,6 +645,96 @@ class RunnerTests(unittest.TestCase):
                             ex.execute(plan, evaluation, manifest_sha, approval, approval_sha, isolated_offline=True)
                         self.assertFalse((evidence / "result.json").exists())
                     run.assert_called_once()
+
+    def test_development_launcher_binds_approved_plan_attempt_and_native_receipt(self):
+        evaluation, _ = self._development_evaluation(self._pinned_checkpoint())
+        executable = self.tmp / "operator launcher"
+        executable.write_bytes(b"synthetic launcher; never executed")
+        executable.chmod(0o700)
+        policy = self.tmp / "operator policy.json"
+        launcher_policy = {"argv_prefix": [str(executable), "literal metadata; no shell"],
+                           "executable_sha256": ex.sha256(executable)}
+        policy_pin = write_json(policy, launcher_policy)
+        evaluation["development_launcher"] = {"path": str(policy), "sha256": policy_pin}
+        plan = render(evaluation)
+        launcher = plan["development_launcher"]
+        official = plan["commands"]["official"]
+        self.assertEqual(flag(official, "development-launcher"), str(policy))
+        self.assertEqual(flag(official, "development-launcher-sha256"), policy_pin)
+        self.assertNotIn(str(executable), official)  # Custody capture remains unwrapped.
+        self.assertEqual(launcher["launch_argv"], [*launcher_policy["argv_prefix"], "--", *launcher["native_argv"]])
+        self.assertIn("scripts.evaluate", launcher["native_argv"])
+        manifest_sha = "a" * 64
+        approval = self.tmp / "approval.json"
+        approval_sha = write_json(approval, dict(
+            schema_version=1, scope="operator_attested_independent_launch_review", manifest_sha256=manifest_sha,
+            operator="Operator", reviewer="Reviewer", basis="Synthetic receipt test only",
+            checks=dict.fromkeys(ex.APPROVAL_CHECKS["evaluate"], True),
+            occupied_gpu_seconds=1, release_reserve_gpu_seconds=1,
+        ))
+        observed = dict(device_type="cuda", dtype="torch.bfloat16", backend="PyTorch SDPA", world_size=1,
+                        batch_size=256, device="fixture CUDA", torch_version="fixture torch")
+        for case in ("success", "receipt", "attempt", "layout"):
+            with self.subTest(case=case):
+                evidence = self.tmp / f"capture-{case}"
+                spec = evaluation | {"evidence_dir": str(evidence)}
+                plan = render(spec)
+                launcher = plan["development_launcher"]
+
+                def capture(_root, _env, argv, log):
+                    self.assertEqual(argv, [*plan["commands"]["official"], "--execute", "--isolated-offline",
+                                            "--experiment-manifest-sha256", manifest_sha])
+                    self.assertEqual(log, evidence / "capture.log")
+                    snapshot = {name: {"sha256": plan[f"{name}_sha256"]} for name in ("tokenizer", "token_bytes")}
+                    receipt = {
+                        "tool": "official-eval", "status": "ok", "source_revision": REVISION, "run_id": plan["run_id"],
+                        "panel": "development", "panel_sha256": plan["development"]["panel_sha256"], "layout": observed,
+                        "before": snapshot, "after": snapshot, "development_launcher": launcher,
+                        "experiment_manifest_sha256": manifest_sha,
+                        "scorer_layout_evidence": {"scope": "operator_reviewed_launcher_pre_exec",
+                                                   "layout": observed, "device_uuids": ["GPU-fixture"]},
+                        **{key: plan["checkpoint"][key] for key in ex.CHECKPOINT_BINDING},
+                    }
+                    if case == "receipt":
+                        receipt["development_launcher"] = launcher | {"launch_argv": launcher["native_argv"]}
+                    elif case == "attempt":
+                        write_json(evidence / "attempt.json", {})
+                    elif case == "layout":
+                        del receipt["scorer_layout_evidence"]
+                    write_json(evidence / "official.json", receipt)
+                    return 0.25
+
+                with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                        patch.object(ex, "_run", side_effect=capture):
+                    if case == "success":
+                        result = ex.execute(plan, spec, manifest_sha, approval, approval_sha, isolated_offline=True)
+                        attempt = Path(result["attempt"]["path"])
+                        self.assertEqual(result["attempt"]["sha256"], ex.sha256(attempt))
+                        archived = decision.read_object(attempt)
+                        self.assertEqual(archived["plan"]["development_launcher"], launcher)
+                        self.assertEqual(archived["approval"]["manifest_sha256"], manifest_sha)
+                    else:
+                        message = {"receipt": "launcher or evaluation manifest binding", "attempt": "digest mismatch",
+                                   "layout": "isolated scorer layout evidence binding"}[case]
+                        with self.assertRaisesRegex(ValueError, message):
+                            ex.execute(plan, spec, manifest_sha, approval, approval_sha, isolated_offline=True)
+                        self.assertFalse((evidence / "result.json").exists())
+        with patch.object(ex, "_run") as run:
+            unapproved = spec | {"development_launcher": {"path": str(policy), "sha256": "e" * 64}}
+            with self.assertRaisesRegex(ValueError, "differs from the approved manifest"):
+                ex.execute(plan, unapproved, manifest_sha, approval, approval_sha, isolated_offline=True)
+            run.assert_not_called()
+
+    def test_development_launcher_rejects_relative_executable_and_drift_at_resolve(self):
+        evaluation, _ = self._development_evaluation(self._pinned_checkpoint())
+        policy = self.tmp / "invalid policy.json"
+        executable = self.tmp / "wrapper"
+        executable.write_bytes(b"unapproved")
+        executable.chmod(0o700)
+        for name, message in (("relative", "absolute executable file"), (str(executable), "executable digest mismatch")):
+            pin = write_json(policy, {"argv_prefix": [name], "executable_sha256": "e" * 64})
+            with self.assertRaisesRegex(ValueError, message):
+                render(evaluation | {"development_launcher": {"path": str(policy), "sha256": pin}})
 
     def test_development_passes_all_strata_pins_without_rescoring(self):
         checkpoint = self._pinned_checkpoint()

@@ -59,7 +59,8 @@ ACTION_FIELDS = {
     "prepare": (("workers", "prepare_rl"), ()),
     "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id", "selection_bound", "model_context")),
     "sft": ((*LINEAGE, "parent", "sft", "reference_checkpoint_id"), ("selection_bound", "model_context")),
-    "evaluate": (("layout", "checkpoint", "development"), ("reference_checkpoint_id", "strata_prerun", "strata_preruns")),
+    "evaluate": (("layout", "checkpoint", "development"),
+                 ("reference_checkpoint_id", "strata_prerun", "strata_preruns", "development_launcher")),
     "rl": ((*LINEAGE, "parent", "rl", "reference_checkpoint_id"), ("model_context",)),
 }
 APPROVAL_CHECKS = {
@@ -69,6 +70,11 @@ APPROVAL_CHECKS = {
     "evaluate": {"development_only_before_freeze", "checkpoint_and_reference_preregistered", "immutable_inputs", "external_offline_isolation"},
     "rl": {"legal_inputs", "D01_selected_path_and_runtime", "D06_usable_credit", "immutable_inputs", "occupied_time_and_release_reserve", "external_offline_isolation"},
 }
+APPROVAL_SCOPE = "operator_attested_independent_launch_review"
+DEVELOPMENT_EXPLORATION_SCOPE = "operator_attested_independent_development_exploration"
+DEVELOPMENT_EXPLORATION_CHECKS = (
+    (APPROVAL_CHECKS["train"] - {"occupied_time_and_release_reserve"}) | {"occupied_local_time"}
+)
 
 
 def _fields(value, required, optional=()):
@@ -664,6 +670,8 @@ def resolve(manifest, *, root=ROOT, revision=None):
         selection_bound = manifest.get("selection_bound", "reference_checkpoint_id" in manifest)
         require(type(selection_bound) is bool, "selection_bound must be a boolean")
         plan["selection_bound"] = selection_bound
+        if action == "train" and manifest.get("selection_bound") is False:
+            plan["development_exploration_approval_available"] = True
     if "reference_checkpoint_id" in manifest:
         _identity(manifest["reference_checkpoint_id"])
         plan["reference_checkpoint_id"] = manifest["reference_checkpoint_id"]
@@ -690,6 +698,18 @@ def resolve(manifest, *, root=ROOT, revision=None):
             for slot in slots:
                 path, pin = _pin(root, slot)
                 strata_args.extend(("--strata-preruns", str(path), pin))
+        launcher_args = {}
+        if "development_launcher" in manifest:
+            path, pin = _pin_path(root, manifest["development_launcher"])
+            launcher = decision._development_launcher(path, pin)
+            require(all(_disjoint(Path(item), target) for item in (launcher["path"], launcher["argv_prefix"][0])
+                        for target in (base, evidence, root / "data")),
+                    "development launcher policy/executable must stay outside cache, evidence and released data")
+            native = decision._native_eval_argv(world_size=plan["layout"]["world_size"], suite=suite,
+                                               summary=evidence / "summary.json", rows=evidence / "rows.jsonl",
+                                               device_type=plan["layout"]["device"], ident=checkpoint["checkpoint_id"])
+            plan["development_launcher"] = decision._development_launch_binding(launcher, native)
+            launcher_args = dict(development_launcher=str(path), development_launcher_sha256=pin)
         command = _diagnostic(plan, "official-eval", output=evidence / "official.json",
             model=checkpoint["checkpoint_id"], expect_checkpoint_sha256=checkpoint["checkpoint_sha256"],
             expect_metadata_sha256=checkpoint["metadata_sha256"], expect_tokenizer_sha256=plan["tokenizer_sha256"],
@@ -697,7 +717,7 @@ def resolve(manifest, *, root=ROOT, revision=None):
             expect_backend=plan["layout"]["backend"],
             panel="development", released=root / RELEASED, suite=suite, summary=evidence / "summary.json",
             rows=evidence / "rows.jsonl", stdout=evidence / "official.log", device_type=plan["layout"]["device"],
-            world_size=plan["layout"]["world_size"], **strata)
+            world_size=plan["layout"]["world_size"], **strata, **launcher_args)
         plan["commands"] = {"official": command + strata_args}
         return plan
     candidate, seed = manifest["candidate"], manifest["seed"]
@@ -756,16 +776,27 @@ def _authorize(plan, manifest_sha, approval, approval_sha, *, allow_downloads, i
     required = ("schema_version", "scope", "manifest_sha256", "operator", "reviewer", "checks", "basis",
                 "occupied_gpu_seconds", "release_reserve_gpu_seconds")
     _fields(evidence, (*required, "fa3_window") if native_window else required)
+    scope = evidence["scope"]
     require(type(evidence["schema_version"]) is int and evidence["schema_version"] == 1
-            and evidence["scope"] == "operator_attested_independent_launch_review"
+            and scope in (APPROVAL_SCOPE, DEVELOPMENT_EXPLORATION_SCOPE)
             and evidence["manifest_sha256"] == manifest_sha
             and all(decision.text(evidence[k]) for k in ("operator", "reviewer", "basis"))
             and evidence["operator"].strip().casefold() != evidence["reviewer"].strip().casefold(),
             "approval must attest independent launch review for the exact manifest bytes")
-    require(isinstance(evidence["checks"], dict) and evidence["checks"].keys() == APPROVAL_CHECKS[action]
+    exploratory = scope == DEVELOPMENT_EXPLORATION_SCOPE
+    if exploratory:
+        require(action == "train" and plan.get("selection_bound") is False
+                and plan.get("development_exploration_approval_available") is True,
+                "development exploration approval requires a train manifest with explicit selection_bound=false")
+    checks = DEVELOPMENT_EXPLORATION_CHECKS if exploratory else APPROVAL_CHECKS[action]
+    require(isinstance(evidence["checks"], dict) and evidence["checks"].keys() == checks
             and all(value is True for value in evidence["checks"].values()), "launch approval checks are incomplete")
-    _int(evidence["occupied_gpu_seconds"], "occupied_gpu_seconds", 0)
-    _int(evidence["release_reserve_gpu_seconds"], "release_reserve_gpu_seconds", 0)
+    _int(evidence["occupied_gpu_seconds"], "occupied_gpu_seconds", int(exploratory))
+    if exploratory:
+        require(evidence["release_reserve_gpu_seconds"] is None,
+                "development exploration requires null release_reserve_gpu_seconds (not applicable)")
+    else:
+        _int(evidence["release_reserve_gpu_seconds"], "release_reserve_gpu_seconds", 0)
     return evidence
 
 
@@ -1020,11 +1051,15 @@ def _train_action(plan, manifest, root, env, base, evidence, times):
     return records
 
 
-def _evaluate_action(plan, root, env, evidence, times):
+def _evaluate_action(plan, root, env, evidence, times, manifest_sha):
     checkpoint = plan["checkpoint"]
     # Native capture checks the pinned weight hash and before/after snapshots.
     _digest(Path(checkpoint["metadata_file"]), checkpoint["metadata_sha256"])
-    times["official"] = _run(root, env, [*plan["commands"]["official"], "--execute", "--isolated-offline"], evidence / "capture.log")
+    flags = ["--execute", "--isolated-offline"]
+    launcher = plan.get("development_launcher")
+    if launcher is not None:
+        flags.extend(("--experiment-manifest-sha256", manifest_sha))
+    times["official"] = _run(root, env, [*plan["commands"]["official"], *flags], evidence / "capture.log")
     receipt_path = evidence / "official.json"
     receipt, receipt_pin = _json_artifact(receipt_path)
     layout = receipt["layout"]
@@ -1036,6 +1071,14 @@ def _evaluate_action(plan, root, env, evidence, times):
             and receipt["before"] == receipt["after"]
             and all(receipt["after"][k]["sha256"] == plan[f"{k}_sha256"] for k in ("tokenizer", "token_bytes")),
             "official receipt failed the plan's checkpoint, metadata, layout, panel or tokenizer binding")
+    require(receipt.get("development_launcher") == launcher
+            and receipt.get("experiment_manifest_sha256") == (manifest_sha if launcher is not None else None),
+            "official receipt failed the plan's development launcher or evaluation manifest binding")
+    if launcher is not None:
+        observed = receipt.get("scorer_layout_evidence")
+        require(isinstance(observed, dict) and observed.get("scope") == decision.SCORER_LAYOUT_SCOPE
+                and observed.get("layout") == layout and isinstance(observed.get("device_uuids"), list),
+                "official receipt failed the isolated scorer layout evidence binding")
     return {"path": str(receipt_path), "sha256": receipt_pin}, layout
 
 
@@ -1100,9 +1143,21 @@ def _rl_action(plan, root, env, base, evidence, times):
 def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downloads=False, isolated_offline=False, root=ROOT):
     reviewed = _authorize(plan, manifest_sha, approval, approval_sha, allow_downloads=allow_downloads,
                           isolated_offline=isolated_offline)
+    exploratory = reviewed["scope"] == DEVELOPMENT_EXPLORATION_SCOPE
+    if exploratory:
+        require(manifest.get("action") == "train" and manifest.get("selection_bound") is False,
+                "resolved exploration opt-out differs from the approved manifest")
     qualification = (_fa3_window_qualification(plan, approval.parent, reviewed["fa3_window"])
                      if _needs_fa3_window(plan) else None)
     action = plan["action"]
+    if action == "evaluate":
+        launcher = plan.get("development_launcher")
+        slot = manifest.get("development_launcher")
+        require((launcher is None) == (slot is None), "resolved development launcher differs from the approved manifest")
+        if launcher is not None:
+            path, pin = _pin_path(root, slot)
+            require(launcher["path"] == str(path) and launcher["sha256"] == pin,
+                    "resolved development launcher differs from the approved manifest")
     _source_gate(root, plan["source_revision"])
     env = _environment(plan)
     base, evidence = Path(plan["cache_dir"]), Path(plan["evidence_dir"])
@@ -1119,9 +1174,11 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
         model, _ = _checkpoint_paths(base, f"rl:{plan['rl_launch']['output_tag']}:1")
         require(not model.parent.exists(), f"RL output checkpoint tag exists: {model.parent}")
     evidence.mkdir(parents=True)
-    _write(evidence / "attempt.json", {"scope": "attempt_not_completion_evidence", "manifest_sha256": manifest_sha,
+    attempt_path = evidence / "attempt.json"
+    _write(attempt_path, {"scope": "attempt_not_completion_evidence", "manifest_sha256": manifest_sha,
         "approval_sha256": approval_sha, "approval": reviewed, "plan": plan, "allow_downloads": allow_downloads,
         "isolated_offline_operator_attestation": isolated_offline})
+    attempt_pin = sha256(attempt_path) if "development_launcher" in plan else None
     if action == "prepare":
         base.mkdir(parents=True, exist_ok=True)
         _write(base / ".focused-preparation.json", {"manifest_sha256": manifest_sha})
@@ -1136,6 +1193,8 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
     times = {}
     result = {k: plan[k] for k in ("schema_version", "run_id", "action", "source_revision", "cache_dir", "lock_sha256")}
     result.update(scope="completed_explicit_experiment_launch", manifest_sha256=manifest_sha, approval_sha256=approval_sha)
+    if exploratory:
+        result["approval_scope"] = reviewed["scope"]
     if kernel_sha is not None:
         result["fa3_kernel_sha256"] = kernel_sha
     if action in ("prepare", "train", "sft"):
@@ -1154,7 +1213,10 @@ def execute(plan, manifest, manifest_sha, approval, approval_sha, *, allow_downl
     if action in ("train", "sft"):
         result["checkpoints"] = _train_action(plan, manifest, root, env, base, evidence, times)
     elif action == "evaluate":
-        result["official_eval"], actual_layout = _evaluate_action(plan, root, env, evidence, times)
+        result["official_eval"], actual_layout = _evaluate_action(plan, root, env, evidence, times, manifest_sha)
+        if attempt_pin is not None:
+            _digest(attempt_path, attempt_pin)
+            result["attempt"] = {"path": str(attempt_path), "sha256": attempt_pin}
     elif action == "rl":
         result["checkpoints"] = [_rl_action(plan, root, env, base, evidence, times)]
         accounting = evidence / "rl-accounting.json"
@@ -1253,6 +1315,11 @@ def main(argv=None):
             result = _plan_rl_sft_replay(plan, manifest, args.plan_rl_sft_replay)
         else:
             result = plan | {"manifest_sha256": manifest_sha, "required_approval_checks": sorted(APPROVAL_CHECKS[plan["action"]])}
+            if plan.get("development_exploration_approval_available"):
+                result["development_exploration_approval"] = {
+                    "scope": DEVELOPMENT_EXPLORATION_SCOPE,
+                    "required_approval_checks": sorted(DEVELOPMENT_EXPLORATION_CHECKS),
+                }
         print(json.dumps(result, indent=2, allow_nan=False))
     except KeyboardInterrupt as error:
         signum = error.args[0] if isinstance(error, _Terminated) else signal.SIGINT
