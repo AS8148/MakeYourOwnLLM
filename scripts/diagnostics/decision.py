@@ -506,6 +506,65 @@ def _official_layout(device_type, world_size):
 
 _EVAL_ARTIFACT_PINS = ("metadata", "tokenizer", "token_bytes")
 _EVAL_LAYOUT_PINS = ("dtype", "backend")
+SCORER_LAYOUT_PREFIX = "CS433_SCORER_LAYOUT "
+SCORER_LAYOUT_SCOPE = "operator_reviewed_launcher_pre_exec"
+
+
+def _development_launcher(path, pin):
+    """Verify the operator-reviewed launch prefix, not its isolation or ancillary assets."""
+    require(path.is_absolute() and path == path.resolve(strict=True) and path.is_file(),
+            "development launcher policy must be an absolute regular file without symlinks")
+    policy = _pinned_receipt(path, pin, kind="development launcher policy")
+    require(policy.keys() == {"argv_prefix", "executable_sha256"}, "invalid development launcher policy fields")
+    prefix = policy["argv_prefix"]
+    require(isinstance(prefix, list) and bool(prefix)
+            and all(isinstance(arg, str) and "\0" not in arg and arg != "--" for arg in prefix),
+            "development launcher policy requires a literal argv prefix without the -- delimiter")
+    executable = Path(prefix[0])
+    require(executable.is_absolute() and executable == executable.resolve(strict=True)
+            and executable.is_file() and os.access(executable, os.X_OK),
+            "development launcher executable must be an absolute executable file without symlinks")
+    executable_pin = policy["executable_sha256"]
+    require(digest(executable_pin) and _stable_sha256(executable)[0] == executable_pin,
+            "development launcher executable digest mismatch")
+    return {"path": str(path), "sha256": pin, **policy}
+
+
+def _native_eval_argv(*, world_size, suite, summary, rows, device_type, ident, submission=None):
+    command = [sys.executable]
+    if world_size > 1:
+        command += ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={world_size}"]
+    command += ["-m", "scripts.evaluate", "--suite", str(suite), "--output", str(summary), "--save-outputs", str(rows),
+                "--device-type", device_type, "--batch-size", "256"]
+    command += ["--model", ident] if submission is None else ["--submission", str(submission)]
+    return command
+
+
+def _development_launch_binding(launcher, native_argv):
+    return launcher | {"native_argv": native_argv, "launch_argv": [*launcher["argv_prefix"], "--", *native_argv]}
+
+
+def _official_device_uuids(device_type, world_size):
+    if device_type != "cuda":
+        return []
+    import torch
+
+    uuids = [getattr(torch.cuda.get_device_properties(i), "uuid", None) for i in range(world_size)]
+    return [str(uuid) for uuid in uuids] if all(uuids) else []
+
+
+def _launcher_scorer_layout(stdout, expected_layout, expected_uuids):
+    # The reviewed launcher, not the stock scorer or its generated code, emits
+    # this first merged-log record from its final execution environment.
+    with stdout.open(encoding="utf-8") as stream:
+        line = stream.readline()
+    require(line.startswith(SCORER_LAYOUT_PREFIX) and line.endswith("\n"),
+            "development launcher did not emit the first CS433_SCORER_LAYOUT record")
+    observed = _decode_object(line[len(SCORER_LAYOUT_PREFIX):], stdout)
+    require(digest_json(observed) == digest_json(expected_layout | {"device_uuids": expected_uuids}),
+            "development launcher's isolated scorer layout differs from the expected runtime")
+    uuids = observed.pop("device_uuids")
+    return {"scope": SCORER_LAYOUT_SCOPE, "layout": observed, "device_uuids": uuids}
 
 
 def _capture_eval(args):
@@ -514,6 +573,13 @@ def _capture_eval(args):
     require(args.world_size > 0 and not any(name in os.environ for name in ("RANK", "LOCAL_RANK", "WORLD_SIZE")),
             "launch diagnostics outside an existing distributed worker")
     require((args.submission is None) == (args.checkpoint_id is None), "--checkpoint-id is required only with --submission")
+    launcher_path = getattr(args, "development_launcher", None)
+    launcher_pin = getattr(args, "development_launcher_sha256", None)
+    manifest_sha = getattr(args, "experiment_manifest_sha256", None)
+    require((launcher_path is None and launcher_pin is None and manifest_sha is None)
+            or (args.panel == "development" and args.submission is None and launcher_path is not None
+                and digest(launcher_pin) and digest(manifest_sha)),
+            "development launcher requires an explicit development model, policy path/hash and experiment manifest hash")
     pins = {name: getattr(args, f"expect_{name}_sha256", None) for name in _EVAL_ARTIFACT_PINS}
     requested = {name: getattr(args, f"expect_{name}", None) for name in _EVAL_LAYOUT_PINS}
     bundled = any(value is not None for value in (*pins.values(), *requested.values()))
@@ -595,18 +661,28 @@ def _capture_eval(args):
     require(len(set(paths)) == len(paths) and all(not p.exists() and not p.is_relative_to(suite)
             and not p.is_relative_to(args.released.resolve()) for p in paths), "evaluation outputs must be new files outside the suites")
     summary, rows, stdout = paths[:3]
-    command = [sys.executable]
-    if args.world_size > 1:
-        command += ["-m", "torch.distributed.run", "--standalone", f"--nproc-per-node={args.world_size}"]
-    command += ["-m", "scripts.evaluate", "--suite", str(suite), "--output", str(summary), "--save-outputs", str(rows),
-                "--device-type", args.device_type, "--batch-size", "256"]
-    command += ["--model", ident] if args.submission is None else ["--submission", str(args.submission.resolve())]
+    command = _native_eval_argv(world_size=args.world_size, suite=suite, summary=summary, rows=rows,
+                                device_type=args.device_type, ident=ident,
+                                submission=None if args.submission is None else args.submission.resolve())
+    launcher_fields = {}
+    if launcher_path is not None:
+        launcher = _development_launcher(launcher_path, launcher_pin)
+        launch = _development_launch_binding(launcher, command)
+        launcher_fields = {"development_launcher": launch, "experiment_manifest_sha256": manifest_sha}
+        command = launch["launch_argv"]
+        expected_uuids = _official_device_uuids(args.device_type, args.world_size)
     t0 = time.perf_counter()
     with stdout.open("x", encoding="utf-8") as stream:
         process = subprocess.run(command, stdout=stream, stderr=subprocess.STDOUT, check=False,
                                  cwd=Path(__file__).resolve().parents[2])
     elapsed = time.perf_counter() - t0
     require(process.returncode == 0, f"official evaluator exited {process.returncode}; see {stdout}")
+    if launcher_path is not None:
+        require(_development_launcher(launcher_path, launcher_pin) == launcher,
+                "development launcher policy or executable changed during the official launch")
+        observed = _launcher_scorer_layout(stdout, layout, expected_uuids)
+        launcher_fields["scorer_layout_evidence"] = observed
+        layout = observed["layout"]
     after_model, after_paths = _official_target(args)
     after = _snapshot(after_paths)
     require(model == after_model and before == after and source_revision() == revision and fixed_source_sha256() == official_sources
@@ -632,7 +708,7 @@ def _capture_eval(args):
                     reproduction_authorization_sha256=reproduction_sha,
                     reproduction_manifest_sha256=args.reproduction_manifest_sha256 if reproduction_sha is not None else None,
                     summary=str(summary), summary_sha256=summary_sha256, rows=str(rows), rows_sha256=rows_sha256,
-                    **strata_fields,
+                    **strata_fields, **launcher_fields,
                     stdout=str(stdout), stdout_sha256=sha256(stdout))
 
 
@@ -2374,6 +2450,11 @@ def register(subparsers):
     official.add_argument("--device-type", choices=("cpu", "cuda", "mps"), required=True)
     official.add_argument("--world-size", type=int, default=1)
     official.add_argument("--execute", action="store_true", help="actually run the fixed evaluator; no scoring without this flag")
+    official.add_argument("--development-launcher", type=Path,
+                          help="development-only policy; reviewed prefix must emit the first CS433_SCORER_LAYOUT log record "
+                               "before scorer exec; the tool does not verify sandboxing or ancillary assets")
+    official.add_argument("--development-launcher-sha256")
+    official.add_argument("--experiment-manifest-sha256", help="experiment manifest binding for a pinned development launcher")
     official.add_argument("--strata-prerun", type=Path, help="attested pre-outcome item-strata plan for this development arm")
     official.add_argument("--strata-prerun-sha256")
     official.add_argument("--strata-preruns", action="append", nargs=2, metavar=("MANIFEST", "SHA256"),

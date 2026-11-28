@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import pickle
 from random import Random
+import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -95,7 +96,8 @@ class DecisionTests(unittest.TestCase):
         return self._base_meta(tag) | {"user_config": {"seed": seed, "resume_from_step": -1, "init_from": None} | flags}
 
     def _arm(self, tag, outcome, stage="base", metadata=None, swap_during_launch=False, full_authorization=None,
-             strata_plan=None, row_changes=None, tokenizer_bytes=b"toy tokenizer pin", eval_expectations=None, tokenizer_link=False):
+             strata_plan=None, row_changes=None, tokenizer_bytes=b"toy tokenizer pin", eval_expectations=None,
+             tokenizer_link=False, launcher_drift=None):
         directory = self.root / tag
         directory.mkdir()
         checkpoint = directory / "model_000002.pt"
@@ -132,6 +134,16 @@ class DecisionTests(unittest.TestCase):
                                summary=directory / "captured.json", rows=directory / "captured.jsonl",
                                stdout=directory / "captured.log", output=None, run_id=tag, device_type="cpu",
                                expect_checkpoint_sha256=d.sha256(checkpoint), freeze_sha256=None)
+        if launcher_drift is not None:
+            executable = directory / "operator wrapper"
+            executable.write_bytes(b"synthetic operator wrapper, never executed")
+            executable.chmod(0o700)
+            prefix = [str(executable), "literal arg; never shell parsed"]
+            policy = write_json(directory / "launch-policy.json", {
+                "argv_prefix": prefix, "executable_sha256": d.sha256(executable)})
+            args.development_launcher = policy
+            args.development_launcher_sha256 = d.sha256(policy)
+            args.experiment_manifest_sha256 = "e" * 64
         if eval_expectations is not None:
             vars(args).update({
                 "expect_metadata_sha256": d.sha256(meta_path), "expect_tokenizer_sha256": d.sha256(tokenizer),
@@ -172,6 +184,20 @@ class DecisionTests(unittest.TestCase):
             self.assertIn("scripts.evaluate", command)
             self.assertNotIn("--config", command)
             self.assertNotIn("--max-problems", command)
+            if launcher_drift is not None:
+                native = [sys.executable, "-m", "scripts.evaluate", "--suite", str(suite),
+                          "--output", str(args.summary), "--save-outputs", str(args.rows),
+                          "--device-type", "cpu", "--batch-size", "256", "--model", ident]
+                self.assertEqual(command, [*prefix, "--", *native])
+                if launcher_drift == "executable":
+                    executable.write_bytes(b"changed launcher")
+                elif launcher_drift == "policy":
+                    policy.write_bytes(b"changed policy")
+                if launcher_drift != "missing-layout":
+                    isolated = LAYOUT | {"device_uuids": []}
+                    if launcher_drift == "mismatched-layout":
+                        isolated["dtype"] = "bfloat16"
+                    stdout.write("CS433_SCORER_LAYOUT " + json.dumps(isolated) + "\n")
             args.summary.write_bytes(summary.read_bytes())
             args.rows.write_bytes(rows_file.read_bytes())
             stdout.write("Evaluation time: 0s\n")
@@ -1353,6 +1379,38 @@ class DecisionTests(unittest.TestCase):
         with patch.object(d.subprocess, "run") as launch:
             with self.assertRaisesRegex(ValueError, "isolated-offline"):
                 d._capture_eval(SimpleNamespace(execute=True, isolated_offline=False))
+        launch.assert_not_called()
+
+    def test_development_launcher_is_pinned_around_exact_native_command_and_not_a_sandbox_claim(self):
+        self._arm("wrapped", lambda s, i: False, launcher_drift="unchanged")
+        launch = d.read_object(self.root / "wrapped" / "launch.json")
+        binding = launch["development_launcher"]
+        self.assertEqual(binding["sha256"], d.sha256(Path(binding["path"])))
+        self.assertEqual(binding["executable_sha256"], d.sha256(Path(binding["argv_prefix"][0])))
+        self.assertEqual(binding["launch_argv"], [*binding["argv_prefix"], "--", *binding["native_argv"]])
+        self.assertEqual(launch["experiment_manifest_sha256"], "e" * 64)
+        self.assertEqual(launch["scorer_layout_evidence"], {
+            "scope": "operator_reviewed_launcher_pre_exec", "layout": LAYOUT, "device_uuids": []})
+        self.assertEqual(launch["isolation"]["scope"], "operator_attested_external_isolation")
+        self.assertFalse(launch["isolation"]["verified_by_tool"])
+        for component in ("policy", "executable"):
+            with self.assertRaisesRegex(ValueError, f"{component} digest mismatch"):
+                self._arm(f"changed-{component}", lambda s, i: False, launcher_drift=component)
+            self.assertFalse((self.root / f"changed-{component}" / "launch.json").exists())
+        for kind, message in (("missing-layout", "did not emit the first CS433_SCORER_LAYOUT"),
+                              ("mismatched-layout", "isolated scorer layout differs")):
+            with self.assertRaisesRegex(ValueError, message):
+                self._arm(kind, lambda s, i: False, launcher_drift=kind)
+            self.assertFalse((self.root / kind / "launch.json").exists())
+
+    def test_development_launcher_options_cannot_enter_audit_or_full_capture(self):
+        with patch.object(d.subprocess, "run") as launch:
+            for panel in ("audit", "full"):
+                args = SimpleNamespace(execute=True, isolated_offline=True, world_size=1, panel=panel,
+                                       checkpoint_id=None, submission=None, development_launcher=self.root / "policy.json",
+                                       development_launcher_sha256="c" * 64, experiment_manifest_sha256="e" * 64)
+                with self.assertRaisesRegex(ValueError, "launcher requires an explicit development model"):
+                    d._capture_eval(args)
         launch.assert_not_called()
 
     def test_full_suite_refuses_pre_freeze_before_starting_evaluator(self):
