@@ -158,20 +158,20 @@ class SFTHoldoutTest(unittest.TestCase):
     def _seal(self, parent, rl):
         launch = {"schema_version": 1, "run_id": "fixed", "source_revision": "e" * 40,
                   "parent_checkpoint_id": parent[0], "output_tag": "learned", "world_size": 1,
-                  "parent_checkpoint_sha256": parent[1], "parent_metadata_sha256": parent[2],
+                  "parent_metadata_sha256": parent[1],
                   "tokenizer_sha256": self.lock["tokenizer_sha256"], "budget": {"math": 2, "code": 0},
                   "data_fingerprints": {"gsm8k": "d" * 64}}
         return {"schema_version": 1, "format": FORMAT, "rank_sha256": ["f" * 64],
                 "origin": {"launch": launch, "preflight_sha256": "e" * 64, "isolation": ISOLATION}, "final": rl}
 
     def test_terminal_rl_pair_must_use_same_tokenizer_and_screened_pool(self):
-        a, b, c, d = (x * 64 for x in "abcd")
-        parent, rl = ["sft:parent:1", a, b], ["rl:learned:2", c, d]
+        b, d = (x * 64 for x in "bd")
+        parent, rl = ["sft:parent:1", b], ["rl:learned:2", d]
         seal = self._seal(parent, rl)
         receipt = {"pins": self.lock, "inputs": {"rl": {"gsm8k": {"fingerprint": d}}}}
         self.assertEqual(holdout._bound_pair(seal, receipt), (tuple(parent), tuple(rl)))
         with self.assertRaisesRegex(ValueError, "output tag"):
-            holdout._bound_pair({**seal, "final": ["rl:other:2", c, d]}, receipt)
+            holdout._bound_pair({**seal, "final": ["rl:other:2", d]}, receipt)
         with self.assertRaisesRegex(ValueError, "screened fixed pool"):
             holdout._bound_pair(seal, {**receipt, "inputs": {"rl": {"gsm8k": {"fingerprint": b}}}})
 
@@ -305,7 +305,7 @@ class SFTHoldoutTest(unittest.TestCase):
         meta = {"model_config": asdict(self.config), "compute_ledger": {"stages": stages,
                 "train_flops": sum(stage["flops"] for stage in stages)}}
         meta_path.write_bytes(holdout.canonical(meta))
-        return [identity, holdout.sha256_file(path), holdout.sha256_file(meta_path)]
+        return [identity, holdout.sha256_file(meta_path)]
 
     def test_loss_cli_accepts_exact_sft_parent_and_rejects_inherited_rl(self):
         directory = self._fixture_build("fixed")
@@ -326,7 +326,7 @@ class SFTHoldoutTest(unittest.TestCase):
             seal_path.write_bytes(holdout.canonical(seal))
             seal_sha = holdout.sha256_file(seal_path)
             launch = seal["origin"]["launch"]
-            fields = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
+            fields = ("checkpoint_id", "metadata_sha256")
             accounting = {
                 "schema_version": 1, "tool": "rl-accounting", "status": "ok", "scope": FULL_STREAM_SCOPE,
                 "selected_checkpoint_is_terminal": True, "terminal_checkpoint_id": rl[0], "terminal_steps": 2,
@@ -351,10 +351,14 @@ class SFTHoldoutTest(unittest.TestCase):
         self.assertEqual(value["native_sft_loss_eligible_aliases"], ["example_math"])
         self.assertEqual(value["rl_minus_parent"]["diagnostic"]["all"]["bits_per_byte"], 0)
         self.assertEqual(value["rl_accounting_sha256"], holdout.sha256_file(self.root / "rl-accounting.json"))
+        for arm, identity in (("parent", "sft:parent:1"), ("rl", "rl:learned:2")):
+            _, metadata = _paths(self.cache, identity)
+            self.assertEqual(value[arm], {"checkpoint_id": identity, "metadata_sha256": holdout.sha256_file(metadata)})
         for name, changes in (
             ("unaccounted_seal", {"include_rank_pins": False}),
             ("not_terminal", {"proof_changes": {"selected_checkpoint_is_terminal": False}}),
             ("different_seal", {"proof_changes": {"manifest_sha256": "a" * 64}}),
+            ("different_metadata", {"proof_changes": {"metadata_sha256": "a" * 64}}),
             ("different_parent", {"proof_changes": {"parent": {}}}),
         ):
             with self.subTest(name=name):
@@ -367,12 +371,11 @@ class SFTHoldoutTest(unittest.TestCase):
             invoke([{"stage": "rl", "uid": "f" * 32, "flops": 4}, deployment], bad)
         self.assertFalse(bad.exists())
 
-    def test_checkpoint_byte_replacement_after_verification_is_refused(self):
+    def test_checkpoint_path_replacement_during_load_is_refused(self):
         path = self.root / "model.pt"
         replacement = self.root / "replacement.pt"
         torch.save(self._model().state_dict(), path)
         torch.save({"wrong": torch.ones(1)}, replacement)
-        pin = holdout.sha256_file(path)
         original_load = torch.load
 
         def replace_then_load(handle, *args, **kwargs):
@@ -383,4 +386,4 @@ class SFTHoldoutTest(unittest.TestCase):
             return weights
 
         with patch.object(torch, "load", side_effect=replace_then_load), self.assertRaisesRegex(ValueError, "file changed"):
-            holdout._load_model(path, pin, asdict(self.config), torch.device("cpu"))
+            holdout._load_model(path, asdict(self.config), torch.device("cpu"))

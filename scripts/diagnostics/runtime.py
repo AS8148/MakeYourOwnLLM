@@ -13,7 +13,7 @@ import sys
 from time import perf_counter
 from unittest.mock import patch
 
-from .decision import _stat_identity, _stream_sha256, require
+from .decision import _stat_identity, require
 
 
 # The real T1024 short window has left distance 256 (257 retained keys).
@@ -829,7 +829,7 @@ def _checkpoint_snapshot(spec):
     step = int(step_string)
     root = Path(checkpoint_dir_of(stage, tag))
     meta_path, model_path = root / f"meta_{step:06d}.json", root / f"model_{step:06d}.pt"
-    inputs = {"meta_sha256": meta_path, "model_sha256": model_path,
+    inputs = {"meta_sha256": meta_path, "weights": model_path,
               "tokenizer_sha256": Path(get_base_dir()) / "tokenizer/tokenizer.pkl"}
     identities = _input_identities(inputs)
     meta_bytes = meta_path.read_bytes()
@@ -851,9 +851,8 @@ def _checkpoint_snapshot(spec):
         raise ValueError("Checkpoint or tokenizer changed while sealing the loaded graph")
 
 
-def _checkpoint_digests(checkpoint, *, model_sha256, tokenizer_sha256, expected):
-    digests = {"meta_sha256": checkpoint["meta_sha256"], "model_sha256": model_sha256,
-               "tokenizer_sha256": tokenizer_sha256}
+def _checkpoint_digests(checkpoint, *, tokenizer_sha256, expected):
+    digests = {"meta_sha256": checkpoint["meta_sha256"], "tokenizer_sha256": tokenizer_sha256}
     if expected is not None and digests != expected:
         raise ValueError("Checkpoint or tokenizer digest differs from the expected pins")
     checkpoint.update(digests)
@@ -865,8 +864,8 @@ def _load_runtime_checkpoint(spec, device, *, validate_config=None, expected_dig
     with _checkpoint_snapshot(spec) as (root, config, cfg, paths, checkpoint):
         if validate_config is not None:
             validate_config(config)
-        _checkpoint_digests(checkpoint, model_sha256=sha256_file(paths["model_sha256"]),
-                            tokenizer_sha256=sha256_file(paths["tokenizer_sha256"]), expected=expected_digests)
+        _checkpoint_digests(checkpoint, tokenizer_sha256=sha256_file(paths["tokenizer_sha256"]),
+                            expected=expected_digests)
         with redirect_stdout(sys.stderr):
             model, tokenizer, _ = build_model(root, checkpoint["step"], device, phase="eval")
     if asdict(model.config) != asdict(cfg):
@@ -883,7 +882,6 @@ def _assign_checkpoint_weights(stream, config, device):
     # Strict assign skips init_weights, so enforce the same materialized dtype check.
     _validate_qk_scale(config.qk_scale, COMPUTE_DTYPE)
 
-    stream.seek(0)
     weights = torch.load(stream, map_location=device, weights_only=True)
     weights = {key.removeprefix("_orig_mod."): value.float() if device.type in {"cpu", "mps"} and value.dtype == torch.bfloat16
                else value for key, value in weights.items()}
@@ -907,12 +905,11 @@ def _load_pinned_diagnostic_checkpoint(spec, device, *, expected_digests):
     with _checkpoint_snapshot(spec) as (_, _, cfg, paths, checkpoint):
         with _stable_file(paths["tokenizer_sha256"]) as stream:
             tokenizer_bytes = stream.read()
-        with _stable_file(paths["model_sha256"]) as weights:
-            _checkpoint_digests(checkpoint, model_sha256=_stream_sha256(weights),
-                                tokenizer_sha256=sha256(tokenizer_bytes).hexdigest(), expected=expected_digests)
-            tokenizer = RustBPETokenizer(pickle.loads(tokenizer_bytes), "<|bos|>")
-            if tokenizer.get_vocab_size() != cfg.vocab_size:
-                raise ValueError("Tokenizer vocabulary size does not match checkpoint configuration")
+        _checkpoint_digests(checkpoint, tokenizer_sha256=sha256(tokenizer_bytes).hexdigest(), expected=expected_digests)
+        tokenizer = RustBPETokenizer(pickle.loads(tokenizer_bytes), "<|bos|>")
+        if tokenizer.get_vocab_size() != cfg.vocab_size:
+            raise ValueError("Tokenizer vocabulary size does not match checkpoint configuration")
+        with _stable_file(paths["weights"]) as weights:
             with redirect_stdout(sys.stderr):
                 model = _assign_checkpoint_weights(weights, cfg, device)
     return model, checkpoint

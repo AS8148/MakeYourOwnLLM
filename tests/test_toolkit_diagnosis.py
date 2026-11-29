@@ -69,6 +69,8 @@ class DiagnosisTests(unittest.TestCase):
                                                                                "allowance": decision.ALLOWANCE}}})
         self.before = {k: {"path": str(self.root / k), "sha256": str(i) * 64}
                        for i, k in enumerate(sorted(diagnosis._INPUT_FILES))}
+        self.before["checkpoint"] = {"path": str(self.root / "model_000001.pt"),
+                                     **dict.fromkeys(decision._FILE_IDENTITY_FIELDS, 0)}
         self.launch = self.root / "launch.json"
         self.layout = dict(batch_size=256, world_size=1, device_type="cpu", torch_version="test",
                            backend="PyTorch SDPA", dtype="torch.float32", device="cpu:test")
@@ -81,7 +83,7 @@ class DiagnosisTests(unittest.TestCase):
                             protected_course_sha256=course_sources, editable_model_sha256=sources["nanochat/gpt.py"],
                             suite_file_sha256=self.panel["file_sha256"], checkpoint_id="sft:toy:1", resolved_model="sft:toy:1",
                             before=self.before, after=self.before, layout=self.layout,
-                            **{f"{k}_sha256": self.before[k]["sha256"] for k in ("checkpoint", "metadata")})
+                            metadata_sha256=self.before["metadata"]["sha256"])
         self._pin_outputs()
 
     @staticmethod
@@ -155,7 +157,7 @@ class DiagnosisTests(unittest.TestCase):
                                           ("protected_course_sha256", {}, "pinned development launch"),
                                           ("editable_model_sha256", "f" * 64, "pinned development launch"),
                                           ("layout", dict(self.layout, batch_size=128), "invalid evaluation layout"),
-                                          ("checkpoint_sha256", "9" * 64, "inconsistent checkpoint")):
+                                          ("metadata_sha256", "9" * 64, "inconsistent checkpoint")):
             with self.subTest(name=name):
                 self._json(self.launch, dict(self.receipt, **{name: replacement}))
                 with self.assertRaisesRegex(ValueError, error):
@@ -307,15 +309,15 @@ class DiagnosisTests(unittest.TestCase):
             "course_revision", "protected_course_sha256", "editable_model_sha256",
         )}
         arm["launch_sha256"] = decision.sha256(self.launch)
-        sha = self.receipt["checkpoint_sha256"]
+        identity = self.receipt["checkpoint_id"]
         self._json(args.output, index)
-        opponents = {sha: {decision._key(row): {"correct": True} for row in (good, bad)}}
-        evidence = decision._diagnoses(args.output, self.panel["panel_sha256"], {sha: (arm, rows)}, self.revision, opponents)
+        opponents = {identity: {decision._key(row): {"correct": True} for row in (good, bad)}}
+        evidence = decision._diagnoses(args.output, self.panel["panel_sha256"], {identity: (arm, rows)}, self.revision, opponents)
         consumed = {record["id"]: record for record in evidence["items"]}
         self.assertEqual(consumed[bad["id"]]["drift"]["first_mismatch"], mismatch)
         self.assertEqual(consumed[bad["id"]]["parity_reason"], "official_batch_drift")
         self.assertEqual(consumed[bad["id"]]["observed_labels"], [])
-        findings = [f"trace_{label}" for label in evidence["regression_label_counts"][sha]]
+        findings = [f"trace_{label}" for label in evidence["regression_label_counts"][identity]]
         self.assertEqual(decision._next_experiment([], {"findings": findings})["branch"], "response_fit_regression")
 
 

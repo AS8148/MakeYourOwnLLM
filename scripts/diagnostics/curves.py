@@ -198,7 +198,7 @@ def _point(cache, slot, evidence, mixture, fingerprints, rates):
     directory = cache / "base_checkpoints" / tag
     checkpoint_path, metadata_path = (directory / f"{kind}_{step:06d}.{suffix}"
                                       for kind, suffix in (("model", "pt"), ("meta", "json")))
-    require(digest(slot["checkpoint_sha256"]) and digest(slot["metadata_sha256"]), f"missing checkpoint pins: {ident}")
+    require(digest(slot["metadata_sha256"]), f"missing checkpoint metadata pin: {ident}")
     require(all(path.resolve(strict=True) == path for path in (metadata_path, checkpoint_path)),
             f"checkpoint and metadata must be native files in this cache: {ident}")
     # Stock checkpoints can contain Infinity in unused legacy validation stats.
@@ -250,8 +250,8 @@ def _point(cache, slot, evidence, mixture, fingerprints, rates):
     cap = slot.get("nominal_cap_flops")
     require(cap is None or (_positive(cap) and planned_charge <= cap),
             f"registered PT schedule exceeds its nominal cap: {ident}")
-    point = {"checkpoint_id": ident, "checkpoint_sha256": slot["checkpoint_sha256"],
-             "metadata_sha256": slot["metadata_sha256"], "run_id": run, "tag": tag, "step": step, "seed": seed,
+    point = {"checkpoint_id": ident, "metadata_sha256": slot["metadata_sha256"],
+             "run_id": run, "tag": tag, "step": step, "seed": seed,
              "saved_seed": saved_seed, "training_layout": layout, "resumed_from_step": None if resume == -1 else resume,
              "completed_positions": record["tokens"], "flops_per_position": rate, "completed_flops": charged,
              "scheduled_steps": planned, "scheduled_flops": planned_charge, "nominal_cap_flops": cap,
@@ -279,17 +279,15 @@ def _score_model(model, packed, streams):
     return results
 
 
-def _load_model(path, pin, config, device):
+def _load_model(path, config, device):
     config = _checkpoint_model_config(config)
-    # Use one open file for both hashing and loading so a path change cannot swap the bytes.
     require(path.resolve(strict=True) == path, f"checkpoint no longer resolves to its native cache path: {path}")
     with _stable_file(path) as stream:
-        require(_stream_sha256(stream) == pin, f"checkpoint weights digest mismatch: {path}")
         return _assign_checkpoint_weights(stream, config, device)
 
 
-def _evaluate(path, pin, config, device, packed, streams):
-    return _score_model(_load_model(path, pin, config, device), packed, streams)
+def _evaluate(path, config, device, packed, streams):
+    return _score_model(_load_model(path, config, device), packed, streams)
 
 
 def _training_comparison(left, right):
@@ -368,8 +366,8 @@ def _run(args):
                 schedule_data = (config, *(point[key] for key in
                                            ("scheduled_steps", "scheduled_flops", "nominal_cap_flops", "seed", "training_layout")))
                 require(schedules.setdefault(schedule, schedule_data) == schedule_data, f"inconsistent schedule: {ident}")
-                job = (path, point["checkpoint_sha256"], point["metadata_sha256"], config)
-                require(jobs.setdefault(ident, job) == job, f"conflicting pins for {ident}")
+                job = (path, point["metadata_sha256"], config)
+                require(jobs.setdefault(ident, job) == job, f"conflicting metadata pins for {ident}")
                 points.append(point)
                 configurations.add(json.dumps(config, sort_keys=True))
                 trajectory.add(schedule)
@@ -383,8 +381,8 @@ def _run(args):
                             "trajectory": disposition,
                             "points": points})
         require(len(jobs) > 1, "register at least two distinct checkpoints across arms")
-        measured = {ident: _evaluate(path, pin, config, device, packed, evidence["streams"])
-                    for ident, (path, pin, _, config) in jobs.items()}
+        measured = {ident: _evaluate(path, config, device, packed, evidence["streams"])
+                    for ident, (path, _, config) in jobs.items()}
         for arm in results:
             for point in arm["points"]:
                 point["domains"] = measured[point["checkpoint_id"]]

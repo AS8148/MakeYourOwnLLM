@@ -319,7 +319,7 @@ def compare_seed(members, arms, rows, seed, slots, base, *, include_items=False)
             idx = int(difference < 0)
             arm = arms[idx]
             target_row = dict(_identity(key), value=value, prompt_tokens=n, checkpoint_id=arm["checkpoint_id"],
-                              checkpoint_sha256=arm["checkpoint_sha256"], launch_sha256=arm["launch_sha256"],
+                              metadata_sha256=arm["metadata_sha256"], launch_sha256=arm["launch_sha256"],
                               launch=launches[idx],
                               output_transition=[output_a, output_b], failure_transition=[failure_a, failure_b])
             insort(targets, target_row, key=target_id)

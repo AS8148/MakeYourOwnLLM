@@ -153,7 +153,9 @@ class Step4TrainingChainTest(unittest.TestCase):
         replay = self._diagnostic(evidence / f"{kind}-replay.json", "replay", "--left", left, "--right", right,
                                   "--checkpoint-meta", meta_path, "--consumed-receipt", consumed_path)
         positions = batches * seq_len
-        self.assertEqual(replay["checkpoint"]["model_sha256"], record["checkpoint_sha256"])
+        self.assertEqual(replay["checkpoint"]["step"], steps)
+        self.assertTrue(replay["checkpoint"]["model_present"])
+        self.assertEqual(replay["checkpoint"]["optimizer_shards_present"], [f"optim_{steps:06d}_rank0.pt"])
         self.assertEqual(replay["checkpoint"]["meta_sha256"], record["metadata_sha256"])
         self.assertTrue(all(check["matches"] is True for check in replay["checkpoint_layout"].values()))
         boundary = replay["consumed_boundary"]
@@ -170,6 +172,7 @@ class Step4TrainingChainTest(unittest.TestCase):
         self.assertEqual(rank["batches_replayed"], batches + prefetch)
         consumed = _read(consumed_path)
         self.assertEqual(consumed["rank"], 0)
+        self.assertEqual(consumed["checkpoint_meta_sha256"], record["metadata_sha256"])
         keys = {str(i) for i in range(1, batches + 1)}
         digests = rank["batch_digests"]
         self.assertEqual(consumed["batch_digests"], {key: digests[key] for key in keys})
@@ -199,9 +202,7 @@ class Step4TrainingChainTest(unittest.TestCase):
         optimizer_path = model_path.with_name(f"optim_{step:06d}_rank0.pt")
         self.assertEqual({p.name for p in model_path.parent.iterdir()},
                          {model_path.name, meta_path.name, optimizer_path.name})
-        self.assertEqual(record["checkpoint_sha256"], _digest(model_path))
         self.assertEqual(record["metadata_sha256"], _digest(meta_path))
-        self.assertEqual(record["optimizer_sha256"], {optimizer_path.name: _digest(optimizer_path)})
         model, _, meta = build_model(model_path.parent, step, torch.device("cpu"), phase="eval")
         self.assertFalse(model.training)
         self.assertEqual(asdict(model.config), plan["model_config"])
@@ -279,7 +280,8 @@ class Step4TrainingChainTest(unittest.TestCase):
         self.assertEqual(runtime["model"]["config"], config)
         self.assertEqual(runtime["model"]["logical_attention_calls"], 12)
         self.assertEqual(runtime["model"]["block_projection_sources"], list(owners))
-        self.assertEqual(runtime["checkpoint"]["model_sha256"], record["checkpoint_sha256"])
+        checkpoint = runtime["checkpoint"]
+        self.assertEqual(f"{checkpoint['stage']}:{checkpoint['tag']}:{checkpoint['step']}", identity)
         self.assertEqual(runtime["checkpoint"]["meta_sha256"], record["metadata_sha256"])
         parity = runtime["parity"]
         self.assertTrue(parity["ragged"])
@@ -303,7 +305,8 @@ class Step4TrainingChainTest(unittest.TestCase):
         _write(examples, [{"id": "tiny-sum", "tokens": tokens, "mask": [0] * (1 + len(expression)) + [1] * len(answer)}])
         loop = self._diagnostic(evidence / "loop.json", "loop-probe", "--model", identity,
                                 "--examples", examples, "--device", "cpu", "--tolerance", "0")
-        self.assertEqual(loop["checkpoint"]["model_sha256"], record["checkpoint_sha256"])
+        checkpoint = loop["checkpoint"]
+        self.assertEqual(f"{checkpoint['stage']}:{checkpoint['tag']}:{checkpoint['step']}", identity)
         self.assertEqual(loop["checkpoint"]["meta_sha256"], record["metadata_sha256"])
         self.assertTrue(loop["two_pass_stock_parity"])
         (row,) = loop["examples"]
@@ -459,7 +462,7 @@ class Step4TrainingChainTest(unittest.TestCase):
                 receipt = _read(consumed[0])
                 self.assertEqual((receipt["start_step"], receipt["completed_step"]), (0, PT_STEPS))
                 self.assertEqual(len(receipt["batch_digests"]), PT_STEPS * ACCUMULATION)
-                self.assertEqual(receipt["checkpoint_model_sha256"], terminal["checkpoint_sha256"])
+                self.assertEqual(receipt["checkpoint_meta_sha256"], terminal["metadata_sha256"])
 
     def _assert_native_gradient_telemetry(self, plan, pt_model, sft_model):
         stages = zip(plan["stages"], ("base_train", "sft"), (PT_TAG, SFT_TAG), (pt_model, sft_model), strict=True)

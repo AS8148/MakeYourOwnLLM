@@ -305,6 +305,17 @@ class QuoteTests(unittest.TestCase):
         self.assertEqual(report["status"], "unpriced")
         self.assertEqual({item["phase"] for item in report["missing"]}, {"a100_acceptance"})
 
+    def test_release_booking_workload_binds_eligible_checkpoint_and_metadata(self):
+        slots = self.pair(250_000_000_000_000_000, "eligible")
+        plans = self.resolved(slots)
+        action = self.priced_action(slots, plans, GPU, 20)
+        eligible = {"checkpoint_id": "sft:frozen:127", "checkpoint_metadata_sha256": "a" * 64,
+                    "origin_receipt_sha256": "b" * 64, "lineage_flops": 550_000_000_000_000_000}
+        report = s.price(self.root, action, plans, [eligible], REVISION, DEV, {}, full_panel=FULL)
+        self.assertEqual(report["status"], "unpriced")
+        self.assertEqual({row["workload_sha256"] for row in report["missing"]}, {d.digest_json(eligible)})
+        self.assertIn("full_release_eval", {row["phase"] for row in report["missing"]})
+
     def test_calendar_for_original_full_and_retry_cannot_also_fund_fresh_full(self):
         slots = self.pair(250_000_000_000_000_000, "single-full")
         plans = self.resolved(slots)

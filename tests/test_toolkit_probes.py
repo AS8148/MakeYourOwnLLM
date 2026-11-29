@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import torch
 
@@ -147,6 +147,48 @@ class FixedRLProbeTest(unittest.TestCase):
         self.assertIsNone(receipt["domains"]["math"]["nonzero_credit_targets"])
         self.assertEqual(receipt["status"], "partial")
 
+    def test_accounting_binds_selected_checkpoint_and_metadata(self):
+        from scripts.diagnostics.rl_accounting import LEDGER_ONLY_SCOPE
+
+        doc = {"schema_version": 1, "tool": "rl-accounting", "run_id": "r", "status": "partial",
+               "scope": LEDGER_ONLY_SCOPE, "steps": 7, "checkpoint_id": "rl:tiny:7", "metadata_sha256": "a" * 64}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "accounting.json"
+            payload = json.dumps(doc).encode()
+            path.write_bytes(payload)
+            args = argparse.Namespace(accounting=path, accounting_sha256=hashlib.sha256(payload).hexdigest(),
+                                      observations=None, log=None, metadata=None, run_id="r")
+            receipt = probes._rl_command(args)
+        self.assertEqual(receipt["checkpoint_id"], doc["checkpoint_id"])
+        self.assertEqual(receipt["metadata_sha256"], doc["metadata_sha256"])
+        self.assertNotIn("checkpoint_sha256", receipt)
+
+    def test_metadata_only_binds_the_terminal_rl_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "meta_000007.json"
+            payload = json.dumps({"compute_ledger": {"stages": [
+                {"stage": "rl", "model_tag": "tiny", "step": 7, "parent": "sft:parent:4",
+                 "flops": 100, "rollout_flops": 70, "math_tokens": 20, "code_tokens": 10},
+            ]}}).encode()
+            path.write_bytes(payload)
+            args = argparse.Namespace(observations=None, log=None, metadata=path, run_id="r")
+            receipt = probes._rl_command(args)
+
+            # A frozen replay may sample from the SFT parent, not the RL ledger's checkpoint.
+            args.observations = path.with_name("replay.json")
+            args.observations.write_text(json.dumps({
+                "schema_version": 1, "mode": "frozen_replay", "special": _SPECIAL, "world_size": 1,
+                "checkpoint_id": "sft:parent:4", "metadata_sha256": "a" * 64,
+                "steps": [{"step": 1, "domain": "math", "groups": [_group()]}],
+            }))
+            replay = probes._rl_command(args)
+        self.assertEqual(receipt["checkpoint_id"], "rl:tiny:7")
+        self.assertEqual(receipt["metadata_sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(receipt["ledger"]["policy_gradient_flops"], 30)
+        self.assertEqual(replay["checkpoint_id"], "sft:parent:4")
+        self.assertEqual(replay["metadata_sha256"], "a" * 64)
+        self.assertEqual(replay["sources"]["metadata"]["sha256"], receipt["metadata_sha256"])
+
 
 class _Loop(torch.nn.Module):
     config = SimpleNamespace(sequence_len=5, vocab_size=4)
@@ -186,6 +228,7 @@ class LoopProbeTest(unittest.TestCase):
 
     def test_explicit_stock_checkpoint_is_classified_without_running_forward(self):
         from nanochat.gpt import GPT, GPTConfig
+        from scripts.diagnostics.runtime import sha256_file
 
         with torch.device("meta"):
             stock = GPT(GPTConfig(n_layer=1))
@@ -196,16 +239,19 @@ class LoopProbeTest(unittest.TestCase):
             meta_file = root / "meta_000007.json"
             meta_file.write_bytes(b'{"step":7}')
             (root / "tokenizer").mkdir()
-            (root / "tokenizer" / "tokenizer.pkl").write_bytes(b"tokenizer bytes")
+            tokenizer_file = root / "tokenizer" / "tokenizer.pkl"
+            tokenizer_file.write_bytes(b"tokenizer bytes")
             examples_file = root / "examples.json"
             examples_file.write_text(json.dumps(self._examples))
             args = argparse.Namespace(model="base:c0:7", examples=examples_file, device="cpu", tolerance=1e-5, run_id="r")
             with (patch("nanochat.common.get_base_dir", return_value=root),
                   patch("nanochat.checkpoint_manager.checkpoint_dir_of", return_value=root) as resolve,
+                  patch("scripts.diagnostics.runtime.sha256_file", wraps=sha256_file) as hash_file,
                   patch("nanochat.checkpoint_manager.build_model", return_value=(stock, None, {"step": 7})) as load):
                 result = probes._loop_command(args)
                 resolve.assert_called_once_with("base", "c0")
                 load.assert_called_once_with(root, 7, torch.device("cpu"), phase="eval")
+                self.assertEqual(hash_file.call_args_list, [call(meta_file), call(tokenizer_file)])
                 load.return_value = (stock, None, {"step": 6})
                 with self.assertRaisesRegex(ValueError, "metadata step"):
                     probes._loop_command(args)
@@ -223,7 +269,6 @@ class LoopProbeTest(unittest.TestCase):
         self.assertEqual(result["checkpoint"], {
             "stage": "base", "tag": "c0", "step": 7,
             "meta_sha256": hashlib.sha256(b'{"step":7}').hexdigest(),
-            "model_sha256": hashlib.sha256(b"model bytes").hexdigest(),
             "tokenizer_sha256": hashlib.sha256(b"tokenizer bytes").hexdigest(),
         })
 

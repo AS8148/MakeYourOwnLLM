@@ -394,13 +394,13 @@ class ConsumedBoundaryTest(unittest.TestCase):
         first = batch_digest(*batch, stage="sft", layout=layout)
         receipt.observe(*batch)
         with self.assertRaisesRegex(ValueError, "nonempty completed boundary"):
-            receipt.artifact(checkpoint_model_sha256="2" * 64, checkpoint_meta_sha256="3" * 64)
+            receipt.artifact(checkpoint_meta_sha256="3" * 64)
         with self.assertRaisesRegex(ValueError, "skips a boundary"):
             receipt.complete(2)
         prefetched = next(loader)
         self.assertTrue(packing.last_step)
         receipt.complete(1)
-        artifact = receipt.artifact(checkpoint_model_sha256="2" * 64, checkpoint_meta_sha256="3" * 64)
+        artifact = receipt.artifact(checkpoint_meta_sha256="3" * 64)
         self.assertEqual(artifact["batch_digests"], {"1": first})
         expected = {"stage": "sft", "layout": asdict(layout), "run_id": "synthetic",
                     "source_revision": "fixture", "inputs_sha256": "1" * 64,
@@ -408,7 +408,7 @@ class ConsumedBoundaryTest(unittest.TestCase):
                                "training_comparable_through_batch": 1,
                                "per_rank": {"0": {"batch_digests": {
                                    "1": first, "2": batch_digest(*prefetched, stage="sft", layout=layout)}}}}}
-        checkpoint = {"step": 1, "model_sha256": "2" * 64, "meta_sha256": "3" * 64}
+        checkpoint = {"step": 1, "meta_sha256": "3" * 64}
         self.assertEqual(verify_consumed([artifact], expected, checkpoint)["padded_positions"], 2)
         with self.assertRaisesRegex(ValueError, "checkpoint boundary differs"):
             verify_consumed([artifact], expected, {**checkpoint, "meta_sha256": "4" * 64})

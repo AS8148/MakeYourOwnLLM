@@ -24,11 +24,11 @@ class AncestorTelemetryTests(unittest.TestCase):
         meta = self.write("meta_000003.json", {"user_config": {"diagnostics_run_id": "pt-run"},
                                               "compute_ledger": {"stages": [parent], "train_flops": 100}})
         self.parent = {"checkpoint_id": PT_ID, "checkpoint": model.name, "metadata": meta.name,
-                       "checkpoint_sha256": decision.sha256(model), "metadata_sha256": decision.sha256(meta)}
-        self.trial = {"checkpoint_id": SFT_ID, "checkpoint_sha256": "b" * 64, "run_id": "sft-run",
+                       "metadata_sha256": decision.sha256(meta)}
+        self.trial = {"checkpoint_id": SFT_ID, "metadata_sha256": "b" * 64, "run_id": "sft-run",
                       "stage_pins": [self.parent], "feasibility": {}, "evidence": {}}
         self.trial["evidence"]["runtime"] = self.slot("runtime", "sft-run", checkpoint={
-            "stage": "sft", "tag": "v9", "step": 2, "model_sha256": "b" * 64, "compute_ledger": ledger})
+            "stage": "sft", "tag": "v9", "step": 2, "meta_sha256": "b" * 64, "compute_ledger": ledger})
 
     def write(self, name, document):
         path = self.root / name
@@ -51,7 +51,7 @@ class AncestorTelemetryTests(unittest.TestCase):
                          "overflow": overflow, "rank_zero_tensor_samples": list(samples),
                          "rank_zero_named_gradients": list(named_gradients)}])
         if pt:
-            slot.update({key: self.parent[key] for key in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")})
+            slot.update({key: self.parent[key] for key in ("checkpoint_id", "metadata_sha256")})
         self.trial["evidence"]["telemetry"] = slot
         return slot
 
@@ -109,20 +109,19 @@ class AncestorTelemetryTests(unittest.TestCase):
              "name": "lm_head.weight"},
         ])
 
-    def test_ancestor_requires_correct_run_model_metadata_and_sample_boundary(self):
+    def test_ancestor_requires_correct_run_checkpoint_metadata_and_sample_boundary(self):
         for expected, make_slot in (
             ("differs from the pinned ancestor", lambda: self.telemetry(run="other-run")),
             ("tag or boundary mismatch", lambda: self.telemetry(index=3)),
             ("tag or boundary mismatch", lambda: self.telemetry(tag="other-stage")),
-            ("bytes differ from the ancestor pin", lambda: self.telemetry().update(checkpoint_sha256="c" * 64)),
-            ("exact pinned ancestor model and metadata", lambda: self.telemetry().update(metadata_sha256="d" * 64)),
+            ("exact pinned ancestor checkpoint and metadata", lambda: self.telemetry().update(metadata_sha256="d" * 64)),
         ):
             with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
                 make_slot()
                 self.record()
         self.telemetry()
         self.trial["stage_pins"] = []
-        with self.assertRaisesRegex(ValueError, "exact pinned ancestor model and metadata"):
+        with self.assertRaisesRegex(ValueError, "exact pinned ancestor checkpoint and metadata"):
             self.record()
 
     def test_large_finite_sft_sample_does_not_trigger_and_overflow_routes_to_sft(self):

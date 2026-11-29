@@ -154,7 +154,7 @@ def _run(args):
     with strata._cpu_offline_imports():
         expected = {role: _model(role) for role in _ARMS}
     base, cache = args.manifest.parent, {}
-    seen_ids, seen_weights = set(), set()
+    seen_ids = set()
     common_controls = None
     scores, evidence = {}, {}
     for group in groups:
@@ -168,20 +168,18 @@ def _run(args):
             require(launch.get("panel") == "development", f"{role}: official launch is not development-only")
             endpoint = _endpoint(base, slot, arm, seed, role, revision, cache, lock, expected[role])
             train_ids = {stage["checkpoint_id"] for stage in endpoint["stage_bindings"].values()}
-            train_weights = {stage["model_sha256"] for stage in endpoint["stage_bindings"].values()}
-            require(len(train_weights) == 2 and not (train_ids & seen_ids or train_weights & seen_weights),
-                    "checkpoint IDs or bytes reused across arms or declared independent seeds")
+            require(len(train_ids) == 2 and not train_ids & seen_ids,
+                    "checkpoint IDs reused across arms or declared independent seeds")
             seen_ids.update(train_ids)
-            seen_weights.update(train_weights)
             controls = {key: endpoint[key] for key in ("training_layout", "protocol", "pt_controls", "sft_controls", "pt_positions")}
             if common_controls is None:
                 common_controls = controls
             require(controls == common_controls, f"{role} seed {seed}: training schedule, positions, layout or scoring protocol differs")
             endpoints[role] = endpoint
-            stages = {kind: {k: stage[k] for k in ("checkpoint_id", "model_sha256", "meta_sha256", "positions", "realized_charge")}
+            stages = {kind: {k: stage[k] for k in ("checkpoint_id", "meta_sha256", "positions", "realized_charge")}
                       | {"layout": asdict(stage["layout"]), "consumed_receipt_sha256": [pin["sha256"] for pin in stage["pins"]]}
                       for kind, stage in endpoint["stage_bindings"].items()}
-            arms[role] = {"official": {k: arm[k] for k in ("checkpoint_id", "run_id", "launch_sha256", "rows_sha256",
+            arms[role] = {"official": {k: arm[k] for k in ("checkpoint_id", "metadata_sha256", "run_id", "launch_sha256", "rows_sha256",
                                                             "summary_sha256", "macro", "counts")},
                           "model_config": expected[role][0], "raw_pt_weight_decay": expected[role][3], "stages": stages,
                           "result_sha256": endpoint["receipt_sha256"], "attempt_sha256": endpoint["attempt_sha256"]}

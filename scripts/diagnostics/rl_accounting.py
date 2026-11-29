@@ -5,15 +5,15 @@ checkpoint-save return boundaries. It writes geometry, problem IDs, shifted mask
 counts, centered advantages and Python learning rates, not token contents.
 It buffers one JSONL record per completed rank step and does not hook rewards
 or change inputs, and observation does not synchronize the device.
-Input/periodic checkpoint hashes and Python tracing/I/O are observational overhead;
+Metadata observations and Python tracing/I/O are observational overhead;
 this is not a throughput benchmark. Seal only after every rank has exited.
 The pinned seal is a content attestation, not a cryptographic identity or remote
 attestation of a hostile runner. Stock checkpoint metadata alone is partial.
 Full-stream receipts independently count the official FLOP estimate, not hardware
 instructions (for example, idle rows inside generate_multi are not billed per prompt).
-New captures require a committed observer. A historical v3 seal can be verified
-against its original commit's observer blob; a digest from uncommitted observer
-bytes is unconfirmed and is not accepted as full-stream evidence.
+New captures require a committed observer. A seal can be verified against its
+launch revision's observer blob; a digest from uncommitted observer bytes is
+unconfirmed and is not accepted as full-stream evidence.
 """
 
 import ast
@@ -51,7 +51,7 @@ CHECKPOINT_DIRS = {"base": "base_checkpoints", "sft": "chatsft_checkpoints", "rl
 PROBLEMS, SAMPLES, TRAIN_ROWS, MAX_NEW = 16, 16, 32, 256
 CAP = 3 * 10**18
 MAX_RECORD = 16 * 1024
-FORMAT = "fixed-chat-rl-rank-v3"
+FORMAT = "fixed-chat-rl-rank-v4"
 FULL_STREAM_SCOPE = "observed_fixed_rl_full_stream"
 LEDGER_ONLY_SCOPE = "stock_checkpoint_ledger_only"
 CREDIT_SCOPE = "observed_fixed_rl_selected_prefix"
@@ -128,7 +128,7 @@ def _launch(launch):
     stage, tag, _ = _id(launch["parent_checkpoint_id"])
     _require(_tag(launch["output_tag"]) and (stage != "rl" or tag != launch["output_tag"]),
              "RL capture needs an output tag distinct from its RL parent tag")
-    for field in ("parent_checkpoint_sha256", "parent_metadata_sha256", "tokenizer_sha256"):
+    for field in ("parent_metadata_sha256", "tokenizer_sha256"):
         _require(_digest(launch[field]), f"invalid RL launch pin: {field}")
     budget = launch["budget"]
     _require(set(budget) == set(DOMAINS) and all(_number(n) and n < 2**53 for n in budget.values())
@@ -434,12 +434,13 @@ class _Observer:
         if self.rank == 0:
             identity = f"rl:{self.origin['launch']['output_tag']}:{step}"
             model, meta = _paths(self.base, identity)
+            _require(model.is_file(), f"missing stock RL checkpoint: {model}")
             metadata, meta_sha256 = _snapshot(meta)
             _, stage = _ledger(metadata, identity)
-            binding = [identity, sha256_file(model), meta_sha256, *_stock_charge(stage)]
+            binding = [identity, meta_sha256, *_stock_charge(stage)]
         self.writer.save(step, binding)
         self.pending_save = None
-        return binding[:3] if binding else None
+        return binding[:2] if binding else None
 
     def observe(self, frame, event, arg):
         if event != "line" or (kind := self.anchors.get(frame.f_lineno)) is None:
@@ -537,7 +538,7 @@ def _capture(args):
         _require(parent_ledger["train_flops"] == proof["inherited_flops"] and _meta_graph(meta) == proof["model"],
                  "preflight inherited charge or graph differs from pinned parent")
     parent_model, _ = _paths(base, launch["parent_checkpoint_id"])
-    _require(sha256_file(parent_model) == launch["parent_checkpoint_sha256"], "RL capture parent checkpoint pin mismatch")
+    _require(parent_model.is_file(), f"missing stock RL parent checkpoint: {parent_model}")
     _check_tokenizer(base, launch)
     _check_data(base, launch)
     stage, tag, parent_step = _id(launch["parent_checkpoint_id"])
@@ -585,9 +586,9 @@ def _seal_streams(directory, origin):
     _require(set(directory.glob("rank-*.jsonl")) == set(expected_paths), "missing or unexpected RL rank streams")
     endpoint = _last_record(expected_paths[0])
     _require(isinstance(endpoint, list) and len(endpoint) == 3 and endpoint[0] == "end" and _int(endpoint[1], 1)
-             and isinstance(endpoint[2], list) and len(endpoint[2]) == 3, "rank zero has no final checkpoint observation")
+             and isinstance(endpoint[2], list) and len(endpoint[2]) == 2, "rank zero has no final checkpoint observation")
     final = endpoint[2]
-    _require(final[0] == f"rl:{launch['output_tag']}:{endpoint[1]}" and all(_digest(v) for v in final[1:]),
+    _require(final[0] == f"rl:{launch['output_tag']}:{endpoint[1]}" and _digest(final[1]),
              "invalid final RL checkpoint binding")
     for path in expected_paths[1:]:
         _require(_last_record(path) == ["end", endpoint[1], None], f"rank did not complete the same RL step: {path.name}")
@@ -745,21 +746,21 @@ def _verify_save(readers, step, identity, done, locals_by_rank):
     _require(isinstance(record, list) and len(record) == 3 and record[:2] == ["save", step],
              "stock RL save boundary absent, duplicated, or out of sequence")
     binding = record[2]
-    _require(isinstance(binding, list) and len(binding) == 7 and binding[0] == identity
-             and all(_digest(v) for v in binding[1:3]) and all(_number(v) for v in binding[3:]),
+    _require(isinstance(binding, list) and len(binding) == 6 and binding[0] == identity
+             and _digest(binding[1]) and all(_number(v) for v in binding[2:]),
              "invalid payload at a stock RL save boundary")
     for reader in readers[1:]:
         _require(reader.read() == ["save", step, None], "stock RL save boundary disagrees across ranks")
-    _require(binding[5:] == [done[d] for d in DOMAINS], "stock RL save debit differs from observed stream")
-    _require(_rounded_matches(binding[4], [row[0] for row in locals_by_rank])
-             and _rounded_matches(binding[3], [value for row in locals_by_rank for value in row]),
+    _require(binding[4:] == [done[d] for d in DOMAINS], "stock RL save debit differs from observed stream")
+    _require(_rounded_matches(binding[3], [row[0] for row in locals_by_rank])
+             and _rounded_matches(binding[2], [value for row in locals_by_rank for value in row]),
              "stock RL save rollout or policy charge differs from observed stream")
     return binding
 
 
-def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoint_id, checkpoint_sha256, metadata_sha256, metadata,
-                   parent_checkpoint_sha256, parent_metadata_sha256, parent_metadata, model, world_size=None):
-    """Re-reduce a sealed stock rank stream; callers pin the manifest and checkpoint files independently."""
+def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoint_id, metadata_sha256, metadata,
+                   parent_checkpoint_id, parent_metadata_sha256, parent_metadata, model, world_size=None):
+    """Re-reduce a sealed stock rank stream against checkpoint IDs and pinned metadata."""
     path = Path(manifest_path)
     _require(_digest(manifest_sha256), "invalid RL manifest SHA-256 pin")
     manifest, manifest_sha256 = _snapshot(path, expected_sha256=manifest_sha256, artifact="RL manifest")
@@ -777,15 +778,14 @@ def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoin
     bound = _check_preflight(core, proof)
     terminal = manifest["final"]
     terminal_kind, terminal_tag, terminal_steps = _id(terminal[0])
-    _require(terminal_kind == "rl" and terminal_tag == launch["output_tag"] and len(terminal) == 3
-             and all(_digest(v) for v in terminal[1:]), "invalid RL terminal checkpoint seal")
-    _require(launch["parent_checkpoint_sha256"] == parent_checkpoint_sha256
+    _require(terminal_kind == "rl" and terminal_tag == launch["output_tag"] and len(terminal) == 2
+             and _digest(terminal[1]), "invalid RL terminal checkpoint seal")
+    _require(launch["parent_checkpoint_id"] == parent_checkpoint_id
              and launch["parent_metadata_sha256"] == parent_metadata_sha256, "RL parent checkpoint/metadata bind mismatch")
-    parent_id = launch["parent_checkpoint_id"]
-    parent, _ = _ledger(parent_metadata, parent_id)
+    parent, _ = _ledger(parent_metadata, parent_checkpoint_id)
     ledger, final = _ledger(metadata, checkpoint_id)
     stage, tag, steps = _id(checkpoint_id)
-    _require(stage == "rl" and launch["output_tag"] == tag and final["parent"] == parent_id
+    _require(stage == "rl" and launch["output_tag"] == tag and final["parent"] == parent_checkpoint_id
              and ledger["stages"][:-1] == parent["stages"] and final["run"] == launch.get("stock_run", "dummy"),
              "RL ledger ancestry or run differs from the pinned launch")
     _require(final["data"] == {"rl": launch["data_fingerprints"]}, "RL terminal source fingerprints differ from launch")
@@ -861,9 +861,9 @@ def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoin
             if step % launch.get("save_every", 100) == 0 or step == terminal_steps:
                 boundary = _verify_save(readers, step, f"rl:{tag}:{step}", done, locals_by_rank)
                 if step == terminal_steps:
-                    _require(boundary[:3] == terminal, "RL terminal save differs from the completion seal")
+                    _require(boundary[:2] == terminal, "RL terminal save differs from the completion seal")
                 if step == steps:
-                    _require(boundary == [checkpoint_id, checkpoint_sha256, metadata_sha256, *_stock_charge(final)],
+                    _require(boundary == [checkpoint_id, metadata_sha256, *_stock_charge(final)],
                              "RL selected checkpoint/metadata bind differs from observed stock save")
                     selected = rollout, padded, dict(done)
         for reader, pin in zip(readers, pins, strict=True):
@@ -896,18 +896,18 @@ def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoin
             "source_revision": source_revision, "checkpoint_id": checkpoint_id,
             "course_revision": core["course_revision"], "course_sources": core["course_sources"],
             "editable_model_sha256": core["editable_model_sha256"],
-            "checkpoint_sha256": checkpoint_sha256, "metadata_sha256": metadata_sha256}
+            "metadata_sha256": metadata_sha256}
 
 
 def _receipt(args, status, scope, **fields):
     return {"schema_version": 1, "tool": args.command, "run_id": args.run_id, "status": status, "scope": scope, **fields}
 
 
-def _checkpoint_hash(model, meta, identity):
+def _check_checkpoint_files(model, meta, identity):
     _, _, step = _id(identity)
     _require(model.name == f"model_{step:06d}.pt" and meta.name == f"meta_{step:06d}.json"
              and model.resolve().parent == meta.resolve().parent, "RL checkpoint file pair does not match its endpoint step")
-    return sha256_file(model)
+    _require(model.is_file(), f"missing stock checkpoint: {model}")
 
 
 def _audit(args):
@@ -915,12 +915,12 @@ def _audit(args):
     final = meta["compute_ledger"]["stages"][-1]
     identity = f"rl:{final['model_tag']}:{final['step']}"
     ledger, final = _ledger(meta, identity)
-    model_sha = _checkpoint_hash(args.checkpoint, args.metadata, identity)
+    _check_checkpoint_files(args.checkpoint, args.metadata, identity)
     if args.manifest is None:
         _require(not any((args.manifest_sha256, args.parent_checkpoint, args.parent_metadata, args.estimator)),
                  "parent and estimator bindings require --manifest")
         return _receipt(args, "partial", LEDGER_ONLY_SCOPE, checkpoint_id=identity,
-                        checkpoint_sha256=model_sha, metadata_sha256=meta_sha, steps=final["step"],
+                        metadata_sha256=meta_sha, steps=final["step"],
                         domain_tokens={d: int(final[f"{d}_tokens"]) for d in DOMAINS},
                         stock_rollout_flops=final["rollout_flops"], stock_stage_flops=final["flops"],
                         stock_lineage_flops=ledger["train_flops"], stock_lineage_within_cap=ledger["train_flops"] <= CAP,
@@ -930,11 +930,12 @@ def _audit(args):
     _require(all((args.manifest_sha256, args.parent_checkpoint, args.parent_metadata, args.estimator)),
              "a full stream audit requires --manifest-sha256, --parent-checkpoint, --parent-metadata and --estimator")
     parent_meta, parent_meta_sha = _snapshot(args.parent_metadata)
-    parent_sha = _checkpoint_hash(args.parent_checkpoint, args.parent_metadata, final["parent"])
+    parent_id = final["parent"]
+    _check_checkpoint_files(args.parent_checkpoint, args.parent_metadata, parent_id)
     estimate = _object(args.estimator)
     pin = estimate["checkpoint"]
     _require(estimate["schema_version"] == 1 and estimate["tool"] == "runtime" and estimate["status"] in {"ok", "partial"}
-             and pin["model_sha256"] == model_sha and pin["meta_sha256"] == meta_sha
+             and pin["meta_sha256"] == meta_sha
              and (pin["stage"], pin["tag"], pin["step"]) == _id(identity),
              "runtime model estimator is not bound to the selected RL checkpoint")
     _, unit = _geometry(estimate["model"], meta["model_config"])
@@ -945,8 +946,8 @@ def _audit(args):
              "runtime graph estimator does not reconcile with RL policy cost")
     proof = verify_lineage(args.manifest, manifest_sha256=args.manifest_sha256,
                            source_revision=estimate["source_revision"], checkpoint_id=identity,
-                           checkpoint_sha256=model_sha, metadata_sha256=meta_sha, metadata=meta,
-                           parent_checkpoint_sha256=parent_sha, parent_metadata_sha256=parent_meta_sha,
+                           metadata_sha256=meta_sha, metadata=meta,
+                           parent_checkpoint_id=parent_id, parent_metadata_sha256=parent_meta_sha,
                            parent_metadata=parent_meta, model=estimate["model"])
     _require(proof["run_id"] == args.run_id, "RL audit run ID mismatch")
     return {"schema_version": 1, "tool": args.command, **proof}

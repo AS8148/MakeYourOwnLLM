@@ -1057,13 +1057,13 @@ def _document_batches(path, expected_rows, tokenizer, token_bytes, length, batch
     _require(next(docs, None) is None, f"panel row count mismatch: {path}")
 
 
-def evaluate(panel_dir, panel_sha256, arm, checkpoint_dir, step, checkpoint_sha256, metadata_sha256, *,
+def evaluate(panel_dir, panel_sha256, arm, checkpoint_dir, step, metadata_sha256, *,
              device, length, batch_size):
     """Metadata-matched finite diagnostic, never a training-origin attestation."""
     import torch
     from nanochat.loss_eval import evaluate_bpb
     from scripts.diagnostics.curves import _load_model, _stable_file
-    from scripts.diagnostics.decision import _pinned_bytes, _stream_sha256
+    from scripts.diagnostics.decision import _pinned_bytes, _stream_sha256, checkpoint_id
 
     _require(not any(k in os.environ for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE")) and not torch.distributed.is_initialized(),
              "PT panel evaluate must be launched in one process, without distributed initialization")
@@ -1100,12 +1100,14 @@ def evaluate(panel_dir, panel_sha256, arm, checkpoint_dir, step, checkpoint_sha2
              and list(map(list, stages[0]["mixture"].items())) == list(map(list, meta["mixture"].items()))
              == expected["ordered_mixture"],
              "checkpoint's final metadata does not match the selected PT data arm")
+    ident = f"base:{stages[0]['model_tag']}:{step}"
+    _require(checkpoint_id(ident), "invalid checkpoint ID in metadata")
     recorded_tokenizer_pins = {name: meta[name] for name in ("tokenizer_sha256", "token_bytes_sha256") if name in meta}
     _require(all(digest == lock[name] for name, digest in recorded_tokenizer_pins.items()),
              "checkpoint metadata names other tokenizer assets")
     _require(2 <= length <= meta["model_config"]["sequence_len"], "evaluation length is outside checkpoint context")
     device = torch.device(device)
-    model = _load_model(model_path, checkpoint_sha256, meta["model_config"], device)
+    model = _load_model(model_path, meta["model_config"], device)
     tokenizer = RustBPETokenizer(pickle.loads(_pinned_bytes(tokens_path, lock["tokenizer_sha256"], kind="tokenizer")),
                                  "<|bos|>")
     _require(tokenizer.get_vocab_size() == meta["model_config"]["vocab_size"], "checkpoint/tokenizer vocabulary differs")
@@ -1134,7 +1136,7 @@ def evaluate(panel_dir, panel_sha256, arm, checkpoint_dir, step, checkpoint_sha2
     total_bytes = sum(item["evaluated_bytes"] for item in reports.values())
     return {"version": VERSION, "stage": "PT-panel-BPB", "evidence": "metadata_matched_diagnostic_only",
             "panel_sha256": panel_sha256, "arm": arm,
-            "checkpoint_step": step, "checkpoint_sha256": checkpoint_sha256, "metadata_sha256": metadata_sha256,
+            "checkpoint_id": ident, "checkpoint_step": step, "metadata_sha256": metadata_sha256,
             "sequence_length": length, "batch_size": batch_size, "aliases": reports,
             "training_origin": {"status": "unverified", "resume_from_step_reported": meta["user_config"].get("resume_from_step"),
                                 "tokenizer_pins_reported_in_metadata": recorded_tokenizer_pins,
@@ -1187,9 +1189,8 @@ def main(argv=None):
     e.add_argument("--panel-dir", type=Path, required=True)
     e.add_argument("--panel-sha256", required=True)
     e.add_argument("--arm", required=True)
-    e.add_argument("--checkpoint-dir", type=Path, required=True)
+    e.add_argument("--checkpoint-dir", type=Path, required=True, help="directory with the selected stock model and metadata")
     e.add_argument("--step", type=_positive, required=True)
-    e.add_argument("--checkpoint-sha256", required=True)
     e.add_argument("--metadata-sha256", required=True)
     e.add_argument("--device", required=True)
     e.add_argument("--sequence-length", type=_positive, required=True)
@@ -1214,7 +1215,7 @@ def main(argv=None):
                     plan_path=args.plan, verified_subset=args.verified_subset)
     else:
         _write_new(args.output, evaluate(args.panel_dir, args.panel_sha256, args.arm, args.checkpoint_dir, args.step,
-                                         args.checkpoint_sha256, args.metadata_sha256, device=args.device,
+                                         args.metadata_sha256, device=args.device,
                                          length=args.sequence_length, batch_size=args.batch_size))
 
 

@@ -48,6 +48,7 @@ PARTIAL = "partially_identified_template"
 UNKNOWN = "unresolved_template"
 SCOPES = (STRONG, PARTIAL, UNKNOWN)
 STREAM_NAMES = {"stock_control": "stock-control.jsonl", "diagnostic": "diagnostic.jsonl"}
+CHECKPOINT_BINDING = ("checkpoint_id", "metadata_sha256")
 # Train-only bytes and manifest digests from tinygsm-corrected-rl-overlap.json.
 RL_PINS = {
     "gsm8k": (7098, "882be528cfbba3b14f027bfea768f1e3ae8c86510a7ea4ab985d4e22131f7d0f",
@@ -562,15 +563,15 @@ def _bound_pair(rl_seal, receipt):
     launch = _launch(rl_seal["origin"]["launch"])
     require(_id(launch["parent_checkpoint_id"])[0] == "sft", "fixed holdout requires its exact SFT parent")
     final = rl_seal["final"]
-    require(isinstance(final, list) and len(final) == 3 and all(_digest(pin) for pin in final[1:]),
-            "invalid terminal RL checkpoint pins")
+    require(isinstance(final, list) and len(final) == 2 and _digest(final[1]),
+            "invalid terminal RL checkpoint metadata pin")
     stage, tag, _ = _id(final[0])
     require(stage == "rl" and tag == launch["output_tag"], "RL final checkpoint does not match sealed output tag")
     require(launch["tokenizer_sha256"] == receipt["pins"]["tokenizer_sha256"], "RL tokenizer mismatch")
     expected = {a: receipt["inputs"]["rl"][a]["fingerprint"] for d, aliases in SOURCES.items()
                 if launch["budget"][d] for a in aliases}
     require(launch["data_fingerprints"] == expected, "RL exposure differs from screened fixed pool")
-    return (launch["parent_checkpoint_id"], launch["parent_checkpoint_sha256"], launch["parent_metadata_sha256"]), tuple(final)
+    return (launch["parent_checkpoint_id"], launch["parent_metadata_sha256"]), tuple(final)
 
 
 def _require_rl_accounting(proof, seal, seal_sha, parent, rl):
@@ -582,14 +583,13 @@ def _require_rl_accounting(proof, seal, seal_sha, parent, rl):
     require(isinstance(rank_pins, list) and len(rank_pins) == launch["world_size"]
             and all(_digest(pin) for pin in rank_pins) and len(set(rank_pins)) == len(rank_pins)
             and _digest(preflight_pin), "missing fixed RL rank-stream and preflight pins")
-    fields = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
     require(proof.get("schema_version") == 1 and proof.get("tool") == "rl-accounting"
             and proof.get("status") == "ok" and proof.get("scope") == FULL_STREAM_SCOPE
             and proof.get("selected_checkpoint_is_terminal") is True
             and proof.get("terminal_checkpoint_id") == rl[0]
             and proof.get("terminal_steps") == proof.get("steps") == _id(rl[0])[2]
-            and tuple(proof.get(key) for key in fields) == rl
-            and proof.get("parent") == dict(zip(fields, parent, strict=True))
+            and tuple(proof.get(key) for key in CHECKPOINT_BINDING) == rl
+            and proof.get("parent") == dict(zip(CHECKPOINT_BINDING, parent, strict=True))
             and proof.get("manifest_sha256") == seal_sha and proof.get("preflight_sha256") == preflight_pin
             and proof.get("isolation") == seal["origin"].get("isolation") == ISOLATION
             and all(proof.get(key) == launch[key] for key in ("tokenizer_sha256", "world_size", "run_id", "source_revision")),
@@ -703,7 +703,7 @@ def evaluate(base, directory, receipt_sha, seal_path, seal_sha, accounting_path,
     checkpoint_paths = []
     ledgers = []
     stages = []
-    for identity, model_pin, meta_pin in (parent, rl):
+    for identity, meta_pin in (parent, rl):
         model_path, meta_path = _paths(base, identity)
         metadata = _pinned_bytes(meta_path, meta_pin, kind="checkpoint metadata")
         meta = _decode_object(metadata, meta_path)
@@ -711,10 +711,10 @@ def evaluate(base, directory, receipt_sha, seal_path, seal_sha, accounting_path,
         require(meta["model_config"]["sequence_len"] >= receipt["geometry"]["context"],
                 f"fixed validation context exceeds checkpoint context: {identity}")
         require(meta["model_config"]["vocab_size"] == token_bytes.numel(), f"checkpoint/tokenizer vocab mismatch: {identity}")
-        checkpoint_paths.append((model_path, model_pin, meta["model_config"]))
+        checkpoint_paths.append((model_path, meta["model_config"]))
         ledgers.append(ledger)
         stages.append(tail)
-    require(checkpoint_paths[0][2] == checkpoint_paths[1][2], "RL checkpoint changed its parent model configuration")
+    require(checkpoint_paths[0][1] == checkpoint_paths[1][1], "RL checkpoint changed its parent model configuration")
     launch = seal["origin"]["launch"]
     require(ledgers[1]["stages"][:-1] == ledgers[0]["stages"] and stages[1]["parent"] == parent[0]
             and stages[1]["data"] == {"rl": launch["data_fingerprints"]} and proof.get("ledger") == stages[1],
@@ -725,8 +725,8 @@ def evaluate(base, directory, receipt_sha, seal_path, seal_sha, accounting_path,
     streams = {name: _stream_path(directory, name, receipt["streams"][name]) for name in STREAM_NAMES}
     token_bytes = token_bytes.to(device)
     losses = {}
-    for pair, (path, model_pin, config) in zip((parent, rl), checkpoint_paths, strict=True):
-        model = _load_model(path, model_pin, config, device)
+    for pair, (path, config) in zip((parent, rl), checkpoint_paths, strict=True):
+        model = _load_model(path, config, device)
         losses[pair[0]] = _model_losses(model, streams, receipt, token_bytes, device)
         del model
     comparison = {}
@@ -740,7 +740,8 @@ def evaluate(base, directory, receipt_sha, seal_path, seal_sha, accounting_path,
         stream.write(canonical({"scope": receipt["scope"], "mode": "observed_same_parent_masked_loss",
                                 "receipt_sha256": receipt_sha, "rl_seal_sha256": seal_sha,
                                 "rl_accounting_sha256": accounting_sha,
-                                "parent": parent, "rl": rl, "streams": receipt["streams"],
+                                "parent": dict(zip(CHECKPOINT_BINDING, parent, strict=True)),
+                                "rl": dict(zip(CHECKPOINT_BINDING, rl, strict=True)), "streams": receipt["streams"],
                                 "aggregate_scope": receipt["aggregate_scope"],
                                 "native_sft_loss_eligible_aliases": native_aliases,
                                 "layout": receipt["geometry"] | {"device": str(device), "compute_dtype": str(COMPUTE_DTYPE)},
