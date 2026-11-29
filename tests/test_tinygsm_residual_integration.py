@@ -3,7 +3,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from scripts.data_audit import tinygsm_full as full
-from scripts.data_audit.tinygsm_ordered_events import EventClaim
+from scripts.data_audit.tinygsm_ordered_events import EventClaim, _is_event_question
 from scripts.data_audit.tinygsm_quantity_proofs import compare_quantity_return
 from tasks.eval_suite import render_python_math_question
 
@@ -22,7 +22,7 @@ def document(question, expression):
 
 class ResidualIntegration(TestCase):
     def compare_claims(self, a, b, expression):
-        with patch.object(full, 'relative_residual_claim', return_value=a), patch.object(full, 'fraction_residual_claim', return_value=b):
+        with patch.object(full, '_relative_residual_claim', return_value=a), patch.object(full, '_fraction_residual_claim', return_value=b):
             return full.quality(document(UNSUPPORTED, expression), residual=True)
 
     def test_shared_proof_computes_only_live_exact_returns(self):
@@ -42,12 +42,31 @@ class ResidualIntegration(TestCase):
                 self.assertEqual(self.compare_claims(a, conflict, '99'), ('residual_conflicting_claims', 'unresolved'))
         self.assertEqual(self.compare_claims(a._replace(expected=None), None, '99'), ('relative', 'unresolved'))
 
+    def test_event_admission_uses_original_prompt(self):
+        for code in range(128):
+            char = chr(code)
+            with self.subTest(code=code):
+                self.assertEqual(_is_event_question(f'a{char}b'), code >= 32 or char in '\t\n\r')
+        self.assertTrue(_is_event_question('x' * 720))
+        self.assertFalse(_is_event_question('x' * 721))
+        self.assertFalse(_is_event_question('café'))
+
+        question = 'A car travels 50 miles per hour. How far will it travel in 3 hours?'
+        expected = full.quality(document(question, '50 * 3'), events=True)
+        self.assertEqual(expected, ('constant_rate_distance', 'computed_agreement'))
+        multiline = 'Student: ' + question.replace(' ', '\t\r\n', 1)
+        self.assertEqual(full.quality(document(multiline, '50 * 3'), residual=True), expected)
+        for control in ('\v', '\f', '\x1f'):
+            invalid = question.replace(' ', control, 1)
+            self.assertEqual(full.quality(document(invalid, '50 * 3'), residual=True),
+                             ('no_closed_contract', 'unresolved'))
+
     def test_v4_ambiguity_and_off_contract_delivery_short_circuit(self):
         questions = (
             'A recipe calls for 3/4 cup of flour. If you only have a 1/5 measuring cup, how many times do you need to fill it to get the correct amount of flour?',
             'A car travels 50 miles per hour. How far will it travel in 3 hours?',
         )
-        with patch.object(full, 'relative_residual_claim') as a, patch.object(full, 'fraction_residual_claim') as b:
+        with patch.object(full, '_relative_residual_claim') as a, patch.object(full, '_fraction_residual_claim') as b:
             for q in questions:
                 d = document(q, '50 * 3')
                 self.assertNotEqual(full.quality(d, events=True)[0], 'no_closed_contract')

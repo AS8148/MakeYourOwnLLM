@@ -7,6 +7,7 @@ receives and keeps an untouched approved original.
 
 import argparse
 import ast
+from bisect import bisect_left
 from collections import defaultdict
 from hashlib import sha256
 from io import StringIO
@@ -40,6 +41,8 @@ def ast_identity(text):
 
 
 _ROLES = {'illustrated': 0, 'fit': 1, 'residual': 2}
+_INVALID_SYNTAX = (SyntaxError, ValueError, RecursionError, OverflowError)
+_INVALID_TOKENS = (*_INVALID_SYNTAX, tokenize.TokenError)
 
 
 def _syntax_tokens(text):
@@ -82,87 +85,148 @@ def _docs(path):
 def _norm_groups(paths):
     first = {}
     groups = {}
-    for i, path in enumerate(paths):
-        for j, text in enumerate(_docs(path)):
-            if not text or not text.strip() or not keep_codeparrot_source_v4(text, {}):
+    # Eligibility is a property of the exact text. Only normalization collisions
+    # can survive, so check the source filter once per distinct candidate later.
+    for index, path in enumerate(paths):
+        for row, text in enumerate(_docs(path)):
+            if not text or text.isspace():
                 continue
             normal = _doc_digest(text)
             exact = sha256(text.encode()).digest()
-            primary = first.setdefault(normal, (exact, i, j))
-            if exact == primary[0]:
-                continue
-            group = groups.setdefault(normal, {primary[0]: primary[1:]})
-            group.setdefault(exact, (i, j))
+            primary = first.get(normal)
+            if primary is None:
+                first[normal] = (exact, index, row)
+            elif exact != primary[0]:
+                group = groups.get(normal)
+                if group is None:
+                    group = groups[normal] = {primary[0]: primary[1:]}
+                group.setdefault(exact, (index, row))
     return groups
+
+
+def _changed_row(path, row):
+    return ValueError(f'CodeParrot raw shard changed during election at {path}:{row}')
+
+
+def _selected_docs(path, rows):
+    """Read sorted physical rows, without converting unselected text to Python."""
+    with pq.ParquetFile(path) as file:
+        groups, offsets = [], []
+        start = skipped = target = 0
+        for group in range(file.num_row_groups):
+            end = start + file.metadata.row_group(group).num_rows
+            stop = bisect_left(rows, end, target)
+            if stop == target:
+                skipped += end - start
+            else:
+                groups.append(group)
+                offsets.extend(row - skipped for row in rows[target:stop])
+                target = stop
+                if target == len(rows):
+                    break
+            start = end
+        if target != len(rows):
+            raise _changed_row(path, rows[target])
+
+        start = target = 0
+        for batch in file.iter_batches(row_groups=groups, columns=['content'], batch_size=256, use_threads=False):
+            end = start + batch.num_rows
+            if offsets[target] < end:
+                column = batch.column(0)
+                while target < len(rows) and offsets[target] < end:
+                    yield rows[target], column[offsets[target] - start].as_py()
+                    target += 1
+                if target == len(rows):
+                    return
+            start = end
+        raise _changed_row(path, rows[target])
+
+
+def _read_rows(paths, positions):
+    for index, rows in positions.items():
+        path = paths[index]
+        for row, text in _selected_docs(path, sorted(rows)):
+            exact, entry = rows[row]
+            if text is None or sha256(text.encode()).digest() != exact:
+                raise _changed_row(path, row)
+            yield entry, text
 
 
 def elect(paths):
     from catalog_pt_full_capacity import _fit_logic
-    normal_groups = _norm_groups(paths)
     positions = defaultdict(dict)
-    for key, variants in normal_groups.items():
+    for normal, variants in _norm_groups(paths).items():
         for exact, (index, row) in variants.items():
-            positions[index][row] = (key, exact)
+            positions[index][row] = (exact, (normal, index, row, exact))
+    eligible = defaultdict(int)
     candidates = defaultdict(list)
     malformed = defaultdict(list)
-    for index, rows in positions.items():
-        last = max(rows)
-        for row, text in enumerate(_docs(paths[index])):
-            if row in rows:
-                normal, exact = rows[row]
-                if sha256(text.encode()).digest() != exact:
-                    raise ValueError(f'CodeParrot raw shard changed during election at {paths[index]}:{row}')
-                entry = dict(index=index, row=row, exact_sha256=exact.hex())
-                try:
-                    syntax = _typed_ast(text)
-                except TabError as error:
-                    try:
-                        witness = _indentation_witness(text, _syntax_tokens(text))
-                    except (SyntaxError, ValueError, RecursionError, OverflowError, tokenize.TokenError):
-                        pass
-                    else:
-                        malformed[normal].append((witness, dict(**entry, role='residual', tab_error_line=error.lineno)))
-                except (SyntaxError, ValueError, RecursionError, OverflowError):
-                    pass
-                else:
-                    role = 'illustrated' if _has_local_example(text) else 'fit' if _fit_logic(text) else 'residual'
-                    try:
-                        tokens = _syntax_tokens(text)
-                    except (SyntaxError, ValueError, RecursionError, OverflowError, tokenize.TokenError):
-                        lexical = witness = None
-                    else:
-                        lexical = _identity((syntax, tokens))
-                        witness = _indentation_witness(text, tokens)
-                    candidates[normal].append(
-                        (sha256(syntax.encode()).hexdigest(), witness, dict(**entry, role=role, lexical_sha256=lexical))
-                    )
-            if row == last:
-                break
-    election = []
-    indentation = []
-    for normal, variants in sorted(normal_groups.items()):
-        group = candidates[normal]
-        if len(group) == len(variants):
-            if len({syntax for syntax, _, _ in group}) != 1 or len({g['role'] for _, _, g in group}) < 2:
+    for (normal, index, row, exact), text in _read_rows(paths, positions):
+        if not keep_codeparrot_source_v4(text, {}):
+            continue
+        eligible[normal] += 1
+        try:
+            syntax = _typed_ast(text)
+        except TabError as error:
+            malformed[normal].append(dict(index=index, row=row, exact_sha256=exact.hex(),
+                                          role='residual', tab_error_line=error.lineno))
+        except _INVALID_SYNTAX:
+            pass
+        else:
+            role = 'illustrated' if _has_local_example(text) else 'fit' if _fit_logic(text) else 'residual'
+            candidates[normal].append((sha256(syntax.encode()).hexdigest(),
+                                       dict(index=index, row=row, exact_sha256=exact.hex(), role=role)))
+    del positions
+
+    # Tokens are only needed for rows actually emitted and for potential tab-error
+    # mates. Fetch their original bytes again rather than retaining candidate text.
+    pending = defaultdict(dict)
+    election, indentation = [], []
+    for normal, count in sorted(eligible.items()):
+        if count < 2:
+            continue
+        group = candidates.get(normal, ())
+        witnesses = None
+        if len(group) == count:
+            if len({syntax for syntax, _ in group}) != 1 or len({g['role'] for _, g in group}) < 2:
                 continue
             # An inequivalent same-key original could otherwise shadow the
             # elected representative in stock's within-alias deduplication.
-            ordered = sorted((g for _, _, g in group), key=lambda g: (_ROLES[g['role']], g['index'], g['row']))
+            ordered = sorted((g for _, g in group), key=lambda g: (_ROLES[g['role']], g['index'], g['row']))
             first = ordered[0]
-            other_routes = [g for g in ordered[1:] if g['role'] != first['role']]
+            others = [g for g in ordered[1:] if g['role'] != first['role']]
             election.append(dict(normal_sha1=normal.hex(), typed_ast_sha256=group[0][0],
-                                 elected=first, other_copies=other_routes))
+                                 elected=first, other_copies=others))
         elif len(group) == 1:
-            syntax, witness, first = group[0]
+            syntax, first = group[0]
             bad = malformed.get(normal, ())
-            if (first['role'] == 'residual' or not witness or len(bad) + 1 != len(variants)
-                    or any(key != witness for key, _ in bad)):
+            if first['role'] == 'residual' or len(bad) + 1 != count:
                 continue
-            indentation.append(dict(normal_sha1=normal.hex(), typed_ast_sha256=syntax,
-                                    indentation_witness_sha256=witness, elected=first,
-                                    other_copies=[g for _, g in sorted(bad, key=lambda r: (r[1]['index'], r[1]['row']))]))
-    return dict(normalized_variant_groups=len(normal_groups), cross_route_equivalent=election,
-                invalid_indentation_mates=indentation)
+            others = sorted(bad, key=lambda g: (g['index'], g['row']))
+            witnesses = set()
+            indentation.append((normal, syntax, first, others, witnesses))
+        else:
+            continue
+        for entry in (first, *others):
+            pending[entry['index']][entry['row']] = (bytes.fromhex(entry['exact_sha256']), (entry, witnesses))
+
+    for (entry, witnesses), text in _read_rows(paths, pending):
+        try:
+            tokens = _syntax_tokens(text)
+        except _INVALID_TOKENS:
+            tokens = None
+        if 'tab_error_line' not in entry:
+            entry['lexical_sha256'] = None if tokens is None else _identity((_typed_ast(text), tokens))
+        if witnesses is not None:
+            witnesses.add(None if tokens is None else _indentation_witness(text, tokens))
+
+    confirmed = [
+        dict(normal_sha1=normal.hex(), typed_ast_sha256=syntax, indentation_witness_sha256=next(iter(witnesses)),
+             elected=first, other_copies=others)
+        for normal, syntax, first, others, witnesses in indentation if len(witnesses) == 1 and None not in witnesses
+    ]
+    return dict(normalized_variant_groups=sum(count > 1 for count in eligible.values()),
+                cross_route_equivalent=election, invalid_indentation_mates=confirmed)
 
 
 def build(lock_path, *, acquire=True, workers=4):

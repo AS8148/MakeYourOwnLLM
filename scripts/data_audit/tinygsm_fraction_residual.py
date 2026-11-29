@@ -5,7 +5,7 @@ import re
 
 from .tinygsm_ordered_events import (
     EventClaim, _FRAC, _INGREDIENT, _INT, _NOUN_UNIT, _NUMBER, _QUANTITY,
-    _RESERVED, _int, _unit, _value,
+    _RESERVED, _int, _is_event_question, _unit, _value,
 )
 
 
@@ -739,9 +739,12 @@ _QUESTION = _rx(r'\b(?:how (?:many|much|long)|what (?:amount|is|was))\b')
 
 def fraction_residual_claim(question):
     """Derive only exact scoped fraction claims, without looking at the reference."""
-    if len(question) > 720 or not question.isascii() or any(ord(ch) < 32 and ch not in '\t\n\r' for ch in question):
+    if not _is_event_question(question):
         return None
-    q = ' '.join(question.split()).removeprefix('Student: ')
+    return _fraction_residual_claim(' '.join(question.split()).removeprefix('Student: '))
+
+
+def _fraction_residual_claim(q):
     if not q.endswith('?') or q.count('?') != 1 or not _FRACTION_CUE.search(q):
         return None
     boundaries = list(_QUESTION.finditer(q))

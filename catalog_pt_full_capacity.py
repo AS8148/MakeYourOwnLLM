@@ -16,19 +16,14 @@ from nanochat.common import get_base_dir
 from nanochat.tokenizer import RustBPETokenizer
 from scripts.data_audit.pretrain_filters import keep_finemath_provenance_v4
 from scripts.data_audit.pretrain_quality import (
-    _exact_line_outcomes,
-    _exact_outcome,
-    _has_worked_pair,
-    keep_codeparrot_broad_v4,
+    _arithmetic_evidence,
+    _CodeEvidence,
+    _code_evidence,
+    _code_evidence_key,
+    _tree_has_own_logic,
 )
 
 _CONTEXT = 1024
-_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-_INNER_SCOPES = _FUNCTIONS + (ast.ClassDef, ast.Lambda)
-_LOGIC = (
-    ast.BinOp, ast.BoolOp, ast.Compare, ast.If, ast.IfExp, ast.For, ast.AsyncFor,
-    ast.While, ast.Try, ast.Match, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
-)
 
 
 def _cache_root():
@@ -52,27 +47,12 @@ def _fits_stock_row(document):
     return len(_tokenizer(_cache_root()).encode(document)) <= _CONTEXT
 
 
-def _has_own_logic(function):
-    pending = list(function.body)
-    while pending:
-        node = pending.pop()
-        if isinstance(node, _LOGIC):
-            return True
-        if not isinstance(node, _INNER_SCOPES):
-            pending.extend(ast.iter_child_nodes(node))
-    return False
-
-
 def _fit_logic(document):
     try:
         tree = ast.parse(document)
     except (SyntaxError, ValueError, RecursionError, OverflowError):
         return False
-    return any(isinstance(fn, _FUNCTIONS) and _has_own_logic(fn) for fn in tree.body) and _fits_stock_row(document)
-
-
-def _route(document, record, broad, fit, wants_fit):
-    return broad(document, record) and fit(document) == wants_fit
+    return _tree_has_own_logic(tree) and _fits_stock_row(document)
 
 
 @lru_cache(maxsize=1)
@@ -87,10 +67,16 @@ def _nonrepresentative_code_copies(base_dir):
 
 
 def _code_route(document, record, wants_fit):
-    if not _route(document, record, keep_codeparrot_broad_v4, _fit_logic, wants_fit):
+    key = _code_evidence_key(document)
+    evidence = _code_evidence(document, record, key, needs_logic=True)
+    if evidence in (_CodeEvidence.INELIGIBLE, _CodeEvidence.ILLUSTRATED):
+        return False
+    if (evidence is _CodeEvidence.BROAD_WITH_LOGIC and _fits_stock_row(document)) != wants_fit:
         return False
     copies = _nonrepresentative_code_copies(_cache_root())
-    return not copies or sha256(document.encode()).digest() not in copies
+    # A malformed Unicode original is not cacheable; keep the original hash failure
+    # if such a document would be checked against a nonempty election.
+    return not copies or (key if key is not None else sha256(document.encode()).digest()) not in copies
 
 
 def keep_codeparrot_fit_logic(document, record):
@@ -102,20 +88,15 @@ def keep_codeparrot_other(document, record):
 
 
 def _finemath_route(document, record, wants_fit):
+    has_equation = "=" in document
+    if wants_fit and not has_equation:
+        return False
     if not keep_finemath_provenance_v4(document, record):
         return False
-    equals = document.count("=")
-    if equals == 0:
-        return not wants_fit
-    lines = document.splitlines()
-    if equals == 1:
-        exact = any(_exact_outcome(line) for line in lines if "=" in line)
-    else:
-        outcomes = _exact_line_outcomes(lines)
-        if _has_worked_pair(lines, outcomes):
-            return False
-        exact = bool(outcomes)
-    return (exact and _fits_stock_row(document)) == wants_fit
+    if not has_equation:
+        return True
+    exact, worked = _arithmetic_evidence(document)
+    return not worked and (exact and _fits_stock_row(document)) == wants_fit
 
 
 def keep_finemath_fit_exact(document, record):

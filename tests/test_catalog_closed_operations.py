@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from approved_mbpp_full_contracts import full_contradiction
 from approved_mbpp_remaining_normal import normal_contradiction
@@ -111,6 +112,17 @@ class ClosedOperations(unittest.TestCase):
         self.assertIsNone(closed_magicoder_contract(extra_leap_year))
         nonperiodic = conversation(CALENDAR, CALENDAR_ANSWER.replace('return ', 'return y > 0 and '))
         self.assertIsNone(closed_magicoder_contract(nonperiodic))
+
+    def test_magicoder_reads_answer_only_for_supported_prompt(self):
+        ordinary = conversation('Write a Python function that adds two numbers.', CALENDAR_ANSWER)
+        with patch('v28_magicoder_closed.FENCE') as fence:
+            self.assertIsNone(closed_magicoder_contract(ordinary))
+            fence.fullmatch.assert_not_called()
+        for prompt, answer in ((CALENDAR, CALENDAR_ANSWER), (STRING, STRING_ANSWER)):
+            with self.subTest(prompt=prompt[:75]):
+                unfenced = conversation(prompt, answer.removeprefix('```python\n').removesuffix('\n```'))
+                self.assertIsNone(closed_magicoder_contract(unfenced))
+                self.assertFalse(keep_closed_magicoder(unfenced, unfenced))
 
     def test_calendar_rejects_unsupported_constructs_even_when_unreachable(self):
         valid_dead_branch = CALENDAR_ANSWER.replace('    return ', '    if False:\n        x = 4\n    return ')
