@@ -12,8 +12,11 @@ Notable features:
 - Flash Attention 3 integration
 """
 
+from argparse import BooleanOptionalAction
 from functools import partial
 from dataclasses import dataclass
+import struct
+from sys import float_info
 
 import torch
 import torch.nn as nn
@@ -24,6 +27,13 @@ from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import flash_attn
+
+def _validate_qk_scale(value, dtype):
+    """Reject gains that underflow or overflow even for a unit Q/K activation."""
+    limits = torch.finfo(dtype)
+    if type(value) not in (int, float) or not limits.tiny <= value <= limits.max:
+        raise ValueError(f"qk_scale must fit the normal {dtype} range")
+
 
 @dataclass
 class GPTConfig:
@@ -42,6 +52,12 @@ class GPTConfig:
     mid_depth_read: bool = False
     full_depth_cycle: bool = False
     laplacian_heads: int = 0
+    rope_base: float | None = 100000.0
+    qk_norm: bool = True
+    qk_scale: float = 1.2
+    attn_output_init_std: float = 0.0
+    mlp_output_init_std: float = 0.0
+    logit_softcap: float | None = 15.0
 
     def __post_init__(self):
         if self.mlp_type not in ("relu2", "swiglu"):
@@ -66,6 +82,31 @@ class GPTConfig:
             raise ValueError("laplacian_heads must be an integer between 0 and the query head count")
         if self.laplacian_heads and self.n_kv_head != self.n_head:
             raise ValueError("Laplacian heads currently require multi-head attention (matching query and KV head counts)")
+        if type(self.qk_norm) is not bool:
+            raise ValueError("qk_norm must be a boolean")
+        for name, allow_none, allow_zero in (
+            ("rope_base", True, False),
+            ("qk_scale", False, False),
+            ("attn_output_init_std", False, True),
+            ("mlp_output_init_std", False, True),
+            ("logit_softcap", True, False),
+        ):
+            value = getattr(self, name)
+            if value is None and allow_none:
+                continue
+            if type(value) not in (int, float) or not 0 <= value <= float_info.max or (value == 0 and not allow_zero):
+                requirement = "nonnegative" if allow_zero else "positive"
+                suffix = " or None" if allow_none else ""
+                raise ValueError(f"{name} must be a {requirement} finite number{suffix}")
+            if name == "qk_scale":
+                _validate_qk_scale(value, torch.float32)
+            elif name != "rope_base" and value != 0:
+                limits = torch.finfo(torch.float32)
+                # Avoid subnormal flushing and, for the soft cap, overflow
+                # when a backend forms the reciprocal before multiplying.
+                if not limits.tiny <= value <= limits.max:
+                    raise ValueError(f"{name} must fit the normal FP32 range when nonzero")
+            setattr(self, name, float(value))
 
 
 MODEL_ARCHITECTURE_DEFAULTS = {
@@ -80,7 +121,17 @@ MODEL_ARCHITECTURE_DEFAULTS = {
     "mid_depth_read": False,
     "full_depth_cycle": False,
     "laplacian_heads": 0,
+    "rope_base": GPTConfig.rope_base,
+    "qk_norm": GPTConfig.qk_norm,
+    "qk_scale": GPTConfig.qk_scale,
+    "attn_output_init_std": GPTConfig.attn_output_init_std,
+    "mlp_output_init_std": GPTConfig.mlp_output_init_std,
+    "logit_softcap": GPTConfig.logit_softcap,
 }
+
+
+def _float_or_none(value):
+    return None if value.lower() == "none" else float(value)
 
 
 def add_model_architecture_arguments(parser, **defaults):
@@ -98,6 +149,12 @@ def add_model_architecture_arguments(parser, **defaults):
     recurrence.add_argument("--full-depth-cycle", action="store_true", default=defaults["full_depth_cycle"], help="run six projection sets twice across all 12 logical slots")
     parser.add_argument("--mid-depth-read", action="store_true", default=defaults["mid_depth_read"], help="add a two-source residual read in the penultimate slot")
     parser.add_argument("--laplacian-heads", type=int, default=defaults["laplacian_heads"], help="number of heads in each MHA layer using local value minus context instead of context")
+    parser.add_argument("--rope-base", type=_float_or_none, default=defaults["rope_base"], help="rotary frequency base, or 'none' to disable rotation")
+    parser.add_argument("--qk-norm", action=BooleanOptionalAction, default=defaults["qk_norm"], help="RMS-normalize each query and key head")
+    parser.add_argument("--qk-scale", type=float, default=defaults["qk_scale"], help="scale applied separately to queries and keys")
+    parser.add_argument("--attn-output-init-std", type=float, default=defaults["attn_output_init_std"], help="scratch attention output init standard deviation (0 means zeros)")
+    parser.add_argument("--mlp-output-init-std", type=float, default=defaults["mlp_output_init_std"], help="scratch MLP output init standard deviation (0 means zeros)")
+    parser.add_argument("--logit-softcap", type=_float_or_none, default=defaults["logit_softcap"], help="final logit soft cap, or 'none' for raw FP32 logits")
 
 
 def _architecture_options(overrides):
@@ -123,19 +180,25 @@ def build_model_config(*, vocab_size=32768, **architecture):
         mlp_type=spec["mlp_type"], shared_depth=spec["shared_depth"],
         mid_depth_read=spec["mid_depth_read"], full_depth_cycle=spec["full_depth_cycle"],
         laplacian_heads=spec["laplacian_heads"],
+        rope_base=spec["rope_base"], qk_norm=spec["qk_norm"], qk_scale=spec["qk_scale"],
+        attn_output_init_std=spec["attn_output_init_std"], mlp_output_init_std=spec["mlp_output_init_std"],
+        logit_softcap=spec["logit_softcap"],
     )
 
 
 def model_architecture_argv(**architecture):
-    """Render base trainer flags without losing non-stock topology."""
+    """Render base trainer flags without losing non-stock architecture settings."""
     spec = _architecture_options(architecture)
     argv = ["--depth", str(spec["depth"])]
     for name, default in MODEL_ARCHITECTURE_DEFAULTS.items():
         if name == "depth" or spec[name] == default:
             continue
-        argv.append("--" + name.replace("_", "-"))
-        if type(default) is not bool:
-            argv.append(str(spec[name]))
+        value = spec[name]
+        flag = name.replace("_", "-")
+        if type(default) is bool:
+            argv.append(f"--{flag}" if value else f"--no-{flag}")
+        else:
+            argv.extend((f"--{flag}", "none" if value is None else str(value)))
     return argv
 
 
@@ -197,6 +260,8 @@ class CausalSelfAttention(nn.Module):
         self.n_embd = config.n_embd
         self.head_dim = self.n_embd // self.n_head
         self.laplacian_heads = config.laplacian_heads
+        self.qk_norm = config.qk_norm
+        self.qk_scale = config.qk_scale
         assert self.n_embd % self.n_head == 0
         assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
         if owns_projections:
@@ -207,7 +272,7 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None):
         source = self if source is None else source
         B, T, C = x.size()
 
@@ -223,12 +288,17 @@ class CausalSelfAttention(nn.Module):
             gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
             v = v + gate.unsqueeze(-1) * ve
 
-        # Apply Rotary Embeddings to queries and keys to get relative positional encoding
-        cos, sin = cos_sin
-        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-        q, k = norm(q), norm(k) # QK norm
-        q = q * 1.2  # sharper attention (split scale between Q and K)
-        k = k * 1.2
+        # Rotary position encoding precedes the optional per-head normalization.
+        if cos_sin is not None:
+            cos, sin = cos_sin
+            q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+        if self.qk_norm:
+            q, k = norm(q), norm(k)
+        if self.qk_scale != 1.0:
+            q = q * self.qk_scale  # split the dot-product gain between Q and K
+            k = k * self.qk_scale
+        if defaults_observer is not None:
+            defaults_observer.attention(self.layer_idx, q, k, window_size)
 
         # Flash Attention (FA3 or SDPA fallback)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
@@ -284,14 +354,14 @@ class Block(nn.Module):
         self.attn = CausalSelfAttention(config, layer_idx, owns_projections=owns_projections)
         self.mlp = MLP(config) if owns_projections else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None):
         # Shared projections deliberately keep a separate activation-dtype cast
         # per visit so each gradient accumulates into the FP32 master separately.
         if source is None:
             source_attn, mlp = None, self.mlp
         else:
             source_attn, mlp = source.attn, source.mlp
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, source_attn)
+        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, source_attn, defaults_observer)
         x = x + mlp(norm(x))
         return x
 
@@ -368,7 +438,7 @@ class GPT(nn.Module):
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
         # In the future we can dynamically grow the cache, for now it's fine.
         self.rotary_seq_len = config.sequence_len * 10 # 10X over-compute is enough
-        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        cos, sin = (None, None) if config.rope_base is None else self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
 
@@ -383,10 +453,14 @@ class GPT(nn.Module):
             attn.c_q:        uniform, std=1/sqrt(n_embd)
             attn.c_k:        uniform, std=1/sqrt(n_embd)
             attn.c_v:        uniform, std=1/sqrt(n_embd)
-            attn.c_proj:     zeros
+            attn.c_proj:     zeros or normal with the configured std
             mlp.c_fc:        uniform, std=1/sqrt(n_embd)
-            mlp.c_proj:      zeros
+            mlp.c_proj:      zeros or normal with the configured std
         """
+
+        # Plans may be priced in another precision. Check the executed dtype
+        # only when materializing weights, including native checkpoint loads.
+        _validate_qk_scale(self.config.qk_scale, COMPUTE_DTYPE)
 
         # Embedding and unembedding
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=0.8)
@@ -395,17 +469,33 @@ class GPT(nn.Module):
         # Transformer blocks: uniform init with bound = sqrt(3) * std (same standard deviation as normal)
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
+        # Seed independent device-local streams from the run seed and a stable
+        # family name. Turning either family on leaves every stock draw intact.
+        attn_std = self.config.attn_output_init_std
+        mlp_std = self.config.mlp_output_init_std
+        attn_rng = None if not attn_std else torch.Generator(device=self.get_device()).manual_seed(
+            torch.initial_seed() ^ int.from_bytes(b"attn_out", "little")
+        )
+        mlp_rng = None if not mlp_std else torch.Generator(device=self.get_device()).manual_seed(
+            torch.initial_seed() ^ int.from_bytes(b"mlp_out", "little")
+        )
         for block in self.transformer.h:
             if block.mlp is None:
                 continue
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
-            torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
+            if attn_rng is None:
+                torch.nn.init.zeros_(block.attn.c_proj.weight)
+            else:
+                torch.nn.init.normal_(block.attn.c_proj.weight, std=attn_std, generator=attn_rng)
             torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
             if block.mlp.c_gate is not None:
                 torch.nn.init.uniform_(block.mlp.c_gate.weight, -s * 0.4, s * 0.4)
-            torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            if mlp_rng is None:
+                torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            else:
+                torch.nn.init.normal_(block.mlp.c_proj.weight, std=mlp_std, generator=mlp_rng)
 
         # Per-layer scalars
         # Per-layer resid init: stronger residual at early layers, weaker at deep layers
@@ -434,10 +524,9 @@ class GPT(nn.Module):
         if self.mid_depth_gate is not None:
             torch.nn.init.zeros_(self.mid_depth_gate.weight)
 
-        # Rotary embeddings
-        head_dim = self.config.n_embd // self.config.n_head
-        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
-        self.cos, self.sin = cos, sin
+        if self.config.rope_base is not None:
+            head_dim = self.config.n_embd // self.config.n_head
+            self.cos, self.sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
 
         # Cast embeddings to COMPUTE_DTYPE: optimizer can tolerate reduced-precision
         # embeddings and it saves memory. Exception: fp16 requires fp32 embeddings
@@ -447,15 +536,35 @@ class GPT(nn.Module):
             for ve in self.value_embeds.values():
                 ve.to(dtype=COMPUTE_DTYPE)
 
-    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
+    def _precompute_rotary_embeddings(self, seq_len, head_dim, device=None):
         # autodetect the device from model embeddings
         if device is None:
             device = self.transformer.wte.weight.device
-        # stride the channels
-        channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
-        inv_freq = 1.0 / (base ** (channel_range / head_dim))
+        dtype = torch.float32
+        base = self.config.rope_base
+        fp32_max = torch.finfo(dtype).max
+        if 1.0 <= base <= fp32_max:
+            # Preserve the stock arithmetic for conventional bases.
+            channel_range = torch.arange(0, head_dim, 2, dtype=dtype, device=device)
+            inv_freq = 1.0 / (base ** (channel_range / head_dim))
+        else:
+            channels = range(0, head_dim, 2)
+            if base < 1.0:
+                # The highest channel has the largest inverse frequency. Bound
+                # the rounded frequency and the phase at the last cached position.
+                error = "rope_base produces a frequency or phase outside the finite FP32 range for this rotary cache"
+                try:
+                    fastest = base ** (-channels[-1] / head_dim)
+                    last, fastest = struct.unpack("=ff", struct.pack("=ff", seq_len - 1, fastest))
+                except (OverflowError, struct.error) as exc:
+                    raise ValueError(error) from exc
+                if fastest > fp32_max or last * fastest > fp32_max:
+                    raise ValueError(error)
+            # Compute each frequency before rounding it, so casting the base
+            # itself to FP32 cannot turn it into zero or infinity.
+            inv_freq = torch.tensor([base ** (-i / head_dim) for i in channels], dtype=dtype, device=device)
         # stride the time steps
-        t = torch.arange(seq_len, dtype=torch.float32, device=device)
+        t = torch.arange(seq_len, dtype=dtype, device=device)
         # calculate the rotation frequencies at each (time, channel) pair
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
@@ -693,21 +802,25 @@ class GPT(nn.Module):
             "second_pass_delta_rms": numbers[-1] if passes == 2 else None,
         }
 
-    def _forward_logits(self, idx, kv_cache, *, skip_second_pass=False, loop_observations=None):
+    def _forward_logits(self, idx, kv_cache, *, skip_second_pass=False, loop_observations=None, defaults_observer=None):
+        """Optionally expose actual uncached Q/K operands and readout as read-only tensors."""
+        if defaults_observer is not None and kv_cache is not None:
+            raise ValueError("Defaults observations require an uncached forward")
         B, T = idx.size()
 
-        # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
-        assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
-        assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
-        assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
-        # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
-        if kv_cache is not None and kv_cache.ragged:
-            # batched generation over several prompts: every row is at its own position
-            pos = kv_cache.cache_seqlens.long().unsqueeze(1) + torch.arange(T, device=idx.device).unsqueeze(0) # (B, T)
-            cos_sin = self.cos[0, pos], self.sin[0, pos] # (B, T, 1, head_dim/2)
-        else:
-            T0 = 0 if kv_cache is None else kv_cache.get_pos()
-            cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
+        cos_sin = None
+        if self.cos is not None:
+            # Rotary embeddings have shape (1, seq_len, 1, head_dim/2).
+            assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
+            assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
+            assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
+            if kv_cache is not None and kv_cache.ragged:
+                # Every row is at its own position in batched generation.
+                pos = kv_cache.cache_seqlens.long().unsqueeze(1) + torch.arange(T, device=idx.device).unsqueeze(0) # (B, T)
+                cos_sin = self.cos[0, pos], self.sin[0, pos] # (B, T, 1, head_dim/2)
+            else:
+                T0 = 0 if kv_cache is None else kv_cache.get_pos()
+                cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T]
 
         # Embed the tokens
         x = self.transformer.wte(idx) # embed current token
@@ -759,7 +872,7 @@ class GPT(nn.Module):
                 x = x + (0.2 * torch.tanh(score)) * x_backout
             key = str(i)
             ve = value_embeds[key](idx).to(x.dtype) if key in value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source])
+            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source], defaults_observer)
             if loop_observations is not None:
                 visit_output = x.float()
                 loop_observations.visits.append((i, source, _rms(visit_output), _rms(visit_output - visit_input)))
@@ -773,12 +886,14 @@ class GPT(nn.Module):
         x = x - self.backout_lambda.to(x.dtype) * x_backout
         x = norm(x)
 
-        # Forward the lm_head (compute logits)
-        softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
-        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
-        logits = logits[..., :self.config.vocab_size] # slice to remove padding
-        logits = logits.float() # switch to fp32 for logit softcap and loss computation
-        return softcap * torch.tanh(logits / softcap) # squash the logits
+        # Crop and cast the readout without retaining the padded projection
+        # through the soft cap when the projection is in a lower precision.
+        raw = self.lm_head(x)[..., :self.config.vocab_size].float()
+        softcap = self.config.logit_softcap
+        effective = raw if softcap is None else softcap * torch.tanh(raw / softcap)
+        if defaults_observer is not None:
+            defaults_observer.logits(raw, effective)
+        return effective
 
     @torch.inference_mode()
     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):

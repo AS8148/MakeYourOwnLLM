@@ -27,7 +27,7 @@ from nanochat.gpt import (
 )
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
 from scripts.diagnostics import decision, probes
-from scripts.diagnostics.runtime import _run as runtime_command, probe_model, provision_model, sha256_file
+from scripts.diagnostics.runtime import MODEL_TREATMENT_FIELDS, _run as runtime_command, probe_model, provision_model, sha256_file
 from scripts.plan_budget import cost, training_flags
 
 
@@ -168,6 +168,27 @@ class CandidateModelsTest(unittest.TestCase):
         self.assertTrue(rl[1].endswith("--math-tokens 12345 --code-tokens 123456"))
         self.assertEqual(json.loads("{" + data[1] + "}"), {"data_flops": 12345678})
 
+    def test_budget_prices_and_renders_integral_json_counts(self):
+        stages = json.loads('''[
+            {"model": "toy", "stage": "pretraining", "steps": 120.0, "batch_size": 3.0},
+            {"model": "toy", "stage": "sft", "steps": 7.0, "batch_size": 2.0}
+        ]''')
+        plan = {"models": {"toy": TINY}, "train": stages}
+        report = cost(plan)
+        self.assertIs(type(report["total"]), int)
+        self.assertEqual(report["total"], (120 * 3 + 7 * 2) * TINY["max_seq_len"]
+                         * report["models"]["toy"].estimate_flops())
+        pt, sft = training_flags(plan, report)
+        self.assertTrue(pt[1].endswith("--num-iterations 120 --batch-size 3"))
+        self.assertTrue(sft[1].endswith("--num-iterations 7 --batch-size 2"))
+        self.assertIs(type(stages[0]["steps"]), float)  # Do not mutate the supplied plan.
+
+        for index, label, field, value in ((0, "pretraining", "steps", 120.5), (1, "sft", "batch_size", 2.5)):
+            invalid = [stage | ({field: value} if i == index else {}) for i, stage in enumerate(stages)]
+            with (self.subTest(field=field),
+                  self.assertRaisesRegex(ValueError, f"toy {label} {field} must be an integer count")):
+                cost(plan | {"train": invalid})
+
     def test_budget_flags_round_down_and_do_not_start_empty_stage(self):
         plan = {"models": {"toy": TINY}, "train": [
             {"model": "toy", "stage": "pretraining", "fill": True, "batch_size": 3},
@@ -207,8 +228,8 @@ class CandidateModelsTest(unittest.TestCase):
     def test_provision_accepts_previous_resolved_config(self):
         cfg = build_model_config(**TINY, vocab_size=64, shared_depth=True)
         previous_config = asdict(cfg)
-        previous_config.pop("full_depth_cycle")
-        previous_config.pop("laplacian_heads")
+        for name in (*MODEL_TREATMENT_FIELDS, "full_depth_cycle", "laplacian_heads"):
+            previous_config.pop(name)
         model = provision_model(previous_config, "cpu", 17)
         self.assertEqual(model.config, cfg)
         self.assertEqual(model.block_sources, SOURCES)
@@ -484,7 +505,7 @@ class CandidateModelsTest(unittest.TestCase):
             for cfg in (live, replace(live, shared_depth=True, n_kv_head=2, mlp_type="swiglu")):
                 with self.subTest(cfg=cfg):
                     model = make_model(cfg, active=True).eval()
-                    raw = asdict(cfg)
+                    raw = {key: value for key, value in asdict(cfg).items() if key not in MODEL_TREATMENT_FIELDS}
                     state = model.state_dict()
                     raw.pop("full_depth_cycle")  # C0 and C5 artifacts produced before full looping.
                     raw.pop("laplacian_heads")

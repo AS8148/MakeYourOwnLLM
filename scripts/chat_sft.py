@@ -53,7 +53,7 @@ parser.add_argument("--source", type=str, default="base", help="where to load th
 parser.add_argument("--model-tag", type=str, default=None, help="model tag to load from")
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--output-tag", type=str, default=None, help="tag of the output checkpoint directory (default: same as --model-tag)")
-parser.add_argument("--load-optimizer", type=int, default=1, help="load parent optimizer state and group settings, keeping SFT learning rates (0=no, 1=yes)")
+parser.add_argument("--load-optimizer", type=int, default=1, help="load parent optimizer state and group settings, keeping SFT learning rates (0=no, 1=yes; use 0 for AdamW pretraining parents)")
 # Training horizon
 parser.add_argument("--num-iterations", type=int, default=-1, help="requested step cap (-1 = mixture-driven stop; prefetch can stop accumulation-one runs a step early)")
 # Batch sizes (default: inherit from pretrained checkpoint)
@@ -106,6 +106,8 @@ if not HAS_FA3:
 
 # Load the model and tokenizer
 model, tokenizer, meta = load_model(args.source, device, phase="train", model_tag=args.model_tag, step=args.model_step)
+if args.load_optimizer and args.source == "base" and meta.get("matrix_optimizer") == "adamw":
+    parser.error("cannot warm-start SFT from an AdamW pretraining optimizer; pass --load-optimizer 0 to start a fresh SFT optimizer")
 parent_ledger = ledger_from_meta(meta)
 print0(f"Parent checkpoint training compute: {parent_ledger['train_flops']:.3e} FLOPs ({100 * parent_ledger['train_flops'] / TOTAL_BUDGET_FLOPS:.1f}% of budget)")
 
@@ -238,7 +240,7 @@ ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
 step = 0
 telemetry = open_training_telemetry(
-    args, stage="sft", start_index=step, optimizer=optimizer, device=device,
+    args, stage="sft", start_index=step, optimizer=optimizer, model=orig_model, device=device,
     rank=ddp_rank, world_size=ddp_world_size, dtype=COMPUTE_DTYPE,
     checkpoint_tag=args.output_tag or args.model_tag or f"d{depth}",
     loss_contract="cross_entropy_ignore_minus_one" if type(orig_model) is GPT else None,

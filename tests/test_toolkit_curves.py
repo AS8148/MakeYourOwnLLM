@@ -1,5 +1,5 @@
 from contextlib import ExitStack
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import hashlib
 import json
 import math
@@ -23,6 +23,7 @@ from nanochat.loss_eval import evaluate_bpb
 from scripts.data_audit.built import _fingerprint
 from scripts.diagnostics import curves
 from scripts.diagnostics.decision import sha256
+from scripts.diagnostics.runtime import MODEL_TREATMENT_FIELDS
 
 
 def _json(path, doc):
@@ -99,7 +100,7 @@ class CheckpointCurvesTest(unittest.TestCase):
         return path, json.loads(path.read_bytes())["freeze"]
 
     def _checkpoint(self, tag, step, *, planned=4, charged_delta=0, diagnostic=True,
-                    seed=42, world=1, micro=2, resume=-1):
+                    seed=42, world=1, micro=2, resume=-1, omit_model_fields=()):
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed if type(seed) is int else 42)
             model = GPT(self.config)
@@ -122,7 +123,8 @@ class CheckpointCurvesTest(unittest.TestCase):
                 "model_tag": tag, "num_iterations": planned, "seed": seed, "device_batch_size": micro,
                 "resume_from_step": resume},
                 "max_seq_len": self.config.sequence_len, "world_size": world, "device_batch_size": micro,
-                "model_config": asdict(self.config), "batch_size": 2, "total_batch_size": total_batch,
+                "model_config": {name: value for name, value in asdict(self.config).items() if name not in omit_model_fields},
+                "batch_size": 2, "total_batch_size": total_batch,
                 "parent_ledger": parent, "compute_ledger": ledger, "mixture": mixture,
                 "loop_state": {"min_val_bpb": math.inf}}
         return {"tag": tag, "step": step, "run_id": f"registered-{tag}" if diagnostic else "dummy",
@@ -182,6 +184,25 @@ class CheckpointCurvesTest(unittest.TestCase):
             self.assertAlmostEqual(observed["bpb"], observed["loss_sum_nats"] / (math.log(2) * observed["target_bytes"]))
             self.assertEqual(inputs["streams"][domain]["tensor_sha256"], hashlib.sha256(data.numpy().astype("<i8")).hexdigest())
 
+    def test_stable_curve_reload_rebuilds_only_the_configured_rotary_buffers(self):
+        stock = self.config
+        ids = torch.arange(6).view(1, -1)
+        for base in (10000.0, None):
+            with self.subTest(base=base), torch.inference_mode():
+                self.config = replace(stock, rope_base=base, logit_softcap=2.0)
+                tag = f"rope-{base}"
+                pin, native = self._checkpoint(tag, 1)
+                weights = self.cache / "base_checkpoints" / tag / "model_000001.pt"
+                restored = curves._load_model(weights, pin["checkpoint_sha256"], asdict(self.config), torch.device("cpu"))
+                self.assertEqual(asdict(restored.config), asdict(native.config))
+                if base is None:
+                    self.assertIsNone(restored.cos)
+                    self.assertIsNone(restored.sin)
+                else:
+                    self.assertTrue(torch.equal(restored.cos, native.cos))
+                    self.assertTrue(torch.equal(restored.sin, native.sin))
+                self.assertTrue(torch.equal(restored(ids), native(ids)))
+
     def test_exact_compute_is_not_a_seed_or_packing_match(self):
         freeze, _ = self._freeze()
         left, _ = self._checkpoint("control-default-seed", 1, seed=None)
@@ -202,12 +223,13 @@ class CheckpointCurvesTest(unittest.TestCase):
 
     def test_in_place_resume_stays_visible_but_cannot_establish_a_continuous_schedule(self):
         freeze, _ = self._freeze()
-        before, _ = self._checkpoint("interrupted", 1)
+        before, _ = self._checkpoint("interrupted", 1, omit_model_fields=(*MODEL_TREATMENT_FIELDS, "window_pattern"))
         after, _ = self._checkpoint("interrupted", 3, resume=2)
         clean, _ = self._checkpoint("uninterrupted", 3)
         report = curves._run(self._registration(freeze, [before, after], [clean]))
         left = report["arms"][0]
         self.assertEqual(left["trajectory"], "interrupted_schedule")
+        self.assertEqual(left["model_config"], asdict(self.config))
         self.assertEqual([point["resumed_from_step"] for point in left["points"]], [None, 2])
         change = left["observed_endpoint_change"]
         self.assertEqual(change["disposition"], "interrupted_schedule_descriptive_only")
@@ -227,6 +249,15 @@ class CheckpointCurvesTest(unittest.TestCase):
         evidence = {"vocab_size": self.config.vocab_size, "geometry": self.geometry}
         with self.assertRaisesRegex(ValueError, "invalid native training seed metadata"):
             curves._point(self.cache, bad, evidence, mixture, fingerprints, {})
+
+    def test_partial_treatment_or_new_config_with_legacy_omission_is_rejected(self):
+        mixture = dict(load_mixture(str(self.root / "configs/mixtures/focused.json")))
+        evidence = {"vocab_size": self.config.vocab_size, "geometry": self.geometry}
+        for omitted in ("qk_scale", "window_pattern"):
+            with self.subTest(omitted=omitted):
+                slot, _ = self._checkpoint(omitted, 1, omit_model_fields=(omitted,))
+                with self.assertRaisesRegex(ValueError, "not fully resolved"):
+                    curves._point(self.cache, slot, evidence, mixture, self.fingerprints, {})
 
     def test_freeze_refuses_one_token_geometry_and_distributed_process(self):
         with self.assertRaisesRegex(ValueError, "sequence_length must be at least 2"):

@@ -557,7 +557,7 @@ print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
 telemetry = open_training_telemetry(
-    args, stage="base_train", start_index=step, optimizer=optimizer, device=device,
+    args, stage="base_train", start_index=step, optimizer=optimizer, model=orig_model, device=device,
     rank=ddp_rank, world_size=ddp_world_size, dtype=COMPUTE_DTYPE, checkpoint_tag=output_dirname,
     loss_contract="all_next_tokens" if type(orig_model) is GPT else None,
     resumed_from_step=args.resume_from_step if resuming else None,

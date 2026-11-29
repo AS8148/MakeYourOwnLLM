@@ -384,22 +384,30 @@ class TestHoldout(unittest.TestCase):
         append = ["fifth genuinely absent", "known body candidate"]
         raw = _raw(optional, "fineweb", 4, append, ["https://fifth.example/a"] * 2)
         pins = self.lock["raw_inputs"]["pretrain"]["fineweb"]
-        fingerprint = _built(optional, alias, {"registry": "fineweb", "num_shards": 5}, [*pins, raw],
+        fingerprint = _built(optional, alias, holdout.FIFTH_SPEC, [*pins, raw],
                              [["later unique", "earlier web", "ambiguous doc", "late second", *append]], [["clean val"]])
-        acceptance = optional / "physical-acceptance.json"
-        coords = optional / "fifth-body-cross-shard/coordinates.json"
-        coords.parent.mkdir()
-        holdout._write_new(coords, [[1, "witness", [[5, 1]]]])
-        holdout._write_new(acceptance, {"canonical_unchanged": {"fingerprint": self.lock["sources"]["pretrain"]["fineweb"]},
-                            "manifest_sha256": sha256_file(optional / "data" / alias / "manifest.json"),
-                            "stock_physical": {"canonical_train": 4, "append_rows": 2}, "fingerprint": fingerprint,
-                            "counts": {"train": 6, "val": 1}})
+        manifest_path = optional / "data" / alias / "manifest.json"
+        manifest = holdout._json(manifest_path)
+        manifest["built_at"] = "2026-01-01T00:00:00+00:00"
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        descriptor = self.tmp / "fifth-holdout.json"
+        coords = self.tmp / "fifth-coordinates.json"
+        holdout._write_new(coords, [[1, "a" * 32, [[5, 1]]]])
+        holdout._write_new(descriptor, {"canonical_fingerprint": self.lock["sources"]["pretrain"]["fineweb"],
+                                       "acceptance_sha256": "0" * 64, "coordinates_sha256": sha256_file(coords),
+                                       "append_starts_at": 4, "fingerprint": fingerprint,
+                                       "counts": {"train": 6, "val": 1}})
         (optional / "tokenizer").symlink_to(self.base / "tokenizer", target_is_directory=True)
-        with (patch.object(holdout, "FIFTH_ACCEPTANCE", sha256_file(acceptance)),
-              patch.object(holdout, "FIFTH_COORDINATES", sha256_file(coords)),
+        with (patch.object(holdout, "FIFTH_DESCRIPTOR", descriptor),
+              patch.object(holdout, "FIFTH_COORDINATES", coords),
               patch.object(holdout, "FIFTH_RAW", raw["sha256"])):
             report = holdout.profile(self.base, 4, 42, optional)
             holdout._write_new(self.profile_path, report)
+            historical_manifest_sha = sha256_file(manifest_path)
+            manifest["built_at"] = "2026-01-02T00:00:00+00:00"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            self.assertNotEqual(sha256_file(manifest_path), historical_manifest_sha)
+            self.assertEqual(holdout.profile(self.base, 4, 42, optional), report)
             self.assertEqual(report["optional_fifth"]["sampled_known_body_rows_skipped"], 1)
             self.assertEqual(report["panels"]["fifth_matched"]["underfill"], {alias: 1})
             stock = self._run_verify()["panels"]["fifth"]
@@ -409,3 +417,12 @@ class TestHoldout(unittest.TestCase):
                                     "fingerprints": {alias: fingerprint}})
             comparison = self._run_verify([arm])["panels"]["fifth"]
             self.assertEqual(comparison["optimizer_and_tokenizer_exclusion_ids"], [])
+
+            changed = [{**manifest["outputs"][0], "content_sha256": "0" * 64}, *manifest["outputs"][1:]]
+            for outputs in (changed, list(reversed(manifest["outputs"]))):
+                with self.subTest(outputs=outputs):
+                    manifest_path.write_text(json.dumps({**manifest, "outputs": outputs}), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, f"fingerprint mismatch for {alias}"):
+                        holdout.profile(self.base, 4, 42, optional)
+                    with self.assertRaisesRegex(ValueError, f"fingerprint mismatch for {alias}"):
+                        self._run_verify()

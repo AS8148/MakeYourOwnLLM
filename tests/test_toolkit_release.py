@@ -817,7 +817,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "changes executable or undeclared inputs"):
             self.verify_source(development, git("rev-parse", "HEAD").decode(), root=repo)
 
-    def _audit_stage(self, tag, step, charge, parent=None, *, mixture="v9", model_context=None, **flags):
+    def _audit_stage(self, tag, step, charge, parent=None, *, mixture="v9", model_context=None, model_treatment=None, **flags):
         folder = self.base / tag
         folder.mkdir()
         kind = "sft" if parent else "base"
@@ -834,6 +834,8 @@ class ReleaseTests(unittest.TestCase):
         model_config = self.metadata["model_config"]
         if model_context is not None:
             model_config = model_config | {"sequence_len": model_context}
+        if model_treatment:
+            model_config = model_config | model_treatment
         metadata = write_json(folder / f"meta_{step:06d}.json", {
             "step": step, "model_config": model_config,
             "user_config": {"num_iterations": step, **({"mixture": mixture} if parent else {}), **flags},
@@ -842,7 +844,7 @@ class ReleaseTests(unittest.TestCase):
         return {"checkpoint_id": ident, "checkpoint": str(model), "checkpoint_sha256": r.sha256(model),
                 "metadata": str(metadata), "metadata_sha256": r.sha256(metadata)}
 
-    def _audit_origin(self, archives, reference=None, cap=None, action=None):
+    def _audit_origin(self, archives, reference=None, cap=None, action=None, model_treatment=None):
         trail = []
         for pin in archives:
             metadata = decision.read_object(Path(pin["metadata"]))
@@ -854,6 +856,8 @@ class ReleaseTests(unittest.TestCase):
         binding = {"schema_version": 1, "action": action, "run_id": name, "source_revision": "rev", "lock_sha256": r.SEAL_SHA256,
                    "seed": 42, "model_config": metadata["model_config"], "reference_checkpoint_id": reference, "selection_bound": True}
         binding.update(candidate="C0", layout={"device": "cpu", "dtype": "float32", "backend": "PyTorch SDPA", "world_size": 1})
+        if model_treatment is not None:
+            binding["model_treatment"] = model_treatment
         hashes = {"manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
         plan = {**binding, **protocol, "scope": "resolved_plan_not_execution_evidence", "effective_pt_cap_flops": cap, "stages": []}
         if action == "sft":
@@ -926,6 +930,44 @@ class ReleaseTests(unittest.TestCase):
             decision._trial_origin(self.base, {"origin": origin}, {}, "base", "rev", {})
         mismatched[0]["eligible"] = False
         self.assertIsNone(self._reference(chosen, mismatched))
+
+    def test_treatment_only_audit_pair_requires_declaration_and_preserves_development_ranking(self):
+        stock = {"rope_base": 100000.0, "qk_norm": True, "qk_scale": 1.2, "attn_output_init_std": 0.0,
+                 "mlp_output_init_std": 0.0, "logit_softcap": 15.0}
+        treatment = {"logit_softcap": None}
+        control = self._audit_stage("treatment-control", 4, 1000, model_treatment=stock, matrix_lr=0.02)
+        clean = self._audit_stage("treatment-clean", 4, 1000, model_treatment=stock | treatment, matrix_lr=0.02)
+        confounded = self._audit_stage("treatment-confounded", 4, 1000, model_treatment=stock | treatment, matrix_lr=0.01)
+        reference = self._audit_origin([control], cap=1100)
+        undeclared = self._audit_origin([clean], reference=control["checkpoint_id"], cap=1100)
+        self.assertEqual(self._reference(undeclared, reference), {"invalid_reason": "different_matched_controls"})
+        ref, ref_origin = reference
+        for endpoint, authenticated in ((clean, True), (confounded, False)):
+            with self.subTest(endpoint=endpoint["checkpoint_id"]):
+                winner, origin = self._audit_origin([endpoint], reference=control["checkpoint_id"], cap=1100,
+                                                   model_treatment=treatment)
+                winner.update(reference_checkpoint_id=ref["checkpoint_id"],
+                              reference_checkpoint_sha256=ref["checkpoint_sha256"])
+                for row in (winner, ref):
+                    row.update(checkpoint_layout=None, receipt_sha256={}, missing_evidence=[], exclusions=[])
+                round_manifest = write_json(self.base / "round.json", {
+                    "schema_version": 1, "source_revision": "rev", "panel_sha256": self.development_panel,
+                    "trials": [{"origin": origin}, {"origin": ref_origin}],
+                })
+                panels = {"panels": {"development": {"panel_sha256": self.development_panel},
+                                     "full": {"panel_sha256": self.panel}, "audit": {"panel_sha256": "a" * 64}}}
+                with (patch.object(decision, "build_partitions", return_value=(panels, {})),
+                      patch.object(decision, "_trial", side_effect=[(winner, 1), (ref, 0)]),
+                      patch.object(decision, "_next_experiment", return_value={})):
+                    freeze = decision._after_round(SimpleNamespace(round=round_manifest, released=self.base, run_id="freeze"))
+                self.assertEqual(freeze["eligible_order"], [winner["checkpoint_id"], ref["checkpoint_id"]])
+                self.assertEqual(freeze["selected_checkpoint"], winner["checkpoint_id"])
+                if authenticated:
+                    self.assertEqual(freeze["audit_reference_status"], "authenticated_pair")
+                    self.assertEqual(freeze["audit_reference"], ref["checkpoint_id"])
+                else:
+                    self.assertEqual(freeze["audit_reference_invalid_reason"], "different_matched_controls")
+                    self.assertIsNone(freeze["audit_reference"])
 
     def test_reference_requires_exact_archived_parent_of_sft_siblings(self):
         base = self._audit_stage("base", 4, 1000)

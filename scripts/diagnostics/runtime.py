@@ -1,16 +1,19 @@
 """Measure a GPT graph on bounded inputs without stepping an optimizer."""
 
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import asdict
 from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from time import perf_counter
 from unittest.mock import patch
+
+from .decision import _stat_identity, _stream_sha256, require
 
 
 # The real T1024 short window has left distance 256 (257 retained keys).
@@ -22,6 +25,34 @@ _EVAL_BATCH_SIZE = 256
 _EVAL_MAX_NEW_TOKENS = 512
 _MAX_FEASIBILITY_DECODE_ITERATIONS = 8
 
+MODEL_TREATMENT_FIELDS = (
+    "rope_base", "qk_norm", "qk_scale", "attn_output_init_std", "mlp_output_init_std", "logit_softcap",
+)
+
+
+def _resolved_config_fields(config, fields, legacy):
+    if not isinstance(config, dict):
+        return False
+    keys = config.keys()
+    treatment_fields = set(MODEL_TREATMENT_FIELDS)
+    # A trainer that records any treatment field must record the full current
+    # configuration. Older records omit the whole stock treatment block.
+    if treatment_fields & keys:
+        return keys == fields
+    return fields - (legacy | treatment_fields) <= keys <= fields
+
+
+def _checkpoint_model_config(config):
+    from nanochat.checkpoint_manager import _patch_missing_config_keys
+    from nanochat.gpt import GPTConfig
+
+    legacy_defaults = {"window_pattern", "mlp_type", "shared_depth", "mid_depth_read", "full_depth_cycle", "laplacian_heads"}
+    if not _resolved_config_fields(config, set(GPTConfig.__dataclass_fields__), legacy_defaults):
+        raise ValueError("checkpoint step/config is inconsistent or not fully resolved")
+    kwargs = config.copy()
+    _patch_missing_config_keys(kwargs)
+    return GPTConfig(**kwargs)
+
 
 def sha256_file(path):
     digest = sha256()
@@ -31,9 +62,25 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
+def _checked_identity(path):
+    info = path.stat()
+    require(stat.S_ISREG(info.st_mode), f"expected regular file: {path}")
+    return _stat_identity(info)
+
+
+@contextmanager
+def _stable_file(path):
+    resolved = path.resolve(strict=True)
+    identity = _checked_identity(resolved)
+    with path.open("rb") as stream:
+        require(_stat_identity(os.fstat(stream.fileno())) == identity, f"file changed while opening: {path}")
+        yield stream
+        require(_stat_identity(os.fstat(stream.fileno())) == identity and _checked_identity(path) == identity
+                and path.resolve(strict=True) == resolved, f"file changed while reading: {path}")
+
+
 def _file_identity(path):
-    stat = path.stat()
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+    return _stat_identity(path.stat())
 
 
 def _input_identities(paths):
@@ -744,7 +791,7 @@ def provision_model(config, device, seed):
     from nanochat.gpt import GPT, GPTConfig
 
     fields = set(GPTConfig.__dataclass_fields__)
-    if not fields - {"full_depth_cycle", "laplacian_heads"} <= config.keys() <= fields:
+    if not _resolved_config_fields(config, fields, {"full_depth_cycle", "laplacian_heads"}):
         raise ValueError("config must contain exactly the resolved GPTConfig fields")
     cfg = GPTConfig(**config)
     fields = (cfg.sequence_len, cfg.vocab_size, cfg.n_layer, cfg.n_head, cfg.n_kv_head, cfg.n_embd)
@@ -770,10 +817,10 @@ def provision_model(config, device, seed):
     return model
 
 
-def _load_runtime_checkpoint(spec, device, *, validate_config=None):
-    from nanochat.checkpoint_manager import build_model, checkpoint_dir_of
+@contextmanager
+def _checkpoint_snapshot(spec):
+    from nanochat.checkpoint_manager import checkpoint_dir_of
     from nanochat.common import get_base_dir
-    from nanochat.gpt import GPTConfig
 
     stage, separator, rest = spec.partition(":")
     tag, _, step_string = rest.rpartition(":")
@@ -792,25 +839,83 @@ def _load_runtime_checkpoint(spec, device, *, validate_config=None):
     metadata_step = metadata.get("step")
     if stage == "rl" and "step" not in metadata and terminal.get("stage") == "rl" and terminal.get("model_tag") == tag:
         metadata_step = terminal.get("step")
-    config_keys = set(metadata["model_config"])
-    config_fields = set(GPTConfig.__dataclass_fields__)
-    legacy_defaults = {"window_pattern", "mlp_type", "shared_depth", "mid_depth_read", "full_depth_cycle", "laplacian_heads"}
-    if (type(metadata_step) is not int or metadata_step != step
-            or not config_fields - legacy_defaults <= config_keys <= config_fields):
+    if type(metadata_step) is not int or metadata_step != step:
         raise ValueError("checkpoint step/config is inconsistent or not fully resolved")
-    if validate_config is not None:
-        validate_config(metadata["model_config"])
-    digests = {"meta_sha256": sha256(meta_bytes).hexdigest(),
-               "model_sha256": sha256_file(model_path),
-               "tokenizer_sha256": sha256_file(inputs["tokenizer_sha256"])}
-    with redirect_stdout(sys.stderr):
-        model, tokenizer, _ = build_model(root, step, device, phase="eval")
-    if _input_identities(inputs) != identities:
-        raise ValueError("Checkpoint or tokenizer changed while sealing the loaded graph")
-    checkpoint = {"stage": stage, "tag": tag, "step": step, **digests,
+    config = metadata["model_config"]
+    cfg = _checkpoint_model_config(config)
+    checkpoint = {"stage": stage, "tag": tag, "step": step, "meta_sha256": sha256(meta_bytes).hexdigest(),
                   "compute_ledger": metadata.get("compute_ledger"),
                   "layout": {key: metadata.get(key) for key in ("max_seq_len", "batch_size", "device_batch_size", "total_batch_size")}}
+    yield root, config, cfg, inputs, checkpoint
+    if _input_identities(inputs) != identities:
+        raise ValueError("Checkpoint or tokenizer changed while sealing the loaded graph")
+
+
+def _checkpoint_digests(checkpoint, *, model_sha256, tokenizer_sha256, expected):
+    digests = {"meta_sha256": checkpoint["meta_sha256"], "model_sha256": model_sha256,
+               "tokenizer_sha256": tokenizer_sha256}
+    if expected is not None and digests != expected:
+        raise ValueError("Checkpoint or tokenizer digest differs from the expected pins")
+    checkpoint.update(digests)
+
+
+def _load_runtime_checkpoint(spec, device, *, validate_config=None, expected_digests=None):
+    from nanochat.checkpoint_manager import build_model
+
+    with _checkpoint_snapshot(spec) as (root, config, cfg, paths, checkpoint):
+        if validate_config is not None:
+            validate_config(config)
+        _checkpoint_digests(checkpoint, model_sha256=sha256_file(paths["model_sha256"]),
+                            tokenizer_sha256=sha256_file(paths["tokenizer_sha256"]), expected=expected_digests)
+        with redirect_stdout(sys.stderr):
+            model, tokenizer, _ = build_model(root, checkpoint["step"], device, phase="eval")
+    if asdict(model.config) != asdict(cfg):
+        raise ValueError("Loaded graph differs from the recorded checkpoint configuration")
     return model, tokenizer, checkpoint
+
+
+def _assign_checkpoint_weights(stream, config, device):
+    """Materialize only saved parameters and regenerate the nonpersistent rotary cache."""
+    import torch
+    from nanochat.checkpoint_manager import _patch_missing_keys
+    from nanochat.gpt import COMPUTE_DTYPE, GPT, _validate_qk_scale
+
+    # Strict assign skips init_weights, so enforce the same materialized dtype check.
+    _validate_qk_scale(config.qk_scale, COMPUTE_DTYPE)
+
+    stream.seek(0)
+    weights = torch.load(stream, map_location=device, weights_only=True)
+    weights = {key.removeprefix("_orig_mod."): value.float() if device.type in {"cpu", "mps"} and value.dtype == torch.bfloat16
+               else value for key, value in weights.items()}
+    with torch.device(device):
+        _patch_missing_keys(weights, config)
+    with torch.device("meta"):
+        model = GPT(config)
+    model.load_state_dict(weights, strict=True, assign=True)
+    if config.rope_base is not None:
+        model.cos, model.sin = model._precompute_rotary_embeddings(model.rotary_seq_len, config.n_embd // config.n_head)
+    return model.eval()
+
+
+def _load_pinned_diagnostic_checkpoint(spec, device, *, expected_digests):
+    import pickle
+    from nanochat.tokenizer import RustBPETokenizer
+
+    if expected_digests is None:
+        raise ValueError("diagnostic checkpoints require explicit digest pins")
+
+    with _checkpoint_snapshot(spec) as (_, _, cfg, paths, checkpoint):
+        with _stable_file(paths["tokenizer_sha256"]) as stream:
+            tokenizer_bytes = stream.read()
+        with _stable_file(paths["model_sha256"]) as weights:
+            _checkpoint_digests(checkpoint, model_sha256=_stream_sha256(weights),
+                                tokenizer_sha256=sha256(tokenizer_bytes).hexdigest(), expected=expected_digests)
+            tokenizer = RustBPETokenizer(pickle.loads(tokenizer_bytes), "<|bos|>")
+            if tokenizer.get_vocab_size() != cfg.vocab_size:
+                raise ValueError("Tokenizer vocabulary size does not match checkpoint configuration")
+            with redirect_stdout(sys.stderr):
+                model = _assign_checkpoint_weights(weights, cfg, device)
+    return model, checkpoint
 
 
 def _run(args):

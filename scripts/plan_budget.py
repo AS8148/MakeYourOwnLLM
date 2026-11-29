@@ -91,6 +91,26 @@ def describe(model):
 # -----------------------------------------------------------------------------
 # Costing a plan
 
+def _resolve_counts(stage):
+    """Normalize the plan's whole counts once for both costing and trainer flags."""
+    if stage.get("stage") == "rl":  # The fixed RL CLI accepts float token budgets.
+        return stage
+    resolved = {}
+    for field in ("steps", "batch_size"):
+        if field not in stage:
+            continue
+        value = stage[field]
+        if field == "batch_size" and value is None:
+            continue  # An unspecified batch takes the stage's default.
+        if type(value) is int:
+            continue
+        if type(value) is not float or not value.is_integer():
+            label = f"{stage['model']} {stage.get('stage', 'pretraining')}"
+            raise ValueError(f"{label} {field} must be an integer count; got {value!r}")
+        resolved[field] = int(value)
+    return stage | resolved if resolved else stage
+
+
 def stage_cost(stage, model):
     """(description, FLOPs) of one training stage."""
     kind = stage.get("stage", "pretraining")
@@ -99,7 +119,10 @@ def stage_cost(stage, model):
         what = f"{math_tokens:.3g} math + {code_tokens:.3g} code RL tokens"
         return what, (math_tokens + code_tokens) * rl.COST_PER_TOKEN * model.estimate_flops()
     if "steps" in stage:
-        batch, seq_len = stage.get("batch_size", SFT_BATCH_SIZE), model.config.sequence_len
+        batch = stage.get("batch_size")
+        if batch is None:
+            batch = SFT_BATCH_SIZE
+        seq_len = model.config.sequence_len
         tokens = stage["steps"] * batch * seq_len
         what = f"{stage['steps']} steps x {batch} x {seq_len} tokens"
     elif "tokens_per_param" in stage:
@@ -117,11 +140,12 @@ def stage_term(stage):
 
 
 def cost(plan, budget=TOTAL_BUDGET_FLOPS):
+    stages = [_resolve_counts(stage) for stage in plan.get("train", [])]
     models = {name: build_model(spec) for name, spec in plan["models"].items()}
     rows = [] # (part, label, description, flops)
     stage_flops = {} # index in plan["train"] -> FLOPs
     fill = None
-    for i, stage in enumerate(plan.get("train", [])):
+    for i, stage in enumerate(stages):
         if stage.get("fill"):
             fill = i
             continue
@@ -134,7 +158,7 @@ def cost(plan, budget=TOTAL_BUDGET_FLOPS):
         what = "" if "flops" in source else f"2 x {source['params']:.3g} params x {source['tokens']:.3g} tokens"
         data_rows.append(("C_data", source.get("source", "data"), what, flops))
     if fill is not None: # pretraining that uses whatever is left
-        stage = plan["train"][fill]
+        stage = stages[fill]
         model = models[stage["model"]]
         left = max(0.0, budget - sum(r[3] for r in rows))
         stage_flops[fill] = left
@@ -143,7 +167,7 @@ def cost(plan, budget=TOTAL_BUDGET_FLOPS):
         rows.insert(0, (stage_term(stage), f"{stage['model']} {stage.get('stage', 'pretraining')} (fill)", what, left))
     total = sum(r[3] for r in rows)
     return {"models": models, "rows": rows, "data_rows": data_rows, "total": total, "budget": budget,
-            "stage_flops": [(stage, stage_flops[i]) for i, stage in enumerate(plan.get("train", []))],
+            "stage_flops": [(stage, stage_flops[i]) for i, stage in enumerate(stages)],
             "within": total <= budget * (1 + BUDGET_TOLERANCE)}
 
 
