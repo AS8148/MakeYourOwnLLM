@@ -44,8 +44,9 @@ CONFIG = ROOT / "configs/data/focused.json"
 LOCK = ROOT / "configs/data/focused.lock.json"
 MIXTURE = ROOT / "configs/mixtures/focused.json"
 FIFTH_ALIAS = "fineweb_long_horizon_five"
-FIFTH_ACCEPTANCE = "f8f11eff9d2e90f42c0b70378e356c2f35fa5473d9f956dabbb5480557e701b5"
-FIFTH_COORDINATES = "2b4ed4a9e3c8115a9f7b81f267eb8c550b0b8b86cefcf4302ab16eee57561226"
+FIFTH_SPEC = {"registry": "fineweb", "num_shards": 5}
+FIFTH_DESCRIPTOR = ROOT / "configs/data/fineweb_long_horizon_five.holdout.json"
+FIFTH_COORDINATES = ROOT / "configs/data/fineweb_long_horizon_five.holdout.coordinates.json"
 FIFTH_RAW = "c862bb4620c4a8037872b753e4520abdf2ec01a627bd9cab375f946cf7d21208"
 FIFTH_URL = "https://huggingface.co/api/datasets/HuggingFaceFW/fineweb/parquet/sample-10BT/train/4.parquet"
 FILTER_PREFIX = "exclude_for_"
@@ -336,36 +337,32 @@ def _panel_summary(rows, weights):
             "focused_fetch_weight_of_represented_aliases": sum(weights.get(alias, 0) for alias in aliases)}
 
 
-def _fifth_evidence(base, focused):
-    acceptance_path = base / "physical-acceptance.json"
-    coordinates_path = base / "fifth-body-cross-shard" / "coordinates.json"
-    _pin(acceptance_path, FIFTH_ACCEPTANCE)
-    _pin(coordinates_path, FIFTH_COORDINATES)
-    acceptance = _json(acceptance_path)
-    prefix = acceptance["canonical_unchanged"]
-    _require(prefix["fingerprint"] == focused["sources"]["pretrain"]["fineweb"], "optional acceptance used a different canonical prefix")
-    _pin(base / "data" / FIFTH_ALIAS / "manifest.json", acceptance["manifest_sha256"])
+def _fifth_evidence(focused):
+    descriptor = _json(FIFTH_DESCRIPTOR)
+    _require(descriptor["canonical_fingerprint"] == focused["sources"]["pretrain"]["fineweb"],
+             "optional acceptance used a different canonical prefix")
+    _pin(FIFTH_COORDINATES, descriptor["coordinates_sha256"])
     # Drop all witnessed shared selected-body matches, including uncertain or
     # boilerplate hits; this is a conservative scoped guard, not semantic dedup.
-    witnesses = {append for _, _, hits in _json(coordinates_path) for append, _ in hits}
-    # Cross-check the accepted exact-prefix seam against the active manifest.
-    physical = acceptance["stock_physical"]
-    canonical_rows = physical["canonical_train"]
-    _require(all(canonical_rows <= i < canonical_rows + physical["append_rows"] for i in witnesses),
+    witnesses = {append for _, _, hits in _json(FIFTH_COORDINATES) for append, _ in hits}
+    canonical_rows = descriptor["append_starts_at"]
+    train_rows = descriptor["counts"]["train"]
+    _require(0 < canonical_rows < train_rows and all(canonical_rows <= i < train_rows for i in witnesses),
              "known body-witness append ordinal out of bounds")
-    return acceptance, canonical_rows, witnesses
+    return descriptor, canonical_rows, witnesses
 
 
 def _optional_fifth(base, count, seed, tokenizer, focused):
-    acceptance, canonical_rows, witnesses = _fifth_evidence(base, focused)
-    manifest, records = _samples(base, FIFTH_ALIAS, acceptance["fingerprint"],
-                                 {"registry": "fineweb", "num_shards": 5}, "train", count, seed,
+    descriptor, canonical_rows, witnesses = _fifth_evidence(focused)
+    # _samples uses _source to bind the ordered logical outputs, not built_at.
+    manifest, records = _samples(base, FIFTH_ALIAS, descriptor["fingerprint"], FIFTH_SPEC, "train", count, seed,
                                  tokenizer, low=canonical_rows, skip=witnesses, authenticate=True)
-    _require(manifest["counts"] == acceptance["counts"], "optional acceptance count mismatch")
+    _require(manifest["counts"] == descriptor["counts"], "optional acceptance count mismatch")
     return records, {"base": str(base), "fingerprint": manifest["fingerprint"], "append_starts_at": canonical_rows,
                      "known_body_witness_append_rows": len(witnesses), "sampled_known_body_rows_skipped": min(
                          count, manifest["counts"]["train"] - canonical_rows) - len(records),
-                     "acceptance_sha256": FIFTH_ACCEPTANCE, "coordinates_sha256": FIFTH_COORDINATES}
+                     "acceptance_sha256": descriptor["acceptance_sha256"],
+                     "coordinates_sha256": descriptor["coordinates_sha256"]}
 
 
 def profile(base, samples, seed, fifth_base=None):
@@ -598,9 +595,12 @@ def _profile_sources(doc, lock):
     optional = doc["optional_fifth"]
     if optional is not None:
         fifth_base = Path(optional["base"]).resolve(strict=True)
-        acceptance, seam, witnesses = _fifth_evidence(fifth_base, lock)
-        _require(optional["fingerprint"] == acceptance["fingerprint"], "optional source fingerprint mismatch")
-        sources[FIFTH_ALIAS] = (fifth_base, acceptance["fingerprint"])
+        descriptor, seam, witnesses = _fifth_evidence(lock)
+        fingerprint = descriptor["fingerprint"]
+        _require(optional["fingerprint"] == fingerprint, "optional source fingerprint mismatch")
+        manifest, optional_files, optional_sizes = _source(fifth_base, FIFTH_ALIAS, fingerprint, FIFTH_SPEC)
+        _require(manifest["counts"] == descriptor["counts"], "optional acceptance count mismatch")
+        sources[FIFTH_ALIAS] = (fifth_base, fingerprint)
     groups = defaultdict(lambda: defaultdict(dict))
     for i, row in enumerate(doc["records"]):
         alias, rel, ordinal = row["alias"], row["file"], row["row"]
@@ -608,15 +608,13 @@ def _profile_sources(doc, lock):
                  "invalid or duplicate sampled source locator")
         groups[alias][rel][ordinal] = row
     if optional is not None and FIFTH_ALIAS in groups:
-        extra_base, fingerprint = sources[FIFTH_ALIAS]
-        _, files, sizes = _source(extra_base, FIFTH_ALIAS, fingerprint)
         start = 0
-        for rel in sorted(r for r in files if r.startswith("train/")):
+        for rel in sorted(r for r in optional_files if r.startswith("train/")):
             for i, row in groups[FIFTH_ALIAS].get(rel, {}).items():
                 _require(i + start == row["ordinal"] and i + start >= seam and i + start not in witnesses,
                          "optional Web candidate is outside the accepted append or has a known body match")
-            start += sizes[rel]
-        _require(not (groups[FIFTH_ALIAS].keys() - {r for r in files if r.startswith("train/")}),
+            start += optional_sizes[rel]
+        _require(not (groups[FIFTH_ALIAS].keys() - {r for r in optional_files if r.startswith("train/")}),
                  "optional Web candidates must come from append training files")
     return sources, groups
 

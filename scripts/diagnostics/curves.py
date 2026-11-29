@@ -1,19 +1,20 @@
 """Measure pretraining loss on fixed held-out data, separately from official scoring and launch checks."""
 
 from bisect import bisect_left
-from contextlib import closing, contextmanager, redirect_stdout
+from contextlib import closing, redirect_stdout
+from dataclasses import asdict
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import pickle
-import stat
 import sys
 
 from .decision import (_artifact_object, _hashed_object, _pinned_bytes, _pinned_receipt, _receipt,
-                       _stat_identity, _stream_sha256, _unique_object, checkpoint_id, count, digest, require, text)
+                       _stream_sha256, _unique_object, checkpoint_id, count, digest, require, text)
 from .release import SEAL_SHA256
+from .runtime import _assign_checkpoint_weights, _checked_identity, _checkpoint_model_config, _stable_file
 
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -47,23 +48,6 @@ def _cache():
     cache = Path(value).resolve(strict=True)
     require(cache.is_dir(), "NANOCHAT_BASE_DIR must be an existing directory")
     return cache
-
-
-def _checked_identity(path):
-    info = path.stat()
-    require(stat.S_ISREG(info.st_mode), f"expected regular file: {path}")
-    return _stat_identity(info)
-
-
-@contextmanager
-def _stable_file(path):
-    resolved = path.resolve(strict=True)
-    identity = _checked_identity(resolved)
-    with path.open("rb") as stream:
-        require(_stat_identity(os.fstat(stream.fileno())) == identity, f"file changed while opening: {path}")
-        yield stream
-        require(_stat_identity(os.fstat(stream.fileno())) == identity and _checked_identity(path) == identity
-                and path.resolve(strict=True) == resolved, f"file changed while reading: {path}")
 
 
 def _file_snapshot(path):
@@ -205,7 +189,7 @@ def _freeze_command(args):
 
 def _point(cache, slot, evidence, mixture, fingerprints, rates):
     import torch
-    from nanochat.gpt import GPT, GPTConfig
+    from nanochat.gpt import GPT
 
     step, tag, run = slot["step"], slot["tag"], slot["run_id"]
     ident = f"base:{tag}:{step}"
@@ -230,7 +214,8 @@ def _point(cache, slot, evidence, mixture, fingerprints, rates):
             and not record.get("init_from") and not saved.get("init_from"), f"checkpoint identity differs: {ident}")
     require(record["data"]["pretrain"] == fingerprints and record["mixture"] == metadata["mixture"] == mixture,
             f"checkpoint data do not match locked focused pretraining: {ident}")
-    config = metadata["model_config"]
+    cfg = _checkpoint_model_config(metadata["model_config"])
+    config = asdict(cfg)
     require(config["vocab_size"] == evidence["vocab_size"]
             and _positive(config["sequence_len"]) and metadata["max_seq_len"] == config["sequence_len"]
             and evidence["geometry"]["sequence_length"] <= config["sequence_len"], f"tokenizer/context differs: {ident}")
@@ -254,7 +239,7 @@ def _point(cache, slot, evidence, mixture, fingerprints, rates):
     config_key = json.dumps(config, sort_keys=True)
     if config_key not in rates:
         with torch.device("meta"):
-            rates[config_key] = GPT(GPTConfig(**config)).estimate_flops()
+            rates[config_key] = GPT(cfg).estimate_flops()
     rate = rates[config_key]
     require(_positive(rate), f"checkpoint estimator did not yield integer FLOPs: {ident}")
     charged, planned_charge = rate * record["tokens"], rate * total_batch * planned
@@ -295,26 +280,12 @@ def _score_model(model, packed, streams):
 
 
 def _load_model(path, pin, config, device):
-    import torch
-    from nanochat.checkpoint_manager import _patch_missing_keys
-    from nanochat.gpt import GPT, GPTConfig
-
+    config = _checkpoint_model_config(config)
     # Use one open file for both hashing and loading so a path change cannot swap the bytes.
     require(path.resolve(strict=True) == path, f"checkpoint no longer resolves to its native cache path: {path}")
     with _stable_file(path) as stream:
         require(_stream_sha256(stream) == pin, f"checkpoint weights digest mismatch: {path}")
-        stream.seek(0)
-        weights = torch.load(stream, map_location=device, weights_only=True)
-    config = GPTConfig(**config)
-    weights = {key.removeprefix("_orig_mod."): value.float() if device.type in {"cpu", "mps"} and value.dtype == torch.bfloat16
-               else value for key, value in weights.items()}
-    _patch_missing_keys(weights, config)
-    with torch.device("meta"):
-        model = GPT(config)
-    model.load_state_dict(weights, strict=True, assign=True)
-    # The checkpoint supplies the weights; only the nonpersistent rotary buffers need initialization.
-    model.cos, model.sin = model._precompute_rotary_embeddings(model.rotary_seq_len, config.n_embd // config.n_head)
-    return model.eval()
+        return _assign_checkpoint_weights(stream, config, device)
 
 
 def _evaluate(path, pin, config, device, packed, streams):

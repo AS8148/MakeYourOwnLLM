@@ -1,5 +1,6 @@
 """Opt-in PT/SFT boundary receipts and native stdout analysis."""
 
+import argparse
 import hashlib
 import json
 import math
@@ -21,27 +22,60 @@ def add_training_arguments(parser):
     parser.add_argument("--telemetry-steps", type=int, default=20, help="Consecutive attempts to sample (1–200)")
     parser.add_argument("--telemetry-update-elements", type=int, default=0,
                         help="Probe this many prefix elements of the first optimizer tensor per group on rank zero (0–4096)")
+    parser.add_argument("--telemetry-gradient-names", default=argparse.SUPPRESS,
+                        help="Record rank-zero accumulated unscaled gradients for exact comma-separated parameter names (requires --telemetry)")
     parser.add_argument("--consumed-receipts", help="Write rank-local used-batch receipts at saved checkpoint boundaries")
     parser.add_argument("--diagnostics-run-id", help="Bind measured telemetry and consumed batches to this run ID without enabling external logging")
     parser.add_argument("--consumed-max-steps", type=int, default=200, help="Bound consumed receipt recording to this many steps")
 
 
-def open_training_telemetry(args, *, stage, start_index, optimizer, device, rank, world_size,
+def _resolve_gradient_parameters(model, selector):
+    names = selector.split(",")
+    if any(not name or any(c.isspace() for c in name) for name in names) or len(set(names)) != len(names):
+        raise ValueError("--telemetry-gradient-names requires unique, nonempty exact names separated by commas")
+    parameters = dict(model.named_parameters())
+    unknown = [name for name in names if name not in parameters]
+    if unknown:
+        raise ValueError(f"--telemetry-gradient-names has unknown model parameters: {', '.join(unknown)}")
+
+    block_sources = getattr(model, "block_sources", ())
+    selected = []
+    for name in names:
+        param = parameters[name]
+        owner, visits = None, None
+        slot = re.fullmatch(r"transformer\.h\.(\d+)\.(.+)", name)
+        if block_sources and slot:
+            owner, suffix = int(slot[1]), slot[2]
+            # GPT shares large projections, not the gates attached to a logical slot.
+            visits = (
+                [i for i, source in enumerate(block_sources) if source == owner]
+                if suffix.startswith(("attn.c_", "mlp.")) else [owner]
+            )
+        selected.append((param, {"name": name, "elements": param.numel(), "shape": tuple(param.shape),
+                                 "physical_owner_layer": owner, "logical_layers": visits}))
+    return selected
+
+
+def open_training_telemetry(args, *, stage, start_index, optimizer, model, device, rank, world_size,
                             dtype, checkpoint_tag, loss_contract, resumed_from_step=None):
+    selector = getattr(args, "telemetry_gradient_names", None)
     if args.telemetry is None:
+        if selector is not None:
+            raise ValueError("--telemetry-gradient-names requires --telemetry")
         return None
     if not (args.telemetry_start >= 0 and 1 <= args.telemetry_steps <= 200
             and 0 <= args.telemetry_update_elements <= 4096):
         raise ValueError("Invalid telemetry window or update sample size")
     if args.telemetry_start + args.telemetry_steps <= start_index:
         raise ValueError("Telemetry window ends before the training loop starts")
+    selected = _resolve_gradient_parameters(model, selector) if selector is not None else ()
     return _TrainingTelemetry(args, stage, start_index, optimizer, device, rank, world_size,
-                              dtype, checkpoint_tag, loss_contract, resumed_from_step)
+                              dtype, checkpoint_tag, loss_contract, resumed_from_step, selected)
 
 
 class _TrainingTelemetry:
     def __init__(self, args, stage, start_index, optimizer, device, rank, world_size, dtype,
-                 checkpoint_tag, loss_contract, resumed_from_step):
+                 checkpoint_tag, loss_contract, resumed_from_step, selected):
         import torch
 
         self.torch = torch
@@ -66,8 +100,11 @@ class _TrainingTelemetry:
         self.cuda = device.type == "cuda"
         self.optimizer = optimizer
         self.start = args.telemetry_start
+        self.metrics_dtype = torch.float32 if device.type == "mps" else torch.float64
         self.stop = self.start + args.telemetry_steps
         self.update_elements = args.telemetry_update_elements if rank == 0 else 0
+        self.gradient_parameters = selected if rank == 0 else ()
+        self.named_gradient_sample = None
         self.completed = 0
         self.loss_contract = loss_contract
         self.initial_index = start_index
@@ -104,6 +141,7 @@ class _TrainingTelemetry:
         self.events = {}
         self.host = Counter()
         self.updates = []
+        self.named_gradient_sample = None
         self._phase_start = None
         return True
 
@@ -121,13 +159,71 @@ class _TrainingTelemetry:
 
     def loss(self, mean, targets):
         if self.loss_contract == "all_next_tokens":
-            self.loss_parts.append((mean.detach() * targets.numel(), targets.numel()))
+            n = targets.numel()
+            self.loss_parts.append((mean.detach().to(self.metrics_dtype) * n, n))
         elif self.loss_contract == "cross_entropy_ignore_minus_one":
             n = (targets != -1).sum()
             # A mean over zero targets is NaN; its token-sum contribution is exactly zero.
-            self.loss_parts.append(((mean.detach() * n).masked_fill(n == 0, 0), n))
+            self.loss_parts.append(((mean.detach().to(self.metrics_dtype) * n).masked_fill(n == 0, 0), n))
+
+    def _l2(self, values):
+        torch = self.torch
+        if self.device.type != "mps" or not values.numel():
+            return torch.linalg.vector_norm(values, dtype=self.metrics_dtype)
+        # MPS has no FP64. Scale before squaring so representable norms
+        # neither overflow nor underflow solely due to the reduction.
+        values = values.float()
+        scale = values.abs().amax()
+        scale = torch.where(scale == 0, 1.0, scale)
+        return torch.linalg.vector_norm(values / scale) * scale
+
+    def _capture_named_gradients(self):
+        # Only keep reduced scalars, never a view of the gradients after optimizer.step().
+        torch = self.torch
+        present, norms, counts = [], [], []
+        for param, _ in self.gradient_parameters:
+            grad = param.grad
+            present.append(grad is not None)
+            if grad is not None:
+                grad = grad.detach()
+                norms.append(self._l2(grad))
+                counts.extend((grad.isfinite().sum(), grad.count_nonzero()))
+        if not norms:
+            self.named_gradient_sample = (present, None, None)
+            return
+        norms = torch.stack(norms)
+        counts = torch.stack(counts).reshape(-1, 2)
+        if self.device.type != "mps":
+            # Pack exact integer counts and norms into one host transfer at finish().
+            norms = torch.cat((norms[:, None], counts), dim=1)
+            counts = None
+        self.named_gradient_sample = (present, norms, counts)
+
+    def _named_gradient_stats(self):
+        present, norms, counts = self.named_gradient_sample
+        values = iter(())
+        if norms is not None:
+            values = iter(norms.tolist())
+            if counts is not None:
+                values = ((norm, *pair) for norm, pair in zip(values, counts.tolist()))
+        rows = []
+        for (_, metadata), has_gradient in zip(self.gradient_parameters, present):
+            row = {**metadata, "grad_absent": not has_gradient}
+            norm, nonfinite, zero = None, None, None
+            if has_gradient:
+                norm, finite, nonzero = next(values)
+                norm = _finite(norm)
+                nonfinite = metadata["elements"] - int(finite)
+                zero = metadata["elements"] - int(nonzero)
+            row.update(rank_local_pre_reduce_grad_l2=norm, grad_nonfinite_elements=nonfinite,
+                       grad_zero_elements=zero)
+            rows.append(row)
+        return rows
 
     def before_update(self):
+        if self.gradient_parameters:
+            # Training calls this after accumulation and optional unscale, before optimizer reduction.
+            self._capture_named_gradients()
         if not self.update_elements:
             return
         torch = self.torch
@@ -141,22 +237,23 @@ class _TrainingTelemetry:
             grad = group["params"][0].grad
             grad_values = None
             if grad is not None and grad.is_contiguous():
-                g = grad.detach().view(-1)[:p.numel()].float()
-                grad_values = torch.stack((g.norm(), (~g.isfinite()).sum(), (g == 0).sum()))
-            self.updates.append((i, p, p.to(dtype=torch.float32, copy=True), grad is None, grad_values))
+                g = grad.detach().view(-1)[:p.numel()]
+                grad_values = torch.stack((self._l2(g), (~g.isfinite()).sum(), (g == 0).sum()))
+            self.updates.append((i, p, p.to(dtype=self.metrics_dtype, copy=True), grad is None, grad_values))
 
     def _update_stats(self):
         if not self.updates:
             return []
         torch = self.torch
         values = torch.stack([
-            torch.cat((torch.stack((before.norm(), (p.float() - before).norm())),
+            torch.cat((torch.stack((self._l2(before), self._l2(p - before))),
                        grad if grad is not None else before.new_full((3,), float("nan"))))
             for _, p, before, _, grad in self.updates
         ]).tolist()
         return [
             {"group": i, "elements": p.numel(), "tensor_selector": "first parameter contiguous prefix",
-             "weight_l2": _finite(w), "delta_l2": _finite(d), "delta_over_weight_l2": _finite(d / w) if w else None,
+             "weight_l2": _finite(w), "delta_l2": _finite(d),
+             "delta_over_weight_l2": _finite(d / w) if w and math.isfinite(w) else None,
              "grad_absent": absent, "rank_local_pre_reduce_grad_l2": _finite(g),
              "grad_nonfinite_elements": int(nf) if math.isfinite(nf) else None,
              "grad_zero_elements": int(z) if math.isfinite(z) else None}
@@ -259,9 +356,12 @@ class _TrainingTelemetry:
                    "cuda_memory_bytes_rank_max": None if memory is None else dict(zip(
                        ("allocated", "reserved", "process_peak_allocated", "process_peak_reserved"),
                        (int(max(r[i] for r in readings)) for i in range(len(timing), len(timing) + 4))))}
+        if self.gradient_parameters:
+            row["rank_zero_named_gradients"] = self._named_gradient_stats()
         self._write(row)
 
     def close(self):
+        self.named_gradient_sample = None
         if self.hook is not None:
             self.hook.remove()
             self.hook = None

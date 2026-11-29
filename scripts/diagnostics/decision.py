@@ -510,23 +510,23 @@ SCORER_LAYOUT_PREFIX = "CS433_SCORER_LAYOUT "
 SCORER_LAYOUT_SCOPE = "operator_reviewed_launcher_pre_exec"
 
 
-def _launcher_policy(path, pin, *, label="development launcher"):
+def _launcher_policy(path, pin):
     """Verify the operator-reviewed launch prefix, not its isolation or ancillary assets."""
     require(path.is_absolute() and path == path.resolve(strict=True) and path.is_file(),
-            f"{label} policy must be an absolute regular file without symlinks")
-    policy = _pinned_receipt(path, pin, kind=f"{label} policy")
-    require(policy.keys() == {"argv_prefix", "executable_sha256"}, f"invalid {label} policy fields")
+            "development launcher policy must be an absolute regular file without symlinks")
+    policy = _pinned_receipt(path, pin, kind="development launcher policy")
+    require(policy.keys() == {"argv_prefix", "executable_sha256"}, "invalid development launcher policy fields")
     prefix = policy["argv_prefix"]
     require(isinstance(prefix, list) and bool(prefix)
             and all(isinstance(arg, str) and "\0" not in arg and arg != "--" for arg in prefix),
-            f"{label} policy requires a literal argv prefix without the -- delimiter")
+            "development launcher policy requires a literal argv prefix without the -- delimiter")
     executable = Path(prefix[0])
     require(executable.is_absolute() and executable == executable.resolve(strict=True)
             and executable.is_file() and os.access(executable, os.X_OK),
-            f"{label} executable must be an absolute executable file without symlinks")
+            "development launcher executable must be an absolute executable file without symlinks")
     executable_pin = policy["executable_sha256"]
     require(digest(executable_pin) and _stable_sha256(executable)[0] == executable_pin,
-            f"{label} executable digest mismatch")
+            "development launcher executable digest mismatch")
     return {"path": str(path), "sha256": pin, **policy}
 
 
@@ -1605,19 +1605,29 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
     update_observations = []
     if telemetry.get("scope") == "measured" and telemetry.get("source_revision") == source_revision:
         for point in telemetry.get("steps", []):
-            observed = [("observed_update_overflow", None)] if point.get("overflow") is True else []
+            observed = [("observed_update_overflow", {"group": None})] if point.get("overflow") is True else []
             for sample in point.get("rank_zero_tensor_samples", []):
                 nonfinite = sample.get("grad_nonfinite_elements")
                 if count(nonfinite) and nonfinite > 0:
-                    observed.append(("observed_sampled_nonfinite_gradient", sample["group"]))
+                    observed.append(("observed_sampled_nonfinite_gradient", {"group": sample["group"]}))
                 # D03 reports a null norm when a sampled delta's L2 reduction
                 # is nonfinite. That alone doesn't identify nonfinite parameters.
                 if count(sample.get("elements")) and sample["elements"] > 0 and "delta_l2" in sample and sample["delta_l2"] is None:
-                    observed.append(("observed_sampled_nonfinite_update_norm", sample["group"]))
-            for finding, group in observed:
+                    observed.append(("observed_sampled_nonfinite_update_norm", {"group": sample["group"]}))
+            named_gradients = point.get("rank_zero_named_gradients", [])
+            if named_gradients and telemetry_id == ident:
+                require(telemetry.get("source_run_id") == telemetry_origin_run
+                        and telemetry["run_id"] == telemetry_origin_run and point.get("run_id") == telemetry_origin_run,
+                        "D03 named terminal telemetry run differs from the bound training run")
+            for sample in named_gradients:
+                nonfinite = sample.get("grad_nonfinite_elements")
+                if count(nonfinite) and nonfinite > 0:
+                    require(text(sample.get("name")), "D03 named nonfinite gradient lacks a physical parameter name")
+                    observed.append(("observed_sampled_nonfinite_gradient", {"name": sample["name"]}))
+            for finding, parameter in observed:
                 findings.append(finding)
                 update_observations.append({"finding": finding, "checkpoint_id": telemetry_id,
-                                            "loop_index": point["loop_index"], "group": group})
+                                            "loop_index": point["loop_index"], **parameter})
     # Missing telemetry or credit limits claims and spending without automatically vetoing the score.
     selection_needs = {"legal", "reproducible", "selected_path_admitted", "runtime", "replay",
                        "runtime_checkpoint_binding", "runtime_metadata_binding", "replay_checkpoint_binding", "replay_lineage_binding",
@@ -1647,7 +1657,7 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
 
 
 _RECORDER_FLAGS = {"diagnostics_run_id", "telemetry", "telemetry_start", "telemetry_steps", "telemetry_update_elements",
-                   "consumed_receipts", "consumed_max_steps", "consumed_terminal_only", "save_every"}
+                   "telemetry_gradient_names", "consumed_receipts", "consumed_max_steps", "consumed_terminal_only", "save_every"}
 _MATERIAL_MACRO_DELTA = .01
 
 
@@ -2206,7 +2216,7 @@ def _next_experiment(records, focus, exposures=()):
                     if stages == {"sft"} else
                     "Choose any follow-up for the stage that actually shows the symptom.")
         return {"branch": "update_instability", "observations": observations,
-                "action": "Check sampled groups, target loss and scaler calls at the affected stage boundary; "
+                "action": "Check sampled parameters or groups, target loss and scaler calls at the affected stage boundary; "
                           "the observation is not proof of a score cause. " + contrast}
     if "trace_test_assertion_failure" in findings:
         return {"branch": "code_test_contract_regression", "action": "Inspect matched failed assertions by requested API and edge-case stratum; hold framing and extraction fixed while testing targeted correctness coverage."}

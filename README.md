@@ -385,7 +385,8 @@ Build the pilot sources and train the fixed tokenizer (§5.2) before running the
 ```bash
 python -m scripts.data_audit pretrain --config configs/data/audit_pilot.json --sources audit_finemath
 python -m scripts.data_audit sft --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp
-python -m scripts.data_audit built --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp --output audit-built.json
+mkdir -p results
+python -m scripts.data_audit built --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp --output results/audit-built.json
 ```
 
 Use `--base-dir` to override `$NANOCHAT_BASE_DIR` (default: `~/.cache/nanochat`) and
@@ -435,7 +436,10 @@ the premises don't determine an answer. Both aliases apply the same guarded elec
 proven contradictions. The complement can still contain unverified answers.
 The fixed tokenizer, released evaluation and fixed RL sets are unchanged.
 
-For a fresh cache, activate the project environment at the root of the tagged checkout.
+To reproduce this data lock, use CPython 3.10. The CodeParrot election records AST and
+token encodings that can differ across Python versions. Set up the environment from
+the tagged checkout with `uv sync --locked --python 3.10 --extra gpu`, or use
+`--extra cpu` for a CPU-only installation, then activate it.
 Set `NANOCHAT_BASE_DIR` to an empty directory with room for the raw shards, final outputs
 and the stock builder's temporary spill. If unset, it defaults to `~/.cache/nanochat`.
 Data preparation needs network access. Set `HF_TOKEN` if you hit rate limits, and use
@@ -494,9 +498,10 @@ declarations. For a separate byte-level audit of built pretraining and SFT
 payloads and released-suite matches, run:
 
 ```bash
+mkdir -p results
 python -m scripts.data_audit built --config configs/data/focused.json \
   --release-lock configs/data/focused.lock.json \
-  --pretrain-mixture configs/mixtures/focused.json --output focused-built-audit.json
+  --pretrain-mixture configs/mixtures/focused.json --output results/focused-built-audit.json
 ```
 
 `built --release-lock` verifies built artifacts and the pinned tokenizer files.

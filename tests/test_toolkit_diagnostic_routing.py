@@ -40,13 +40,16 @@ class AncestorTelemetryTests(unittest.TestCase):
                                           "status": "ok", "run_id": run, **extra})
         return {"receipt": path.name, "receipt_sha256": decision.sha256(path), "run_id": run}
 
-    def telemetry(self, *, pt=True, run=None, index=2, tag=None, overflow=False, samples=()):
+    def telemetry(self, *, pt=True, run=None, native_run=None, index=2, tag=None, overflow=False, samples=(), named_gradients=()):
         if run is None:
             run = "pt-run" if pt else "sft-run"
         tag = tag or ("pt" if pt else "v9")
+        native_run = run if native_run is None else native_run
         slot = self.slot("telemetry", run, scope="measured", stage="base_train" if pt else "sft",
-                         launch_id="window", source_run_id=run, steps=[{"checkpoint_tag": tag, "loop_index": index,
-                         "overflow": overflow, "rank_zero_tensor_samples": list(samples)}])
+                         launch_id="window", source_run_id=native_run,
+                         steps=[{"checkpoint_tag": tag, "loop_index": index, "run_id": native_run,
+                         "overflow": overflow, "rank_zero_tensor_samples": list(samples),
+                         "rank_zero_named_gradients": list(named_gradients)}])
         if pt:
             slot.update({key: self.parent[key] for key in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")})
         self.trial["evidence"]["telemetry"] = slot
@@ -69,6 +72,42 @@ class AncestorTelemetryTests(unittest.TestCase):
         focus = {"findings": record["findings"], "update_observations": record["update_observations"]}
         self.assertIn("PT evidence", decision._next_experiment([focus], focus)["action"])
         self.assertFalse(record["exclusions"])
+
+    def test_named_only_nonfinite_ancestor_gradient_routes_with_its_physical_name(self):
+        name = "transformer.h.2.attn.c_q.weight"
+        benign = [
+            {"name": "lm_head.weight", "grad_nonfinite_elements": 0, "rank_local_pre_reduce_grad_l2": 1e25},
+            {"name": "transformer.h.2.attn.c_k.weight", "grad_nonfinite_elements": 0, "rank_local_pre_reduce_grad_l2": 0.0},
+            {"name": "transformer.h.2.attn.c_v.weight", "grad_nonfinite_elements": 0, "rank_local_pre_reduce_grad_l2": None},
+        ]
+        self.telemetry(named_gradients=benign)
+        self.assertEqual(self.record()["update_observations"], [])
+        self.telemetry(named_gradients=[*benign, {"name": name, "grad_nonfinite_elements": 1,
+                                                "rank_local_pre_reduce_grad_l2": None}])
+        record = self.record()
+        finding = "observed_sampled_nonfinite_gradient"
+        observations = [{"finding": finding, "checkpoint_id": PT_ID, "loop_index": 2, "name": name}]
+        self.assertIn(finding, record["findings"])
+        self.assertEqual(record["update_observations"], observations)
+        focus = {"findings": record["findings"], "update_observations": record["update_observations"]}
+        route = decision._next_experiment([focus], focus)
+        self.assertEqual(route["branch"], "update_instability")
+        self.assertEqual(route["observations"], observations)
+        self.assertIn("PT evidence", route["action"])
+
+    def test_named_terminal_telemetry_requires_the_native_training_run(self):
+        gradient = [{"name": "lm_head.weight", "grad_nonfinite_elements": 1, "rank_local_pre_reduce_grad_l2": None}]
+        self.telemetry(pt=False, index=1, run="legacy-report-alias", native_run="other-native-run")
+        self.assertEqual(self.record()["update_observations"], [])
+        for run in ("legacy-report-alias", self.trial["run_id"]):
+            with self.subTest(run=run), self.assertRaisesRegex(ValueError, "named terminal telemetry run differs"):
+                self.telemetry(pt=False, index=1, run=run, native_run="other-native-run", named_gradients=gradient)
+                self.record()
+        self.telemetry(pt=False, index=1, named_gradients=gradient)
+        self.assertEqual(self.record()["update_observations"], [
+            {"finding": "observed_sampled_nonfinite_gradient", "checkpoint_id": SFT_ID, "loop_index": 1,
+             "name": "lm_head.weight"},
+        ])
 
     def test_ancestor_requires_correct_run_model_metadata_and_sample_boundary(self):
         for expected, make_slot in (

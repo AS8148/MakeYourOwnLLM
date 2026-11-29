@@ -1,7 +1,6 @@
 """Validate manifests and render commands without training, benchmarking, or network access."""
 
 from copy import deepcopy
-import io
 import json
 import os
 from pathlib import Path
@@ -11,7 +10,7 @@ import sys
 import time
 import unittest
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from scripts import experiment as ex
 from scripts.diagnostics import decision
@@ -31,6 +30,15 @@ def flag(argv, name):
 def write_json(path, value):
     path.write_text(json.dumps(value), encoding="utf-8")
     return ex.sha256(path)
+
+
+def write_built_sources(base, sources):
+    for kind, pins in sources.items():
+        directory = base / "data" if kind == "pretrain" else base / "data" / kind
+        for name, pin in pins.items():
+            path = directory / name / "manifest.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_json(path, {"fingerprint": pin})
 
 
 class RunnerTests(unittest.TestCase):
@@ -296,6 +304,86 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "accumulation"):
             render(manifest)
 
+    def test_named_telemetry_is_forwarded_to_each_trainer_and_prices_the_observer(self):
+        from scripts.diagnostics import spending
+
+        pt_names = ["transformer.h.0.attn.c_q.weight", "transformer.h.0.mlp.c_proj.weight"]
+        sft_names = ["lm_head.weight"]
+        for kind, names in (("pt", pt_names), ("sft", sft_names)):
+            self.manifest[kind]["observe"] = {"telemetry": {"start": 0, "steps": 1, "gradient_names": names}}
+        plan = render(self.manifest)
+        for stage, names in zip(plan["stages"], (pt_names, sft_names), strict=True):
+            csv = ",".join(names)
+            self.assertEqual(flag(stage["argv"], "telemetry-gradient-names"), csv)
+            self.assertEqual(stage["user_config"]["telemetry_gradient_names"], csv)
+        self.manifest["pt"]["observe"]["telemetry"]["gradient_names"] = ["transformer.h.0.attn.c_v.weight"]
+        different = render(self.manifest)
+        self.assertEqual(spending.plan_controls(plan), spending.plan_controls(different))
+        self.assertNotEqual(spending._workload(plan), spending._workload(different))
+        for invalid in ("lm_head.weight", [], [""], ["x,y"], [" x"], ["x\0"], ["x", "x"], [False]):
+            with self.subTest(invalid=invalid):
+                self.manifest["sft"]["observe"]["telemetry"]["gradient_names"] = invalid
+                with self.assertRaisesRegex(ValueError, "telemetry gradient_names"):
+                    render(self.manifest)
+
+    def test_shared_depth_named_telemetry_resolves_only_physical_parameter_names(self):
+        self.manifest["candidate"] = "C5"
+        telemetry = {"start": 0, "steps": 1, "gradient_names": ["transformer.h.2.attn.c_proj.weight"]}
+        for kind in ("pt", "sft"):
+            self.manifest[kind]["observe"] = {"telemetry": telemetry.copy()}
+        self.assertEqual(flag(render(self.manifest)["stages"][1]["argv"], "telemetry-gradient-names"),
+                         "transformer.h.2.attn.c_proj.weight")
+        self.manifest["sft"]["observe"]["telemetry"]["gradient_names"] = ["transformer.h.6.attn.c_proj.weight"]
+        with self.assertRaisesRegex(ValueError, r"sft:.*unknown model parameters: transformer\.h\.6\.attn\.c_proj\.weight"):
+            render(self.manifest)
+
+    def test_model_qk_scale_must_fit_the_declared_layout(self):
+        import torch
+
+        with (patch("nanochat.gpt.COMPUTE_DTYPE", torch.float32),
+              self.assertRaisesRegex(ValueError, r"qk_scale.*bfloat16")):
+            render(self.manifest | {"model_treatment": {"qk_scale": 3.4e38}})
+
+    def test_model_treatment_changes_the_pt_graph_without_changing_c0_shape_or_cost(self):
+        stock = render(self.manifest)
+        self.assertEqual({name: stock["model_config"][name] for name in ex.MODEL_TREATMENT_FIELDS},
+                         dict(rope_base=100000.0, qk_norm=True, qk_scale=1.2, attn_output_init_std=0.0,
+                              mlp_output_init_std=0.0, logit_softcap=15.0))
+        treatment = dict(rope_base=None, qk_norm=False, qk_scale=1, attn_output_init_std=0.003,
+                         mlp_output_init_std=0.005, logit_softcap=None)
+        self.manifest["model_treatment"] = treatment
+        plan = render(self.manifest)
+        pt, sft = plan["stages"]
+        self.assertEqual(plan["model_config"], stock["model_config"] | treatment)
+        self.assertIs(type(plan["model_config"]["qk_scale"]), float)
+        self.assertIn("--no-qk-norm", pt["argv"])
+        for name, value in {"rope-base": "none", "qk-scale": "1.0", "attn-output-init-std": "0.003",
+                            "mlp-output-init-std": "0.005", "logit-softcap": "none"}.items():
+            self.assertEqual(flag(pt["argv"], name), value)
+            self.assertNotIn("--" + name, sft["argv"])
+        self.assertNotIn("--no-qk-norm", sft["argv"])
+        self.assertEqual(sft["parent"], pt["checkpoint_id"])
+        self.assertEqual(plan["planned_lineage_flops"], stock["planned_lineage_flops"])
+        self.assertEqual(plan["flops_per_position"], stock["flops_per_position"])
+        self.assertEqual(flag(pt["argv"], "weight-decay"), flag(stock["stages"][0]["argv"], "weight-decay"))
+
+        self.assertEqual(plan["model_treatment"], treatment)
+        treatment["rope_base"] = 10000
+        another = render(self.manifest)
+        self.assertEqual(flag(another["stages"][0]["argv"], "rope-base"), "10000.0")
+        another["model_config"]["rope_base"] = 20000.0
+        self.assertIsNone(plan["model_config"]["rope_base"])
+        self.assertEqual(render(self.manifest)["model_config"]["rope_base"], 10000.0)
+
+    def test_rejects_invalid_treatment_shape_or_values(self):
+        invalid = (None, [], {"depth": 8}, {"rope_base": 0}, {"rope_base": "none"}, {"rope_base": True},
+                   {"rope_base": [10000]}, {"qk_norm": 1}, {"qk_norm": None}, {"qk_scale": None}, {"qk_scale": 0},
+                   {"attn_output_init_std": -0.1}, {"mlp_output_init_std": float("inf")},
+                   {"logit_softcap": float("nan")}, {"logit_softcap": -1})
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                render(self.manifest | {"model_treatment": value})
+
     def test_pt_warmdown_override_changes_only_pt_schedule(self):
         control = render(self.manifest)
         probe = render(self.manifest | {"pt": self.manifest["pt"] | {"warmdown_ratio": 0.20}})
@@ -385,8 +473,8 @@ class RunnerTests(unittest.TestCase):
             run.assert_not_called()
         plan["evidence_dir"] = str(self.tmp / "accepted")
         with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
-                patch.object(ex, "_runtime_gate", return_value=(layout, "f" * 64)), patch.object(ex, "_verify_built"), \
-                patch.object(ex, "_run", return_value=0.0), patch.object(ex, "_train_action", return_value=[]) as train:
+                patch.object(ex, "_runtime_gate", return_value=(layout, "f" * 64)), \
+                patch.object(ex, "_train_action", return_value=[]) as train:
             result = ex.execute(plan, manifest, manifest_sha, approval, write_json(approval, doc))
             self.assertEqual(result["fa3_kernel_sha256"], "f" * 64)
             self.assertEqual(result["runtime_layout"], layout)
@@ -437,14 +525,67 @@ class RunnerTests(unittest.TestCase):
         manifest.update(action="prepare", workers=3, prepare_rl=True)
         plan = render(manifest)
         commands = plan["commands"]
-        self.assertEqual(list(commands), ["fineweb", "tokenizer", "election", "remaining", "fixed_rl_inputs", "recipe"])
+        self.assertEqual(list(commands), ["fineweb", "tokenizer", "election", "remaining", "fixed_rl_inputs"])
         self.assertEqual(flag(commands["fineweb"], "only"), "fineweb")
         self.assertEqual(commands["election"][3], "catalog_pt_code_election")
         self.assertNotIn("fineweb", flag(commands["remaining"], "only").split(","))
         self.assertIn("--rl", commands["fixed_rl_inputs"])
-        self.assertIn("--verify-exposure", commands["recipe"])
         with self.assertRaisesRegex(ValueError, "allow-downloads"):
             ex.execute(plan, manifest, "a" * 64, None, None)
+
+        manifest_sha = "a" * 64
+        approval = self.tmp / "prepare-approval.json"
+        pin = write_json(approval, dict(
+            schema_version=1, scope=ex.APPROVAL_SCOPE, manifest_sha256=manifest_sha,
+            operator="Operator", reviewer="Reviewer", basis="Synthetic cache preparation",
+            checks=dict.fromkeys(ex.APPROVAL_CHECKS["prepare"], True),
+            occupied_gpu_seconds=0, release_reserve_gpu_seconds=0,
+        ))
+
+        def prepare_child(_root, _env, argv, _log):
+            if argv == commands["remaining"]:
+                write_built_sources(Path(plan["cache_dir"]), plan["data"])
+            return 0
+
+        with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
+                patch.object(ex, "_run", side_effect=prepare_child) as run, \
+                patch.object(ex, "_fixed_rl_manifest_pins", return_value={"gsm8k": "e" * 64}) as fixed_rl:
+            result = ex.execute(plan, manifest, manifest_sha, approval, pin, allow_downloads=True)
+        self.assertEqual([call.args[2] for call in run.call_args_list], list(commands.values()))
+        self.assertEqual(result["phase_elapsed_seconds"], dict.fromkeys(commands, 0))
+        self.assertEqual(result["prepared_rl_source_fingerprints"], fixed_rl.return_value)
+        fixed_rl.assert_called_once()
+        self.assertEqual(decision.read_object(Path(plan["cache_dir"]) / ".focused-preparation.json"),
+                         {"manifest_sha256": manifest_sha})
+
+    def test_prepare_does_not_publish_completion_for_missing_or_stale_manifest_metadata(self):
+        manifest = {k: self.manifest[k] for k in (*ex.COMMON, "source_revision")}
+        manifest.update(action="prepare", workers=1, prepare_rl=False)
+        for change, reason in (("missing", "missing built source manifest"), ("stale", "built source fingerprint differs")):
+            with self.subTest(change=change):
+                spec = manifest | {"cache_dir": str(self.tmp / f"cache-{change}"),
+                                   "evidence_dir": str(self.tmp / f"evidence-{change}")}
+                plan = render(spec)
+                base, evidence = (Path(plan[key]) for key in ("cache_dir", "evidence_dir"))
+
+                def prepare_child(_root, _env, argv, _log):
+                    if argv == plan["commands"]["remaining"]:
+                        pins = deepcopy(plan["data"])
+                        if change == "missing":
+                            del pins["pretrain"]["fineweb"]
+                        else:
+                            pins["sft"][next(iter(pins["sft"]))] = "0" * 64
+                        write_built_sources(base, pins)
+                    return 0
+
+                with (patch.object(ex, "_authorize", return_value={"scope": ex.APPROVAL_SCOPE}),
+                      patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"),
+                      patch.object(ex, "_run", side_effect=prepare_child) as run,
+                      self.assertRaisesRegex(ValueError, reason)):
+                    ex.execute(plan, spec, "a" * 64, None, None, allow_downloads=True)
+                self.assertEqual(run.call_count, len(plan["commands"]))
+                self.assertTrue((evidence / "attempt.json").is_file())
+                self.assertFalse((evidence / "result.json").exists())
 
     def test_authorize_requires_manifest_bound_independent_review(self):
         plan = render(self.manifest)
@@ -515,8 +656,7 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "opt-out differs from the approved manifest"):
             ex.execute(plan, self.manifest, manifest_sha, approval, approval_sha)
         with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
-                patch.object(ex, "_runtime_gate", return_value=({}, None)), patch.object(ex, "_run", return_value=0), \
-                patch.object(ex, "_verify_built"), patch.object(ex, "_train_action", return_value=[]):
+                patch.object(ex, "_runtime_gate", return_value=({}, None)), patch.object(ex, "_train_action", return_value=[]):
             result = ex.execute(plan, manifest, manifest_sha, approval, approval_sha)
         attempt = decision.read_object(Path(plan["evidence_dir"]) / "attempt.json")
         self.assertEqual(attempt["approval"], receipt)
@@ -525,173 +665,125 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(result["approval_sha256"], approval_sha)
         self.assertFalse(result["selection_bound"])
 
-    def test_pretraining_admission_waits_after_verified_inputs_and_refuses_other_scopes(self):
-        manifest = self.manifest | {"selection_bound": False}
-        plan = render(manifest)
-        manifest_sha = "a" * 64
+    def test_gpu_train_and_sft_need_no_raw_archives_or_dataset_scan(self):
+        base = Path(self.manifest["cache_dir"])
+        train_spec = self.manifest | {"selection_bound": False}
+        train = render(train_spec)
+        weights = decision.read_object(ex.ROOT / ex.MIXTURE)["sources"]
+        total_weight = sum(weights.values())
+        mixture = {name: weight / total_weight for name, weight in weights.items()}
+        for stage in train["stages"]:
+            write_built_sources(base, stage["data"])
+        complement = base / "data" / "sft" / ex.COMPLEMENT / "manifest.json"
+        count = 12345
+        write_json(complement, decision.read_object(complement) | {"counts": {"train": count}})
+        tokenizer = base / "tokenizer"
+        tokenizer.mkdir()
+        (tokenizer / "tokenizer.pkl").write_bytes(b"fixture tokenizer")
+        (tokenizer / "token_bytes.pt").write_bytes(b"fixture token bytes")
         approval = self.tmp / "approval.json"
-        ordinary = dict(schema_version=1, scope=ex.APPROVAL_SCOPE, manifest_sha256=manifest_sha,
-                        operator="Operator", reviewer="Reviewer", basis="Synthetic timing evidence",
-                        checks=dict.fromkeys(ex.APPROVAL_CHECKS["train"], True),
-                        occupied_gpu_seconds=7, release_reserve_gpu_seconds=8)
-        with patch.object(ex, "_run") as run:
-            with self.assertRaisesRegex(ValueError, "requires an explicit development exploration train approval"):
-                ex.execute(plan, manifest, manifest_sha, approval, write_json(approval, ordinary), wait_for_pretraining=True)
-            run.assert_not_called()
+        layout = dict(device_type="cuda", dtype="torch.bfloat16", backend="PyTorch SDPA", world_size=1)
 
-        exploratory = ordinary | {"scope": ex.DEVELOPMENT_EXPLORATION_SCOPE, "release_reserve_gpu_seconds": None,
-                                  "checks": dict.fromkeys(ex.DEVELOPMENT_EXPLORATION_CHECKS, True)}
-        approval_pin = write_json(approval, exploratory)
-        base = Path(plan["cache_dir"])
-        canonical = self.tmp / "operator-staged.parquet"
-        canonical.touch()
-        raw = base / "raw" / "fixture.parquet"
-        raw.parent.mkdir(parents=True)
-        raw.symlink_to(canonical)
-        built = base / "data" / "fixture" / "part.parquet"
-        expected = "e" * 64
-        for byte in (b"", b"0", b"1"):
-            with self.subTest(byte=byte):
-                evidence = self.tmp / f"barrier-{byte.hex()}"
-                draft = manifest | {"evidence_dir": str(evidence)}
-                plan = render(draft)
-                events = []
-                ready = io.StringIO()
+        def launch(plan, spec):
+            evidence = Path(plan["evidence_dir"])
+            plan.update(tokenizer_sha256=ex.sha256(tokenizer / "tokenizer.pkl"),
+                        token_bytes_sha256=ex.sha256(tokenizer / "token_bytes.pt"))
+            manifest_sha = write_json(self.tmp / "manifest.json", spec)
+            approval_pin = write_json(approval, dict(
+                schema_version=1, scope=ex.APPROVAL_SCOPE, manifest_sha256=manifest_sha,
+                operator="Operator", reviewer="Reviewer", basis="Synthetic CUDA launch contract",
+                checks=dict.fromkeys(ex.APPROVAL_CHECKS[plan["action"]], True),
+                occupied_gpu_seconds=1, release_reserve_gpu_seconds=1,
+            ))
+            stages = plan["stages"]
+            pending = iter(stages)
+            ledger = []
+            if "parent" in plan:
+                parent = decision.read_object(Path(plan["parent"]["metadata_file"]))
+                ledger.extend(parent["compute_ledger"]["stages"])
 
-                def recipe(*_):
-                    events.append("recipe")
-                    write_json(evidence / "recipe.json", {"status": "passed", "repository_inputs": {"status": "passed"},
-                        "raw_inputs": {"status": "passed", "files": {"raw/fixture.parquet": {
-                            "status": "passed", "sha256": expected, "observed_sha256": expected}}},
-                        "exposure": {"status": "passed"}})
-                    return 1
-
-                def verify(*_):
-                    events.append("verify")
-                    return [str(built)]
-
-                def admit(size):
-                    self.assertEqual(size, 1)
-                    events.append("admit")
-                    self.assertTrue(ready.getvalue().startswith("PRETRAIN_ADMISSION_READY "))
-                    return byte
-
-                def train(*_):
-                    events.append("train")
-                    return []
-
-                with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
-                        patch.object(ex, "_runtime_gate", return_value=({}, None)), patch.object(ex, "_run", side_effect=recipe), \
-                        patch.object(ex, "_verify_built", side_effect=verify), patch.object(ex, "_train_action", side_effect=train), \
-                        patch.object(ex.sys, "stdin", buffer=Mock(read=admit)), patch.object(ex.sys, "stdout", ready):
-                    if byte == b"1":
-                        result = ex.execute(plan, draft, manifest_sha, approval, approval_pin, wait_for_pretraining=True)
-                    else:
-                        with self.assertRaisesRegex(ValueError, "supervisor byte '1'; no training started"):
-                            ex.execute(plan, draft, manifest_sha, approval, approval_pin, wait_for_pretraining=True)
-                self.assertEqual(events, ["recipe", "verify", "admit"] + (["train"] if byte == b"1" else []))
-                [line] = ready.getvalue().splitlines()
-                binding = json.loads(line.removeprefix("PRETRAIN_ADMISSION_READY "))
-                report = evidence / "pretrain-admission.json"
-                self.assertEqual(binding, {"path": str(report), "sha256": ex.sha256(report)})
-                data = decision.read_object(report)
-                self.assertEqual(data["raw_paths"], [{"path": str(raw), "canonical_path": str(canonical)}])
-                self.assertEqual(data["built_paths"], [{"path": str(built), "canonical_path": str(built)}])
-                self.assertEqual(data["lock_sha256"], plan["lock_sha256"])
-                self.assertTrue(decision.read_object(evidence / "attempt.json")["wait_for_pretraining"])
-                if byte == b"1":
-                    self.assertEqual(result["pretrain_admission"], binding)
-                else:
-                    self.assertFalse((evidence / "result.json").exists())
-
-    def test_wrapped_verification_uses_one_child_and_binds_receipt_before_admission(self):
-        launcher = self.tmp / "operator verifier"
-        launcher.write_bytes(b"synthetic executable; never launched")
-        launcher.chmod(0o700)
-        policy = self.tmp / "verify-policy.json"
-        policy_pin = write_json(policy, {"argv_prefix": [str(launcher), "literal arg"],
-                                         "executable_sha256": ex.sha256(launcher)})
-        spec = self.manifest | {"verification_launcher": {"path": str(policy), "sha256": policy_pin}}
-        with self.assertRaisesRegex(ValueError, "explicit selection_bound=false"):
-            render(spec)
-        spec["selection_bound"] = False
-        manifest_sha = "a" * 64
-        approval = self.tmp / "approval.json"
-        approval_sha = write_json(approval, {
-            "schema_version": 1, "scope": ex.DEVELOPMENT_EXPLORATION_SCOPE, "manifest_sha256": manifest_sha,
-            "operator": "Operator", "reviewer": "Reviewer", "basis": "Synthetic capped verification test",
-            "occupied_gpu_seconds": 1, "release_reserve_gpu_seconds": None,
-            "checks": dict.fromkeys(ex.DEVELOPMENT_EXPLORATION_CHECKS, True),
-        })
-        with patch.object(ex, "_run") as run:
-            with self.assertRaisesRegex(ValueError, "requires approved --wait-for-pretraining"):
-                ex.execute(render(spec), spec, manifest_sha, approval, approval_sha)
-            run.assert_not_called()
-        base = Path(spec["cache_dir"])
-        raw = base / "raw" / "shard.parquet"
-        raw.parent.mkdir(parents=True)
-        raw.touch()
-        for case in ("success", "wrong-attempt", "policy-drift"):
-            with self.subTest(case=case):
-                evidence = self.tmp / case
-                manifest = spec | {"evidence_dir": str(evidence)}
-                plan = render(manifest)
-                built_path = evidence / "built-verification.json"
-                raw_pin = "d" * 64
-                ready = io.StringIO()
-
-                def verify(_root, env, argv, log, *, stdin):
-                    self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "")
-                    self.assertEqual(stdin, subprocess.DEVNULL)
-                    self.assertEqual(log, evidence / "verification.log")
-                    attempt_path = evidence / "attempt.json"
-                    attempt = decision.read_object(attempt_path)
-                    attempt_pin = ex.sha256(attempt_path)
-                    self.assertEqual(argv, [str(launcher), "literal arg", "--", sys.executable, "-B", "-m",
-                                            "scripts._verify_experiment_inputs", "--attempt", str(attempt_path),
-                                            "--attempt-sha256", attempt_pin])
-                    self.assertEqual(decision.read_object(evidence / "verification-launch.json")["argv"], argv)
-                    recipe_path = evidence / "recipe.json"
-                    recipe_pin = write_json(recipe_path, {"status": "passed", "base_dir": str(base),
-                        "release_lock": str(ex.LOCK), "repository_inputs": {"status": "passed"},
-                        "raw_inputs": {"status": "passed", "files": {"raw/shard.parquet": {
-                            "status": "passed", "sha256": raw_pin, "observed_sha256": raw_pin}}},
-                        "exposure": {"status": "passed"}})
-                    groups = ex._verification_groups(plan)
-                    binding = ex._verification_binding(attempt, attempt_path, attempt_pin, groups)
-                    payloads = []
-                    for kind, sources in groups.items():
-                        for alias in sources:
-                            payload = base / ("data" if kind == "pretrain" else "data/sft") / alias / "payload"
-                            payload.parent.mkdir(parents=True, exist_ok=True)
-                            payload.touch()
-                            payloads.append({"path": str(payload), "content_sha256": "e" * 64})
-                    if case == "wrong-attempt":
-                        binding["attempt"]["sha256"] = "f" * 64
-                    write_json(built_path, binding | {"recipe": {"path": str(recipe_path), "sha256": recipe_pin},
-                                                     "payloads": payloads})
-                    if case == "policy-drift":
-                        launcher.write_bytes(b"changed")
+            def child(_root, env, argv, log):
+                self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0")
+                self.assertEqual(env["NANOCHAT_DTYPE"], "bfloat16")
+                self.assertEqual(env["NANOCHAT_BASE_DIR"], str(base))
+                if log == evidence / "runtime-layout.log":
+                    self.assertEqual(argv[-2:], ["cuda", "1"])
+                    write_json(log, {"layout": layout, "fa3_kernel_sha256": None})
                     return 0.25
+                stage = next(pending)
+                self.assertEqual(argv, stage["argv"])
+                self.assertEqual(flag(argv, "device-type"), "cuda")
+                kind, tag, step = ex._identity(stage["checkpoint_id"])
+                self.assertEqual(log, evidence / f"{kind}.log")
+                config = stage["user_config"]
+                tail = dict(step=step, stage="base_train" if kind == "base" else "sft", model_tag=tag,
+                            flops=stage["flops"], tokens=stage["positions"], data=stage["data"])
+                if kind == "base":
+                    config = config | {"resume_from_step": -1, "fp8": False}
+                    tail["mixture"] = mixture
+                else:
+                    tail.update(parent=stage["parent"], mixture=config["mixture"])
+                ledger.append(tail)
+                model, meta = ex._checkpoint_paths(base, stage["checkpoint_id"])
+                model.write_bytes(f"fixture {tag}".encode())
+                model.with_name(f"optim_{step:06d}_rank0.pt").write_bytes(b"fixture optimizer shard")
+                write_json(meta, dict(step=step, model_config=plan["model_config"],
+                                      max_seq_len=ex._stage_seq_len(plan, config), batch_size=config["batch_size"],
+                                      device_batch_size=config["device_batch_size"], total_batch_size=stage["positions"] // step,
+                                      user_config=config, compute_ledger=dict(stages=ledger, train_flops=sum(s["flops"] for s in ledger))))
+                log.write_text("Loaded optimizer state from pretrained checkpoint" if config.get("load_optimizer") else "")
+                return 0.25
 
-                with patch.object(ex, "_source_gate"), patch.object(ex, "_tokenizer"), \
-                        patch.object(ex, "_runtime_gate", return_value=({}, None)), patch.object(ex, "_run", side_effect=verify) as run, \
-                        patch.object(ex, "_verify_built") as host_scan, patch.object(ex, "_train_action", return_value=[]) as train, \
-                        patch.object(ex.sys, "stdin", buffer=io.BytesIO(b"1")), patch.object(ex.sys, "stdout", ready):
-                    if case == "success":
-                        result = ex.execute(plan, manifest, manifest_sha, approval, approval_sha, wait_for_pretraining=True)
-                        report = decision.read_object(Path(result["pretrain_admission"]["path"]))
-                        self.assertEqual(report["built_verification"], result["input_verification"]["receipt"])
-                        self.assertEqual(report["built_verification"]["sha256"], ex.sha256(built_path))
-                        train.assert_called_once()
+            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}), patch.object(ex, "_source_gate"), \
+                    patch.object(ex, "_run", side_effect=child) as run:
+                result = ex.execute(plan, spec, manifest_sha, approval, approval_pin)
+            self.assertEqual(run.call_count, 1 + len(stages))
+            self.assertEqual(result["layout"], spec["layout"])
+            self.assertEqual(result["runtime_layout"], layout)
+            self.assertEqual(set(result["phase_elapsed_seconds"]), {ex._identity(s["checkpoint_id"])[0] for s in stages})
+            self.assertFalse((evidence / "recipe.json").exists())
+            self.assertEqual(len(result["checkpoints"]), len(stages))
+            for stage, record in zip(stages, result["checkpoints"], strict=True):
+                self.assertEqual(record["checkpoint_id"], stage["checkpoint_id"])
+                model, meta = ex._checkpoint_paths(base, record["checkpoint_id"])
+                self.assertEqual(record["checkpoint_sha256"], ex.sha256(model))
+                self.assertEqual(record["metadata_sha256"], ex.sha256(meta))
+            self.assertEqual(result["checkpoints"][-1]["lineage_flops"], plan["planned_lineage_flops"])
+            return result
+
+        train_result = launch(train, train_spec)
+        parent = train_result["checkpoints"][-1]
+        result_path = Path(train["evidence_dir"]) / "result.json"
+        fork = {k: self.manifest[k] for k in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
+        fork.update(action="sft", evidence_dir=str(self.tmp / "SFT fork"), reference_checkpoint_id=parent["checkpoint_id"],
+                    selection_bound=False, parent={k: parent[k] for k in ex.CHECKPOINT_BINDING} |
+                    {"result": {"path": str(result_path), "sha256": ex.sha256(result_path)}},
+                    sft=dict(tag="extra_sft", recipe="expansion", complement_train_count=count,
+                             device_batch_size=2, load_optimizer=1, steps=1))
+        result = launch(render(fork), fork)
+        self.assertEqual(result["checkpoints"][0]["warm_start"], {"requested": True, "rank_zero_reported_load": True})
+        self.assertFalse((base / "raw").exists())
+        self.assertFalse((base / "task_data").exists())
+
+    def test_missing_or_stale_planned_source_stops_both_trainers_before_launch(self):
+        plan = render(self.manifest)
+        base, evidence = (Path(plan[key]) for key in ("cache_dir", "evidence_dir"))
+        for stage in plan["stages"]:
+            (kind, pins), = stage["data"].items()
+            source = next(iter(pins))
+            for change, reason in (("missing", "missing built source manifest"), ("stale", "built source fingerprint differs")):
+                with self.subTest(kind=kind, change=change):
+                    directory = base / "data" if kind == "pretrain" else base / "data" / kind
+                    path = directory / source / "manifest.json"
+                    for planned in plan["stages"]:
+                        write_built_sources(base, planned["data"])
+                    if change == "missing":
+                        path.unlink()
                     else:
-                        message = "bind the exact attempt" if case == "wrong-attempt" else "executable digest mismatch"
-                        with self.assertRaisesRegex(ValueError, message):
-                            ex.execute(plan, manifest, manifest_sha, approval, approval_sha, wait_for_pretraining=True)
-                        self.assertFalse(ready.getvalue())
-                        train.assert_not_called()
-                    host_scan.assert_not_called()
-                    run.assert_called_once()
+                        write_json(path, {"fingerprint": "0" * 64})
+                    with (patch.object(ex, "_run") as run, self.assertRaisesRegex(ValueError, reason)):
+                        ex._train_action(plan, self.manifest, ex.ROOT, {}, base, evidence, {})
+                    run.assert_not_called()
 
     def _pinned_checkpoint(self, *, kind="sft", matrix_optimizer="muon"):
         """Make a synthetic checkpoint reference for render and provenance rejection tests."""
@@ -965,6 +1057,62 @@ class RunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "each active official prepared stream"):
             render(follow)
 
+    def test_model_treatment_is_inherited_and_conflicting_declarations_or_result_are_rejected(self):
+        self.manifest["model_treatment"] = dict(rope_base=None, qk_norm=False, qk_scale=1, logit_softcap=20)
+        parent = self._pinned_checkpoint()
+        result_path = Path(parent["result"]["path"])
+        result = decision.read_object(result_path)
+        config = result["model_config"]
+        follow = {k: self.manifest[k] for k in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
+        actions = [
+            follow | {"action": "sft", "parent": parent, "reference_checkpoint_id": parent["checkpoint_id"],
+                      "sft": self.manifest["sft"] | {"tag": "treated_sft_fork"}},
+            follow | {"action": "rl", "parent": parent, "reference_checkpoint_id": parent["checkpoint_id"],
+                      "rl": dict(tag="treated_rl_fork", math_tokens=200000, code_tokens=0,
+                                 data_fingerprints={"gsm8k": "e" * 64})},
+        ]
+        for manifest in actions:
+            with self.subTest(action=manifest["action"]):
+                self.assertEqual(render(manifest)["model_config"], config)
+                self.assertEqual(render(manifest | {"model_treatment": {"rope_base": None}})["model_config"], config)
+                with self.assertRaisesRegex(ValueError, "declared model_treatment differs from pinned parent"):
+                    render(manifest | {"model_treatment": {"rope_base": 100000}})
+
+        evaluation = {k: self.manifest[k] for k in (*ex.COMMON, "source_revision", "layout")}
+        evaluation.update(action="evaluate", checkpoint=parent, development={})
+        with patch.object(ex, "_suite", return_value=(self.tmp / "synthetic_suite", {"panel_sha256": "e" * 64})):
+            plan = render(evaluation)
+            self.assertEqual(plan["model_config"], config)
+            self.assertEqual(flag(plan["commands"]["official"], "model"), parent["checkpoint_id"])
+            self.assertEqual(flag(plan["commands"]["official"], "expect-metadata-sha256"), parent["metadata_sha256"])
+            for name in ("config", "rope-base", "qk-scale", "logit-softcap"):
+                self.assertNotIn("--" + name, plan["commands"]["official"])
+            with self.assertRaisesRegex(ValueError, "unknown fields.*model_treatment"):
+                render(evaluation | {"model_treatment": {"logit_softcap": 15}})
+
+        result["model_config"] = config | {"qk_scale": 1.2}
+        parent["result"]["sha256"] = write_json(result_path, result)
+        with self.assertRaisesRegex(ValueError, "metadata identity or model config mismatch"):
+            render(actions[0])
+
+    def test_evaluate_rejects_a_repinned_current_config_missing_its_window_pattern(self):
+        self.manifest["candidate"] = "C10"
+        checkpoint = self._pinned_checkpoint()
+        _, meta_path = ex._checkpoint_paths(Path(self.manifest["cache_dir"]), checkpoint["checkpoint_id"])
+        meta = decision.read_object(meta_path)
+        self.assertEqual(meta["model_config"].pop("window_pattern"), "SSSL")
+        checkpoint["metadata_sha256"] = write_json(meta_path, meta)
+        result_path = Path(checkpoint["result"]["path"])
+        result = decision.read_object(result_path)
+        result["model_config"] = meta["model_config"]
+        result["checkpoints"][0]["metadata_sha256"] = checkpoint["metadata_sha256"]
+        checkpoint["result"]["sha256"] = write_json(result_path, result)
+        evaluation = {k: self.manifest[k] for k in (*ex.COMMON, "source_revision", "layout")}
+        evaluation.update(action="evaluate", checkpoint=checkpoint, development={})
+        with patch.object(ex, "_suite", return_value=(self.tmp / "synthetic_suite", {"panel_sha256": "e" * 64})):
+            with self.assertRaisesRegex(ValueError, "not fully resolved"):
+                render(evaluation)
+
     def test_extra_sft_prices_short_rows_at_pinned_parent_model_context(self):
         self.manifest["model_context"] = 2048
         self.manifest["sft"]["max_seq_len"] = 1024
@@ -1188,6 +1336,7 @@ class RunnerTests(unittest.TestCase):
             render(final)
 
     def test_base_parent_sft_receipt_can_feed_stock_rl(self):
+        self.manifest["model_treatment"] = {"logit_softcap": 20}
         checkpoint = self._pinned_checkpoint(kind="base")
         follow = {key: self.manifest[key] for key in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
         follow.update(action="sft", parent=checkpoint, reference_checkpoint_id="sft:control_v9:127",
@@ -1232,6 +1381,13 @@ class RunnerTests(unittest.TestCase):
         record, _ = ex._checked_stage(plan, stage, base, parent_meta, None)
         self.assertEqual(record["consumed_receipts"], [{"path": str(consumed), "sha256": ex.sha256(consumed)}])
         self.assertEqual(record["lineage_flops"], lineage)
+        meta = decision.read_object(meta_file)
+        changed = meta | {"model_config": meta["model_config"] | {"logit_softcap": 15.0}}
+        write_json(consumed, sealed | {"checkpoint_meta_sha256": write_json(meta_file, changed)})
+        with self.assertRaisesRegex(ValueError, "realized stage metadata/ledger does not match intended endpoint"):
+            ex._checked_stage(plan, stage, base, parent_meta, None)
+        write_json(meta_file, meta)
+        write_json(consumed, sealed)
         result = {k: plan[k] for k in ("schema_version", "action", "run_id", "source_revision", "cache_dir",
                                       "lock_sha256", "candidate", "seed", "model_config", "layout")}
         result.update(scope="completed_explicit_experiment_launch", checkpoints=[record])

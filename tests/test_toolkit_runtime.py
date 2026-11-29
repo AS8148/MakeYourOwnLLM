@@ -4,7 +4,7 @@ from dataclasses import asdict
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,8 +13,8 @@ import torch
 from nanochat.gpt import GPT, GPTConfig, Linear
 from scripts.diagnostics.runtime import (
     _eval_workload, _probe_eval_feasibility, _run_eval_feasibility,
-    _independent_window_attention, _run, _run_fa3_window, _window_cache_checks,
-    causal_pairs, fa3_kernel_identity, probe_model, provision_model, sha256_file,
+    _independent_window_attention, _load_runtime_checkpoint, _run, _run_fa3_window, _window_cache_checks,
+    MODEL_TREATMENT_FIELDS, causal_pairs, fa3_kernel_identity, probe_model, provision_model, sha256_file,
 )
 
 
@@ -81,6 +81,22 @@ class RuntimeTests(unittest.TestCase):
         for check in ("greedy", "native_greedy"):
             self.assertTrue(report["parity"]["engine"][check]["active_tokens_match_including_terminals"])
         json.dumps(report, allow_nan=False)
+
+    def test_resolved_model_provision_accepts_legacy_stock_or_explicit_treatment_not_partial_fields(self):
+        stock = config()
+        legacy = {key: value for key, value in stock.items() if key not in MODEL_TREATMENT_FIELDS}
+        self.assertEqual(asdict(provision_model(legacy, "cpu", 42).config), stock)
+        treated = stock | {"rope_base": None, "qk_norm": False, "qk_scale": 1.0, "logit_softcap": None}
+        model = provision_model(treated, "cpu", 42)
+        self.assertEqual(asdict(model.config), treated)
+        self.assertIsNone(model.cos)
+        self.assertIsNone(model.sin)
+        self.assertEqual(probe_model(model, length=6, tokenizer=TinyTokenizer())["status"], "ok")
+        invalid_configs = (legacy | {"qk_scale": 1.0}, treated | {"typo": 1},
+                           {key: value for key, value in treated.items() if key != "laplacian_heads"})
+        for invalid in invalid_configs:
+            with self.assertRaisesRegex(ValueError, "exactly the resolved"):
+                provision_model(invalid, "cpu", 42)
 
     def test_programmatic_injection_counts_an_additional_executed_projection(self):
         class InjectedGPT(GPT):
@@ -257,6 +273,7 @@ class RuntimeTests(unittest.TestCase):
             meta_path = root / "meta_000007.json"
             tokenizer_path = root / "tokenizer" / "tokenizer.pkl"
             model_path.write_bytes(b"fixture weights")
+            graph = SimpleNamespace(config=GPTConfig(**config()))
             meta_path.write_text(json.dumps({"step": 7, "model_config": config()}))
             tokenizer_path.parent.mkdir()
             tokenizer_path.write_bytes(b"fixture tokenizer")
@@ -264,16 +281,39 @@ class RuntimeTests(unittest.TestCase):
                                       length=4, tolerance=0.05, seed=42, run_id="fixture")
             with (patch("nanochat.checkpoint_manager.checkpoint_dir_of", return_value=root),
                   patch("nanochat.common.get_base_dir", return_value=root),
-                  patch("nanochat.checkpoint_manager.build_model", return_value=(object(), object(), {})) as load,
+                  patch("nanochat.checkpoint_manager.build_model", return_value=(graph, object(), {})) as load,
                   patch("scripts.diagnostics.runtime.probe_model", return_value={"status": "ok"}) as probe):
                 result = _run(args)["checkpoint"]
                 self.assertEqual([result[key] for key in ("model_sha256", "meta_sha256", "tokenizer_sha256")],
                                  [sha256_file(path) for path in (model_path, meta_path, tokenizer_path)])
                 probe.reset_mock()
+                pins = {key: result[key] for key in ("model_sha256", "meta_sha256", "tokenizer_sha256")}
+                load.reset_mock()
+                with self.assertRaisesRegex(ValueError, "digest differs from the expected pins"):
+                    _load_runtime_checkpoint(args.checkpoint, torch.device("cpu"), expected_digests=pins | {"meta_sha256": "a" * 64})
+                load.assert_not_called()
+                restored, _, _ = _load_runtime_checkpoint(args.checkpoint, torch.device("cpu"), expected_digests=pins)
+                self.assertIs(restored, graph)
+
+                legacy = {key: value for key, value in config().items() if key not in MODEL_TREATMENT_FIELDS}
+                legacy.pop("window_pattern")
+                meta_path.write_text(json.dumps({"step": 7, "model_config": legacy}))
+                self.assertIs(_load_runtime_checkpoint(args.checkpoint, torch.device("cpu"))[0], graph)
+                mixed = {key: value for key, value in config().items() if key != "window_pattern"}
+                for invalid in (legacy | {"qk_scale": 1.0}, config(unknown=1), mixed):
+                    meta_path.write_text(json.dumps({"step": 7, "model_config": invalid}))
+                    load.reset_mock()
+                    with self.assertRaisesRegex(ValueError, "not fully resolved"):
+                        _load_runtime_checkpoint(args.checkpoint, torch.device("cpu"))
+                    load.assert_not_called()
+                meta_path.write_text(json.dumps({"step": 7, "model_config": config(logit_softcap=None)}))
+                with self.assertRaisesRegex(ValueError, "Loaded graph differs from the recorded"):
+                    _load_runtime_checkpoint(args.checkpoint, torch.device("cpu"))
+                meta_path.write_text(json.dumps({"step": 7, "model_config": config()}))
 
                 def replace_during_load(*args, **kwargs):
                     model_path.write_bytes(b"replacement weights")
-                    return object(), object(), {}
+                    return graph, object(), {}
 
                 load.side_effect = replace_during_load
                 with self.assertRaisesRegex(ValueError, "changed while sealing"):

@@ -71,6 +71,25 @@ Supply a frozen JSON array of `{id, tokens, mask}` objects. Align each binary ma
 
 For C5 and C9, it records each visit's logical slot, projection owner, output RMS and RMS change from the incoming residual. It also reports RMS change across the second cycle. Expect 4 and 8 recurrent visits for C5 at one and two passes, and 6 and 12 for C9. Omitting a pass changes which states feed the output, including the backout when its source is skipped. The teacher-forced one-pass setting is for diagnosis only. It changes more than the tied weights, runs outside the official prefill and decode paths, and doesn't measure official greedy gains.
 
+### Starter defaults probe
+
+Use `defaults-probe` to observe one pinned checkpoint on frozen development token IDs, not to train or score it:
+
+```bash
+python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/defaults.json" \
+  defaults-probe --checkpoint "$MODEL_ID" --expect-checkpoint-sha256 "$MODEL_SHA256" \
+  --expect-metadata-sha256 "$METADATA_SHA256" --expect-tokenizer-sha256 "$TOKENIZER_SHA256" \
+  --examples "$FROZEN_TOKEN_EXAMPLES" --device cpu
+```
+
+Set `MODEL_ID` to `stage:tag:step` and use that checkpoint's pinned cache and tokenizer. Freeze a JSON list of `{id, tokens, queries}` objects before comparing arms. Token IDs must fit the loaded vocabulary and each sequence must fit the model context. Each query supplies a zero-based `position`, zero-based `relevant_keys` in the same sequence and, optionally, a `target_token_id` to inspect at that readout position. Reuse the same examples and positions across arms and match the device, dtype and backend. Never use audit items here.
+
+- **Attention:** For each selected query and logical slot, the probe reconstructs per-head mass on the annotated keys from the actual kernel Q and K inputs. It respects causal windows and grouped KV heads. Compare eligible relevant-key counts, peak mass and the uniform-mass baseline at comparable valid-key counts. Lags are query position minus key position, not a prompt-text proxy. An out-of-window annotation is not evidence of failed routing among eligible keys.
+- **Branch features:** `projection_features` reports `input_rms` and `output_rms` for attention and MLP output projections at the selected positions, by logical slot and physical matrix owner. Compare like checkpoints and pair these observations with [named warmup gradients](#named-warmup-gradients) when testing output initialization.
+- **Final logits:** Compare cropped FP32 raw and effective top margins, exact maximum ties, top-token IDs and maximum absolute values. Inspect cap slopes and the fraction of vocabulary entries with slope at most one half; provide target IDs to inspect target compression. The slopes are analytic derivatives at the observed logits, not measured gradients.
+
+The probe sets Hub offline mode before FA3 discovery. Its receipt reports the resolved config, rotary buffer presence, observed backend, and `runtime` compute dtype, Torch version and hardware. This is a teacher-forced snapshot on the supplied tokens, not attribution, a native-kernel parity check, or proof of greedy quality. Keep native admission and strict reload checks separate; the current `fa3-window` qualification path accepts only the exact stock C10 config.
+
 ### Prospective A100 feasibility (optional, before freeze)
 
 If evaluator fit could change a long-rung spending decision, run `eval-feasibility` on one A100-80GB with the exact rendered model config or `--checkpoint "$MODEL_ID"` for strict loading. Declare a synthetic mix of prompt lengths and post-metering allowances in advance; each row must fit its actual context. This example is a stress geometry for a 1,024-token context, not an estimate of the evaluation distribution:
@@ -151,6 +170,14 @@ Indices are zero-based. The trainer writes a rank-zero stream with rank-aggregat
 
 Use the slowest rank for distributed elapsed rates. Host and CUDA spans can overlap, and optimizer time can include more than communication. Check whether compilation has ended instead of assuming it stops at the first-eleven-step cutoff. The trace includes terminal validation and save timings only if the window covers that boundary. Keep capture off for baseline timing. If you see a spike, recheck it in a bounded window before changing the [optimizer recipe](experiment-plan.md#common-optimization-recipe-and-its-scope).
 
+### Named warmup gradients
+
+For a preregistered `pt.observe.telemetry` or `sft.observe.telemetry` window, add `gradient_names` as an array of exact physical parameter names from the original model. For direct native invocation, pass `--telemetry-gradient-names` with a literal comma-separated list alongside the telemetry window flags. For example, on C0 use `transformer.h.0.attn.c_proj.weight` and `transformer.h.0.attn.c_v.weight` to compare the attention output map with an upstream projection; for the MLP use `transformer.h.0.mlp.c_proj.weight` and `transformer.h.0.mlp.c_fc.weight`. On tied graphs name the physical owner, not a logical revisit.
+
+Read `rank_zero_named_gradients` in the raw step rows. Each entry identifies the tensor name, shape, `elements`, `physical_owner_layer` and `logical_layers`, plus `grad_absent`, `rank_local_pre_reduce_grad_l2`, `grad_nonfinite_elements` and `grad_zero_elements`. The observation is after accumulation and any unscale, but before the optimizer's distributed reduction or update. It is rank zero's full named tensor, not a global norm, per-visit gradient or weight delta. Distinguish an absent gradient from a present all-zero gradient, and read the norms with the actual group settings, skips and optimizer calls. Use the [snapshot probe](#starter-defaults-probe) separately for projection input and output RMS; leave both observations out of throughput measurements.
+
+When the measured D03 receipt is pinned to the analyzed run and revision, `after-round` carries sampled nonfinite gradients into its instability findings with the physical parameter name. Large finite norms, zero gradients and absent gradients alone do not trigger that finding.
+
 ## D04 Replay, resume and validation
 
 The [selection-bound runner manifests](experiment-plan.md#launch-manifests) arm the native PT/SFT observer at every resolved terminal step and pin the actual rank receipts in `result.json`. For direct native invocation, use `--consumed-receipts "$EVIDENCE/consumed" --diagnostics-run-id "$RUN" --consumed-max-steps N`. Hashing is off without capture; leave it off for timing-only jobs. Capture hashes tensors just before forward, closes an accumulation at the stock loop boundary and seals one file per rank only after a matching checkpoint save. A final save beyond the capture cap does not get a receipt. The emitted trace must carry the matching run ID, revision, input descriptor and layout.
@@ -215,7 +242,7 @@ Both broader 6,441-row draws are wholly in current PT train. The tokenizer repla
 
 The published `pt-holdout-panels/fifth-four-shard-v1/panel.json` under the focused cache (SHA-256 `d144671552703ad6e3c1a09ae74a835963f88b3d8dceaedf089520244958f05a`) contains 4,096 originals for the **four-shard focused arm only**. Do not score the optional training arm that includes the append against that panel. The separate prospective `plan.json` (SHA-256 `0f1012c9c047a8b6b43599728b0752a50ab6925725cb4f86a12963d40ee38724`) selected 6,079 of the 6,441 stratified rows after excluding 362 Web tokenizer hits. That shortfall is a screen result, not a cap on use. The plan names seven replacement aliases; none was rebuilt or qualified. Neither artifact contains model scores.
 
-From the repository root, use the locked cache and a fresh profile output path. Include `--fifth-base "$FIFTH_CACHE"` only to profile the separately accepted five-shard FineWeb cache as well:
+From the repository root, use the locked cache and a fresh profile output path. Include `--fifth-base "$FIFTH_CACHE"` on `profile` only to inspect the optional five-shard FineWeb build. A fresh build can have a different `built_at`, but its ordered output filenames and logical content digests must match the [accepted build descriptor](../configs/data/fineweb_long_horizon_five.holdout.json). The repository supplies the witness coordinates; the historical receipts need not be in the cache. The standalone profile still checks the sampled append files and the pinned fifth raw shard.
 
 ```bash
 python -m scripts.data_audit.pt_holdout profile --base-dir "$CACHE" \
@@ -348,6 +375,8 @@ The 127 versus 177 update SFT coverage comparison from the same parent is valid 
 An absent or ineligible reference, unusable optional reference archives, or a mismatch in the matched controls leaves the winner unchanged with no paired audit. Check `audit_reference_status: "invalid"` and `audit_reference_invalid_reason` for invalid reference evidence, such as `audit_archives_unusable` or `different_matched_controls`. Mandatory selection evidence still fails closed if malformed or hash-mismatched. Selection pins the tokenizer and byte map to the focused lock and doesn't use D07 receipts.
 
 Attach `exposure_matches` where relevant; a loop slot also pins `examples` and `examples_sha256`. `after-round` reads receipts and resolves any draft spending manifests without launching them. It ranks eligible checkpoints by exact development macro, ties by charged FLOPs and checkpoint ID, and emits diagnosis in `next_experiment` and adaptive spending in `next_spend`. A diagnostic on an unrelated checkpoint does not decide what the named contrast can buy. For audit, use `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` on each member of the authenticated pair with the frozen launch options. Pin the freeze in the audit pairs manifest too. Do not reopen selection after audit.
+
+Use these outputs as inputs to the [coordinator's between-round review](experiment-plan.md#coordinator-led-run-loop), not as launch approval. Analysis agents should cite the pinned receipts and say which alternatives the evidence can and cannot distinguish. Keep protected scorer behavior and the freeze rules unchanged.
 
 To ask `after-round` whether a cheap pilot justifies further spending, name the cheap rungs, anchor and graph pair in `spending.ladder` (`cheap_rung_ids`, `anchor_rung_id`, `reference_candidate`, `candidate`). Each `spending.history` entry pins the rung's development `paired-eval` receipt plus the `endpoints` for each scored seed. In each `{seed, reference, candidate}` pair, pin the runner's `result.json` as `receipt`/`receipt_sha256` and its `attempt.json` as `attempt`/`attempt_sha256`. The result identifies what completed; the attempt gives the resolved controls and schedule.
 

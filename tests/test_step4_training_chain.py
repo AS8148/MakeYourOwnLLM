@@ -1,4 +1,4 @@
-"""Exercise the training chain after admission with synthetic artifacts."""
+"""Exercise the native training chain with synthetic artifacts."""
 
 from dataclasses import asdict
 from hashlib import sha256
@@ -27,6 +27,11 @@ SEED = 137
 RUN_ID = "tiny-training-chain"
 PT_SOURCE, SFT_SOURCE = "fixture_pt", "fixture_sft"
 PT_TAG, SFT_TAG = "tiny_pt", "tiny_sft"
+GRADIENT_NAMES = (
+    "transformer.h.0.attn.c_q.weight",
+    "transformer.h.0.attn.c_proj.weight",
+    "transformer.h.0.mlp.c_fc.weight",
+)
 ENV = {
     "CUDA_VISIBLE_DEVICES": "", "NANOCHAT_DTYPE": "float32", "TORCH_COMPILE_DISABLE": "1",
     "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "RAYON_NUM_THREADS": "1",
@@ -79,11 +84,13 @@ def _fixture(base):
     return tokenizer, pins
 
 
-def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer, save_every=-1, model_context=CONTEXT):
+def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer, save_every=-1, model_context=CONTEXT,
+          model_treatment=None):
     from nanochat.gpt import GPT, build_model_config, model_architecture_argv
 
     architecture = dict(depth=12, aspect_ratio=4, head_dim=12, max_seq_len=model_context,
                         n_kv_head=2, mlp_type="swiglu")
+    architecture.update(model_treatment or {})
     if topology is not None:
         architecture[topology] = True
     config = build_model_config(vocab_size=vocab_size, **architecture)
@@ -98,18 +105,22 @@ def _plan(base, evidence, vocab_size, pins, topology, *, matrix_optimizer, save_
     layout = dict(batch=ACCUMULATION, micro=1, accumulation=ACCUMULATION)
     matrix_policy = (dict(matrix_optimizer="adamw", matrix_weight_decay=0.1, matrix_lr=0.0006)
                      if matrix_optimizer == "adamw" else {})
+    mixture = base / "fixture-mixture.json"
+    _write(mixture, {"sources": {PT_SOURCE: 1}})
+    observe = ({"telemetry": {"start": 0, "steps": 1, "gradient_names": list(GRADIENT_NAMES)}}
+               if model_treatment else None)
     pt = experiment._training_stage(
         plan, "base", tag=PT_TAG, steps=PT_STEPS, **layout, architecture=model_architecture_argv(**architecture),
-        flags=dict(model_tag=PT_TAG, seed=SEED, mixture=f"{PT_SOURCE}:1", warmup_steps=0,
+        flags=dict(model_tag=PT_TAG, seed=SEED, mixture=str(mixture), warmup_steps=0,
                    eval_every=PT_STEPS, eval_tokens=model_context, sample_every=-1, **matrix_policy),
-        data={"pretrain": pins["pretrain"]}, save_every=save_every,
+        data={"pretrain": pins["pretrain"]}, save_every=save_every, observe=observe,
     )
     sft = experiment._training_stage(
         plan, "sft", tag=SFT_TAG, steps=SFT_STEPS, **layout, parent=pt["checkpoint_id"],
         flags=dict(source="base", model_tag=PT_TAG, model_step=PT_STEPS, output_tag=SFT_TAG,
                    mixture=f"{SFT_SOURCE}:1", max_seq_len=CONTEXT, load_optimizer=int(matrix_optimizer == "muon"),
                    matrix_lr=0.02, val_every=-1, eval_every=-1, eval_tokens=CONTEXT, final_lr_frac=0.25),
-        data={"sft": pins["sft"]},
+        data={"sft": pins["sft"]}, observe=observe,
     )
     return plan | {"stages": [pt, sft]}
 
@@ -259,14 +270,13 @@ class Step4TrainingChainTest(unittest.TestCase):
             self.assertNotIn("momentum_buffer", trunk_state)
         return model, meta, meta_path, groups, int(head["step"])
 
-    def _assert_inference(self, record, tokenizer, evidence, owners, first_pass_slots, visit_counts):
+    def _assert_runtime(self, record, evidence, owners, config, tokenizer):
         identity = record["checkpoint_id"]
-        expression, answer = (tokenizer.encode(text) for text in ("1+1", "2"))
-        self.assertEqual(tokenizer.decode(expression), "1+1")
-        self.assertEqual(tokenizer.decode(answer), "2")
+        answer = tokenizer.encode("2")
         runtime = self._diagnostic(evidence / "runtime.json", "runtime", "--checkpoint", identity,
                                    "--device", "cpu", "--length", CONTEXT, "--seed", SEED)
         self.assertEqual(runtime["origin"]["type"], "official_strict_checkpoint_load")
+        self.assertEqual(runtime["model"]["config"], config)
         self.assertEqual(runtime["model"]["logical_attention_calls"], 12)
         self.assertEqual(runtime["model"]["block_projection_sources"], list(owners))
         self.assertEqual(runtime["checkpoint"]["model_sha256"], record["checkpoint_sha256"])
@@ -280,6 +290,13 @@ class Step4TrainingChainTest(unittest.TestCase):
         self.assertIsNotNone(tool)
         self.assertTrue(tool["ok"])
         self.assertEqual(tool["forced_columns"], len(answer) + 2)
+
+    def _assert_inference(self, record, tokenizer, evidence, owners, first_pass_slots, visit_counts, config):
+        self._assert_runtime(record, evidence, owners, config, tokenizer)
+        identity = record["checkpoint_id"]
+        expression, answer = (tokenizer.encode(text) for text in ("1+1", "2"))
+        self.assertEqual(tokenizer.decode(expression), "1+1")
+        self.assertEqual(tokenizer.decode(answer), "2")
 
         examples = evidence / "frozen-tokens.json"
         tokens = [tokenizer.get_bos_token_id(), *expression, *answer]
@@ -300,6 +317,59 @@ class Step4TrainingChainTest(unittest.TestCase):
                              [(slot, owners[slot]) for slot in slots])
             self.assertTrue(all(math.isfinite(v[k]) and v[k] >= 0 for v in visits
                                 for k in ("output_rms", "residual_change_rms")))
+
+    def _assert_treated_scorer_reload(self, model, record, tokenizer, evidence, owners):
+        # The fixed scorer imports this exact loader and wraps the loaded graph
+        # in MeteredLM. Exercise them without released data or a solver run.
+        from scripts.evaluate import MeteredLM, load_model_spec
+
+        config = asdict(model.config)
+        self._assert_runtime(record, evidence, owners, config, tokenizer)
+        reloaded, scorer_tokenizer, meta = load_model_spec(record["checkpoint_id"], torch.device("cpu"), phase="eval")
+        self.assertFalse(reloaded.training)
+        self.assertEqual(asdict(reloaded.config), meta["model_config"])
+        self.assertEqual(meta["model_config"], config)
+        tokens = [tokenizer.get_bos_token_id(), *tokenizer.encode("1+1"), *tokenizer.encode("2")]
+        self.assertEqual(scorer_tokenizer.encode("1+1"), tokenizer.encode("1+1"))
+        inputs = torch.tensor([tokens[:-1]])
+        head_dim = reloaded.config.n_embd // reloaded.config.n_head
+        freq = 1.0 / (config["rope_base"] ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+        phase = torch.outer(torch.arange(inputs.size(1), dtype=torch.float32), freq)
+        cos = reloaded.cos[0, :inputs.size(1), 0]
+        sin = reloaded.sin[0, :inputs.size(1), 0]
+        self.assertTrue(torch.equal(cos, phase.cos()))
+        self.assertTrue(torch.equal(sin, phase.sin()))
+
+        raw_projections = {}
+        observed = {}
+
+        class ForwardOperands:
+            def attention(self, slot, q, k, _window):
+                if slot == 0:
+                    observed.update(q=q, k=k)
+
+            def logits(self, raw, _effective):
+                observed["raw"] = raw
+
+        attn = reloaded.transformer.h[0].attn
+        with (torch.inference_mode(),
+              attn.c_q.register_forward_hook(lambda _, args, out: raw_projections.update(q=out)),
+              attn.c_k.register_forward_hook(lambda _, args, out: raw_projections.update(k=out))):
+            actual = reloaded._forward_logits(inputs, None, defaults_observer=ForwardOperands())
+            self.assertTrue(torch.equal(actual, model(inputs)))
+        for name, heads in (("q", reloaded.config.n_head), ("k", reloaded.config.n_kv_head)):
+            left, right = raw_projections[name].view(1, inputs.size(1), heads, head_dim).chunk(2, dim=-1)
+            rotated = torch.cat((left * cos[:, None] + right * sin[:, None],
+                                 right * cos[:, None] - left * sin[:, None]), dim=-1)
+            self.assertTrue(torch.equal(observed[name], rotated * config["qk_scale"]))
+        cap = config["logit_softcap"]
+        self.assertEqual(actual.dtype, torch.float32)
+        self.assertTrue(torch.equal(actual, cap * torch.tanh(observed["raw"] / cap)))
+        self.assertFalse(torch.equal(actual, observed["raw"]))
+        expected = actual.log_softmax(dim=-1).gather(-1, torch.tensor(tokens[1:]).view(1, -1, 1)).squeeze(-1)
+        lm = MeteredLM(reloaded, scorer_tokenizer)
+        self.assertEqual(lm.logprobs([tokens]), expected.tolist())
+        self.assertEqual(lm.tokens, len(tokens) - 1)
 
     def test_native_sft_rejects_sequence_lengths_outside_parent_context(self):
         model = SimpleNamespace(config=SimpleNamespace(sequence_len=CONTEXT))
@@ -326,6 +396,25 @@ class Step4TrainingChainTest(unittest.TestCase):
             self.assertIn(f"parent model context ({CONTEXT}); got {invalid}", stderr.getvalue())
             compile_model.assert_not_called()
 
+    def test_native_sft_rejects_adamw_warm_start_before_loading_optimizer(self):
+        stderr = io.StringIO()
+        with (
+            patch.dict(os.environ),
+            patch.object(sys, "argv", ["chat_sft", "--device-type", "cpu"]),
+            patch("nanochat.common.compute_init", return_value=(False, 0, 0, 1, torch.device("cpu"))),
+            patch("nanochat.checkpoint_manager.load_model", return_value=(None, None, {"matrix_optimizer": "adamw"})),
+            patch("nanochat.checkpoint_manager.load_optimizer_state") as load_optimizer,
+            patch("torch.compile") as compile_model,
+            patch("sys.stderr", stderr),
+            self.assertRaises(SystemExit) as exit_status,
+        ):
+            runpy.run_module("scripts.chat_sft", run_name="__main__")
+        self.assertEqual(exit_status.exception.code, 2)
+        self.assertIn("cannot warm-start SFT from an AdamW pretraining optimizer", stderr.getvalue())
+        self.assertIn("--load-optimizer 0", stderr.getvalue())
+        load_optimizer.assert_not_called()
+        compile_model.assert_not_called()
+
     def test_c5_stock_pt_to_warm_sft(self):
         self._assert_stock_pt_to_sft(
             "shared_depth", (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11), (*range(6), 10, 11), (4, 8),
@@ -334,6 +423,13 @@ class Step4TrainingChainTest(unittest.TestCase):
 
     def test_c9_stock_pt_to_warm_sft(self):
         self._assert_stock_pt_to_sft("full_depth_cycle", tuple(range(6)) * 2, range(6), (6, 12))
+
+    def test_treatment_persists_from_stock_pt_through_warm_sft_and_fixed_scorer_reload(self):
+        self._assert_stock_pt_to_sft(
+            None, tuple(range(12)),
+            model_treatment=dict(rope_base=10000.0, qk_norm=False, qk_scale=0.85,
+                                 attn_output_init_std=0.0, mlp_output_init_std=0.005, logit_softcap=3.0),
+        )
 
     def test_adamw_pt_to_fresh_sft(self):
         self._assert_stock_pt_to_sft(None, tuple(range(12)), matrix_optimizer="adamw")
@@ -349,8 +445,6 @@ class Step4TrainingChainTest(unittest.TestCase):
                              matrix_optimizer="muon", save_every=1)
                 stage = plan["stages"][0]
                 plan["stages"] = [stage]
-                _write(evidence / "recipe.json", {"status": "passed",
-                       "exposure": {"status": "passed", "pretrain_weights": [[PT_SOURCE, 1.0]]}})
                 (terminal,) = experiment._train_action(plan, {"sft": {"recipe": "locked-aliases"}},
                                                        experiment.ROOT, experiment._environment(plan), base, evidence, {})
                 files = base / "base_checkpoints" / PT_TAG
@@ -367,8 +461,39 @@ class Step4TrainingChainTest(unittest.TestCase):
                 self.assertEqual(len(receipt["batch_digests"]), PT_STEPS * ACCUMULATION)
                 self.assertEqual(receipt["checkpoint_model_sha256"], terminal["checkpoint_sha256"])
 
+    def _assert_native_gradient_telemetry(self, plan, pt_model, sft_model):
+        stages = zip(plan["stages"], ("base_train", "sft"), (PT_TAG, SFT_TAG), (pt_model, sft_model), strict=True)
+        for stage, kind, tag, model in stages:
+            with self.subTest(native_stage=kind):
+                path = Path(stage["user_config"]["telemetry"])
+                (row,) = map(json.loads, path.read_text(encoding="utf-8").splitlines())
+                self.assertEqual((row["record_type"], row["stage"], row["run_id"], row["checkpoint_tag"]),
+                                 ("step", kind, RUN_ID, tag))
+                self.assertEqual((row["loop_index"], row["accumulation"], row["completed_updates_since_launch"]),
+                                 (0, ACCUMULATION, 1))
+                self.assertEqual(row["optimizer_call_state"], "executed")
+                self.assertGreater(row["valid_targets"], 0)
+                gradients = row["rank_zero_named_gradients"]
+                self.assertEqual([g["name"] for g in gradients], list(GRADIENT_NAMES))
+                for sample in gradients:
+                    param = model.get_parameter(sample["name"])
+                    self.assertEqual((sample["shape"], sample["elements"]), (list(param.shape), param.numel()))
+                    self.assertFalse(sample["grad_absent"])
+                    self.assertEqual(sample["grad_nonfinite_elements"], 0)
+                    norm = sample["rank_local_pre_reduce_grad_l2"]
+                    self.assertTrue(math.isfinite(norm))
+                    # At scratch PT the zero attention output map blocks Q's gradient,
+                    # not its own gradient or the active SwiGLU branch's input gradient.
+                    # The warm SFT model inherits PT's trained map, so Q is now active.
+                    if kind == "base_train" and sample["name"] == GRADIENT_NAMES[0]:
+                        self.assertEqual(norm, 0.0)
+                        self.assertEqual(sample["grad_zero_elements"], param.numel())
+                    else:
+                        self.assertGreater(norm, 0.0)
+                        self.assertLess(sample["grad_zero_elements"], param.numel())
+
     def _assert_stock_pt_to_sft(self, topology, owners, first_pass_slots=None, visit_counts=None, *,
-                                matrix_optimizer="muon", model_context=CONTEXT):
+                                matrix_optimizer="muon", model_context=CONTEXT, model_treatment=None):
         threads = torch.get_num_threads()
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, threads)
@@ -376,17 +501,20 @@ class Step4TrainingChainTest(unittest.TestCase):
             root = Path(tmp).resolve()
             base, evidence = root / "cache", root / "evidence"
             evidence.mkdir()
-            with patch.dict(os.environ, ENV | {"NANOCHAT_BASE_DIR": str(base), "XDG_CACHE_HOME": str(root / "xdg")}):
+            with (patch.dict(os.environ, ENV | {"NANOCHAT_BASE_DIR": str(base), "XDG_CACHE_HOME": str(root / "xdg")}),
+                  patch("nanochat.common.COMPUTE_DTYPE", torch.float32),
+                  patch("nanochat.gpt.COMPUTE_DTYPE", torch.float32),
+                  patch("nanochat.engine.COMPUTE_DTYPE", torch.float32),
+                  patch("nanochat.flash_attention.USE_FA3", False)):
                 tokenizer, pins = _fixture(base)
                 plan = _plan(base, evidence, tokenizer.get_vocab_size(), pins, topology,
-                             matrix_optimizer=matrix_optimizer, model_context=model_context)
+                             matrix_optimizer=matrix_optimizer, model_context=model_context, model_treatment=model_treatment)
                 env = experiment._environment(plan)
-                verified = evidence / "recipe.json"
-                _write(verified, {"status": "passed", "exposure": {"status": "passed", "pretrain_weights": [[PT_SOURCE, 1.0]]}})
-                # This test starts after admission. A real launch must reject the fixture's lock.
+                # A real launch must reject the fixture's lock.
                 with self.assertRaisesRegex(ValueError, "active focused recipe lock"):
                     experiment.resolve(dict(schema_version=1, run_id=RUN_ID, action="prepare", workers=1, prepare_rl=False,
-                                            cache_dir=str(base), evidence_dir=str(evidence), lock_sha256=_digest(verified)),
+                                            cache_dir=str(base), evidence_dir=str(evidence),
+                                            lock_sha256=_digest(Path(plan["stages"][0]["user_config"]["mixture"]))),
                                        revision=plan["source_revision"])
                 lock = _read(experiment.ROOT / experiment.LOCK)
                 with self.assertRaisesRegex(ValueError, "digest mismatch.*tokenizer.pkl"):
@@ -422,6 +550,12 @@ class Step4TrainingChainTest(unittest.TestCase):
                     self.assertEqual(groups, pt_groups)
                     self._assert_replay(pt_stage, pt, pt_path, evidence, model_context)
                     self._assert_replay(sft_stage, sft, sft_path, evidence, CONTEXT)
-                    self._assert_inference(sft, tokenizer, evidence, owners, first_pass_slots, visit_counts)
+                    if model_treatment:
+                        self.assertEqual({key: plan["model_config"][key] for key in model_treatment}, model_treatment)
+                        self._assert_native_gradient_telemetry(plan, pt_model, model)
+                        self._assert_treated_scorer_reload(model, sft, tokenizer, evidence, owners)
+                    else:
+                        self._assert_inference(sft, tokenizer, evidence, owners, first_pass_slots, visit_counts,
+                                               plan["model_config"])
                 else:
                     self.assertTrue(any(kind == "muon" for kind, _ in groups))

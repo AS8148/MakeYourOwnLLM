@@ -14,6 +14,7 @@ from .decision import (
     _RECORDER_FLAGS, _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count, digest, digest_json, macro,
     number, read_official_rows, require, sha256, text, validate_official,
 )
+from .runtime import MODEL_TREATMENT_FIELDS
 
 SEAL_SHA256 = "ad36aaa6bb6838c116a86b54971cf92c6a1de354fc0dce4e17212213521e9dba"
 TOP_FILES = {"submission.json", "data_manifest.json", "data_card.json", "experiment.sh"}
@@ -347,7 +348,7 @@ def _audit_endpoint(base, origin, record, revision, cache, weight_pins):
             and all(digest(result.get(k)) and result[k] == attempt.get(k) for k in ("manifest_sha256", "approval_sha256"))
             and all(plan.get(k) == result.get(k) for k in ("schema_version", "action", "run_id", "cache_dir",
                     "source_revision", "lock_sha256", "candidate", "seed", "layout", "model_config",
-                    "reference_checkpoint_id", "selection_bound"))
+                    "reference_checkpoint_id", "selection_bound", "model_treatment"))
             and result["source_revision"] == revision and type(result["seed"]) is int and result["seed"] == 42
             and all(plan.get(k) == record["source_and_tokenizer"].get(k) for k in ("tokenizer_sha256", "token_bytes_sha256")),
             "audit endpoint does not bind the completed runner, preregistered plan and scorer inputs")
@@ -361,6 +362,10 @@ def _audit_endpoint(base, origin, record, revision, cache, weight_pins):
             and (terminal["model_config"] == plan["model_config"])
             and _equal_number(terminal["compute_ledger"]["train_flops"], record["lineage_flops"]),
             "audit endpoint archives do not bind the scored checkpoint and lineage")
+    treatment = plan.get("model_treatment", {})
+    require(isinstance(treatment, dict) and treatment.keys() <= set(MODEL_TREATMENT_FIELDS)
+            and all(name in plan["model_config"] and value == plan["model_config"][name]
+                    for name, value in treatment.items()), "audit treatment declaration differs from the resolved model")
     layout, observed_layout = plan["layout"], result["runtime_layout"]
     require(all(observed_layout.get(k) == v for k, v in (
                 ("device_type", layout["device"]), ("world_size", layout["world_size"]),
@@ -378,6 +383,7 @@ def _audit_endpoint(base, origin, record, revision, cache, weight_pins):
     plan_stages = {row["checkpoint_id"]: row for row in planned}
     for archived, meta in zip(stages, metadata, strict=True):
         ident = archived["checkpoint_id"]
+        require(meta["model_config"] == plan["model_config"], "audit stage graph differs from the resolved model")
         if ident not in checkpoint_pins:
             continue
         ck = checkpoint_pins[ident]
@@ -420,8 +426,24 @@ def _audit_layout_matches(left, right):
 def _audit_train_controls(left, right, stage_count):
     if not _audit_layout_matches(left, right) or left["model_config"]["sequence_len"] != right["model_config"]["sequence_len"]:
         return False
+    fields = set(MODEL_TREATMENT_FIELDS)
+    left_config, right_config = left["model_config"], right["model_config"]
+    treatment_keys = left_config.keys() & fields
+    if treatment_keys != right_config.keys() & fields:
+        return False
+    changed_treatment = {name for name in treatment_keys if left_config[name] != right_config[name]}
+    if changed_treatment and not (
+        len(changed_treatment) == 1
+        and changed_treatment <= (left.get("model_treatment", {}).keys() | right.get("model_treatment", {}).keys())
+        and left["candidate"] == right["candidate"]
+        and {k: v for k, v in left_config.items() if k not in fields}
+        == {k: v for k, v in right_config.items() if k not in fields}
+    ):
+        return False
     for index, (a, b) in enumerate(zip(left["stages"][:stage_count], right["stages"][:stage_count], strict=True)):
         if (a["data"], a["accumulation"]) != (b["data"], b["accumulation"]):
+            return False
+        if changed_treatment and a["positions"] != b["positions"]:
             return False
         flags_a, flags_b = (_audit_stage_controls(s, pretraining=index == 0) for s in (a, b))
         if index == 0 and left["candidate"] != right["candidate"]:
@@ -431,7 +453,7 @@ def _audit_train_controls(left, right, stage_count):
         changes = {k for k in flags_a.keys() | flags_b.keys() if flags_a.get(k) != flags_b.get(k)}
         if not changes:
             continue
-        if index != 0 or left["candidate"] != right["candidate"]:
+        if changed_treatment or index != 0 or left["candidate"] != right["candidate"]:
             return False
         # Registered PT schedule/LR probes and the calibrated AdamW-vs-Muon comparison.
         if changes in ({"warmdown_ratio"}, {"matrix_lr"}):
