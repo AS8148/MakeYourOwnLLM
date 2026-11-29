@@ -174,7 +174,7 @@ class DefaultsProbeTests(unittest.TestCase):
                 {"position": 5, "relevant_keys": [1, 3], "target_token_id": 7},
                 {"position": 2, "relevant_keys": [0, 4]},
             ]}]), encoding="utf-8")
-            paths = {"checkpoint": checkpoint / "model_000007.pt", "metadata": checkpoint / "meta_000007.json",
+            paths = {"metadata": checkpoint / "meta_000007.json",
                      "tokenizer": root / "tokenizer" / "tokenizer.pkl"}
             pins = {name: sha256_file(path) for name, path in paths.items()}
             argv = ["--run-id", "test", "defaults-probe", "--checkpoint", "sft:tiny:7", "--examples", str(examples)]
@@ -191,25 +191,43 @@ class DefaultsProbeTests(unittest.TestCase):
                     torch.testing.assert_close(restored(inputs), expected_logits, atol=0, rtol=0)
                 return restored, binding
 
+            weights = checkpoint / "model_000007.pt"
+            open_file = open
+
+            def guarded_open(path, *args, **kwargs):
+                stream = open_file(path, *args, **kwargs)
+                if path in (weights, str(weights)):
+                    for name in ("read", "readinto"):
+                        def guarded_read(*args, read=getattr(stream, name), **kwargs):
+                            self.assertTrue(torch_load.called, "checkpoint payload read before torch.load")
+                            return read(*args, **kwargs)
+                        setattr(stream, name, guarded_read)
+                return stream
+
             with (patch.dict("os.environ", {"NANOCHAT_BASE_DIR": tmp}),
                   patch.object(torch.cuda, "is_available", return_value=True),
                   patch.object(GPT, "init_weights", side_effect=AssertionError("checkpoint load must not initialize scratch weights")),
                   patch("nanochat.checkpoint_manager.build_model", side_effect=AssertionError("must use diagnostic assign loader")),
-                  patch.object(runtime, "_stream_sha256", wraps=runtime._stream_sha256) as hash_weights,
+                  patch("builtins.open", guarded_open), patch("io.open", guarded_open),
+                  patch.object(torch, "load", wraps=torch.load) as torch_load,
                   patch("scripts.diagnostics.defaults_probe._load_pinned_diagnostic_checkpoint", side_effect=load_offline),
                   patch("scripts.diagnostics.defaults_probe.source_revision", return_value="fixture")):
                 stdout, stderr = StringIO(), StringIO()
                 with redirect_stdout(stdout), redirect_stderr(stderr):
                     self.assertEqual(main(argv), 0, stderr.getvalue())
-                hash_weights.assert_called_once()
+                torch_load.assert_called_once()
+                self.assertEqual(Path(torch_load.call_args.args[0].name), weights)
+                torch_load.reset_mock()
                 report = json.loads(stdout.getvalue())
-                bad_argv = argv.copy()
-                bad_argv[bad_argv.index("--expect-checkpoint-sha256") + 1] = "0" * 64
-                stderr = StringIO()
-                with (patch.object(runtime, "_assign_checkpoint_weights", side_effect=AssertionError("must fail before load")),
-                      redirect_stderr(stderr)):
-                    self.assertEqual(main(bad_argv), 2)
-                self.assertIn("digest", stderr.getvalue())
+                for artifact in pins:
+                    with self.subTest(artifact=artifact):
+                        bad_argv = argv.copy()
+                        bad_argv[bad_argv.index(f"--expect-{artifact}-sha256") + 1] = "0" * 64
+                        stderr = StringIO()
+                        with redirect_stderr(stderr):
+                            self.assertEqual(main(bad_argv), 2)
+                        self.assertIn("digest", stderr.getvalue())
+                torch_load.assert_not_called()
 
             from huggingface_hub import constants
 
@@ -231,7 +249,8 @@ class DefaultsProbeTests(unittest.TestCase):
                 self.assertEqual(os.environ["HF_HUB_OFFLINE"], "0")
             self.assertIn("no cached checkpoint fixture", stderr.getvalue())
 
-        self.assertEqual(report["checkpoint"]["model_sha256"], pins["checkpoint"])
+        self.assertEqual(tuple(report["checkpoint"][key] for key in ("stage", "tag", "step")), ("sft", "tiny", 7))
+        self.assertNotIn("model_sha256", report["checkpoint"])
         self.assertEqual(report["checkpoint"]["meta_sha256"], pins["metadata"])
         self.assertEqual(report["checkpoint"]["tokenizer_sha256"], pins["tokenizer"])
         self.assertEqual(report["model_config"], asdict(config))

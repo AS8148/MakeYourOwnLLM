@@ -25,7 +25,7 @@ def _launch(doc, run_id):
     require = accounting._require
     require(doc.get("schema_version") == 1 and doc.get("run_id") == run_id, "frozen RL pool launch run ID mismatch")
     accounting._id(doc["parent_checkpoint_id"])
-    for field in ("parent_checkpoint_sha256", "parent_metadata_sha256", "tokenizer_sha256"):
+    for field in ("parent_metadata_sha256", "tokenizer_sha256"):
         require(accounting._digest(doc[field]), f"invalid frozen RL pool pin: {field}")
     sizes = doc["groups_per_domain"]
     require(sizes.keys() == set(accounting.DOMAINS) and any(sizes.values())
@@ -135,7 +135,7 @@ def _execute(args, launch, provenance):
     base = accounting._base_dir()
     model_path, meta_path = accounting._paths(base, launch["parent_checkpoint_id"])
     accounting._object(meta_path, expected_sha256=launch["parent_metadata_sha256"])
-    accounting._require(sha256_file(model_path) == launch["parent_checkpoint_sha256"], "frozen RL parent checkpoint pin mismatch")
+    accounting._require(model_path.is_file(), f"missing frozen RL parent checkpoint: {model_path}")
     accounting._check_tokenizer(base, launch)
     accounting._check_data(base, launch)
     with redirect_stdout(sys.stderr):
@@ -157,7 +157,7 @@ def _execute(args, launch, provenance):
     accounting._require(_provenance(launch) == provenance, "frozen RL pool sources changed during observation")
     return rows | provenance | {"tool": args.command, "scope": "frozen_replay", "status": "ok", "run_id": args.run_id,
             "launch_sha256": accounting._sha(accounting._encode(launch)), "isolation": accounting.ISOLATION,
-            "checkpoint_id": launch["parent_checkpoint_id"], "checkpoint_sha256": launch["parent_checkpoint_sha256"],
+            "checkpoint_id": launch["parent_checkpoint_id"],
             "metadata_sha256": launch["parent_metadata_sha256"], "tokenizer_sha256": launch["tokenizer_sha256"],
             "data_fingerprints": launch["data_fingerprints"], "roster": roster, "eligibility_attempts": attempts,
             "sampler": {"num_samples": rl.NUM_SAMPLES, "max_new_tokens": rl.MAX_NEW_TOKENS,

@@ -13,7 +13,7 @@ from scripts.diagnostics import probes, rl_pool
 class FrozenPoolTest(unittest.TestCase):
     def launch(self, **changes):
         return {"schema_version": 1, "run_id": "fixture", "source_revision": "1" * 40,
-                "parent_checkpoint_id": "sft:parent:25", "parent_checkpoint_sha256": "2" * 64,
+                "parent_checkpoint_id": "sft:parent:25",
                 "parent_metadata_sha256": "3" * 64, "tokenizer_sha256": "4" * 64,
                 "groups_per_domain": {"math": 1, "code": 1}, "device_type": "cpu",
                 "data_fingerprints": {"gsm8k": "5" * 64, "tinygsm": "6" * 64, "mbpp": "7" * 64}} | changes
@@ -32,19 +32,22 @@ class FrozenPoolTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "groups per domain"):
             rl_pool._launch(self.launch(groups_per_domain={"math": 5, "code": 1}), "fixture")
 
-    def test_wrong_parent_checkpoint_pin_stops_before_sampling(self):
+    def test_parent_preflight_checks_metadata_without_opening_weights(self):
         launch = self.launch()
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             checkpoint, metadata = rl_pool.accounting._paths(base, launch["parent_checkpoint_id"])
             checkpoint.parent.mkdir(parents=True)
-            checkpoint.write_bytes(b"unrelated synthetic checkpoint")
+            checkpoint.write_bytes(b"synthetic checkpoint, only the stock loader may read it")
             metadata.write_bytes(b"{}")
-            launch["parent_metadata_sha256"] = rl_pool.sha256_file(metadata)
             with patch.object(rl_pool.accounting, "_base_dir", return_value=base), \
-                 patch.object(rl_pool, "_sample", side_effect=AssertionError("sampled despite mismatch")):
-                with self.assertRaisesRegex(ValueError, "parent checkpoint pin mismatch"):
+                 patch.object(rl_pool.accounting, "_check_tokenizer", side_effect=RuntimeError("parent preflight passed")):
+                with self.assertRaisesRegex(ValueError, "SHA-256 pin mismatch"):
                     rl_pool._execute(NS(), launch, {})
+                launch["parent_metadata_sha256"] = rl_pool.sha256_file(metadata)
+                with patch("builtins.open", side_effect=AssertionError("parent payload opened during preflight")):
+                    with self.assertRaisesRegex(RuntimeError, "parent preflight passed"):
+                        rl_pool._execute(NS(), launch, {})
 
     def draw(self, launch):
         from nanochat import rl
@@ -121,13 +124,13 @@ class FrozenPoolTest(unittest.TestCase):
                                      "seeds": [rl.rollout_seed(problems[0], i)]})
             self.assertEqual(doc["steps"][i]["domain"], domain)
             self.assertEqual(doc["steps"][i]["groups"][0]["rewards"], [1.0] + [0.0] * 15)
-        doc.update(source_revision="1" * 40, checkpoint_sha256="2" * 64)
+        doc.update(source_revision="1" * 40, checkpoint_id="sft:parent:25", metadata_sha256="3" * 64)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "frozen.json"
             path.write_bytes(rl_pool.accounting._encode(doc))
             result = probes._rl_command(NS(observations=path, log=None, metadata=None, run_id="fixture"))
         self.assertEqual((result["scope"], result["status"]), ("frozen_replay", "partial"))
-        self.assertEqual(result["checkpoint_sha256"], "2" * 64)
+        self.assertEqual((result["checkpoint_id"], result["metadata_sha256"]), ("sft:parent:25", "3" * 64))
         for domain in ("math", "code"):
             self.assertIsNone(result["domains"][domain]["positive_lr_updates"])
             self.assertEqual(result["domains"][domain]["nonzero_credit_targets"], 19)

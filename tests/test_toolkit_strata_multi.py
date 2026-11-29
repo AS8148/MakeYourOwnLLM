@@ -17,7 +17,7 @@ class MultiStrataLaunchTests(unittest.TestCase):
         reference = {key: {"correct": n % 2 == 0, "over_allowance": False,
                            "family": "math", "extracted": None} for n, key in enumerate(keys)}
         candidate = {key: dict(row, correct=not row["correct"]) for key, row in reference.items()}
-        arms = [{"checkpoint_id": f"base:{role}:1", "checkpoint_sha256": pin * 64,
+        arms = [{"checkpoint_id": f"base:{role}:1", "metadata_sha256": pin * 64,
                  "launch_sha256": pin * 64, "model_context_tokens": 1024, "layout": {"world_size": 1}}
                 for role, pin in (("reference", "a"), ("candidate", "b"))]
         slots = [{"launch": {"receipt": role}} for role in ("reference", "candidate")]
@@ -29,6 +29,7 @@ class MultiStrataLaunchTests(unittest.TestCase):
                                 ("reference_regression_targets", ["b", "x"], arms[0])):
             self.assertEqual([row["id"] for row in low[field]], ids)
             self.assertEqual({row["checkpoint_id"] for row in low[field]}, {arm["checkpoint_id"]})
+            self.assertEqual({row["metadata_sha256"] for row in low[field]}, {arm["metadata_sha256"]})
 
     def test_three_official_launches_supply_all_three_pinned_pairwise_contrasts(self):
         with TemporaryDirectory() as directory:
@@ -107,7 +108,7 @@ class MultiStrataLaunchTests(unittest.TestCase):
                 execute=True, isolated_offline=True, panel="development", world_size=1, device_type="cpu",
                 model=identities[tag], checkpoint_id=None, submission=None, summary=folder / "result.json",
                 rows=folder / "rows.jsonl", stdout=folder / "official.log", output=None, run_id=tag,
-                expect_checkpoint_sha256=decision.sha256(checkpoint), released=released, suite=suite,
+                released=released, suite=suite,
                 strata_preruns=registrations[tag],
             )
             rows = {(s, i): {**strata._identity((s, i)), "correct": tag == "c9", "tokens": 16, "flops": 32,
@@ -137,7 +138,7 @@ class MultiStrataLaunchTests(unittest.TestCase):
             self.assertEqual(set(launch["strata_bindings"]), {pin for _, pin in registrations[tag]})
             self.assertNotIn("strata_binding", launch)
             launch_path = dump(folder / "launch.json", launch)
-            return {key: launch[key] for key in ("checkpoint_id", "checkpoint_sha256", "run_id", "layout",
+            return {key: launch[key] for key in ("checkpoint_id", "metadata_sha256", "run_id", "layout",
                                                  "summary", "summary_sha256", "rows", "rows_sha256")} | {
                 "checkpoint": str(checkpoint), "suite_dir": str(suite),
                 "launch": {"receipt": str(launch_path), "receipt_sha256": decision.sha256(launch_path)},

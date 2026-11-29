@@ -240,7 +240,7 @@ def _run(args):
     source = {"path": str(args.examples), "sha256": sha256(payload).hexdigest()}
     del payload
     device = torch.device(args.device)
-    pins = {"model_sha256": args.expect_checkpoint_sha256, "meta_sha256": args.expect_metadata_sha256,
+    pins = {"meta_sha256": args.expect_metadata_sha256,
             "tokenizer_sha256": args.expect_tokenizer_sha256}
     with ExitStack() as stack:
         if device.type == "cpu":
@@ -294,7 +294,7 @@ def _sha256(value):
 def register(subparsers):
     parser = subparsers.add_parser("defaults-probe", help="Measure default mechanisms on a pinned checkpoint and frozen token IDs")
     parser.add_argument("--checkpoint", required=True, help="Explicit STAGE:TAG:STEP (fixed cache tokenizer)")
-    for artifact in ("checkpoint", "metadata", "tokenizer"):
+    for artifact in ("metadata", "tokenizer"):
         parser.add_argument(f"--expect-{artifact}-sha256", required=True, type=_sha256)
     parser.add_argument("--examples", type=Path, required=True, help=(
         "Frozen development JSON list with id, tokens, and queries (zero-based position, relevant_keys, optional target_token_id)"))

@@ -247,17 +247,10 @@ def _artifact_pin(entry, field):
     return expected
 
 
-def _artifact(base, entry, field, *, weight_pins=None):
+def _artifact(base, entry, field):
     path = base / entry[field]
     expected = _artifact_pin(entry, field)
-    if weight_pins is None:
-        require(sha256(path) == expected, f"artifact digest mismatch: {path}")
-    else:
-        # Reuse a cached digest only if the current file's identity still matches.
-        key = path.resolve(), expected
-        actual, identity = _stable_sha256(path, expected, weight_pins.get(key))
-        require(actual == expected, f"artifact digest mismatch: {path}")
-        weight_pins[key] = identity
+    require(sha256(path) == expected, f"artifact digest mismatch: {path}")
     return path
 
 
@@ -461,26 +454,31 @@ def _stat_identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _stable_sha256(path, expected=None, verified_identity=None):
-    info = path.stat()
+def _stable_eval_sha256(path, info):
+    """Read a non-weight evaluator asset without mixing file identities."""
     require(stat.S_ISREG(info.st_mode), f"expected regular evaluation artifact: {path}")
-    before = _stat_identity(info)
+    identity = _stat_identity(info)
     with path.open("rb") as stream:
         opened = os.fstat(stream.fileno())
-        require(stat.S_ISREG(opened.st_mode) and _stat_identity(opened) == before,
+        require(stat.S_ISREG(opened.st_mode) and _stat_identity(opened) == identity,
                 f"evaluation input changed while opening: {path}")
-        fingerprint = expected if before == verified_identity else _stream_sha256(stream)
-        require(_stat_identity(os.fstat(stream.fileno())) == before and _stat_identity(path.stat()) == before,
+        fingerprint = _stream_sha256(stream)
+        require(_stat_identity(os.fstat(stream.fileno())) == identity and _stat_identity(path.stat()) == identity,
                 f"evaluation input changed while hashing: {path}")
-    return fingerprint, before
+    return fingerprint
 
 
 def _snapshot(files):
     result = {}
     for name, path in files.items():
         path = path.resolve(strict=True)
-        fingerprint, identity = _stable_sha256(path)
-        result[name] = {"path": str(path), "sha256": fingerprint, **dict(zip(_FILE_IDENTITY_FIELDS, identity, strict=True))}
+        info = path.stat()
+        artifact = {"path": str(path), **dict(zip(_FILE_IDENTITY_FIELDS, _stat_identity(info), strict=True))}
+        if name == "checkpoint":
+            require(stat.S_ISREG(info.st_mode), f"expected regular evaluation artifact: {path}")
+        else:
+            artifact["sha256"] = _stable_eval_sha256(path, info)
+        result[name] = artifact
     return result
 
 
@@ -525,7 +523,7 @@ def _launcher_policy(path, pin):
             and executable.is_file() and os.access(executable, os.X_OK),
             "development launcher executable must be an absolute executable file without symlinks")
     executable_pin = policy["executable_sha256"]
-    require(digest(executable_pin) and _stable_sha256(executable)[0] == executable_pin,
+    require(digest(executable_pin) and _stable_eval_sha256(executable, executable.stat()) == executable_pin,
             "development launcher executable digest mismatch")
     return {"path": str(path), "sha256": pin, **policy}
 
@@ -611,8 +609,6 @@ def _capture_eval(args):
     model, files = _official_target(args)
     before = _snapshot(files)
     ident = args.model or args.checkpoint_id
-    require(digest(args.expect_checkpoint_sha256) and before["checkpoint"]["sha256"] == args.expect_checkpoint_sha256,
-            "resolved evaluation checkpoint does not match the predeclared weight hash")
     if bundled:
         for name, pin in pins.items():
             require(before[name]["path"] == str(files[name].absolute()), f"unsafe evaluation {name} path: {files[name]}")
@@ -640,7 +636,7 @@ def _capture_eval(args):
                 and freeze.get("panel_sha256") == frozen["panels"]["development"]["panel_sha256"],
                 "invalid development freeze for audit")
         endpoint = _frozen_audit_trial(freeze, ident)
-        require(endpoint["checkpoint_sha256"] == before["checkpoint"]["sha256"] and endpoint["checkpoint_layout"] == layout
+        require(endpoint["checkpoint_id"] == ident and endpoint["checkpoint_layout"] == layout
                 and endpoint["checkpoint_metadata_sha256"] == before["metadata"]["sha256"],
                 "checkpoint or layout is not the frozen audit pair")
         require(all(before[key]["path"] == str(files[key].absolute()) for key in _EVAL_ARTIFACT_PINS)
@@ -701,7 +697,7 @@ def _capture_eval(args):
                     fixed_source_sha256=official_sources, suite=str(suite), suite_file_sha256=panel["file_sha256"],
                     isolation={"scope": "operator_attested_external_isolation", "network_disabled": True,
                                "isolated_from_host_and_secrets": True, "verified_by_tool": False},
-                    checkpoint_id=ident, checkpoint_sha256=before["checkpoint"]["sha256"],
+                    checkpoint_id=ident,
                     metadata_sha256=before["metadata"]["sha256"], resolved_model=model,
                     before=before, after=after, layout=layout, process_elapsed_seconds=elapsed,
                     freeze_sha256=args.freeze_sha256 if args.panel != "development" else None,
@@ -729,7 +725,7 @@ def _launch_binding(base, entry, panel, revision, ident, expected_run=None, meta
             and launch["isolation"].get("verified_by_tool") is False
             and (expected_run is None or launch.get("run_id") == expected_run)
             and launch.get("before") == launch.get("after") and isinstance(launch.get("before"), dict)
-            and launch["before"]["checkpoint"]["sha256"] == launch.get("checkpoint_sha256") == entry["checkpoint_sha256"]
+            and Path(launch["before"]["checkpoint"]["path"]).is_absolute()
             and launch["before"]["metadata"]["sha256"] == launch.get("metadata_sha256")
             and all(digest(launch["before"].get(k, {}).get("sha256")) for k in ("tokenizer", "token_bytes"))
             and digest(launch.get("metadata_sha256")) and (metadata_sha is None or launch["metadata_sha256"] == metadata_sha)
@@ -738,7 +734,7 @@ def _launch_binding(base, entry, panel, revision, ident, expected_run=None, meta
     return launch
 
 
-_SEED_CHECKPOINT_PINS = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
+_CHECKPOINT_PINS = ("checkpoint_id", "metadata_sha256")
 
 
 def _seed_ledger(meta, ident):
@@ -765,7 +761,7 @@ def _fresh_seed(meta, checkpoint, seed):
             "independent seed evidence requires fresh pretraining, not a resumed or inherited initialization")
     require("seed" in flags and type(actual) is int and actual == seed,
             f"checkpoint metadata does not bind the declared initialization seed {seed}")
-    return {k: checkpoint[k] for k in _SEED_CHECKPOINT_PINS}
+    return {k: checkpoint[k] for k in _CHECKPOINT_PINS}
 
 
 def _seed_metadata(base, origin, checkpoint, path):
@@ -773,7 +769,7 @@ def _seed_metadata(base, origin, checkpoint, path):
     archive = next((row for row in origin.get("stages", [])
                     if row.get("checkpoint_id") == checkpoint["checkpoint_id"]), None)
     if archive is not None:
-        require(all(archive.get(k) == checkpoint[k] for k in _SEED_CHECKPOINT_PINS),
+        require(all(archive.get(k) == checkpoint[k] for k in _CHECKPOINT_PINS),
                 "seed archive differs from the completed runner checkpoint pins")
         path = base / archive["metadata"]
     return _pinned_receipt(path, checkpoint["metadata_sha256"], kind="seed metadata")
@@ -800,9 +796,8 @@ def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache
     records = result["checkpoints"]
     require([row["checkpoint_id"].split(":")[0] for row in records] == {
                 "train": ["base", "sft"], "sft": ["sft"], "rl": ["rl"]}[action]
-            and all(checkpoint_id(row.get("checkpoint_id")) and digest(row.get("checkpoint_sha256"))
-                    and digest(row.get("metadata_sha256")) for row in records)
-            and sum(all(row.get(k) == checkpoint[k] for k in _SEED_CHECKPOINT_PINS) for row in records) == 1
+            and all(checkpoint_id(row.get("checkpoint_id")) and digest(row.get("metadata_sha256")) for row in records)
+            and sum(all(row.get(k) == checkpoint[k] for k in _CHECKPOINT_PINS) for row in records) == 1
             and meta.get("model_config") == plan["model_config"],
             "paired seed origin does not bind the scored checkpoint and metadata")
     ledger = _seed_ledger(meta, checkpoint["checkpoint_id"])
@@ -839,11 +834,7 @@ def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache
     return _native_seed(base, parent_origin, parent, parent_meta, seed, revision, protocol, cache)
 
 
-def _arm_seed(base, entry, arm, launch, seed, revision, cache):
-    path = base / entry["metadata"] if "metadata" in entry else Path(launch["before"]["metadata"]["path"])
-    require(entry.get("metadata_sha256", arm["metadata_sha256"]) == arm["metadata_sha256"],
-            "paired seed metadata pin differs from the official launch")
-    meta = _pinned_receipt(path, arm["metadata_sha256"], kind="seed metadata")
+def _arm_seed(base, entry, arm, meta, seed, revision, cache):
     if "origin" not in entry:
         require(arm["checkpoint_id"].startswith("base:"), "multi-seed scores for derived checkpoints require a pinned native origin")
         return {"seed": seed, "basis": "fresh_pt_checkpoint_metadata",
@@ -856,14 +847,24 @@ def _arm_seed(base, entry, arm, launch, seed, revision, cache):
             "initialization_checkpoint": initialization}
 
 
+def _checkpoint_pair(model, metadata, step):
+    return (model.name == f"model_{step:06d}.pt" and metadata.name == f"meta_{step:06d}.json"
+            and model.is_file() and model.resolve().parent == metadata.resolve().parent)
+
+
 def _arm(base, entry, panel, revision, *, seed=None, origin_cache=None):
     ident = entry.get("checkpoint_id")
     require(checkpoint_id(ident), "expected an explicit stage:tag:step")
     _layout(entry["layout"])
-    _artifact(base, entry, "checkpoint")
-    launch = _launch_binding(base, entry, panel, revision, ident, expected_run=entry["run_id"])
+    launch = _launch_binding(base, entry, panel, revision, ident, expected_run=entry["run_id"],
+                             metadata_sha=entry["metadata_sha256"])
     require(launch.get("reproduction_authorization_sha256") is None, "reproduction-only scores cannot enter paired evaluation")
     require(launch.get("resolved_model") == ident, "paired result was not captured for this explicit model spec")
+    model = base / entry["checkpoint"]
+    require(model.is_file(), f"paired checkpoint file is missing: {model}")
+    step = int(ident.rsplit(":", 1)[1])
+    metadata = base / entry["metadata"] if "metadata" in entry else model.with_name(f"meta_{step:06d}.json")
+    meta = _pinned_receipt(metadata, entry["metadata_sha256"], kind="checkpoint metadata")
     summary = _artifact_object(base, entry, "summary")
     require(summary.get("model") == ident, "official summary checkpoint differs")
     require(Path(summary["suite"]).resolve() == (base / entry["suite_dir"]).resolve(),
@@ -874,7 +875,7 @@ def _arm(base, entry, panel, revision, *, seed=None, origin_cache=None):
     flops = summary["budget"]["total_flops"]
     require(number(flops), "invalid official lineage total")
     arm = {
-        "checkpoint_id": ident, "checkpoint_sha256": entry["checkpoint_sha256"],
+        "checkpoint_id": ident,
         "metadata_sha256": launch["metadata_sha256"], "launch_sha256": entry["launch"]["receipt_sha256"],
         "source_and_tokenizer": {"scorer_sources_sha256": digest_json(launch["fixed_source_sha256"]),
                                  "tokenizer_sha256": launch["before"]["tokenizer"]["sha256"],
@@ -888,7 +889,7 @@ def _arm(base, entry, panel, revision, *, seed=None, origin_cache=None):
         "lineage_flops": flops, "meter": summary["summary"]["inference_tokens_per_problem"],
     }
     if seed is not None:
-        arm["training_seed_binding"] = _arm_seed(base, entry, arm, launch, seed, revision, origin_cache)
+        arm["training_seed_binding"] = _arm_seed(base, entry, arm, meta, seed, revision, origin_cache)
     return arm, rows
 
 
@@ -944,7 +945,7 @@ def _diagnoses(path, panel_sha256, arms, source_revision, opponents):
     for slot in index["observations"]:
         trace = _artifact_object(path.parent, slot, "trace")
         key = _key(trace["official_row"])
-        checkpoint = trace["checkpoint_sha256"]
+        checkpoint = trace["checkpoint_id"]
         require(checkpoint in arms and key in arms[checkpoint][1], "diagnosis does not name a paired row")
         arm, records = arms[checkpoint]
         row = records[key]
@@ -975,7 +976,8 @@ def _diagnoses(path, panel_sha256, arms, source_revision, opponents):
         labels.update(observed)
         if regressed and observed:
             regressions.setdefault(checkpoint, Counter()).update(observed)
-        items.append({"checkpoint_sha256": checkpoint, "family": row["family"], "subset": row["subset"], "id": row["id"],
+        items.append({"checkpoint_id": checkpoint, "metadata_sha256": arm["metadata_sha256"],
+                      "family": row["family"], "subset": row["subset"], "id": row["id"],
                       "parity": trace["parity"], "generation_parity": gen_parity, "scorer_parity": score_parity,
                       "parity_reason": trace.get("parity_reason"),
                       "observed_labels": observed, "paired_regression": regressed,
@@ -987,7 +989,7 @@ def _diagnoses(path, panel_sha256, arms, source_revision, opponents):
                       "trace_sha256": slot["trace_sha256"]})
     return {"scope": "verified_typed_development_replay", "label_counts": dict(labels),
             "regression_label_counts": {c: dict(labels) for c, labels in regressions.items()},
-            "items": sorted(items, key=lambda item: (item["checkpoint_sha256"], item["family"], item["subset"], item["id"])),
+            "items": sorted(items, key=lambda item: (item["checkpoint_id"], item["family"], item["subset"], item["id"])),
             "diagnosis_sha256": index_sha256}
 
 
@@ -1028,15 +1030,14 @@ def _paired(args):
                 and freeze.get("panel_sha256") == frozen["panels"]["development"]["panel_sha256"]
                 and freeze.get("selected_checkpoint") == candidate["checkpoint_id"]
                 and freeze.get("audit_reference") == ref["checkpoint_id"] and len(selected) == 1
-                and selected[0]["checkpoint_sha256"] == candidate["checkpoint_sha256"]
-                and selected[0]["reference_checkpoint_sha256"] == ref["checkpoint_sha256"]
+                and selected[0]["checkpoint_metadata_sha256"] == candidate["metadata_sha256"]
+                and selected[0]["reference_metadata_sha256"] == ref["metadata_sha256"]
                 and selected[0]["checkpoint_layout"] == candidate["layout"],
                 "audit comparison does not match the frozen development choice and reference")
     by_seed, scores, pairs = [], [], []
     stratum_seeds = []
     arms = {}
     opponents = {}
-    checkpoint_ids = set()
     initialization_seeds, origin_cache = {}, {}
     layout = source_and_tokenizer = None
     transitions = {s: Counter() for s in SUBSETS}
@@ -1045,7 +1046,7 @@ def _paired(args):
         if reference is None:
             candidate, b = _arm(args.pairs.parent, pair["candidate"], panel, config["source_revision"])
             require(text(candidate["run_id"]), "expected a recorded launch run ID")
-            arms[candidate["checkpoint_sha256"]] = (candidate, b)
+            arms[candidate["checkpoint_id"]] = (candidate, b)
             by_seed.append({"seed": pair["seed"], "reference": None, "candidate": candidate, "macro_delta": None})
             continue
         seed = pair["seed"] if len(seeds) > 1 else None
@@ -1057,20 +1058,20 @@ def _paired(args):
             if args.panel == "audit":
                 require(arm["audit_freeze_sha256"] == config["freeze"]["receipt_sha256"],
                         "audit result was not launched under this frozen comparison")
-            require(text(arm["run_id"]) and arm["checkpoint_sha256"] not in arms and arm["checkpoint_id"] not in checkpoint_ids,
-                    "checkpoint ID or bytes reused across arms or declared independent seeds")
-            checkpoint_ids.add(arm["checkpoint_id"])
+            require(text(arm["run_id"]) and arm["checkpoint_id"] not in arms,
+                    "checkpoint ID reused across arms or declared independent seeds")
             if seed is not None:
-                root = arm["training_seed_binding"]["initialization_checkpoint"]["checkpoint_sha256"]
+                initialization = arm["training_seed_binding"]["initialization_checkpoint"]
+                root = tuple(initialization[pin] for pin in _CHECKPOINT_PINS)
                 require(initialization_seeds.setdefault(root, seed) == seed,
-                        "the same PT checkpoint bytes cannot support distinct initialization seeds")
+                        "the same pinned PT checkpoint cannot support distinct initialization seeds")
             if layout is None:
                 layout = arm["layout"]
                 source_and_tokenizer = arm["source_and_tokenizer"]
             require(layout == arm["layout"], "evaluation layouts differ across arms or seeds")
             require(source_and_tokenizer == arm["source_and_tokenizer"], "evaluator source or tokenizer bytes differ across arms or seeds")
-            arms[arm["checkpoint_sha256"]] = (arm, rows)
-        opponents[ref["checkpoint_sha256"]], opponents[candidate["checkpoint_sha256"]] = b, a
+            arms[arm["checkpoint_id"]] = (arm, rows)
+        opponents[ref["checkpoint_id"]], opponents[candidate["checkpoint_id"]] = b, a
         contrast = _contrast(a, b, panel["membership"])
         delta = float(macro(candidate["counts"]) - macro(ref["counts"]))
         by_seed.append({
@@ -1213,10 +1214,9 @@ def _loop_evidence(base, slot, probe, checkpoint):
         return None
     source = probe.get("example_source")
     pinned = probe.get("checkpoint") or {}
-    if (not source or not slot.get("examples") or not checkpoint.get("meta_sha256")
-            or not pinned.get("meta_sha256") or not pinned.get("model_sha256")):
+    if not source or not slot.get("examples") or not checkpoint.get("meta_sha256") or not pinned.get("meta_sha256"):
         return None
-    require(pinned["meta_sha256"] == checkpoint["meta_sha256"] and pinned["model_sha256"] == checkpoint["model_sha256"],
+    require(all(pinned.get(field) == checkpoint.get(field) for field in ("stage", "tag", "step", "meta_sha256")),
             "one/two-pass evidence used a different checkpoint")
     examples_file = _artifact(base, slot, "examples")
     require(source.get("sha256") == slot["examples_sha256"], f"one/two-pass evidence used a different token roster: {examples_file}")
@@ -1277,8 +1277,7 @@ def _trial_origin(base, trial, arm, stage, revision, cache):
             "trial origin does not bind a completed runner launch in this run, revision and active lock")
     require(type(result.get("seed")) is int and result["seed"] == 42,
             "trial origin must have actual seed 42")
-    pins = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
-    require(sum(all(ck.get(k) == arm[k] for k in pins) for ck in result["checkpoints"]) == 1,
+    require(sum(all(ck.get(k) == arm[k] for k in _CHECKPOINT_PINS) for ck in result["checkpoints"]) == 1,
             "trial origin lacks the scored checkpoint and metadata binding")
     model_context = arm.get("model_context_tokens")
     require(model_context is None or (result.get("model_config") or {}).get("sequence_len") == model_context,
@@ -1299,11 +1298,11 @@ def _rl_ledger_binding(rl, final, metadata_sha, ident):
     from .rl_accounting import CREDIT_SCOPE
 
     sources = rl.get("sources", {})
-    legacy_metadata = sources.get("metadata", {}).get("sha256")
+    source_metadata = sources.get("metadata", {}).get("sha256")
     native_metadata = rl.get("metadata_sha256")
-    require(native_metadata is None or (digest(native_metadata) and legacy_metadata in (None, native_metadata)),
+    require(native_metadata is None or (digest(native_metadata) and source_metadata in (None, native_metadata)),
             "D06 metadata hash is invalid or inconsistent")
-    d06_metadata = native_metadata if native_metadata is not None else legacy_metadata
+    d06_metadata = native_metadata if native_metadata is not None else source_metadata
     if d06_metadata is not None and metadata_sha is not None:
         require(d06_metadata == metadata_sha, "D06 metadata hash differs from D01")
     entry = rl.get("ledger")
@@ -1313,10 +1312,9 @@ def _rl_ledger_binding(rl, final, metadata_sha, ident):
         matches = entry == final if accounting else all(entry.get(k) == final.get(k) for k in fields)
         require(matches, "D06 fixed RL ledger differs from D01")
     if accounting or rl.get("scope") == CREDIT_SCOPE:
-        selected = (digest(metadata_sha) and digest(native_metadata) and digest(rl.get("checkpoint_sha256"))
-                    and rl.get("checkpoint_id") == ident)
+        selected = digest(metadata_sha) and digest(native_metadata) and rl.get("checkpoint_id") == ident
     else:
-        selected = rl.get("checkpoint_sha256") or (metadata_sha and d06_metadata)
+        selected = digest(metadata_sha) and digest(d06_metadata)
     return bool(entry and final and selected)
 
 
@@ -1336,18 +1334,18 @@ def _fresh_replay_comparison(replay, comparison, stage, run_id):
             and (stage == "rl" or replay["run_id"] == run_id))
 
 
-def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
+def _trial(base, trial, source_revision, panel, cache):
     from .strata import next_evidence as strata_evidence
     from .rl_accounting import CREDIT_SCOPE
 
     ident = trial.get("checkpoint_id")
-    checkpoint_sha = trial.get("checkpoint_sha256")
-    require(checkpoint_id(ident) and digest(checkpoint_sha) and text(trial.get("run_id")), "invalid preregistered checkpoint")
+    metadata_sha = trial.get("metadata_sha256")
+    require(checkpoint_id(ident) and digest(metadata_sha) and text(trial.get("run_id")), "invalid preregistered checkpoint")
     stage = ident.split(":", 1)[0]
     reference_id = trial.get("reference_checkpoint_id")
-    reference_sha = trial.get("reference_checkpoint_sha256")
+    reference_sha = trial.get("reference_metadata_sha256")
     require((reference_id is None and reference_sha is None) or
-            (checkpoint_id(reference_id) and reference_id != ident and digest(reference_sha) and reference_sha != checkpoint_sha),
+            (checkpoint_id(reference_id) and reference_id != ident and digest(reference_sha)),
             "invalid preregistered reference")
     evidence = trial["evidence"]
     supported = {"runtime", "loop-probe", "exposure-pt", "exposure-sft", "telemetry", "replay", "paired-eval", "rl-probe"}
@@ -1360,17 +1358,17 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
         expected_run = trial["comparison_run_id"] if tool == "paired-eval" else slot.get("run_id", trial["run_id"])
         observed = _bound_receipt(base, slot, tool, source_revision, expected_run, cache)
         ck = observed.get("checkpoint") or {}
-        bound_id, bound_sha = ident, checkpoint_sha
+        bound_id, bound_meta = ident, metadata_sha
         if tool == "replay" and stage == "rl":
-            bound_id, bound_sha = slot.get("checkpoint_id"), slot.get("checkpoint_sha256")
-            require(checkpoint_id(bound_id) and digest(bound_sha), "RL requires a pinned PT/SFT checkpoint for D04")
+            bound_id, bound_meta = slot.get("checkpoint_id"), slot.get("metadata_sha256")
+            require(checkpoint_id(bound_id) and digest(bound_meta), "RL requires a pinned PT/SFT checkpoint for D04")
         elif tool == "telemetry" and "checkpoint_id" in slot:
-            bound_id, bound_sha = slot["checkpoint_id"], slot.get("checkpoint_sha256")
-            require(checkpoint_id(bound_id) and digest(bound_sha) and
-                    (bound_id != ident or bound_sha == checkpoint_sha), "invalid D03 stage checkpoint pin")
+            bound_id, bound_meta = slot["checkpoint_id"], slot.get("metadata_sha256")
+            require(checkpoint_id(bound_id) and digest(bound_meta) and
+                    (bound_id != ident or bound_meta == metadata_sha), "invalid D03 stage checkpoint pin")
         bound_stage, bound_tag, bound_step = bound_id.split(":")
-        ck_hash = observed.get("checkpoint_sha256", ck.get("model_sha256"))
-        require(ck_hash is None or ck_hash == bound_sha, f"{tool} checkpoint hash mismatch")
+        ck_meta = observed.get("metadata_sha256", ck.get("meta_sha256"))
+        require(ck_meta is None or ck_meta == bound_meta, f"{tool} checkpoint metadata mismatch")
         require(all(ck.get(k) is None or ck[k] == v
                     for k, v in (("stage", bound_stage), ("tag", bound_tag), ("step", int(bound_step)))),
                 f"{tool} checkpoint identity mismatch")
@@ -1403,6 +1401,7 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
         elif observed["status"] != "ok" or observed.get("source_revision") is None:
             missing.append(tool)
     runtime_checkpoint = receipts.get("runtime", {}).get("checkpoint") or {}
+    replay_ck = receipts.get("replay", {}).get("checkpoint") or {}
     ledger = runtime_checkpoint.get("compute_ledger") or {}
     ledger_stages = ledger.get("stages", [])
     if stage == "rl" and "replay" in receipts:
@@ -1416,12 +1415,11 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
                        and parent_tag == row["model_tag"] and int(parent_step) == row["step"]]
             require(len(matches) == 1, "D04 checkpoint is not in the RL lineage")
             parent_meta = base / parent_slot["metadata"]
-            parent_weights = _artifact(base, parent_slot, "checkpoint", weight_pins=weight_pins)
+            parent_weights = base / parent_slot["checkpoint"]
             step = int(parent_step)
-            require(parent_meta.name == f"meta_{step:06d}.json" and parent_weights.name == f"model_{step:06d}.pt"
-                    and parent_meta.resolve().parent == parent_weights.resolve().parent
-                    and receipts["replay"]["checkpoint"].get("meta_sha256") == parent_slot["metadata_sha256"],
-                    "D04 replay does not match the pinned ancestor model/metadata files")
+            require(_checkpoint_pair(parent_weights, parent_meta, step)
+                    and replay_ck.get("meta_sha256") == parent_slot["metadata_sha256"],
+                    "D04 replay does not match the pinned ancestor checkpoint and metadata")
             saved = _artifact_object(base, parent_slot, "metadata")
             prefix = ledger_stages[:matches[0] + 1]
             require(saved.get("step") == step and saved["compute_ledger"]["stages"] == prefix
@@ -1456,10 +1454,10 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
             exclusions.append(name)
         elif value is None:
             missing.append(name)
-    for tool in ("runtime", "replay"):
-        observed = receipts.get(tool) or {}
-        if (observed.get("checkpoint") or {}).get("model_sha256") is None:
-            missing.append(f"{tool}_checkpoint_binding")
+    if runtime_checkpoint.get("meta_sha256") is None:
+        missing.append("runtime_metadata_binding")
+    if replay_ck.get("meta_sha256") is None:
+        missing.append("replay_checkpoint_binding")
     paired = receipts.get("paired-eval")
     score = flops = origin_sha = candidate_recipe = None
     if paired:
@@ -1472,27 +1470,14 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
         # A preregistered pair can be used for either arm, with direction reversed.
         if arm["checkpoint_id"] != ident and ref is not None:
             arm, ref = ref, arm
-        require(arm["checkpoint_id"] == ident and arm["checkpoint_sha256"] == checkpoint_sha
+        require(arm["checkpoint_id"] == ident and arm.get("metadata_sha256") == metadata_sha
                 and arm["run_id"] == trial["run_id"] and (ref["checkpoint_id"] if ref else None) == reference_id
-                and (ref["checkpoint_sha256"] if ref else None) == reference_sha, "D05 paired checkpoint mismatch")
-        metadata_sha = arm.get("metadata_sha256")
-        require(digest(metadata_sha), "D05 launch receipt lacks checkpoint metadata binding")
+                and (ref["metadata_sha256"] if ref else None) == reference_sha, "D05 paired checkpoint mismatch")
         origin_sha = _trial_origin(base, trial, arm, stage, source_revision, cache)
         candidate_recipe = _cached_receipt(base, trial["origin"], cache).get("candidate")
-        if runtime_checkpoint.get("meta_sha256") is None:
-            missing.append("runtime_metadata_binding")
-        else:
-            require(runtime_checkpoint["meta_sha256"] == metadata_sha, "D01 metadata differs from the official evaluator launch")
-        if "replay" in receipts:
-            replay_ck = receipts["replay"].get("checkpoint") or {}
-            if stage != "rl":
-                if replay_ck.get("meta_sha256") is None:
-                    missing.append("replay_checkpoint_binding")
-                else:
-                    require(replay_ck["meta_sha256"] == metadata_sha, "D04 metadata differs from the official evaluator launch")
-            if stage == "rl" and ref and evidence["replay"]["checkpoint_id"] == ref["checkpoint_id"]:
-                require(replay_ck.get("model_sha256") == ref["checkpoint_sha256"]
-                        and replay_ck.get("meta_sha256") == ref["metadata_sha256"], "D04 ancestor differs from the scored parent control")
+        if stage == "rl" and "replay" in receipts and ref and evidence["replay"]["checkpoint_id"] == ref["checkpoint_id"]:
+            require(replay_ck.get("meta_sha256") == ref["metadata_sha256"],
+                    "D04 ancestor differs from the scored parent control")
         counts = arm["counts"]
         require(set(counts) == set(SUBSETS)
                 and all(type(value.get("n")) is int and value["n"] == panel["counts"][s]
@@ -1511,9 +1496,10 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
     scored_evidence = paired if paired and paired["status"] == "ok" and paired.get("source_revision") == source_revision else None
     item_strata = strata_evidence(trial, scored_evidence, row if scored_evidence else None)
     diagnoses = (scored_evidence or {}).get("diagnoses") or {}
-    diagnosed_regressions = diagnoses.get("regression_label_counts", {}).get(checkpoint_sha, {})
-    code_regression_traces = [item for item in diagnoses.get("items", []) if item["checkpoint_sha256"] == checkpoint_sha
-                              and item["family"] == "code" and item["paired_regression"]]
+    diagnosed_regressions = diagnoses.get("regression_label_counts", {}).get(ident, {})
+    code_regression_traces = [item for item in diagnoses.get("items", []) if item["checkpoint_id"] == ident
+                              and item["metadata_sha256"] == metadata_sha and item["family"] == "code"
+                              and item["paired_regression"]]
     paired_macro_change = None
     if scored_evidence and ref:
         difference = score - macro(ref["counts"])
@@ -1580,26 +1566,23 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
                 prefix_indices.setdefault(f"{kind}:{s['model_tag']}:{s['step']}", i)
         require(stage_id in prefix_indices, "pinned stage endpoint is not in the trial lineage")
         prefix = ledger_stages[:prefix_indices[stage_id]]
-        model_file = _artifact(base, pin, "checkpoint", weight_pins=weight_pins)
+        model_file = base / pin["checkpoint"]
         meta_file = base / pin["metadata"]
         step = prefix[-1]["step"]
-        require(model_file.name == f"model_{step:06d}.pt" and meta_file.name == f"meta_{step:06d}.json"
-                and model_file.resolve().parent == meta_file.resolve().parent, "stage evidence does not name a paired checkpoint")
+        require(_checkpoint_pair(model_file, meta_file, step), "stage evidence does not name a paired checkpoint")
         stage_meta = _artifact_object(base, pin, "metadata")
         require(stage_meta["compute_ledger"]["stages"] == prefix, "pinned stage endpoint metadata differs from the child ledger prefix")
-        lineage_pins[stage_id] = {"model_sha256": pin["checkpoint_sha256"], "meta_sha256": pin["metadata_sha256"]}
+        lineage_pins[stage_id] = {"meta_sha256": pin["metadata_sha256"]}
         if stage_id == telemetry_id:
             saved_config = stage_meta.get("user_config") or {}
             telemetry_origin_run = saved_config.get("diagnostics_run_id") or saved_config.get("run")
-            require(lineage_pins[stage_id]["model_sha256"] == telemetry_slot["checkpoint_sha256"],
-                    "D03 stage checkpoint bytes differ from the ancestor pin")
     if paired:
-        lineage_pins[ident] = {"model_sha256": checkpoint_sha, "meta_sha256": arm["metadata_sha256"]}
+        lineage_pins[ident] = {"meta_sha256": metadata_sha}
     telemetry = receipts.get("telemetry") or {}
     if telemetry_id != ident:
         require(telemetry_id in lineage_pins and digest(telemetry_slot.get("metadata_sha256"))
                 and telemetry_slot["metadata_sha256"] == lineage_pins[telemetry_id]["meta_sha256"],
-                "D03 telemetry requires the exact pinned ancestor model and metadata")
+                "D03 telemetry requires the exact pinned ancestor checkpoint and metadata")
         require(text(telemetry_origin_run) and telemetry_origin_run == telemetry.get("source_run_id")
                 and telemetry_origin_run == telemetry["run_id"], "D03 telemetry run differs from the pinned ancestor")
     update_observations = []
@@ -1630,10 +1613,10 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
                                             "loop_index": point["loop_index"], **parameter})
     # Missing telemetry or credit limits claims and spending without automatically vetoing the score.
     selection_needs = {"legal", "reproducible", "selected_path_admitted", "runtime", "replay",
-                       "runtime_checkpoint_binding", "runtime_metadata_binding", "replay_checkpoint_binding", "replay_lineage_binding",
+                       "runtime_metadata_binding", "replay_checkpoint_binding", "replay_lineage_binding",
                        "fresh_consumed_replay_match", "rl_ledger_binding", "paired-eval"}
     return {
-        "checkpoint_id": ident, "checkpoint_sha256": checkpoint_sha, "macro": float(score) if score is not None else None,
+        "checkpoint_id": ident, "macro": float(score) if score is not None else None,
         "lineage_flops": flops, "missing_evidence": sorted(set(missing)), "exclusions": sorted(set(exclusions)),
         "findings": sorted(set(findings)), "eligible": None if exclusions else score is not None and not selection_needs.intersection(missing),
         "replay_first_mismatch": replay_comparison.get("first_mismatch"),
@@ -1649,10 +1632,10 @@ def _trial(base, trial, source_revision, panel, cache, *, weight_pins=None):
         "checkpoint_layout": arm["layout"] if paired else None,
         "model_context_tokens": arm.get("model_context_tokens") if paired else None,
         "training_sequence_tokens": arm.get("training_sequence_tokens") if paired else None,
-        "checkpoint_metadata_sha256": arm["metadata_sha256"] if paired else None,
+        "checkpoint_metadata_sha256": metadata_sha if paired else None,
         "source_and_tokenizer": arm["source_and_tokenizer"] if paired else None,
         "lineage_checkpoint_pins": lineage_pins,
-        "reference_checkpoint_id": reference_id, "reference_checkpoint_sha256": reference_sha,
+        "reference_checkpoint_id": reference_id, "reference_metadata_sha256": reference_sha,
     }, score
 
 
@@ -1694,13 +1677,13 @@ def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
             "calibration requires independently scheduled fresh PT with a terminal SFT readout")
     pt, sft = stages
     pt_ck, scored = checkpoints
-    require(all(checkpoint_id(ck.get("checkpoint_id")) and digest(ck.get("checkpoint_sha256"))
-                and digest(ck.get("metadata_sha256")) and ck["checkpoint_id"] == stage.get("checkpoint_id")
+    require(all(checkpoint_id(ck.get("checkpoint_id")) and digest(ck.get("metadata_sha256"))
+                and ck["checkpoint_id"] == stage.get("checkpoint_id")
                 and count(stage.get("flops")) and stage["flops"] > 0 and count(stage.get("positions")) and stage["positions"] > 0
                 for ck, stage in zip(checkpoints, stages))
             and pt_ck["checkpoint_id"].startswith("base:") and scored["checkpoint_id"].startswith("sft:")
             and pt.get("parent") is None and sft.get("parent") == pt_ck["checkpoint_id"]
-            and all(scored[k] == arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256", "lineage_flops"))
+            and all(scored[k] == arm[k] for k in (*_CHECKPOINT_PINS, "lineage_flops"))
             and pt_ck["lineage_flops"] == pt["flops"]
             and pt["flops"] + sft["flops"] == scored["lineage_flops"] == plan["planned_lineage_flops"],
             "spending endpoint checkpoint or realized lineage differs from the scored terminal checkpoint")
@@ -1729,16 +1712,16 @@ def _spending_endpoint(base, slot, arm, seed, recipe, revision, cache):
                                 "pins": ck.get("consumed_receipts", []), "positions": stage["positions"],
                                 "expected_charge": stage["flops"],
                                 "realized_charge": ck["lineage_flops"] - (pt_ck["lineage_flops"] if kind == "sft" else 0),
-                                "checkpoint_id": ck["checkpoint_id"], "model_sha256": ck["checkpoint_sha256"],
+                                "checkpoint_id": ck["checkpoint_id"],
                                 "meta_sha256": ck["metadata_sha256"]}
     cap = plan.get("effective_pt_cap_flops")
     pt_update_charge = stage_bindings["base"]["layout"].positions_per_step * per_position
     require(cap is None or count(cap) and pt["flops"] <= cap < pt["flops"] + pt_update_charge,
             "calibration PT endpoint is not the largest whole update within the resolved cap")
     return {
-        "checkpoint_id": scored["checkpoint_id"], "checkpoint_sha256": scored["checkpoint_sha256"],
+        "checkpoint_id": scored["checkpoint_id"],
         "metadata_sha256": scored["metadata_sha256"], "pt_checkpoint_id": pt_ck["checkpoint_id"],
-        "pt_checkpoint_sha256": pt_ck["checkpoint_sha256"], "pt_cap_flops": cap, "pt_flops": pt["flops"],
+        "pt_metadata_sha256": pt_ck["metadata_sha256"], "pt_cap_flops": cap, "pt_flops": pt["flops"],
         "pt_positions": pt["positions"], "sft_positions": sft["positions"], "sft_flops": sft["flops"],
         "lineage_flops": scored["lineage_flops"], "stage_bindings": stage_bindings,
         "receipt_sha256": slot["receipt_sha256"], "attempt_sha256": slot["attempt_sha256"],
@@ -1814,7 +1797,7 @@ def _spending_calibration(ladder, history):
     if missing_endpoints:
         incomplete.append("missing_completed_endpoints")
     reasons = set()
-    seen_ids, seen_weights = set(), set()
+    seen_ids = set()
     first_pair = next((r["endpoints"][42] for r in history if 42 in r["endpoints"]), None)
     if first_pair is None:
         return {"status": "missing", "reasons": incomplete,
@@ -1847,11 +1830,9 @@ def _spending_calibration(ladder, history):
                 if arm["shape_and_decay"] != shape_and_decay[role] or arm["protocol"] != reference["protocol"]:
                     reasons.add("role_shape_decay_or_evaluation_protocol_differs")
                 ids = {arm["checkpoint_id"], arm["pt_checkpoint_id"]}
-                weights = {arm["checkpoint_sha256"], arm["pt_checkpoint_sha256"]}
-                if seen_ids & ids or seen_weights & weights or len(weights) != 2:
+                if seen_ids & ids or len(ids) != 2:
                     reasons.add("endpoint_reused")
                 seen_ids.update(ids)
-                seen_weights.update(weights)
                 rung_caps.add(arm["pt_cap_flops"])
                 if seed_42 and any(arm[k] != seed_42[role][k] for k in ("pt_flops", "pt_positions")):
                     reasons.add("pt_endpoint_differs_by_seed")
@@ -1948,8 +1929,7 @@ def _spending(base, config, panel, revision, cache, records, *, full_panel, audi
                 arm = row[role]
                 require(arm is not None and checkpoint_id(arm.get("checkpoint_id")), "spending needs two scored arms")
                 trial = trials.get(arm["checkpoint_id"])
-                if trial and (trial["exclusions"] or any(trial.get(key) != arm.get(pin) for key, pin in (
-                        ("checkpoint_sha256", "checkpoint_sha256"), ("checkpoint_metadata_sha256", "metadata_sha256")))):
+                if trial and (trial["exclusions"] or trial.get("checkpoint_metadata_sha256") != arm.get("metadata_sha256")):
                     blocked.add(arm["checkpoint_id"])
                 counts = arm["counts"]
                 require(counts.keys() == panel["counts"].keys() and all(
@@ -1975,7 +1955,7 @@ def _spending(base, config, panel, revision, cache, records, *, full_panel, audi
                 }
                 for arm in bound_pair.values():
                     ancestor = trials.get(arm["pt_checkpoint_id"])
-                    if ancestor and (ancestor["exclusions"] or ancestor["checkpoint_sha256"] != arm["pt_checkpoint_sha256"]):
+                    if ancestor and (ancestor["exclusions"] or ancestor["checkpoint_metadata_sha256"] != arm["pt_metadata_sha256"]):
                         blocked.add(arm["pt_checkpoint_id"])
                 endpoints[seed] = bound_pair
                 consumed_exposures[seed] = _spending_pair_exposure(base, bound_pair, revision)
@@ -2190,7 +2170,7 @@ def _next_experiment(records, focus, exposures=()):
     if ("fresh_consumed_replay_mismatch" in exclusions or "observed_emitted_tensor_divergence" in findings
             or (focus is None and any("observed_emitted_tensor_divergence" in trial["findings"] for trial in records))):
         return {"branch": "exposure_divergence", "action": "Locate the first changed emitted input/target digest at the shared horizon; compare source ordering, packing and masks on the matched layouts before attributing a score change to the graph."}
-    if missing.intersection({"runtime", "replay", "exposure-pt", "exposure-sft", "runtime_checkpoint_binding",
+    if missing.intersection({"runtime", "replay", "exposure-pt", "exposure-sft",
                              "runtime_metadata_binding", "replay_checkpoint_binding", "replay_lineage_binding",
                              "fresh_consumed_replay_match", "exposure-pt_source_binding", "exposure-sft_source_binding"}):
         return {"branch": "parity_unresolved", "action": "Collect the missing strict reload, frozen stream and actual-layout exposure receipts before attributing a difference to the recipe."}
@@ -2337,10 +2317,9 @@ def _after_round(args):
     result = []
     ids = set()
     origins = {}
-    cache, weight_pins = {}, {}
+    cache = {}
     for trial in config["trials"]:
-        record, score = _trial(args.round.parent, trial, config["source_revision"], panel, cache,
-                               weight_pins=weight_pins)
+        record, score = _trial(args.round.parent, trial, config["source_revision"], panel, cache)
         require(record["checkpoint_id"] not in ids, "duplicate preregistered checkpoint")
         ids.add(record["checkpoint_id"])
         origins[record["checkpoint_id"]] = trial.get("origin") or {}
@@ -2366,7 +2345,7 @@ def _after_round(args):
     ref = provisional["reference_checkpoint_id"] if selected else None
     reference = next((r for r in records if r["checkpoint_id"] == ref), None)
     audit_edge = _audit_reference(args.round.parent, provisional if selected else None, reference, origins,
-                                  config["source_revision"], cache, weight_pins) or {}
+                                  config["source_revision"], cache) or {}
     audit_reference = audit_edge.get("checkpoint_id")
     invalid_reason = audit_edge.get("invalid_reason")
     audit_status = ("authenticated_pair" if audit_reference else "invalid" if invalid_reason else
@@ -2433,12 +2412,11 @@ def register(subparsers):
     next_round.add_argument("--round", type=Path, required=True)
     next_round.set_defaults(handler=_after_round)
 
-    official = subparsers.add_parser("official-eval", help="explicitly launch the unchanged evaluator with before/after checkpoint pins")
+    official = subparsers.add_parser("official-eval", help="explicitly launch the unchanged evaluator and record bound inputs")
     source = official.add_mutually_exclusive_group(required=True)
     source.add_argument("--model")
     source.add_argument("--submission", type=Path)
     official.add_argument("--checkpoint-id", help="explicit selected stage:tag:step for --submission")
-    official.add_argument("--expect-checkpoint-sha256", required=True)
     for name in _EVAL_ARTIFACT_PINS:
         official.add_argument(f"--expect-{name.replace('_', '-')}-sha256")
     for name in _EVAL_LAYOUT_PINS:

@@ -128,7 +128,7 @@ class CheckpointCurvesTest(unittest.TestCase):
                 "parent_ledger": parent, "compute_ledger": ledger, "mixture": mixture,
                 "loop_state": {"min_val_bpb": math.inf}}
         return {"tag": tag, "step": step, "run_id": f"registered-{tag}" if diagnostic else "dummy",
-                "checkpoint_sha256": sha256(path), "metadata_sha256": _json(directory / f"meta_{step:06d}.json", meta),
+                "metadata_sha256": _json(directory / f"meta_{step:06d}.json", meta),
                 "nominal_cap_flops": rate * total_batch * planned + 19}, model
 
     def _registration(self, freeze, left, right):
@@ -164,6 +164,8 @@ class CheckpointCurvesTest(unittest.TestCase):
         self.assertEqual(left["observed_endpoint_change"]["disposition"], "within_registered_schedule")
         self.assertEqual(right["observed_endpoint_change"]["disposition"], "independent_schedules_descriptive_only")
         self.assertEqual(left["points"][0]["completed_flops"], model.estimate_flops() * 16)
+        self.assertEqual(left["points"][0]["metadata_sha256"], early["metadata_sha256"])
+        self.assertNotIn("checkpoint_sha256", left["points"][0])
         self.assertEqual(right["points"][-1]["unused_at_scheduled_end_flops"], 19)
         alignment = report["alignment"]
         self.assertEqual(len(alignment["exact_pairs"]), 1)
@@ -187,13 +189,28 @@ class CheckpointCurvesTest(unittest.TestCase):
     def test_stable_curve_reload_rebuilds_only_the_configured_rotary_buffers(self):
         stock = self.config
         ids = torch.arange(6).view(1, -1)
+        open_file = open
+
+        def guarded_open(path, *args, **kwargs):
+            stream = open_file(path, *args, **kwargs)
+            if path in (weights, str(weights)):
+                for name in ("read", "readinto"):
+                    def guarded_read(*args, read=getattr(stream, name), **kwargs):
+                        self.assertTrue(torch_load.called, "checkpoint payload read before torch.load")
+                        return read(*args, **kwargs)
+                    setattr(stream, name, guarded_read)
+            return stream
+
         for base in (10000.0, None):
             with self.subTest(base=base), torch.inference_mode():
                 self.config = replace(stock, rope_base=base, logit_softcap=2.0)
                 tag = f"rope-{base}"
-                pin, native = self._checkpoint(tag, 1)
+                _, native = self._checkpoint(tag, 1)
                 weights = self.cache / "base_checkpoints" / tag / "model_000001.pt"
-                restored = curves._load_model(weights, pin["checkpoint_sha256"], asdict(self.config), torch.device("cpu"))
+                with (patch("builtins.open", guarded_open), patch("io.open", guarded_open),
+                      patch.object(torch, "load", wraps=torch.load) as torch_load):
+                    restored = curves._load_model(weights, asdict(self.config), torch.device("cpu"))
+                torch_load.assert_called_once()
                 self.assertEqual(asdict(restored.config), asdict(native.config))
                 if base is None:
                     self.assertIsNone(restored.cos)
@@ -283,8 +300,14 @@ class CheckpointCurvesTest(unittest.TestCase):
             curves._run(self._registration(freeze, [left], [right | {"run_id": "other"}]))
         with self.assertRaisesRegex(ValueError, "metadata digest mismatch"):
             curves._run(self._registration(freeze, [left], [right | {"metadata_sha256": "a" * 64}]))
-        with self.assertRaisesRegex(ValueError, "weights digest mismatch"):
-            curves._run(self._registration(freeze, [left], [right | {"checkpoint_sha256": "a" * 64}]))
+        checkpoint = self.cache / "base_checkpoints" / "candidate" / "model_000002.pt"
+        moved = checkpoint.with_suffix(".backup")
+        checkpoint.rename(moved)
+        checkpoint.symlink_to(moved)
+        with self.assertRaisesRegex(ValueError, "checkpoint and metadata must be native files"):
+            curves._run(self._registration(freeze, [left], [right]))
+        checkpoint.unlink()
+        moved.rename(checkpoint)
         args = self._registration(freeze, [left], [right])
         val = self.built["fineweb"] / "val/part_00000.parquet"
         same = val.with_suffix(".backup")

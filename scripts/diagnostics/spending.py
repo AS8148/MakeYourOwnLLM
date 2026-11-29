@@ -492,7 +492,7 @@ def price(base, action, branches, eligible, revision, panel, cache, *, full_pane
         job(bundle, timings, "development", development, run, action.get("evaluation_layout"), plan)
         cases[work] = (plan, action.get("training_layout") or plan["layout"])
     for row in eligible:
-        work = digest_json({k: row[k] for k in ("checkpoint_id", "checkpoint_sha256", "checkpoint_metadata_sha256",
+        work = digest_json({k: row[k] for k in ("checkpoint_id", "checkpoint_metadata_sha256",
                                                 "origin_receipt_sha256", "lineage_flops")})
         cases.setdefault(work, (None, None))
     reserved = {}

@@ -74,9 +74,9 @@ def _binding(path, pin, suite, panel, revision, sources, course_sources):
                      "unsupported or incomplete official layout")
     before = launch.get("before")
     official.require(isinstance(before, dict) and before == launch.get("after") and set(before) == _INPUT_FILES
-                     and all(isinstance(v, dict) and official.digest(v.get("sha256"))
-                             and Path(v["path"]).is_absolute() for v in before.values())
-                     and all(before[k]["sha256"] == launch.get(f"{k}_sha256") for k in ("checkpoint", "metadata")),
+                     and all(isinstance(v, dict) and Path(v["path"]).is_absolute() for v in before.values())
+                     and all(official.digest(before[k].get("sha256")) for k in official._EVAL_ARTIFACT_PINS)
+                     and before["metadata"]["sha256"] == launch.get("metadata_sha256"),
                      "launch has inconsistent checkpoint, metadata, or tokenizer fingerprints")
     paths = {k: Path(launch[k]) for k in ("summary", "rows", "stdout")}
     official.require(all(p.is_absolute() for p in paths.values()) and len(set(paths.values())) == 3,
@@ -429,9 +429,9 @@ def _replay(binding, items, plan, traces, execute_code):
     ident = launch["checkpoint_id"]
     spec, files = official._official_target(SimpleNamespace(model=ident, checkpoint_id=None, submission=None))
     before = official._snapshot(files)
-    official.require(spec == ident and {k: v["sha256"] for k, v in before.items()}
-                     == {k: v["sha256"] for k, v in launch["before"].items()},
-                     "local checkpoint, metadata or tokenizer differs from the pinned launch")
+    official.require(spec == ident and all(before[k]["sha256"] == launch["before"][k]["sha256"]
+                                          for k in official._EVAL_ARTIFACT_PINS),
+                     "local checkpoint metadata or tokenizer differs from the pinned launch")
     try:
         ddp, rank, _, size, device = compute_init(layout["device_type"])
         official.require(not ddp and rank == 0 and size == 1, "unexpected distributed replay runtime")
@@ -494,7 +494,7 @@ def _diagnose(args):
         evidence.update(archived_extraction=_archive(item, row), syntax=_syntax(item, row["extracted"]))
         traces[item_id] = dict(
             tool="diagnosis-trace", schema_version=1, panel="development", panel_sha256=panel["panel_sha256"],
-            source_revision=revision, checkpoint_id=launch["checkpoint_id"], checkpoint_sha256=launch["checkpoint_sha256"],
+            source_revision=revision, checkpoint_id=launch["checkpoint_id"],
             course_revision=official.COURSE_REVISION, protected_course_sha256=course_sources,
             editable_model_sha256=launch["editable_model_sha256"],
             metadata_sha256=launch["metadata_sha256"], official_launch_sha256=pin,

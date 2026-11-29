@@ -54,7 +54,7 @@ SOURCE_PATHS = ("scripts", "nanochat", "tasks", "solvers", "catalog_pt_code_elec
 OFFLINE = {"HF_HUB_OFFLINE": "1", "HF_DATASETS_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
 COMMON = ("schema_version", "run_id", "action", "cache_dir", "evidence_dir", "lock_sha256")
 LINEAGE = ("candidate", "seed", "layout", "lineage_cap_flops")
-CHECKPOINT_BINDING = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
+CHECKPOINT_BINDING = ("checkpoint_id", "metadata_sha256")
 ACTION_FIELDS = {
     "prepare": (("workers", "prepare_rl"), ()),
     "train": ((*LINEAGE, "pt", "sft"), ("reference_checkpoint_id", "selection_bound", "model_context", "model_treatment")),
@@ -467,13 +467,12 @@ def _checkpoint_paths(base, identity):
     return directory / f"model_{step:06d}.pt", directory / f"meta_{step:06d}.json"
 
 
-def _snapshot_checkpoint(base, identity, *, saved_model_sha=None):
+def _snapshot_checkpoint(base, identity):
     model, metadata = _checkpoint_paths(base, identity)
     require(model == model.resolve() and model.is_file() and model.stat().st_size > 0,
             f"missing exact checkpoint file: {model}")
-    model_sha = saved_model_sha if saved_model_sha is not None else sha256(model)
     meta, metadata_sha = _json_artifact(metadata)
-    return dict(checkpoint_id=identity, checkpoint_sha256=model_sha, metadata_sha256=metadata_sha), meta
+    return dict(checkpoint_id=identity, metadata_sha256=metadata_sha), meta
 
 
 def _checkpoint(root, base, slot, revision):
@@ -487,8 +486,7 @@ def _checkpoint(root, base, slot, revision):
     record = next((r for r in result["checkpoints"] if all(r.get(k) == v for k, v in pins.items())), None)
     require(record is not None, "checkpoint/metadata pins do not match the completed launch")
     model, path = _checkpoint_paths(base, pins["checkpoint_id"])
-    require(all(decision.digest(pins[k]) for k in ("checkpoint_sha256", "metadata_sha256")), "invalid checkpoint digests")
-    # Rendering checks that the weight file exists. The launcher hashes it before execution.
+    require(decision.digest(pins["metadata_sha256"]), "invalid checkpoint metadata digest")
     require(model == model.resolve() and model.is_file(), f"missing exact checkpoint: {model}")
     meta, _ = _json_artifact(path, pins["metadata_sha256"])
     stage, tag, step = _identity(pins["checkpoint_id"])
@@ -512,7 +510,7 @@ def _checkpoint(root, base, slot, revision):
                    "model_config": config, "result_sha256": result_pin,
                    "originating_run_id": _tag(result["run_id"]), "reference_checkpoint_id": result.get("reference_checkpoint_id"),
                    "selection_bound": result.get("selection_bound", False),
-                   "optimizer_sha256": record.get("optimizer_sha256"), "matrix_optimizer": meta.get("matrix_optimizer", "muon")}
+                   "matrix_optimizer": meta.get("matrix_optimizer", "muon")}
 
 
 def _rl_sft_cost(plan, root, slot):
@@ -526,14 +524,14 @@ def _rl_sft_cost(plan, root, slot):
     require(isinstance(records, list) and len(records) == 1, "completed RL launch must name one terminal checkpoint")
     record = records[0]
     identity = record["checkpoint_id"]
-    require(_identity(identity)[0] == "rl" and all(decision.digest(record[k]) for k in CHECKPOINT_BINDING[1:]),
+    require(_identity(identity)[0] == "rl" and decision.digest(record.get("metadata_sha256")),
             "RL result lacks a valid terminal checkpoint binding")
     path, pin, ledger = _read_pin(root, result["rl_accounting"])
     limit = _int(result.get("sft_v9_max_copies"), "preregistered RL sft_v9_max_copies")
     parent = plan["parent"]
     expected_parent = {k: parent[k] for k in CHECKPOINT_BINDING}
     require(ledger.get("parent") == expected_parent,
-            "RL charge must come from the exact same SFT parent weights and metadata")
+            "RL charge must come from the exact same SFT parent checkpoint and metadata")
     require(ledger.get("schema_version") == 1 and ledger.get("tool") == "rl-accounting"
             and ledger.get("status") == "ok" and ledger.get("scope") == "observed_fixed_rl_full_stream"
             and ledger.get("selected_checkpoint_is_terminal") is True and ledger.get("terminal_checkpoint_id") == identity
@@ -674,7 +672,7 @@ def _rl(plan, options, lock, parent, evidence):
     require(parent["lineage_flops"] < plan["lineage_cap_flops"], "no lineage budget remains for RL")
     plan["rl_launch"] = {
         "schema_version": 1, "run_id": plan["run_id"], "source_revision": plan["source_revision"],
-        "parent_checkpoint_id": parent["checkpoint_id"], "parent_checkpoint_sha256": parent["checkpoint_sha256"],
+        "parent_checkpoint_id": parent["checkpoint_id"],
         "parent_metadata_sha256": parent["metadata_sha256"], "tokenizer_sha256": lock["tokenizer_sha256"],
         "output_tag": tag, "world_size": world, "budget": budget, "data_fingerprints": sources,
         "device_type": plan["layout"]["device"], "stock_run": "dummy", "save_every": 100,
@@ -764,7 +762,7 @@ def resolve(manifest, *, root=ROOT, revision=None):
             plan["development_launcher"] = decision._development_launch_binding(launcher, native)
             launcher_args = dict(development_launcher=str(path), development_launcher_sha256=pin)
         command = _diagnostic(plan, "official-eval", output=evidence / "official.json",
-            model=checkpoint["checkpoint_id"], expect_checkpoint_sha256=checkpoint["checkpoint_sha256"],
+            model=checkpoint["checkpoint_id"],
             expect_metadata_sha256=checkpoint["metadata_sha256"], expect_tokenizer_sha256=plan["tokenizer_sha256"],
             expect_token_bytes_sha256=plan["token_bytes_sha256"], expect_dtype=f"torch.{plan['layout']['dtype']}",
             expect_backend=plan["layout"]["backend"],
@@ -984,26 +982,25 @@ def _tokenizer(plan, base):
 
 
 
-def _optimizer_shards(base, identity, world):
+def _require_optimizer_shards(base, identity, world):
     model, _ = _checkpoint_paths(base, identity)
     step = _identity(identity)[2]
     expected = {f"optim_{step:06d}_rank{rank}.pt" for rank in range(world)}
     require({p.name for p in model.parent.glob(f"optim_{step:06d}_rank*.pt")} == expected,
             f"wrong optimizer shard roster for {identity}; refusing a fresh-state fallback")
-    shards = {name: model.parent / name for name in sorted(expected)}
-    for path in shards.values():
+    for name in sorted(expected):
+        path = model.parent / name
         require(path == path.resolve() and path.is_file() and path.stat().st_size > 0, f"missing or unsafe optimizer shard: {path}")
-    return shards
 
 
-def _consumed_pins(plan, stage, kind, step):
+def _consumed_pins(plan, stage, kind, step, metadata_sha):
     directory = stage["user_config"].get("consumed_receipts")
     if directory is None:
-        return None, None, []
+        return []
     layout = _stage_layout(plan, stage)
     inputs = {"schema_version": 1, "basis": "consumed", "stage": kind, "start_step": 0, "completed_step": step,
               "layout": layout, "run_id": plan["run_id"], "source_revision": plan["source_revision"]}
-    model_sha = metadata_sha = None
+    inputs_sha = None
     pins = []
     for rank in range(layout["world_size"]):
         path = Path(directory) / f"consumed_{kind}_{step:06d}_rank{rank}.json"
@@ -1011,24 +1008,23 @@ def _consumed_pins(plan, stage, kind, step):
         require(type(row.get("rank")) is int and row["rank"] == rank
                 and all(row.get(key) == value for key, value in inputs.items()),
                 f"consumed evidence does not bind the launched rank, layout and endpoint: {path}")
-        hashes = row["checkpoint_model_sha256"], row["checkpoint_meta_sha256"]
-        require(all(decision.digest(value) for value in hashes) and (rank == 0 or hashes == (model_sha, metadata_sha)),
-                f"consumed rank evidence disagrees on checkpoint digests: {path}")
-        model_sha, metadata_sha = hashes
+        require(row.get("checkpoint_meta_sha256") == metadata_sha,
+                f"saved metadata differs from the consumed checkpoint seal: {path}")
+        rank_inputs_sha = row.get("inputs_sha256")
+        require(decision.digest(rank_inputs_sha) and (inputs_sha is None or rank_inputs_sha == inputs_sha),
+                f"consumed rank evidence does not bind the same input descriptor: {path}")
+        inputs_sha = rank_inputs_sha
         pins.append({"path": str(path), "sha256": digest})
         del row  # Release this rank's tensor digests before decoding the next rank.
-    return model_sha, metadata_sha, pins
-
+    return pins
 
 
 def _checked_stage(plan, stage, base, parent_meta, pretrain_mixture):
     identity = stage["checkpoint_id"]
-    # The native rank-zero recorder already hashed the saved model if enabled.
     kind, tag, step = _identity(identity)
-    model_sha, metadata_sha, consumed = _consumed_pins(plan, stage, kind, step)
-    record, meta = _snapshot_checkpoint(base, identity, saved_model_sha=model_sha)
+    record, meta = _snapshot_checkpoint(base, identity)
+    consumed = _consumed_pins(plan, stage, kind, step, record["metadata_sha256"])
     if consumed:
-        require(record["metadata_sha256"] == metadata_sha, "saved metadata differs from the consumed checkpoint seal")
         record["consumed_receipts"] = consumed
     ledger = meta["compute_ledger"]
     expected_prefix = [] if parent_meta is None else parent_meta["compute_ledger"]["stages"]
@@ -1052,8 +1048,8 @@ def _checked_stage(plan, stage, base, parent_meta, pretrain_mixture):
                 "PT metadata indicates a different mixture, non-fresh or FP8 run")
     else:
         require(tail["parent"] == stage["parent"] and tail["mixture"] == stage["user_config"]["mixture"], "SFT parent/mixture mismatch")
-    shards = _optimizer_shards(base, identity, plan["layout"]["world_size"])
-    return record | {"lineage_flops": total, "optimizer_sha256": {name: sha256(path) for name, path in shards.items()}}, meta
+    _require_optimizer_shards(base, identity, plan["layout"]["world_size"])
+    return record | {"lineage_flops": total}, meta
 
 
 def _train_action(plan, manifest, root, env, base, evidence, times):
@@ -1064,19 +1060,14 @@ def _train_action(plan, manifest, root, env, base, evidence, times):
     records = []
     parent_meta = None
     if (parent := plan.get("parent")) is not None:
-        _digest(Path(parent["model_file"]), parent["checkpoint_sha256"])
+        model = Path(parent["model_file"])
+        require(model == model.resolve() and model.is_file(), f"missing exact checkpoint: {model}")
         parent_meta, _ = _json_artifact(Path(parent["metadata_file"]), parent["metadata_sha256"])
     for stage in plan["stages"]:
         kind, tag, _ = _identity(stage["checkpoint_id"])
         warm = bool(stage["user_config"].get("load_optimizer"))
         if warm:
-            shards = _optimizer_shards(base, stage["parent"], plan["layout"]["world_size"])
-            # The previous stage in this invocation already hashed its own shards.
-            if not records:
-                pins = parent["optimizer_sha256"]
-                require(isinstance(pins, dict) and pins.keys() == shards.keys(), "parent result does not pin every optimizer shard")
-                for name, path in shards.items():
-                    _digest(path, pins[name])
+            _require_optimizer_shards(base, stage["parent"], plan["layout"]["world_size"])
         mixture = None
         if kind == "base":
             from nanochat.dataset import load_mixture
@@ -1102,7 +1093,7 @@ def _train_action(plan, manifest, root, env, base, evidence, times):
 
 def _evaluate_action(plan, root, env, evidence, times, manifest_sha):
     checkpoint = plan["checkpoint"]
-    # Native capture checks the pinned weight hash and before/after snapshots.
+    # Native capture checks the metadata pin and before/after file identities.
     _digest(Path(checkpoint["metadata_file"]), checkpoint["metadata_sha256"])
     flags = ["--execute", "--isolated-offline"]
     launcher = plan.get("development_launcher")
@@ -1177,8 +1168,8 @@ def _rl_action(plan, root, env, base, evidence, times):
     record, metadata = _snapshot_checkpoint(base, identity)
     proof = rl_accounting.verify_lineage(seal_path, manifest_sha256=seal["manifest_sha256"],
         source_revision=plan["source_revision"], checkpoint_id=identity,
-        checkpoint_sha256=record["checkpoint_sha256"], metadata_sha256=record["metadata_sha256"], metadata=metadata,
-        parent_checkpoint_sha256=parent["checkpoint_sha256"], parent_metadata_sha256=parent["metadata_sha256"],
+        metadata_sha256=record["metadata_sha256"], metadata=metadata,
+        parent_checkpoint_id=parent["checkpoint_id"], parent_metadata_sha256=parent["metadata_sha256"],
         parent_metadata=parent_metadata, model=preflight["model"],
         world_size=plan["layout"]["world_size"])
     exact = _int(proof["lineage_flops_using_inherited_ledger"], "observed RL lineage FLOPs")

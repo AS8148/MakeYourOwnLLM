@@ -636,6 +636,7 @@ class CandidateModelsTest(unittest.TestCase):
                 receipt = probes._loop_command(args)
             self.assertEqual(receipt["status"], "ok")
             self.assertTrue(receipt["two_pass_stock_parity"])
+            self.assertEqual(receipt["checkpoint"]["meta_sha256"], sha256_file(path / "meta_000001.json"))
             self.assertEqual(receipt["checkpoint"]["tag"], "cycle")
             self.assertTrue(any("backout source" in note for note in receipt["notes"]))
             row, = receipt["examples"]
@@ -657,8 +658,8 @@ class CandidateModelsTest(unittest.TestCase):
                     "examples": examples_path.name, "examples_sha256": sha256_file(examples_path)}
             bound = decision._bound_receipt(root, slot, "loop-probe", "synthetic", "synthetic", {})
             evidence = decision._loop_evidence(root, slot, bound, {
+                "stage": "base", "tag": "cycle", "step": 1,
                 "meta_sha256": sha256_file(path / "meta_000001.json"),
-                "model_sha256": sha256_file(path / "model_000001.pt"),
             })
             self.assertEqual(evidence["activation"]["status"], "observed")
             self.assertEqual(evidence["valid_targets"], IDS.numel())

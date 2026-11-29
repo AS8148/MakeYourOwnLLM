@@ -1,9 +1,10 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from hashlib import sha256
 from itertools import islice
+import io
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,21 @@ from scripts.diagnostics.exposure import (
     open_consumed_writer, trace_batches, verify_consumed,
 )
 from scripts.diagnostics import exposure
+
+
+@contextmanager
+def reject_checkpoint_reads():
+    def guard(opener):
+        def guarded(path, mode="r", *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and ("r" in mode or "+" in mode):
+                name = Path(path).name
+                if name.endswith(".pt") and name.startswith(("model_", "optim_")):
+                    raise AssertionError(f"exposure reads a checkpoint payload for evidence: {path}")
+            return opener(path, mode, *args, **kwargs)
+        return guarded
+
+    with patch("builtins.open", guard(open)), patch("io.open", guard(io.open)):
+        yield
 
 
 class PTTokens:
@@ -301,6 +317,7 @@ class ExposureTests(unittest.TestCase):
             })
             model = root / "model_000001.pt"
             model.write_bytes(b"fixture model")
+            meta_sha = sha256(meta.read_bytes()).hexdigest()
             consumed = []
             for rank in range(layout.world_size):
                 (root / f"optim_000001_rank{rank}.pt").touch()
@@ -309,16 +326,19 @@ class ExposureTests(unittest.TestCase):
                 for batch in range(1, layout.accumulation + 1):
                     record.observe(*tensors(rank, batch))
                 record.complete(1)
-                consumed.append(save(f"consumed-{rank}.json", record.artifact(
-                    checkpoint_model_sha256=sha256(model.read_bytes()).hexdigest(),
-                    checkpoint_meta_sha256=sha256(meta.read_bytes()).hexdigest())))
+                consumed.append(save(f"consumed-{rank}.json", record.artifact(checkpoint_meta_sha256=meta_sha)))
 
             right = save("right-longer.json", emitted(4, changed_batch=None))
             left = save("left-future-divergence.json", emitted(3, changed_batch=3, status="partial"))
             args = SimpleNamespace(left=left, right=right, checkpoint_meta=meta, consumed_receipt=consumed,
                                    run_id=run_id, expect="match")
-            complete = _run_replay(args)
+            with reject_checkpoint_reads():
+                complete = _run_replay(args)
             self.assertEqual(complete["status"], "ok")
+            self.assertEqual(complete["checkpoint"], {
+                "step": 1, "meta_sha256": meta_sha, "model_present": True,
+                "optimizer_shards_present": ["optim_000001_rank0.pt", "optim_000001_rank1.pt"],
+            })
             self.assertTrue(complete["fresh_consumed_comparison"])
             self.assertEqual(complete["comparison"]["checkpoint_bounded_through_batch"], 2)
             self.assertEqual(complete["comparison"]["common_batches_per_rank"], {"0": 2, "1": 2})
@@ -412,7 +432,7 @@ class ExposureTests(unittest.TestCase):
         x = torch.tensor([[0, 1, 2]], dtype=torch.int32)
         y = torch.tensor([[-1, 2, 3]], dtype=torch.int64)
         one = batch_digest(x, y, stage="sft", layout=layout)
-        checkpoint = {"step": 1, "model_sha256": "a" * 64, "meta_sha256": "b" * 64}
+        checkpoint = {"step": 1, "meta_sha256": "b" * 64}
         receipts = []
         for rank in range(2):
             recorder = ConsumedReceipt(stage="sft", rank=rank, layout=layout, start_step=0,
@@ -424,8 +444,7 @@ class ExposureTests(unittest.TestCase):
             recorder.observe(x, y)
             x.sub_(1)
             recorder.complete(1)
-            receipts.append(recorder.artifact(checkpoint_model_sha256=checkpoint["model_sha256"],
-                                              checkpoint_meta_sha256=checkpoint["meta_sha256"]))
+            receipts.append(recorder.artifact(checkpoint_meta_sha256=checkpoint["meta_sha256"]))
         self.assertEqual(receipts[0]["batch_digests"]["1"], one)
         self.assertNotEqual(receipts[0]["batch_digests"]["2"]["x"], one["x"])
         exposure = {"schema_version": 1, "tool": "exposure-sft", "status": "partial", "stage": "sft",
@@ -481,7 +500,7 @@ class ExposureTests(unittest.TestCase):
                         x.fill_(100)
                         y.fill_(200)
                     recorder.complete(step)
-                receipt = recorder.artifact(checkpoint_model_sha256="a" * 64, checkpoint_meta_sha256="b" * 64)
+                receipt = recorder.artifact(checkpoint_meta_sha256="b" * 64)
                 self.assertEqual(receipt["batch_digests"], expected)
 
     def test_opt_in_writer_seals_exact_checkpoint_and_stops_at_cap(self):
@@ -498,8 +517,7 @@ class ExposureTests(unittest.TestCase):
             byte_map.write_bytes(b"fixture byte map")
             checkpoint_dir = root / "checkpoint"
             checkpoint_dir.mkdir()
-            model_bytes, meta_bytes = b"fixture checkpoint bytes", b'{"step": 1}\n'
-            (checkpoint_dir / "model_000001.pt").write_bytes(model_bytes)
+            meta_bytes = b'{"step": 1}\n'
             (checkpoint_dir / "meta_000001.json").write_bytes(meta_bytes)
             options = dict(stage="sft", rank=0, world_size=1, accumulation=1, start_step=0, resolved_mixture="example")
             disabled = SimpleNamespace(consumed_receipts=None)
@@ -515,10 +533,13 @@ class ExposureTests(unittest.TestCase):
             y = torch.tensor([[-1, 2, 3]], dtype=torch.int64)
             writer.observe(x, y)
             writer.complete(1)
-            writer.seal(checkpoint_dir, 1)
+            with reject_checkpoint_reads():
+                with self.assertRaisesRegex(ValueError, "saved checkpoint model file is missing"):
+                    writer.seal(checkpoint_dir, 1)
+                (checkpoint_dir / "model_000001.pt").write_bytes(b"fixture checkpoint bytes")
+                writer.seal(checkpoint_dir, 1)
             path = directory / "consumed_sft_000001_rank0.json"
             artifact = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(artifact["checkpoint_model_sha256"], sha256(model_bytes).hexdigest())
             self.assertEqual(artifact["checkpoint_meta_sha256"], sha256(meta_bytes).hexdigest())
             self.assertEqual(artifact["batch_digests"]["1"], batch_digest(x, y, stage="sft", layout=Layout(3, 1, 1, 1)))
             self.assertEqual(artifact["source_revision"], "test-revision")
@@ -635,8 +656,7 @@ class ExposureTests(unittest.TestCase):
                         consumed.observe(x, y)
                         consumed.complete(i)
                 receipt = directory / "consumed.json"
-                receipt.write_text(json.dumps(consumed.artifact(checkpoint_model_sha256=sha256(tag.encode()).hexdigest(),
-                                                                checkpoint_meta_sha256=sha256(metadata_bytes).hexdigest())),
+                receipt.write_text(json.dumps(consumed.artifact(checkpoint_meta_sha256=sha256(metadata_bytes).hexdigest())),
                                    encoding="utf-8")
                 return trace, meta_path, receipt
 
@@ -649,7 +669,8 @@ class ExposureTests(unittest.TestCase):
             self.assertEqual(report["status"], "partial")
             self.assertEqual(report["follow_up"]["recommendation"], "verify_consumed_before_follow_up")
             args.left_consumed_receipt, args.right_consumed_receipt = [lr], [rr]
-            report = _run_exposure_match(args)
+            with reject_checkpoint_reads():
+                report = _run_exposure_match(args)
             self.assertEqual(report["status"], "ok")
             self.assertEqual(report["arms"]["right"]["checkpoint_id"], "sft:long:3")
             self.assertEqual(report["endpoint_evidence_scope"], "matched_to_consumed_receipts")

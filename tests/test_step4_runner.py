@@ -1,6 +1,7 @@
 """Validate manifests and render commands without training, benchmarking, or network access."""
 
 from copy import deepcopy
+import io
 import json
 import os
 from pathlib import Path
@@ -684,6 +685,15 @@ class RunnerTests(unittest.TestCase):
         approval = self.tmp / "approval.json"
         layout = dict(device_type="cuda", dtype="torch.bfloat16", backend="PyTorch SDPA", world_size=1)
 
+        def reject_checkpoint_reads(opener):
+            def guarded(path, mode="r", *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)) and ("r" in mode or "+" in mode):
+                    name = Path(path).name
+                    if name.endswith(".pt") and name.startswith(("model_", "optim_")):
+                        self.fail(f"runner reads a checkpoint payload for evidence: {path}")
+                return opener(path, mode, *args, **kwargs)
+            return guarded
+
         def launch(plan, spec):
             evidence = Path(plan["evidence_dir"])
             plan.update(tokenizer_sha256=ex.sha256(tokenizer / "tokenizer.pkl"),
@@ -734,8 +744,10 @@ class RunnerTests(unittest.TestCase):
                 log.write_text("Loaded optimizer state from pretrained checkpoint" if config.get("load_optimizer") else "")
                 return 0.25
 
-            with patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}), patch.object(ex, "_source_gate"), \
-                    patch.object(ex, "_run", side_effect=child) as run:
+            with (patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}), patch.object(ex, "_source_gate"),
+                  patch("builtins.open", reject_checkpoint_reads(open)),
+                  patch("io.open", reject_checkpoint_reads(io.open)),
+                  patch.object(ex, "_run", side_effect=child) as run):
                 result = ex.execute(plan, spec, manifest_sha, approval, approval_pin)
             self.assertEqual(run.call_count, 1 + len(stages))
             self.assertEqual(result["layout"], spec["layout"])
@@ -746,7 +758,7 @@ class RunnerTests(unittest.TestCase):
             for stage, record in zip(stages, result["checkpoints"], strict=True):
                 self.assertEqual(record["checkpoint_id"], stage["checkpoint_id"])
                 model, meta = ex._checkpoint_paths(base, record["checkpoint_id"])
-                self.assertEqual(record["checkpoint_sha256"], ex.sha256(model))
+                self.assertTrue(model.is_file())
                 self.assertEqual(record["metadata_sha256"], ex.sha256(meta))
             self.assertEqual(result["checkpoints"][-1]["lineage_flops"], plan["planned_lineage_flops"])
             return result
@@ -760,7 +772,22 @@ class RunnerTests(unittest.TestCase):
                     {"result": {"path": str(result_path), "sha256": ex.sha256(result_path)}},
                     sft=dict(tag="extra_sft", recipe="expansion", complement_train_count=count,
                              device_batch_size=2, load_optimizer=1, steps=1))
-        result = launch(render(fork), fork)
+        fork_plan = render(fork)
+        parent_model, _ = ex._checkpoint_paths(base, parent["checkpoint_id"])
+        step = ex._identity(parent["checkpoint_id"])[2]
+        shard = parent_model.with_name(f"optim_{step:06d}_rank0.pt")
+        unexpected = shard.with_name(f"optim_{step:06d}_rank1.pt")
+        for replacement in (unexpected, shard.with_suffix(".bak")):
+            with self.subTest(shard=replacement.name):
+                shard.rename(replacement)
+                try:
+                    with (patch.object(ex, "_run") as run,
+                          self.assertRaisesRegex(ValueError, "wrong optimizer shard roster")):
+                        ex._train_action(fork_plan, fork, ex.ROOT, {}, base, Path(fork_plan["evidence_dir"]), {})
+                    run.assert_not_called()
+                finally:
+                    replacement.rename(shard)
+        result = launch(fork_plan, fork)
         self.assertEqual(result["checkpoints"][0]["warm_start"], {"requested": True, "rank_zero_reported_load": True})
         self.assertFalse((base / "raw").exists())
         self.assertFalse((base / "task_data").exists())
@@ -799,7 +826,7 @@ class RunnerTests(unittest.TestCase):
                           "compute_ledger": {"train_flops": lineage, "stages": [
                               {"stage": "base_train" if kind == "base" else "sft", "step": step, "model_tag": tag},
                           ]}})
-        pins = dict(checkpoint_id=stage["checkpoint_id"], checkpoint_sha256=ex.sha256(model), metadata_sha256=ex.sha256(meta))
+        pins = dict(checkpoint_id=stage["checkpoint_id"], metadata_sha256=ex.sha256(meta))
         result = self.tmp / "synthetic-result.json"
         receipt = {k: plan[k] for k in ("schema_version", "run_id", "source_revision", "action", "lock_sha256",
                                        "cache_dir", "candidate", "seed", "model_config", "layout")}
@@ -832,7 +859,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(flag(command, "run-id"), self.manifest["run_id"])
         self.assertEqual(flag(command, "strata-prerun"), str(strata))
         self.assertEqual(flag(command, "strata-prerun-sha256"), prerun_sha)
-        self.assertEqual(flag(command, "expect-checkpoint-sha256"), checkpoint["checkpoint_sha256"])
+        self.assertNotIn("--expect-checkpoint-sha256", command)
         self.assertEqual(flag(command, "expect-metadata-sha256"), checkpoint["metadata_sha256"])
         self.assertEqual(flag(command, "expect-tokenizer-sha256"), plan["tokenizer_sha256"])
         self.assertEqual(flag(command, "expect-token-bytes-sha256"), plan["token_bytes_sha256"])
@@ -1178,7 +1205,7 @@ class RunnerTests(unittest.TestCase):
         context = render(self.manifest)
         cap = 823 * context["flops_per_position"] * 32768 + 9
         lineage = context["planned_lineage_flops"] + cap
-        terminal = dict(checkpoint_id="rl:fixed_probe:3", checkpoint_sha256="c" * 64, metadata_sha256="d" * 64)
+        terminal = dict(checkpoint_id="rl:fixed_probe:3", metadata_sha256="d" * 64)
         result = {k: context[k] for k in ("schema_version", "source_revision", "cache_dir", "lock_sha256", "candidate",
                                            "seed", "model_config", "layout")}
         result.update(action="rl", run_id="fixed_probe", scope="completed_explicit_experiment_launch", sft_v9_max_copies=2,
@@ -1371,12 +1398,18 @@ class RunnerTests(unittest.TestCase):
         sealed = dict(schema_version=1, basis="consumed", stage="sft", start_step=0, completed_step=127, rank=0,
                       run_id=plan["run_id"], source_revision=REVISION,
                       layout={"seq_len": 1024, "microbatch": 2, "world_size": 1, "accumulation": 16},
-                      checkpoint_model_sha256=ex.sha256(model_file), checkpoint_meta_sha256=ex.sha256(meta_file))
+                      inputs_sha256="e" * 64, checkpoint_meta_sha256=ex.sha256(meta_file))
         for invalid in ({"start_step": 1}, {"layout": sealed["layout"] | {"accumulation": 8}}, {"rank": False}):
             with self.subTest(invalid=invalid):
                 write_json(consumed, sealed | invalid)
                 with self.assertRaisesRegex(ValueError, "launched rank, layout and endpoint"):
                     ex._checked_stage(plan, stage, base, parent_meta, None)
+        write_json(consumed, sealed | {"checkpoint_meta_sha256": "0" * 64})
+        with self.assertRaisesRegex(ValueError, "saved metadata differs from the consumed checkpoint seal"):
+            ex._checked_stage(plan, stage, base, parent_meta, None)
+        write_json(consumed, sealed | {"inputs_sha256": None})
+        with self.assertRaisesRegex(ValueError, "input descriptor"):
+            ex._checked_stage(plan, stage, base, parent_meta, None)
         write_json(consumed, sealed)
         record, _ = ex._checked_stage(plan, stage, base, parent_meta, None)
         self.assertEqual(record["consumed_receipts"], [{"path": str(consumed), "sha256": ex.sha256(consumed)}])
@@ -1392,13 +1425,14 @@ class RunnerTests(unittest.TestCase):
                                       "lock_sha256", "candidate", "seed", "model_config", "layout")}
         result.update(scope="completed_explicit_experiment_launch", checkpoints=[record])
         result_path = self.tmp / "sft-fork-result.json"
-        pins = {k: record[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")}
+        pins = {k: record[k] for k in ex.CHECKPOINT_BINDING}
         pins["result"] = {"path": str(result_path), "sha256": write_json(result_path, result)}
         del follow["sft"]
         follow.update(action="rl", parent=pins, reference_checkpoint_id=pins["checkpoint_id"],
                       rl=dict(tag="rl_from_lr40", math_tokens=200_000, code_tokens=0, data_fingerprints={"gsm8k": "e" * 64}))
         child = render(follow)
         self.assertEqual(child["rl_launch"]["parent_checkpoint_id"], "sft:v9_lr40:127")
+        self.assertEqual(child["rl_launch"]["parent_metadata_sha256"], pins["metadata_sha256"])
         self.assertEqual(child["parent"]["lineage_flops"], lineage)
 
     def test_base_parent_adamw_requires_fresh_sft(self):

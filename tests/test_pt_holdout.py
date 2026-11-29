@@ -378,6 +378,73 @@ class TestHoldout(unittest.TestCase):
         self.assertEqual(dict(stats), {"rows": 2, "original_bytes": 5, "original_tokens": 5, "complete_documents": 1,
                                       "evaluated_tokens": 4, "evaluated_bytes": 4})
 
+    def test_evaluate_loads_selected_weights_once_and_requires_metadata_arm_binding(self):
+        from dataclasses import asdict
+        import torch
+        from nanochat import flash_attention
+        from nanochat.gpt import GPT, GPTConfig
+        from nanochat.tokenizer import SPECIAL_TOKENS
+
+        texts = ["panel fixture", "two documents"]
+        tokenizer = holdout.RustBPETokenizer.train_from_iterator(texts, 256 + len(SPECIAL_TOKENS))
+        tokenizer_dir = self.base / "tokenizer"
+        tokenizer.save(tokenizer_dir)
+        special = {tokenizer.encode_special(token) for token in SPECIAL_TOKENS}
+        byte_map = torch.tensor([0 if token in special else len(tokenizer.decode_single_token_bytes(token))
+                                 for token in range(tokenizer.get_vocab_size())])
+        byte_map_path = tokenizer_dir / "token_bytes.pt"
+        torch.save(byte_map, byte_map_path)
+        pins = {"tokenizer_sha256": sha256_file(tokenizer_dir / "tokenizer.pkl"),
+                "token_bytes_sha256": sha256_file(byte_map_path)}
+        self.lock.update(pins)
+
+        panel_dir = self.tmp / "panel"
+        panel_dir.mkdir()
+        panel_file = panel_dir / "fineweb.parquet"
+        pq.write_table(pa.table({"text": texts}), panel_file)
+        panel_path = panel_dir / "panel.json"
+        fingerprints, mixture = {"fineweb": self.lock["sources"]["pretrain"]["fineweb"]}, {"fineweb": 1.0}
+        holdout._write_new(panel_path, {
+            "version": holdout.VERSION, "stage": "val-only", "base": str(self.base), **pins,
+            "arm_data": {"focused": {"fingerprints": fingerprints, "ordered_mixture": [["fineweb", 1.0]],
+                                     "evidence": "local_stock_cache"}},
+            "aliases": {"fineweb": {"file": panel_file.name, "ids": ["first", "second"], "sha256": sha256_file(panel_file),
+                                    "utf8_bytes": sum(len(text.encode()) for text in texts)}},
+        })
+        checkpoint_dir = self.tmp / "export"
+        checkpoint_dir.mkdir()
+        config = GPTConfig(sequence_len=4, vocab_size=tokenizer.get_vocab_size(), n_layer=1,
+                           n_head=2, n_kv_head=1, n_embd=32, window_pattern="L")
+        model = GPT(config)
+        model.init_weights()
+        model_path = checkpoint_dir / "model_000003.pt"
+        torch.save(model.state_dict(), model_path)
+        meta_path = checkpoint_dir / "meta_000003.json"
+        meta = {"step": 3, "model_config": asdict(config), "mixture": mixture, **pins,
+                "compute_ledger": {"stages": [{"stage": "base_train", "model_tag": "tiny", "step": 3,
+                                               "data": {"pretrain": fingerprints}, "mixture": mixture}]},
+                "parent_ledger": {"stages": []}, "user_config": {}}
+        holdout._write_new(meta_path, meta)
+        args = (panel_dir, sha256_file(panel_path), "focused", checkpoint_dir, 3)
+        kwargs = {"device": "cpu", "length": 4, "batch_size": 2}
+        with (patch.object(flash_attention, "USE_FA3", False),
+              patch.object(torch, "load", wraps=torch.load) as load):
+            result = holdout.evaluate(*args, sha256_file(meta_path), **kwargs)
+            self.assertEqual([Path(c.args[0].name) for c in load.call_args_list], [model_path, byte_map_path])
+            self.assertEqual(result["checkpoint_id"], "base:tiny:3")
+            self.assertEqual(result["metadata_sha256"], sha256_file(meta_path))
+            self.assertNotIn("checkpoint_sha256", result)
+            self.assertEqual(result["aliases"]["fineweb"]["rows"], len(texts))
+            self.assertGreater(result["byte_weighted_bpb"], 0.0)
+            load.reset_mock()
+            with self.assertRaisesRegex(ValueError, "checkpoint metadata digest mismatch"):
+                holdout.evaluate(*args, "0" * 64, **kwargs)
+            meta["compute_ledger"]["stages"][0]["data"]["pretrain"] = {}
+            meta_path.write_text(json.dumps(meta))
+            with self.assertRaisesRegex(ValueError, "metadata does not match the selected PT data arm"):
+                holdout.evaluate(*args, sha256_file(meta_path), **kwargs)
+            load.assert_not_called()
+
     def test_optional_fifth_has_own_control_and_is_not_clean_in_a_fifth_arm(self):
         optional = self.tmp / "fifth"
         alias = holdout.FIFTH_ALIAS

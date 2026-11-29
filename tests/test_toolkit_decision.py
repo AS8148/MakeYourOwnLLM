@@ -133,7 +133,7 @@ class DecisionTests(unittest.TestCase):
                                released=self.released, panel=panel_name, suite=suite,
                                summary=directory / "captured.json", rows=directory / "captured.jsonl",
                                stdout=directory / "captured.log", output=None, run_id=tag, device_type="cpu",
-                               expect_checkpoint_sha256=d.sha256(checkpoint), freeze_sha256=None)
+                               freeze_sha256=None)
         if launcher_drift is not None:
             executable = directory / "operator wrapper"
             executable.write_bytes(b"synthetic operator wrapper, never executed")
@@ -157,9 +157,9 @@ class DecisionTests(unittest.TestCase):
                 args.strata_prerun = strata_plan
                 args.strata_prerun_sha256 = d.sha256(strata_plan)
         if full_authorization:
-            current = {"checkpoint_id": ident, "eligible": True, "checkpoint_sha256": d.sha256(checkpoint),
+            current = {"checkpoint_id": ident, "eligible": True,
                        "checkpoint_metadata_sha256": d.sha256(meta_path)}
-            other = dict(current, checkpoint_id="base:original:2", checkpoint_sha256="a" * 64)
+            other = dict(current, checkpoint_id="base:original:2", checkpoint_metadata_sha256="a" * 64)
             winner = current if full_authorization == "selected" else other
             frozen = {"schema_version": 1, "tool": "after-round", "status": "ok", "source_revision": REVISION,
                       "panel_sha256": self.panel["panel_sha256"], "selected_checkpoint": winner["checkpoint_id"],
@@ -175,7 +175,7 @@ class DecisionTests(unittest.TestCase):
                     "schema_version": 1, "scope": "verified_pinned_release_compliance_violation",
                     "failed_check": "synthetic measured violation",
                     "tool": "release-audit", "status": "failed", "source_revision": REVISION,
-                    "checkpoint_id": winner["checkpoint_id"], "checkpoint_sha256": winner["checkpoint_sha256"],
+                    "checkpoint_id": winner["checkpoint_id"],
                     "metadata_sha256": winner["checkpoint_metadata_sha256"], "freeze_sha256": args.freeze_sha256,
                 })
                 args.compliance_failure_sha256 = d.sha256(args.compliance_failure)
@@ -213,7 +213,7 @@ class DecisionTests(unittest.TestCase):
             archived = d._capture_eval(args)
         launch = write_json(directory / "launch.json", archived)
         return {key: archived[key] for key in ("checkpoint_id", "run_id", "layout", "summary", "summary_sha256", "rows",
-                                               "rows_sha256", "checkpoint_sha256", "metadata_sha256")} | {
+                                               "rows_sha256", "metadata_sha256")} | {
             "checkpoint": str(checkpoint), "metadata": str(meta_path), "suite_dir": str(suite),
             "launch": {"receipt": str(launch), "receipt_sha256": d.sha256(launch)},
         }
@@ -224,15 +224,38 @@ class DecisionTests(unittest.TestCase):
         return d._paired(SimpleNamespace(released=self.released, manifest=self.manifest, panel="development",
                                          pairs=path, diagnosis=diagnosis, run_id="comparison"))
 
-    def test_old_scores_refuse_replacement_weights_at_the_same_model_id(self):
-        candidate = self._arm("candidate", lambda s, j: True)
-        replacement = Path(candidate["checkpoint"])
-        replacement.write_bytes(b"replacement weights at the same model:tag:step")
-        candidate["checkpoint_sha256"] = d.sha256(replacement)
-        with self.assertRaisesRegex(ValueError, "launch receipt does not bind"):
-            self._pair([{"seed": 42, "reference": None, "candidate": candidate}])
-        with self.assertRaisesRegex(ValueError, "resolved evaluation inputs changed"):
-            self._arm("during_launch", lambda s, j: True, swap_during_launch=True)
+    def test_scores_bind_metadata_without_opening_checkpoint_weights(self):
+        open_file = Path.open
+
+        def without_weight_reads(path, mode="r", *args, **kwargs):
+            if path.suffix == ".pt" and path.name != "token_bytes.pt" and mode.startswith("r"):
+                self.fail(f"unexpected checkpoint payload read: {path}")
+            return open_file(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", without_weight_reads):
+            candidate = self._arm("candidate", lambda s, j: True)
+            launch = d.read_object(Path(candidate["launch"]["receipt"]))
+            self.assertEqual(set(launch["before"]["checkpoint"]), {"path", *d._FILE_IDENTITY_FIELDS})
+            self.assertEqual(launch["before"], launch["after"])
+            # Relocation is supported: the capture's inode belongs to the live launch only.
+            archive = self.root / "archive"
+            archive.mkdir()
+            checkpoint = archive / "renamed.pt"
+            checkpoint.touch()
+            metadata = self.root / "archived-metadata.json"
+            metadata.write_bytes(Path(candidate["metadata"]).read_bytes())
+            archived = [{"seed": 42, "reference": None,
+                         "candidate": dict(candidate, checkpoint=str(checkpoint), metadata=str(metadata))}]
+            score = self._pair(archived)["seeds"][0]["candidate"]
+            self.assertEqual(score["metadata_sha256"], d.sha256(metadata))
+            metadata.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "checkpoint metadata digest mismatch"):
+                self._pair(archived)
+            checkpoint.unlink()
+            with self.assertRaisesRegex(ValueError, "paired checkpoint file is missing"):
+                self._pair(archived)
+            with self.assertRaisesRegex(ValueError, "resolved evaluation inputs changed"):
+                self._arm("during_launch", lambda s, j: True, swap_during_launch=True)
 
     def test_runner_pins_are_checked_before_scoring(self):
         self._arm("planned", lambda *_: True, eval_expectations={})
@@ -253,31 +276,22 @@ class DecisionTests(unittest.TestCase):
             self._arm("linked-tokenizer", lambda *_: True, eval_expectations={}, tokenizer_link=True)
         self.assertFalse((self.root / "linked-tokenizer" / "captured.log").exists())
 
-    def test_weight_pin_rechecks_descriptor_before_reusing_bytes(self):
-        path = self.root / "model.pt"
-        path.write_bytes(b"weights")
-        pin = {"checkpoint": path.name, "checkpoint_sha256": d.sha256(path)}
-        cache = {}
-        verify = lambda entry: d._artifact(self.root, entry, "checkpoint", weight_pins=cache)
-        with patch.object(d, "_stream_sha256", wraps=d._stream_sha256) as read:
-            self.assertEqual(verify(pin), path)
-            self.assertEqual(verify(pin), path)
-            self.assertEqual(read.call_count, 1)
-            with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
-                verify(dict(pin, checkpoint_sha256="0" * 64))
-            other_path = self.root / "other.pt"
-            other_path.write_bytes(b"weights")
-            verify(dict(pin, checkpoint=other_path.name))
-            self.assertEqual(read.call_count, 3)
-            path.write_bytes(b"changed")
-            with self.assertRaisesRegex(ValueError, "artifact digest mismatch"):
-                verify(pin)
-            other_path.replace(path)
-            verify(pin)
-            self.assertEqual(read.call_count, 5)
-            path.unlink()
-            with self.assertRaises(FileNotFoundError):
-                verify(pin)
+    def test_launch_rejects_metadata_replaced_during_snapshot(self):
+        hash_stream = d._stream_sha256
+
+        def replace_after_read(stream):
+            pin = hash_stream(stream)
+            path = Path(stream.name)
+            if path.name == "meta_000002.json":
+                replacement = path.with_suffix(".tmp")
+                replacement.write_text("{}", encoding="utf-8")
+                replacement.replace(path)
+            return pin
+
+        with patch.object(d, "_stream_sha256", replace_after_read):
+            with self.assertRaisesRegex(ValueError, "evaluation input changed while hashing"):
+                self._arm("replaced-metadata", lambda *_: True)
+        self.assertFalse((self.root / "replaced-metadata" / "captured.log").exists())
 
     def test_cumulative_histogram_bootstrap_preserves_fixed_seed_draws(self):
         membership = self.panel["membership"]
@@ -311,7 +325,7 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(receipt["comparison"]["training_seed_provenance"], "standalone_metadata_diagnostic")
         self.assertEqual([row["candidate"]["training_seed_binding"]["seed"] for row in receipt["seeds"]], [42, 137])
 
-    def test_distinct_weights_and_tags_do_not_prove_distinct_initialization_seeds(self):
+    def test_distinct_checkpoint_tags_do_not_prove_distinct_initialization_seeds(self):
         reference = self._arm("control", lambda *_: False, metadata=self._seed_meta("control", 42))
         candidate = self._arm("branch", lambda *_: True, metadata=self._seed_meta("branch", 42))
         reference137 = self._arm("control137", lambda *_: False, metadata=self._seed_meta("control137", 137))
@@ -354,7 +368,7 @@ class DecisionTests(unittest.TestCase):
                                  pins | {"scope": "attempt_not_completion_evidence", "plan": plan})
             receipt = write_json(self.root / f"{arm['run_id']}-{seed}-result.json", pins | shared | {
                 "scope": "completed_explicit_experiment_launch", "checkpoints": [
-                    {k: row[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")} for row in records]})
+                    {k: row[k] for k in ("checkpoint_id", "metadata_sha256")} for row in records]})
             return {"receipt": str(receipt), "receipt_sha256": d.sha256(receipt), "attempt": str(attempt),
                     "attempt_sha256": d.sha256(attempt), "stages": records,
                     **({"parent": parent_origin} if parent_origin is not None else {})}
@@ -371,7 +385,8 @@ class DecisionTests(unittest.TestCase):
                 {"checkpoint_id": fork["checkpoint_id"], "parent": readout["checkpoint_id"]}], parent, train, seed)}
 
         arm, _ = d._arm(self.root, fork_with_seed(137), self.panel, REVISION, seed=137)
-        self.assertEqual(arm["training_seed_binding"]["initialization_checkpoint"]["checkpoint_sha256"], pt["checkpoint_sha256"])
+        self.assertEqual(arm["training_seed_binding"]["initialization_checkpoint"],
+                         {k: pt[k] for k in ("checkpoint_id", "metadata_sha256")})
         with self.assertRaisesRegex(ValueError, "declared initialization seed 42"):
             d._arm(self.root, fork_with_seed(42), self.panel, REVISION, seed=42)
 
@@ -549,7 +564,7 @@ class DecisionTests(unittest.TestCase):
 
         run = arm["run_id"]
         stage = arm["checkpoint_id"].split(":", 1)[0]
-        pin = {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")}
+        pin = {k: arm[k] for k in ("checkpoint_id", "metadata_sha256")}
         model_config = d.read_object(Path(arm["metadata"])).get("model_config")
         origin = {"schema_version": 1, "scope": "completed_explicit_experiment_launch",
                   "action": "rl" if stage == "rl" else "train", "run_id": run, "source_revision": REVISION,
@@ -611,7 +626,6 @@ class DecisionTests(unittest.TestCase):
                            "source_revision": REVISION}
                 if tool == "runtime":
                     doc["checkpoint"] = {"stage": stage, "tag": checkpoint_tag, "step": step,
-                                         "model_sha256": candidate["checkpoint_sha256"],
                                          "meta_sha256": candidate["metadata_sha256"], "compute_ledger": ledger}
                 elif tool == "replay":
                     doc, observed = self._make_replay(candidate, world_size=training_world_size,
@@ -625,9 +639,9 @@ class DecisionTests(unittest.TestCase):
                 if override:
                     override(run, tool, doc)
                 evidence[tool] = slot(self.root / f"{run}-{tool}.json", doc)
-            rows.append({"checkpoint_id": checkpoint, "checkpoint_sha256": candidate["checkpoint_sha256"], "run_id": run,
+            rows.append({"checkpoint_id": checkpoint, "metadata_sha256": candidate["metadata_sha256"], "run_id": run,
                          "reference_checkpoint_id": ref["checkpoint_id"] if ref else None,
-                         "reference_checkpoint_sha256": ref["checkpoint_sha256"] if ref else None,
+                         "reference_metadata_sha256": ref["metadata_sha256"] if ref else None,
                          "comparison_run_id": "comparison", "evidence": evidence,
                          "feasibility": {"legal": True, "reproducible": True, "selected_path_admitted": True}})
             changes = (origin_overrides or {}).get(run, {})
@@ -640,7 +654,7 @@ class DecisionTests(unittest.TestCase):
         return d._after_round(SimpleNamespace(round=config, released=self.released, run_id="round"))
 
     @staticmethod
-    def _native_rank_capture(layout, stage, rank, step, run, inputs_sha, model_sha, meta_sha, *, start=0, change=False):
+    def _native_rank_capture(layout, stage, rank, step, run, inputs_sha, meta_sha, *, start=0, change=False):
         import torch
         from scripts.diagnostics.exposure import ConsumedReceipt
 
@@ -659,7 +673,7 @@ class DecisionTests(unittest.TestCase):
                     y[0, 0] = token + 2
                 capture.observe(x, y)
             capture.complete(update)
-        return capture.artifact(checkpoint_model_sha256=model_sha, checkpoint_meta_sha256=meta_sha)
+        return capture.artifact(checkpoint_meta_sha256=meta_sha)
 
     def _make_replay(self, ancestor, *, world_size=1, divergence=False, capture_from=0, capture=True):
         from dataclasses import asdict
@@ -667,7 +681,6 @@ class DecisionTests(unittest.TestCase):
 
         folder = Path(ancestor["checkpoint"]).parent
         run = ancestor["run_id"]
-        model_hash = ancestor["checkpoint_sha256"]
         stage, _, raw_step = ancestor["checkpoint_id"].split(":")
         step = int(raw_step)
         data = {"fineweb": "a" * 64} if stage == "base" else {"v9": "a" * 64}
@@ -685,7 +698,7 @@ class DecisionTests(unittest.TestCase):
 
         def observed(rank, **options):
             return self._native_rank_capture(layout, stage, rank, step, run, bytes_digest,
-                                             model_hash, ancestor["metadata_sha256"], **options)
+                                             ancestor["metadata_sha256"], **options)
         artifact = {
             "schema_version": 1, "scope": "measured emitted stock CPU loader prefix", "status": "ok",
             "tool": "exposure-pt" if stage == "base" else "exposure-sft", "stage": stage,
@@ -788,8 +801,8 @@ class DecisionTests(unittest.TestCase):
                     })
                     checkpoints = [
                         {"checkpoint_id": parent_id, "lineage_flops": pt_steps * pt_cost,
-                         "metadata_sha256": d.sha256(pt_meta), "checkpoint_sha256": d.sha256(pt_weights)},
-                        {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")} | {"lineage_flops": flops},
+                         "metadata_sha256": d.sha256(pt_meta)},
+                        {k: arm[k] for k in ("checkpoint_id", "metadata_sha256")} | {"lineage_flops": flops},
                     ]
                     for kind, ck, stage in zip(("base", "sft"), checkpoints, stages):
                         layout = Layout(context if kind == "base" else sft_sequence,
@@ -799,7 +812,7 @@ class DecisionTests(unittest.TestCase):
                         for rank in range(layout.world_size):
                             changed_arm = seed == 137 and role == "candidate" and kind == "sft" and rank == 1
                             capture = self._native_rank_capture(layout, kind, rank, step, tag, d.digest_json(stage["data"]),
-                                                                ck["checkpoint_sha256"], ck["metadata_sha256"],
+                                                                ck["metadata_sha256"],
                                                                 change=changed_arm and variant == "mismatch")
                             path = write_json(folder / f"consumed_{kind}_{step:06d}_rank{rank}.json", capture)
                             ck["consumed_receipts"].append({"path": str(path), "sha256": d.sha256(path)})
@@ -1044,7 +1057,7 @@ class DecisionTests(unittest.TestCase):
             index_keys = {"schema_version": 1, "panel": "development", "panel_sha256": self.panel["panel_sha256"],
                           "source_revision": REVISION}
             trace = write_json(self.root / "trace.json", {**index_keys, "tool": "diagnosis-trace", "layout": LAYOUT,
-                "checkpoint_id": a["checkpoint_id"], "checkpoint_sha256": a["checkpoint_sha256"], "metadata_sha256": a["metadata_sha256"],
+                "checkpoint_id": a["checkpoint_id"], "metadata_sha256": a["metadata_sha256"],
                 "official_launch_sha256": a["launch"]["receipt_sha256"], "official_rows_sha256": a["rows_sha256"],
                 "official_summary_sha256": a["summary_sha256"], "official_row": row,
                 "replayed_official_row": row if expected_parity == "exact" else None,
@@ -1080,7 +1093,7 @@ class DecisionTests(unittest.TestCase):
 
         examples = [{"id": "composition", "tokens": [0, 1, 2], "mask": [0, 1, 1]}]
         frozen = write_json(self.root / "loop-examples.json", examples)
-        checkpoint = {"model_sha256": "a" * 64, "meta_sha256": "b" * 64}
+        checkpoint = {"stage": "base", "tag": "loop", "step": 2, "meta_sha256": "b" * 64}
         loop = compare_loop(Loop(), examples, "cpu")
         def bind(probe):
             probe.update(schema_version=1, tool="loop-probe", run_id="loop", source_revision=REVISION,
@@ -1128,7 +1141,7 @@ class DecisionTests(unittest.TestCase):
     def test_only_consumed_matched_endpoints_justify_position_matched_followup(self):
         left, right = "base:left:2", "base:right:3"
         records = [{"checkpoint_id": i, "reference_checkpoint_id": ref, "lineage_checkpoint_pins": {
-                       i: {"model_sha256": char * 64, "meta_sha256": "d" * 64}},
+                       i: {"meta_sha256": char * 64}},
                     "findings": [], "missing_evidence": [], "exclusions": []}
                    for i, ref, char in ((left, right, "a"), (right, left, "b"))]
         endpoints = {side: {"checkpoint_id": route["checkpoint_id"], "source_revision": REVISION,
@@ -1180,40 +1193,41 @@ class DecisionTests(unittest.TestCase):
         rl = _rl_command(SimpleNamespace(observations=None, log=None, metadata=native_meta, run_id="child"))
         self.assertEqual(rl["status"], "partial")  # No trajectory data was captured.
         runtime = {"schema_version": 1, "tool": "runtime", "status": "ok", "run_id": "child", "source_revision": REVISION,
-                   "checkpoint": {"stage": "rl", "tag": "child", "step": 2, "model_sha256": child["checkpoint_sha256"],
+                   "checkpoint": {"stage": "rl", "tag": "child", "step": 2,
                                   "meta_sha256": d.sha256(native_meta), "compute_ledger": ledger}}
         slots = {}
         for tool, receipt in (("runtime", runtime), ("rl-probe", rl), ("replay", replay), ("exposure-pt", exposure), ("paired-eval", paired)):
             path = write_json(self.root / f"{tool}.json", receipt)
             slots[tool] = {"receipt": str(path), "receipt_sha256": d.sha256(path)}
-        slots["replay"].update(run_id="parent", checkpoint_id=parent["checkpoint_id"], checkpoint_sha256=parent["checkpoint_sha256"])
+        slots["replay"].update(run_id="parent", checkpoint_id=parent["checkpoint_id"])
         slots["replay"].update({k: parent[k] for k in ("checkpoint", "metadata", "metadata_sha256")})
         slots["exposure-pt"]["run_id"] = "parent"
-        trial = {"checkpoint_id": child["checkpoint_id"], "checkpoint_sha256": child["checkpoint_sha256"], "run_id": "child",
-                 "reference_checkpoint_id": parent["checkpoint_id"], "reference_checkpoint_sha256": parent["checkpoint_sha256"],
+        trial = {"checkpoint_id": child["checkpoint_id"], "metadata_sha256": child["metadata_sha256"], "run_id": "child",
+                 "reference_checkpoint_id": parent["checkpoint_id"], "reference_metadata_sha256": parent["metadata_sha256"],
                  "comparison_run_id": "comparison", "evidence": slots,
                  "origin": self._round_origin(child, parent),
                  "feasibility": {"legal": True, "reproducible": True, "selected_path_admitted": True}}
         trial["stage_pins"] = [{k: parent[k] for k in
-                                ("checkpoint_id", "checkpoint", "checkpoint_sha256", "metadata", "metadata_sha256")}]
+                                ("checkpoint_id", "checkpoint", "metadata", "metadata_sha256")}]
         config = {"schema_version": 1, "source_revision": REVISION, "panel_sha256": self.panel["panel_sha256"], "trials": [trial]}
         path = write_json(self.root / "round.json", config)
         args = SimpleNamespace(round=path, released=self.released, run_id="round")
         with patch.object(d, "_stream_sha256", wraps=d._stream_sha256) as read:
             report = d._after_round(args)
-        self.assertEqual(sum(call.args[0].name == parent["checkpoint"] for call in read.call_args_list), 1)
+        self.assertFalse(any(call.args[0].name == parent["checkpoint"] for call in read.call_args_list))
         self.assertEqual(report["selected_checkpoint"], child["checkpoint_id"])
         self.assertNotIn("rl_ledger_binding", report["trials"][0]["missing_evidence"])
         self.assertIsNone(report["audit_reference"])  # The parent's separate feasibility was not supplied.
-        rl["sources"]["metadata"]["sha256"] = "0" * 64
+        # Even an internally consistent probe must agree with the trial's metadata pin.
+        rl["metadata_sha256"] = rl["sources"]["metadata"]["sha256"] = "0" * 64
         rl_receipt = write_json(Path(slots["rl-probe"]["receipt"]), rl)
         slots["rl-probe"]["receipt_sha256"] = d.sha256(rl_receipt)
         write_json(path, config)
-        with self.assertRaisesRegex(ValueError, "D06 metadata hash differs from D01"):
+        with self.assertRaises(ValueError):
             d._after_round(args)
         # The real D04 verifier can attest a different file under the same stage/tag/step;
         # it still cannot be substituted for the selected child's ancestor.
-        rl["sources"]["metadata"]["sha256"] = d.sha256(native_meta)
+        rl["metadata_sha256"] = rl["sources"]["metadata"]["sha256"] = d.sha256(native_meta)
         write_json(rl_receipt, rl)
         slots["rl-probe"]["receipt_sha256"] = d.sha256(rl_receipt)
         wrong_metadata = self._base_meta("parent", 81)
@@ -1358,7 +1372,7 @@ class DecisionTests(unittest.TestCase):
             ({"seed": 137}, "actual seed 42"),
             ({"selection_bound": False}, "does not bind a preregistered reference decision"),
             ({"lock_sha256": "0" * 64}, "active lock"),
-            ({"checkpoints": [{"checkpoint_id": arm["checkpoint_id"], "checkpoint_sha256": arm["checkpoint_sha256"],
+            ({"checkpoints": [{"checkpoint_id": arm["checkpoint_id"],
                                "metadata_sha256": "0" * 64}]}, "scored checkpoint and metadata binding"),
         )
         for change, message in failures:

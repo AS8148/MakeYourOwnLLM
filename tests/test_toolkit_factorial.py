@@ -96,15 +96,15 @@ class FactorialEvidenceTest(unittest.TestCase):
                               metadata={"compute_ledger": {"train_flops": plan["planned_lineage_flops"]}})
             checkpoints = []
             for kind, stage in zip(("base", "sft"), plan["stages"], strict=True):
-                ck = {"checkpoint_id": stage["checkpoint_id"], "checkpoint_sha256": _digest(f"{tag}-pt-model"),
-                      "metadata_sha256": _digest(f"{tag}-pt-meta"), "lineage_flops": stage["flops"]}
+                ck = {"checkpoint_id": stage["checkpoint_id"], "metadata_sha256": _digest(f"{tag}-pt-meta"),
+                      "lineage_flops": stage["flops"]}
                 if kind == "sft":
                     ck.update({key: entry[key] for key in experiment.CHECKPOINT_BINDING}, lineage_flops=plan["planned_lineage_flops"],
                               warm_start={"requested": True, "rank_zero_reported_load": True})
                 capture = {"schema_version": 1, "basis": "consumed", "stage": kind, "rank": 0, "start_step": 0,
                            "completed_step": 2, "layout": experiment._stage_layout(plan, stage), "run_id": tag,
                            "source_revision": REVISION, "inputs_sha256": _digest(kind),
-                           "checkpoint_model_sha256": ck["checkpoint_sha256"], "checkpoint_meta_sha256": ck["metadata_sha256"],
+                           "checkpoint_meta_sha256": ck["metadata_sha256"],
                            "batch_digests": {str(i): {"x": _digest(f"x-{i}"), "y": _digest(f"y-{i}"),
                                                       "mask": _digest(f"m-{i}") if kind == "sft" else None}
                                              for i in range(1, 2 * stage["accumulation"] + 1)}}

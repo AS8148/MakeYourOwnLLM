@@ -281,13 +281,17 @@ class RuntimeTests(unittest.TestCase):
                                       length=4, tolerance=0.05, seed=42, run_id="fixture")
             with (patch("nanochat.checkpoint_manager.checkpoint_dir_of", return_value=root),
                   patch("nanochat.common.get_base_dir", return_value=root),
+                  patch("scripts.diagnostics.runtime.sha256_file", wraps=sha256_file) as hash_file,
                   patch("nanochat.checkpoint_manager.build_model", return_value=(graph, object(), {})) as load,
                   patch("scripts.diagnostics.runtime.probe_model", return_value={"status": "ok"}) as probe):
                 result = _run(args)["checkpoint"]
-                self.assertEqual([result[key] for key in ("model_sha256", "meta_sha256", "tokenizer_sha256")],
-                                 [sha256_file(path) for path in (model_path, meta_path, tokenizer_path)])
+                self.assertEqual((result["stage"], result["tag"], result["step"]), ("base", "fixture", 7))
+                self.assertNotIn("model_sha256", result)
+                self.assertEqual([result[key] for key in ("meta_sha256", "tokenizer_sha256")],
+                                 [sha256_file(path) for path in (meta_path, tokenizer_path)])
+                hash_file.assert_called_once_with(tokenizer_path)
                 probe.reset_mock()
-                pins = {key: result[key] for key in ("model_sha256", "meta_sha256", "tokenizer_sha256")}
+                pins = {key: result[key] for key in ("meta_sha256", "tokenizer_sha256")}
                 load.reset_mock()
                 with self.assertRaisesRegex(ValueError, "digest differs from the expected pins"):
                     _load_runtime_checkpoint(args.checkpoint, torch.device("cpu"), expected_digests=pins | {"meta_sha256": "a" * 64})

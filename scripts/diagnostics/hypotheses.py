@@ -138,7 +138,6 @@ def _loop_rows(base, slot, bound, report, full, official_rows, bodies, cache):
     require(probe.get("schema_version") == 1 and probe.get("tool") == "loop-probe"
             and probe.get("source_revision") == bound["source_revision"]
             and (ck.get("stage"), ck.get("tag"), ck.get("step")) == (stage, tag, int(step))
-            and ck.get("model_sha256") == full["checkpoint_sha256"]
             and ck.get("meta_sha256") == full["metadata_sha256"]
             and ck.get("tokenizer_sha256") == slot.get("tokenizer_sha256") == tokenizer_pin,
             "loop probe checkpoint, tokenizer or source differs from the official full-cycle launch")
@@ -200,7 +199,7 @@ def _training_origin(base, slot, arm, recipe, revision, cache):
             and all(digest(result.get(k)) and result[k] == attempt.get(k) for k in ("manifest_sha256", "approval_sha256"))
             and all(plan.get(k) == arm["source_and_tokenizer"][k] for k in ("tokenizer_sha256", "token_bytes_sha256")),
             "native fresh PT runner attempt/result, scored run or input binding unavailable")
-    pins = ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")
+    pins = ("checkpoint_id", "metadata_sha256")
     stages, checkpoints = plan["stages"], result["checkpoints"]
     scored = [i for i, ck in enumerate(checkpoints) if all(ck.get(k) == arm[k] for k in pins)]
     require(len(stages) == len(checkpoints) == 2 and len(scored) == 1, "runner does not bind the exact scored checkpoint")
@@ -286,7 +285,7 @@ def _recurrence(base, config, bound, panel, bodies, dense, middle, cache):
     middle_receipt, middle_row = middle
     full = dense_row["candidate"]
     arms = {"full": full, "dense": dense_row["reference"], "middle": middle_row["reference"]}
-    require(full == middle_row["candidate"] and len({a["checkpoint_sha256"] for a in arms.values()}) == 3
+    require(full == middle_row["candidate"] and all(digest(a.get("metadata_sha256")) for a in arms.values())
             and len({a["checkpoint_id"] for a in arms.values()}) == 3
             and all(a["layout"] == full["layout"] and a["source_and_tokenizer"] == full["source_and_tokenizer"]
                     for a in arms.values()), "paired receipts must share the exact full launch and matched evaluation protocol")
@@ -382,7 +381,7 @@ def _recurrence(base, config, bound, panel, bodies, dense, middle, cache):
               "Fill the declared high-tier reference coverage before interpreting alignment." if unavailable else
               "Balance the same high-tier wins and losses across both controls and localize directional disagreements.")
     return {"scope": "matched_development_official_flips_and_frozen_answer_token_ablation", "contrast": left["contrast"],
-            "checkpoint_arms": {role: {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256",
+            "checkpoint_arms": {role: {k: arm[k] for k in ("checkpoint_id", "metadata_sha256",
                                   "launch_sha256", "rows_sha256", "lineage_flops")}
                                 for role, arm in arms.items()},
             "training_controls": training,
@@ -406,8 +405,10 @@ def _code_fork(receipt, seed_row, panel):
         return {"status": "not_observed", "reason": "regenerate paired-eval for keyed Python losses"}
     diagnoses = (receipt.get("diagnoses") or {})
     traces = {}
+    candidate = seed_row["candidate"]
     for item in diagnoses.get("items", []):
-        if item.get("checkpoint_sha256") == seed_row["candidate"]["checkpoint_sha256"] and item.get("paired_regression") is True:
+        if (all(item.get(key) == candidate[key] for key in ("checkpoint_id", "metadata_sha256"))
+                and item.get("paired_regression") is True):
             key = official._key(item)
             require(key not in traces, "duplicate candidate regression trace")
             traces[key] = item

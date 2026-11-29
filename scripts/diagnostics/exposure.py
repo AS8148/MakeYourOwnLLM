@@ -522,12 +522,12 @@ class ConsumedReceipt:
         self._pending.clear()
         self._boundary = step
 
-    def artifact(self, *, checkpoint_model_sha256, checkpoint_meta_sha256):
-        if not _sha_valid(checkpoint_model_sha256) or not _sha_valid(checkpoint_meta_sha256):
-            raise ValueError("receipt must bind immutable checkpoint bytes")
+    def artifact(self, *, checkpoint_meta_sha256):
+        if not _sha_valid(checkpoint_meta_sha256):
+            raise ValueError("receipt must bind checkpoint metadata")
         if self._pending or self._boundary == self.identity["start_step"]:
             raise ValueError("receipt must end at a nonempty completed boundary")
-        return {**self.identity, "completed_step": self._boundary, "checkpoint_model_sha256": checkpoint_model_sha256,
+        return {**self.identity, "completed_step": self._boundary,
                 "checkpoint_meta_sha256": checkpoint_meta_sha256, "batch_digests": self._batches.copy()}
 
 
@@ -541,12 +541,12 @@ def _validate_batch_digest(digest, stage):
 def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, inputs_sha256=None, emitted_per_rank=None):
     """Validate each rank capture. Retain its digests only if no emitted trace is available for comparison."""
     step = checkpoint["step"]
-    if (not _sha_valid(checkpoint.get("model_sha256")) or not _sha_valid(checkpoint.get("meta_sha256"))
+    if (not _sha_valid(checkpoint.get("meta_sha256"))
             or (inputs_sha256 is not None and not _sha_valid(inputs_sha256))):
-        raise ValueError("consumed receipts require immutable input, checkpoint metadata and model digests")
+        raise ValueError("consumed receipts require input and checkpoint metadata digests")
     same = {"schema_version": 1, "basis": "consumed", "stage": stage, "layout": asdict(layout),
             "run_id": run_id, "source_revision": revision, "completed_step": step,
-            "checkpoint_meta_sha256": checkpoint["meta_sha256"], "checkpoint_model_sha256": checkpoint["model_sha256"]}
+            "checkpoint_meta_sha256": checkpoint["meta_sha256"]}
     roster, ranks, start_step = {}, set(), None
     for receipt in receipts:
         rank, start = receipt.get("rank"), receipt.get("start_step")
@@ -614,7 +614,7 @@ def _compare_fresh_captures(left, right, left_layout, right_layout):
 def verify_consumed(receipts, expected, checkpoint):
     layout = Layout(**expected["layout"])
     if not checkpoint or not _sha_valid(expected.get("inputs_sha256")):
-        raise ValueError("consumed receipts require immutable input, checkpoint metadata and model digests")
+        raise ValueError("consumed receipts require input and checkpoint metadata digests")
     inferred = expected["stream"].get("stock_sft_completed_loop_steps_inferred")
     if expected["stage"] == "sft" and inferred is not None and checkpoint["step"] > inferred:
         raise ValueError("consumed boundary falls after the stock SFT stopping boundary inferred from the trace")
@@ -740,7 +740,7 @@ def _checkpoint(meta_path):
     model = path.with_name(f"model_{step:06d}.pt")
     siblings = sorted(p.name for p in path.parent.glob(f"optim_{step:06d}_rank*.pt"))
     return meta, {"step": step, "meta_sha256": digest,
-                  "model_sha256": sha256_file(model) if model.is_file() else None,
+                  "model_present": model.is_file(),
                   "optimizer_shards_present": siblings}
 
 
@@ -847,7 +847,7 @@ class _ConsumedWriter:
             if failures:
                 raise ValueError("; ".join(failures))
 
-        binding = None
+        metadata_sha256 = None
         if checkpoint_save_error is not None:
             error = f"checkpoint save for step {step} in {checkpoint_dir}: {checkpoint_save_error}"
         else:
@@ -860,21 +860,21 @@ class _ConsumedWriter:
                     raise ValueError("input descriptor changed since the consumed recorder was opened")
                 if rank == 0:
                     _, info = _checkpoint(Path(checkpoint_dir) / f"meta_{step:06d}.json")
-                    if info["model_sha256"] is None:
+                    if not info["model_present"]:
                         raise ValueError("saved checkpoint model file is missing")
-                    binding = info["model_sha256"], info["meta_sha256"]
+                    metadata_sha256 = info["meta_sha256"]
             except Exception as exc:
                 error = f"consumed receipt binding for step {step}: {exc}"
 
-        # Send rank zero's hashes with all ranks' save and validation results.
+        # Send rank zero's metadata pin with all ranks' save and validation results.
         # A failed save stops every rank before any receipt is written.
-        outcomes = gather((error, binding))
+        outcomes = gather((error, metadata_sha256))
         check_errors(item[0] for item in outcomes)
-        model_hash, meta_hash = outcomes[0][1]
+        metadata_sha256 = outcomes[0][1]
         path = self.directory / f"consumed_{stage}_{step:06d}_rank{rank}.json"
         error = None
         try:
-            artifact = self.receipt.artifact(checkpoint_model_sha256=model_hash, checkpoint_meta_sha256=meta_hash)
+            artifact = self.receipt.artifact(checkpoint_meta_sha256=metadata_sha256)
             with path.open("x", encoding="utf-8") as output:
                 json.dump(artifact, output, indent=2, sort_keys=True, allow_nan=False)
                 output.write("\n")
@@ -1010,7 +1010,7 @@ def _run_replay(args):
     if args.checkpoint_meta:
         meta, checkpoint = _checkpoint(args.checkpoint_meta)
         checks = _layout_check(meta, right)
-        checks["model_file"] = {"matches": checkpoint["model_sha256"] is not None}
+        checks["model_file"] = {"matches": checkpoint["model_present"]}
         if not approximate:
             required = checkpoint["step"] * right["layout"]["accumulation"]
             stream = right["stream"]
@@ -1028,6 +1028,8 @@ def _run_replay(args):
             checks["resume_anchor"] = {"matches": resume["checkpoint"]["meta_sha256"] == checkpoint["meta_sha256"],
                                        "scope": "saved rank-zero cursor/counters; pending prefetched tensors, document buffer and exact RNG/scaler state not restored"}
         if args.consumed_receipt:
+            if not checkpoint["model_present"]:
+                raise ValueError("consumed replay requires the checkpoint model file")
             consumed = verify_consumed((_load_json(path) for path in args.consumed_receipt), right, checkpoint)
             if not approximate:
                 through_batch = required
@@ -1110,7 +1112,7 @@ def _endpoint_snapshot(artifact, step):
 
 def _matched_arm(artifact, meta_path, receipt_paths):
     meta, checkpoint = _checkpoint(meta_path)
-    if checkpoint["model_sha256"] is None:
+    if not checkpoint["model_present"]:
         raise ValueError("matched exposure requires both checkpoint model files")
     checks = _layout_check(meta, artifact)
     if any(check["matches"] is False for check in checks.values()):

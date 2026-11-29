@@ -293,8 +293,8 @@ def _accounting_credit(args):
     steps = receipt.get("steps")
     if type(steps) is not int or steps < 1 or not re.fullmatch(r"rl:[A-Za-z0-9_.-]+:" + str(steps), receipt.get("checkpoint_id", "")):
         raise ValueError("RL accounting checkpoint and selected step do not match")
-    if any(not re.fullmatch(r"[a-f0-9]{64}", receipt.get(key, "")) for key in ("checkpoint_sha256", "metadata_sha256")):
-        raise ValueError("RL accounting omits checkpoint or metadata pins")
+    if not re.fullmatch(r"[a-f0-9]{64}", receipt.get("metadata_sha256", "")):
+        raise ValueError("RL accounting omits its checkpoint metadata pin")
     ledger = receipt.get("ledger")
     if ledger is not None:
         _, tag, _ = receipt["checkpoint_id"].split(":")
@@ -327,7 +327,7 @@ def _accounting_credit(args):
     return {"schema_version": 1, "tool": "rl-probe", "run_id": args.run_id,
             "status": "ok" if observed else "partial", "scope": CREDIT_SCOPE if observed else "derived",
             "source_revision": receipt.get("source_revision"), "checkpoint_id": receipt["checkpoint_id"],
-            "checkpoint_sha256": receipt["checkpoint_sha256"], "metadata_sha256": receipt["metadata_sha256"],
+            "metadata_sha256": receipt["metadata_sha256"],
             "selected_steps": steps, "domains": domains, "steps": [], "issues": [],
             "ledger": ledger,
             "sources": {"accounting": binding}, "trajectory_credit": "observed" if observed else "not_observed",
@@ -350,12 +350,16 @@ def _rl_command(args):
     if args.log:
         native, sources["log"] = _read_rl_log(args.log)
     ledger = None
+    pins = {key: doc.get(key) for key in ("checkpoint_id", "metadata_sha256")}
     if args.metadata:
         meta, sources["metadata"] = _bounded_json(args.metadata, 4 << 20)
         entries = meta.get("compute_ledger", {}).get("stages", [])
         if not entries or entries[-1].get("stage") != "rl":
             raise ValueError("Expected fixed-RL checkpoint ledger metadata")
         entry = entries[-1]
+        if all(value is None for value in pins.values()):
+            pins = {"checkpoint_id": f"rl:{entry['model_tag']}:{entry['step']}",
+                    "metadata_sha256": sources["metadata"]["sha256"]}
         ledger = {key: entry[key] for key in ("step", "flops", "rollout_flops", "math_tokens", "code_tokens", "model_tag", "parent")}
         ledger["policy_gradient_flops"] = ledger["flops"] - ledger["rollout_flops"]
     issues = _check_rl_sources(steps, native, ledger, doc["budget"]) if mode == "trajectory" else []
@@ -365,7 +369,7 @@ def _rl_command(args):
     ) else "partial" if (steps or native or ledger is not None) else "not_observed")
     return {"schema_version": 1, "tool": "rl-probe", "status": status, "run_id": args.run_id,
             "scope": "derived" if not steps else "derived_from_observed_trajectory_prefix" if mode == "trajectory" else "frozen_replay",
-            "source_revision": doc.get("source_revision"), "checkpoint_sha256": doc.get("checkpoint_sha256"),
+            "source_revision": doc.get("source_revision"), **pins,
             "steps": steps, "native_stdout": native, "ledger": ledger, "sources": sources, "issues": issues,
             "domains": _domain_summary(steps, native, mode),
             "notes": ["Replay group credit is not a training trajectory. Timing is only accepted as separately recorded observations.",
@@ -529,10 +533,11 @@ def _loop_command(args):
     stage, tag, raw_step = parts
     step = int(raw_step)
     root = Path(checkpoint_dir_of(stage, tag)).resolve(strict=True)
-    paths = {"model_sha256": root / f"model_{step:06d}.pt", "meta_sha256": root / f"meta_{step:06d}.json"}
-    paths["tokenizer_sha256"] = Path(get_base_dir()) / "tokenizer" / "tokenizer.pkl"
+    inputs = {"meta_sha256": root / f"meta_{step:06d}.json",
+              "tokenizer_sha256": Path(get_base_dir()) / "tokenizer" / "tokenizer.pkl"}
+    paths = inputs | {"weights": root / f"model_{step:06d}.pt"}
     identities = _input_identities(paths)
-    digests = {name: sha256_file(path) for name, path in paths.items()}
+    digests = {name: sha256_file(path) for name, path in inputs.items()}
     model, _, metadata = build_model(root, step, device, phase="eval")
     if _input_identities(paths) != identities:
         raise ValueError("Checkpoint or tokenizer files changed while sealing the loaded graph")

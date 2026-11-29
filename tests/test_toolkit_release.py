@@ -12,6 +12,9 @@ from unittest.mock import patch
 from scripts.diagnostics import decision, release as r
 
 
+SYNTHETIC_WEIGHTS = b"synthetic weight artifact (never deserialized)"
+
+
 def write_json(path, data):
     path.write_text(json.dumps(data), encoding="utf-8")
     return path
@@ -28,6 +31,18 @@ def replace_after_binary_read(path, replacement):
             replacement.replace(path)
 
     return patch.object(Path, "open", open_and_replace)
+
+
+def reject_payload_reads(*paths):
+    original_open = Path.open
+    forbidden = {path.resolve() for path in paths}
+
+    def checked_open(path, mode="r", *args, **kwargs):
+        if ("r" in mode or "+" in mode) and path.resolve() in forbidden:
+            raise AssertionError(f"opened checkpoint payload: {path}")
+        return original_open(path, mode, *args, **kwargs)
+
+    return patch.object(Path, "open", checked_open)
 
 
 class ReleaseTests(unittest.TestCase):
@@ -56,7 +71,7 @@ class ReleaseTests(unittest.TestCase):
              "init_from": None, "data": {"pretrain": {"fineweb": source_fingerprint}}}], "train_flops": 1000.0}}
         self.model_path = self.policy / "model_000004.pt"
         self.meta_path = self.policy / "meta_000004.json"
-        self.model_path.write_bytes(b"synthetic weight artifact (never deserialized)")
+        self.model_path.write_bytes(SYNTHETIC_WEIGHTS)
         write_json(self.meta_path, self.metadata)
         write_json(self.root / "submission.json", {"models": {"policy": "policy"}, "data_card": "data_card.json",
                                                "data_manifest": "data_manifest.json", "runner": "experiment.sh"})
@@ -81,7 +96,7 @@ class ReleaseTests(unittest.TestCase):
         self.freeze = {"schema_version": 1, "tool": "after-round", "status": "partial", "source_revision": "rev",
                        "panel_sha256": self.development_panel, "selected_checkpoint": self.ident,
                        "eligible_order": [self.ident], "trials": [{"checkpoint_id": self.ident,
-                           "checkpoint_sha256": r.sha256(self.model_path), "checkpoint_metadata_sha256": r.sha256(self.meta_path),
+                           "checkpoint_metadata_sha256": r.sha256(self.meta_path),
                            "lineage_flops": 1000, "eligible": True}]}
         self.freeze_path = self.base / "after-round.json"
         self._pin_freeze()
@@ -100,7 +115,8 @@ class ReleaseTests(unittest.TestCase):
         self.config["freeze"] = {"receipt": str(self.freeze_path), "receipt_sha256": r.sha256(self.freeze_path)}
 
     def _pins(self):
-        return {path.relative_to(self.root).as_posix(): r.sha256(path) for path in self.root.rglob("*") if path.is_file()}
+        return {path.relative_to(self.root).as_posix(): r.sha256(path)
+                for path in self.root.rglob("*") if path != self.model_path and path.is_file()}
 
     def _audit(self):
         write_json(self.manifest, self.config)
@@ -125,7 +141,7 @@ class ReleaseTests(unittest.TestCase):
     def _a100_observation(self, winner, files, termination="deadline_exceeded"):
         layout = {"batch_size": 256, "world_size": 1, "device": "NVIDIA A100-SXM4-80GB",
                   "device_type": "cuda", "backend": "PyTorch SDPA", "dtype": "torch.bfloat16", "torch_version": "2.9"}
-        expected = r._failure_identity("rev", "release", winner["checkpoint_id"], winner["checkpoint_sha256"],
+        expected = r._failure_identity("rev", "release", winner["checkpoint_id"],
                                        winner["checkpoint_metadata_sha256"], self.config["freeze"]["receipt_sha256"],
                                        self.panel, r.digest_json(files), layout)
         record = dict(expected, schema_version=1, scope=r._A100_OBSERVATION_SCOPE, operator="operator", observer="reviewer",
@@ -147,33 +163,32 @@ class ReleaseTests(unittest.TestCase):
         ledger["train_flops"] = ledger["stages"][0]["flops"] = charge
         write_json(self.meta_path, self.metadata)
         self.config["files"] = self._pins()
-        model_sha, meta_sha = r.sha256(self.model_path), r.sha256(self.meta_path)
+        meta_sha = r.sha256(self.meta_path)
         self.freeze["trials"][0].update(checkpoint_metadata_sha256=meta_sha, lineage_flops=charge)
         self._pin_freeze()
         estimator = write_json(self.base / "independent-charge.json", {
             "schema_version": 1, "tool": "runtime", "source_revision": "rev", "status": "ok",
-            "checkpoint": {"stage": "base", "tag": "frozen", "step": 4, "model_sha256": model_sha, "meta_sha256": meta_sha},
+            "checkpoint": {"stage": "base", "tag": "frozen", "step": 4, "meta_sha256": meta_sha},
             "model": {"config": self.metadata["model_config"], "official_matmul_parameters": 2, "windows_left_distance": [4]},
             "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 1008,
                         "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
             "ledger_semantics": {"stage_flops_per_padded_position": 252},
         })
-        self.config["stages"] = [{"checkpoint_id": self.ident, "checkpoint_sha256": model_sha, "metadata_sha256": meta_sha,
+        self.config["stages"] = [{"checkpoint_id": self.ident, "metadata_sha256": meta_sha,
                                   "layout": self.layout, "estimator": {"receipt": str(estimator), "receipt_sha256": r.sha256(estimator)}}]
 
     def test_only_bound_a100_timeout_or_oom_on_the_frozen_winner_authorizes_fallback(self):
         fallback = "base:fallback:2"
         self.freeze["compliance_fallback_checkpoint"] = fallback
         self.freeze["eligible_order"].append(fallback)
-        self.freeze["trials"].append({"checkpoint_id": fallback, "checkpoint_sha256": "1" * 64,
-                                      "checkpoint_metadata_sha256": "2" * 64, "eligible": True})
+        self.freeze["trials"].append({"checkpoint_id": fallback, "checkpoint_metadata_sha256": "2" * 64, "eligible": True})
         self._pin_freeze()
         failure_path = self.base / "failure.json"
 
         def authorize(receipt):
             write_json(failure_path, receipt)
             config = dict(self.config, compliance_failure={"receipt": str(failure_path), "receipt_sha256": r.sha256(failure_path)})
-            return r._freeze(self.base, config, fallback, "1" * 64, "2" * 64, self.development_panel,
+            return r._freeze(self.base, config, fallback, "2" * 64, self.development_panel,
                              full_panel_sha=self.panel)
 
         winner = self.freeze["trials"][0]
@@ -204,7 +219,7 @@ class ReleaseTests(unittest.TestCase):
                     authorize(dict(receipt, freeze_sha256="f" * 64))
                 with self.assertRaisesRegex(ValueError, "reconciled independent strict-cap proof"):
                     authorize(dict(receipt, strict_cap_verified=False))
-                with self.assertRaisesRegex(ValueError, "exact verified package"):
+                with self.assertRaisesRegex(ValueError, "verified package roster and non-weight files"):
                     authorize(dict(receipt, files=dict(receipt["files"], **{"data_card.json": "f" * 64})))
                 wrong_layout = dict(expected["layout"], backend="different")
                 with self.assertRaisesRegex(ValueError, "exact offline A100-80GB grader layout"):
@@ -220,7 +235,7 @@ class ReleaseTests(unittest.TestCase):
         self.config.update(a100_layout=expected["layout"], a100_failure=slot)
         with self.assertRaisesRegex(ValueError, "only an independently observed A100"):
             self._command()
-        self.model_path.write_bytes(b"other model with the same claimed pins")
+        self.meta_path.write_bytes(b"other metadata with the same claimed pins")
         with self.assertRaisesRegex(ValueError, "package digest mismatch"):
             self._command()
 
@@ -233,6 +248,33 @@ class ReleaseTests(unittest.TestCase):
         self.assertIsNone(result["runtime"])
         self.assertIn("a100_public_workload_qualification", result["missing_evidence"])
         self.assertFalse(result["strict_cap_verified"])
+
+    def test_package_model_is_required_but_not_opened_or_pinned(self):
+        model_name = self.model_path.relative_to(self.root).as_posix()
+        metadata_name = self.meta_path.relative_to(self.root).as_posix()
+        self.model_path.write_bytes(b"nonempty packaged weight fixture")
+        with reject_payload_reads(self.model_path):
+            result = self._audit()
+            self.assertEqual((result["checkpoint_id"], result["metadata_sha256"]),
+                             (self.ident, self.config["files"][metadata_name]))
+            self.assertNotIn(model_name, result["files"])
+            self.config["files"][model_name] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "non-weight package files"):
+                self._audit()
+            del self.config["files"][model_name]
+            self.model_path.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "expected nonempty package model"):
+                self._audit()
+            self.model_path.unlink()
+            with self.assertRaisesRegex(ValueError, "expected nonempty package model"):
+                self._audit()
+
+    def test_package_metadata_must_match_frozen_selection_even_if_repinned(self):
+        self.metadata["user_config"]["matrix_lr"] = .03
+        write_json(self.meta_path, self.metadata)
+        self.config["files"] = self._pins()
+        with self.assertRaisesRegex(ValueError, "package checkpoint metadata differs"):
+            self._audit()
 
     def test_legal_package_for_nonselected_checkpoint_is_rejected(self):
         self.freeze["selected_checkpoint"] = "base:other:4"
@@ -278,19 +320,19 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(receipt["failed_check"], "runner lacks its interpreter line")
 
     def test_ledger_cost_must_match_checkpoint_graph_estimator(self):
-        model_sha, meta_sha = r.sha256(self.model_path), r.sha256(self.meta_path)
+        meta_sha = r.sha256(self.meta_path)
         for unit, error in ((204, "invalid independently observed estimator"), (252, "declared training FLOPs differ")):
             with self.subTest(unit=unit):
                 rate = write_json(self.base / "runtime-estimator.json", {
                     "schema_version": 1, "tool": "runtime", "source_revision": "rev", "status": "ok",
-                    "checkpoint": {"stage": "base", "tag": "frozen", "step": 4, "model_sha256": model_sha, "meta_sha256": meta_sha},
+                    "checkpoint": {"stage": "base", "tag": "frozen", "step": 4, "meta_sha256": meta_sha},
                     "model": {"config": self.metadata["model_config"], "official_matmul_parameters": 2, "windows_left_distance": [4]},
                     "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 4 * unit,
                                 "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
                     "ledger_semantics": {"stage_flops_per_padded_position": unit},
                 })
                 self.config["stages"] = [{"checkpoint_id": self.ident, "layout": self.layout,
-                                          "checkpoint_sha256": model_sha, "metadata_sha256": meta_sha,
+                                          "metadata_sha256": meta_sha,
                                           "estimator": {"receipt": str(rate), "receipt_sha256": r.sha256(rate)}}]
                 with self.assertRaisesRegex(ValueError, error):
                     self._audit()
@@ -315,17 +357,16 @@ class ReleaseTests(unittest.TestCase):
                                                "train_flops": parent["compute_ledger"]["train_flops"] + charge}}
                 meta = write_json(self.base / "meta_000002.json", terminal)
                 descriptors = [{"checkpoint_id": self.ident, "checkpoint": str(self.model_path),
-                                "checkpoint_sha256": r.sha256(self.model_path), "metadata": str(self.meta_path),
+                                "metadata": str(self.meta_path),
                                 "metadata_sha256": r.sha256(self.meta_path)},
-                               {"checkpoint_id": "sft:readout:2", "checkpoint_sha256": "e" * 64,
+                               {"checkpoint_id": "sft:readout:2",
                                 "metadata_sha256": r.sha256(meta), "layout": layout}]
                 child = descriptors[-1]
-                model_pin, meta_pin = child["checkpoint_sha256"], child["metadata_sha256"]
-                observed, _ = r._stage_files(self.base, descriptors, terminal, (model_pin, meta_pin), package_terminal=True)
+                meta_pin = child["metadata_sha256"]
+                observed, _ = r._stage_files(self.base, descriptors, terminal, package_metadata_sha256=meta_pin)
                 estimator = write_json(self.base / "readout-estimator.json", {
                     "schema_version": 1, "tool": "runtime", "source_revision": "rev", "status": "ok",
-                    "checkpoint": {"stage": "sft", "tag": "readout", "step": 2, "model_sha256": model_pin,
-                                   "meta_sha256": meta_pin},
+                    "checkpoint": {"stage": "sft", "tag": "readout", "step": 2, "meta_sha256": meta_pin},
                     "model": {"config": model_config, "official_matmul_parameters": 2, "windows_left_distance": [-1]},
                     "runtime": {"length": 4}, "counts": {"train": {"official_estimate_flops": 4 * unit,
                                 "reconciled_within_tolerance": True, "unreconciled_flops": 0}},
@@ -337,7 +378,7 @@ class ReleaseTests(unittest.TestCase):
                 if model_context != layout["sequence_len"]:
                     child["layout"] = layout | {"sequence_len": model_context}
                     with self.assertRaisesRegex(ValueError, "stage layout disagrees with charged positions"):
-                        r._stage_files(self.base, descriptors, terminal, (model_pin, meta_pin), package_terminal=True)
+                        r._stage_files(self.base, descriptors, terminal, package_metadata_sha256=meta_pin)
 
     def test_extra_policy_and_symlink_reject_artifact(self):
         extra = self.policy / "model_000005.pt"
@@ -355,12 +396,17 @@ class ReleaseTests(unittest.TestCase):
                 r._package_path(self.root, path)
 
     def test_bundle_hashes_and_pinned_tokenizer_are_independent_checks(self):
-        (self.tokenizer / "tokenizer.pkl").write_bytes(b"different cache tokenizer")
-        with self.assertRaisesRegex(ValueError, "package digest mismatch"):
-            self._audit()
-        self.config["files"] = self._pins()
-        with self.assertRaisesRegex(ValueError, "differs from the training seal"):
-            self._audit()
+        for name in r.TOKENIZER:
+            with self.subTest(name=name):
+                path = self.tokenizer / name
+                path.write_bytes(b"different tokenizer input")
+                with self.assertRaisesRegex(ValueError, "package digest mismatch"):
+                    self._audit()
+                self.config["files"] = self._pins()
+                with self.assertRaisesRegex(ValueError, "differs from the training seal"):
+                    self._audit()
+                path.write_bytes(name.encode())
+                self.config["files"] = self._pins()
 
     def test_source_manifest_mismatch_and_warning_fail_even_when_repinned(self):
         observed = decision.read_object(self.sources_path)
@@ -381,15 +427,14 @@ class ReleaseTests(unittest.TestCase):
         fresh.mkdir()
         fresh_model = fresh / self.model_path.name
         fresh_meta = fresh / self.meta_path.name
-        fresh_model.write_bytes(self.model_path.read_bytes())  # Identical weights still require independent run evidence.
+        fresh_model.write_bytes(SYNTHETIC_WEIGHTS)
         reproduced = deepcopy(self.metadata)
         recreated = reproduced["compute_ledger"]["stages"][0]
         recreated.update(uid="b" * 32, finished_at="2026-03-03T10:00:00+00:00", run="fresh")
         write_json(fresh_meta, reproduced)
         runner_log = fresh / "runner.log"
         runner_log.write_text("external fresh-runner log fixture\n", encoding="utf-8")
-        stage = {"checkpoint_id": self.ident, "checkpoint_sha256": r.sha256(self.model_path),
-                 "metadata_sha256": r.sha256(self.meta_path), "layout": self.layout}
+        stage = {"checkpoint_id": self.ident, "metadata_sha256": r.sha256(self.meta_path), "layout": self.layout}
         self.config["stages"] = [stage]
         fresh_stage = dict(stage, checkpoint=str(fresh_model), metadata=str(fresh_meta), metadata_sha256=r.sha256(fresh_meta))
         self.config["fresh_reproduction"] = {"stages": [fresh_stage], "runner_log": str(runner_log),
@@ -420,12 +465,11 @@ class ReleaseTests(unittest.TestCase):
             self._audit()
 
     def _capture_pins(self, directory, stage, revision, run):
-        model, metadata = (stage[f"{key}_sha256"] for key in ("checkpoint", "metadata"))
         layout = {"seq_len": 8, "microbatch": 1, "world_size": 1, "accumulation": 2}
         capture = write_json(directory / "consumed.json", {
             "schema_version": 1, "basis": "consumed", "stage": "base", "layout": layout, "run_id": run,
             "source_revision": revision, "completed_step": 4, "start_step": 0, "rank": 0,
-            "checkpoint_meta_sha256": metadata, "checkpoint_model_sha256": model, "inputs_sha256": "f" * 64,
+            "checkpoint_meta_sha256": stage["metadata_sha256"], "inputs_sha256": "f" * 64,
             "batch_digests": {str(i): {"x": "a" * 64, "y": "b" * 64, "mask": None} for i in range(1, 9)},
         })
         telemetry = write_json(directory / "metrics.jsonl", {
@@ -452,11 +496,10 @@ class ReleaseTests(unittest.TestCase):
         self.config["files"] = self._pins()
         self.freeze["trials"][0]["checkpoint_metadata_sha256"] = r.sha256(self.meta_path)
         self._pin_freeze()
-        original_stage = {"checkpoint_id": self.ident, "checkpoint_sha256": r.sha256(self.model_path),
-                          "metadata_sha256": r.sha256(self.meta_path), "layout": self.layout}
+        original_stage = {"checkpoint_id": self.ident, "metadata_sha256": r.sha256(self.meta_path), "layout": self.layout}
         original_stage.update(self._capture_pins(self.base, original_stage, "rev", "original"))
         self.config["stages"] = [original_stage]
-        fresh_stage = {"checkpoint_id": self.ident, "checkpoint": str(fresh_model), "checkpoint_sha256": r.sha256(fresh_model),
+        fresh_stage = {"checkpoint_id": self.ident, "checkpoint": str(fresh_model),
                        "metadata": str(fresh_meta), "layout": self.layout}
 
         def refresh():
@@ -506,16 +549,21 @@ class ReleaseTests(unittest.TestCase):
                       "evaluation_seconds_rounded": 9, "process_elapsed_seconds": None}
         log = self.base / "environment.log"
         log.write_text("isolated CPU test fixture\n", encoding="utf-8")
-        record = write_json(self.base / "runtime.json", {"source_revision": "rev", "checkpoint_sha256": "a" * 64,
+        record = write_json(self.base / "runtime.json", {"source_revision": "rev", "checkpoint_id": self.ident, "metadata_sha256": "a" * 64,
             "run_id": "frozen", "scope": "measured", "rows_sha256": evaluation["rows_sha256"],
             "summary_sha256": evaluation["summary_sha256"], "layout": layout, "process_elapsed_seconds": 10,
             "network_off": True, "external_caches_absent": True, "secrets_absent": True,
             "environment_log": str(log), "environment_log_sha256": r.sha256(log)})
         result = r._check_runtime(self.base, {"receipt": str(record), "receipt_sha256": r.sha256(record)},
-                                  evaluation, "rev", "a" * 64, "frozen")
+                                  evaluation, "rev", self.ident, "a" * 64, "frozen")
         self.assertTrue(result["offline"])
         self.assertIsNone(result["a100_qualification"])
         self.assertEqual(result["process_elapsed_seconds"], 10)
+        for ident, metadata in (("base:wrong:4", "a" * 64), (self.ident, "b" * 64)):
+            with self.subTest(ident=ident, metadata=metadata), \
+                    self.assertRaisesRegex(ValueError, "runtime receipt does not match"):
+                r._check_runtime(self.base, {"receipt": str(record), "receipt_sha256": r.sha256(record)},
+                                 evaluation, "rev", ident, metadata, "frozen")
 
     def _full_evaluation_fixture(self):
         from scripts.diagnostics.decision import COURSE_REVISION, EVALUATOR_COURSE_PATHS, OFFICIAL_CONFIG, SUBSETS, check_course_files
@@ -549,14 +597,14 @@ class ReleaseTests(unittest.TestCase):
             })
             stdout = self.base / f"{label}.log"
             stdout.write_text("Evaluation time: 17s\n", encoding="utf-8")
-            entry = {"checkpoint_sha256": r.sha256(self.model_path), "summary": str(summary_path),
+            entry = {"summary": str(summary_path),
                      "summary_sha256": r.sha256(summary_path), "rows": str(rows_path), "rows_sha256": r.sha256(rows_path),
                      "suite_dir": str(suite), "layout": layout or {"batch_size": 256, "world_size": 1, "device": device,
                                                                   "backend": "math", "dtype": "float32"}}
-            metadata_sha = r.sha256(self.meta_path)
-            snapshot = {"checkpoint": {"sha256": entry["checkpoint_sha256"]}, "metadata": {"sha256": metadata_sha},
-                        "tokenizer": {"sha256": self.seal["tokenizer_sha256"]},
-                        "token_bytes": {"sha256": self.seal["token_bytes_sha256"]}}
+            snapshot = decision._snapshot({"checkpoint": self.model_path, "metadata": self.meta_path,
+                                           "tokenizer": self.tokenizer / "tokenizer.pkl",
+                                           "token_bytes": self.tokenizer / "token_bytes.pt"})
+            metadata_sha = snapshot["metadata"]["sha256"]
             launch = write_json(self.base / f"{label}-launch.json", {
                 "tool": "official-eval", "schema_version": 1, "status": "ok", "panel_sha256": self.panel,
                 "source_revision": "release" if label.startswith("packaged") else "rev",
@@ -567,7 +615,7 @@ class ReleaseTests(unittest.TestCase):
                               "isolated_from_host_and_secrets": True, "verified_by_tool": False},
                 "checkpoint_id": self.ident, "metadata_sha256": metadata_sha, "before": snapshot, "after": snapshot,
                 "resolved_model": model, "stdout": str(stdout), "stdout_sha256": r.sha256(stdout), "process_elapsed_seconds": 20,
-                **{key: entry[key] for key in ("checkpoint_sha256", "summary_sha256", "rows_sha256", "layout")},
+                **{key: entry[key] for key in ("summary_sha256", "rows_sha256", "layout")},
             })
             return dict(entry, launch={"receipt": str(launch), "receipt_sha256": r.sha256(launch)})
         return panel, suite, evaluation
@@ -600,10 +648,11 @@ class ReleaseTests(unittest.TestCase):
         environment.write_text("offline A100 runtime fixture\n", encoding="utf-8")
         runtime = write_json(self.base / "runtime.json", {
             "scope": "measured", "source_revision": "release", "run_id": "frozen",
+            "checkpoint_id": self.ident, "metadata_sha256": r.sha256(self.meta_path),
             "network_off": True, "external_caches_absent": True, "secrets_absent": True,
             "device_memory_bytes": 80 << 30, "peak_reserved_bytes": 10 << 30,
             "environment_log": str(environment), "environment_log_sha256": r.sha256(environment),
-            **{key: package_eval[key] for key in ("checkpoint_sha256", "rows_sha256", "summary_sha256", "layout")},
+            **{key: package_eval[key] for key in ("rows_sha256", "summary_sha256", "layout")},
         })
         self.config["runtime"] = {"receipt": str(runtime), "receipt_sha256": r.sha256(runtime)}
         return panel, package_eval, launch_path
@@ -669,21 +718,21 @@ class ReleaseTests(unittest.TestCase):
                 self.assertTrue(result["runtime"]["a100_qualification"]["public_workload_under_two_hours"])
                 path.write_bytes(original)
 
-    def test_fresh_reproduction_authorizes_both_weight_cases_and_rejects_wrong_lineage(self):
+    def test_fresh_reproduction_authorizes_without_reading_weights_and_rejects_mismatches(self):
         from scripts.diagnostics import decision as d
 
         panel, suite, fixture_eval = self._full_evaluation_fixture()
         selected = fixture_eval("selected", self.ident, "CPU", True, 0)
         self.config["selected_evaluation"] = selected
-        self.config["stages"] = [{"checkpoint_id": self.ident, "checkpoint_sha256": r.sha256(self.model_path),
-                                  "metadata_sha256": r.sha256(self.meta_path), "layout": self.layout}]
+        self.config["stages"] = [{"checkpoint_id": self.ident, "metadata_sha256": r.sha256(self.meta_path), "layout": self.layout}]
         panels = {"panels": {"full": panel, "development": {"panel_sha256": self.development_panel}}}
-        authorizations = set()
-        for label in ("same-weights", "different-weights", "wrong-lineage", "fallback", "false-fallback"):
+        authorizations = {}
+        labels = ("same-weights", "different-weights", "wrong-lineage", "wrong-path", "wrong-metadata", "fallback", "false-fallback")
+        for label in labels:
             with self.subTest(label=label):
                 if label in ("fallback", "false-fallback"):
                     winner = dict(self.freeze["trials"][0], checkpoint_id="base:original:4",
-                                  checkpoint_sha256="1" * 64, checkpoint_metadata_sha256="2" * 64)
+                                  checkpoint_metadata_sha256="2" * 64)
                     if label == "fallback":
                         self.freeze.update(selected_checkpoint=winner["checkpoint_id"], compliance_fallback_checkpoint=self.ident)
                         self.freeze["trials"].insert(0, winner)
@@ -691,8 +740,7 @@ class ReleaseTests(unittest.TestCase):
                         self._pin_freeze()
                         selected = fixture_eval("selected-fallback", self.ident, "CPU", True, 0)
                         self.config["selected_evaluation"] = selected
-                    winner_files = dict(self.config["files"], **{"policy/model_000004.pt": winner["checkpoint_sha256"],
-                                                                 "policy/meta_000004.json": winner["checkpoint_metadata_sha256"]})
+                    winner_files = dict(self.config["files"], **{"policy/meta_000004.json": winner["checkpoint_metadata_sha256"]})
                     expected, slot = self._a100_observation(winner, winner_files)
                     observation = r._a100_failure(self.base, expected, slot)
                     failure = write_json(self.base / f"{label}-failure.json", {
@@ -708,7 +756,7 @@ class ReleaseTests(unittest.TestCase):
                 directory = self.base / label
                 directory.mkdir()
                 model = directory / self.model_path.name
-                model.write_bytes(self.model_path.read_bytes() if label == "same-weights" else label.encode())
+                model.write_bytes(SYNTHETIC_WEIGHTS if label == "same-weights" else label.encode())
                 fresh_metadata = deepcopy(self.metadata)
                 row = fresh_metadata["compute_ledger"]["stages"][0]
                 row.update(uid="b" * 32, finished_at="2026-03-03T10:00:00+00:00")
@@ -719,14 +767,18 @@ class ReleaseTests(unittest.TestCase):
                 log.write_text("independent fresh runner fixture\n", encoding="utf-8")
                 fresh = {"source_revision": "release", "fresh_cache": True, "runner_sha256": self.config["files"]["experiment.sh"],
                          "runner_log": str(log), "runner_log_sha256": r.sha256(log), "seal_sha256": r.SEAL_SHA256,
-                         "stages": [{"checkpoint_id": self.ident, "checkpoint": str(model), "checkpoint_sha256": r.sha256(model),
+                         "stages": [{"checkpoint_id": self.ident, "checkpoint": str(model),
                                      "metadata": str(metadata), "metadata_sha256": r.sha256(metadata), "layout": self.layout}]}
+                if label == "wrong-path":
+                    fresh["stages"][0]["checkpoint"] = str(self.model_path)
+                if label == "wrong-metadata":
+                    fresh["stages"][0]["metadata_sha256"] = "0" * 64
                 self.config["fresh_reproduction"] = fresh
                 write_json(self.manifest, self.config)
                 arguments = SimpleNamespace(
                     execute=True, isolated_offline=True, world_size=1, model=self.ident, submission=None, checkpoint_id=None,
                     suite=suite, released=suite, panel="full", freeze=self.freeze_path,
-                    freeze_sha256=self.config["freeze"]["receipt_sha256"], expect_checkpoint_sha256=r.sha256(model),
+                    freeze_sha256=self.config["freeze"]["receipt_sha256"],
                     reproduction_package=self.root, reproduction_manifest=self.manifest,
                     reproduction_manifest_sha256=r.sha256(self.manifest), reproduction_seal=self.seal_path,
                     run_id=label, device_type="cpu", output=None, summary=directory / "full.json",
@@ -746,10 +798,15 @@ class ReleaseTests(unittest.TestCase):
                       patch("scripts.diagnostics.runtime.source_revision", return_value="release"),
                       patch.object(d, "_official_target", return_value=(self.ident, files)),
                       patch.object(d, "_official_layout", return_value=selected["layout"]),
-                      patch.object(d, "_stream_sha256", wraps=d._stream_sha256) as read,
+                      reject_payload_reads(self.model_path, model),
                       patch.object(d.subprocess, "run", side_effect=evaluator) as launch):
                     if label == "wrong-lineage":
                         with self.assertRaisesRegex(ValueError, "fresh stage ledger differs"):
+                            d._capture_eval(arguments)
+                        launch.assert_not_called()
+                        continue
+                    if label in ("wrong-path", "wrong-metadata"):
+                        with self.assertRaisesRegex(ValueError, "resolved evaluation files differ"):
                             d._capture_eval(arguments)
                         launch.assert_not_called()
                         continue
@@ -760,22 +817,21 @@ class ReleaseTests(unittest.TestCase):
                         continue
                     result = d._capture_eval(arguments)
                     launch.assert_called_once()
-                    # The before/after snapshots account for both reads; authorization reuses the first.
-                    self.assertEqual(sum(call.args[0].name == str(model) for call in read.call_args_list), 2)
                     r._verify_tagged_runner.assert_called_with("release", self.config["files"]["experiment.sh"])
                     self.assertEqual(result["metadata_sha256"], r.sha256(metadata))
                     proof = result["reproduction_authorization_sha256"]
                     self.assertTrue(r.digest(proof))
-                    authorizations.add(proof)
+                    authorizations[label] = proof
                     receipt = write_json(directory / "launch.json", result)
-                    fresh["evaluation"] = {**{k: result[k] for k in ("checkpoint_sha256", "summary", "summary_sha256",
+                    fresh["evaluation"] = {**{k: result[k] for k in ("summary", "summary_sha256",
                                            "rows", "rows_sha256", "layout")}, "suite_dir": str(suite),
                                            "launch": {"receipt": str(receipt), "receipt_sha256": r.sha256(receipt)}}
                     self.assertTrue(self._audit()["reproduced"]["official_parity_checked"])
                     with self.assertRaisesRegex(ValueError, "reproduction-only scores cannot enter paired"):
                         d._arm(directory, dict(fresh["evaluation"], checkpoint=str(model), checkpoint_id=self.ident,
-                                             run_id=label), panel, "release")
-        self.assertEqual(len(authorizations), 3)
+                                             metadata_sha256=r.sha256(metadata), run_id=label), panel, "release")
+        self.assertEqual(authorizations["same-weights"], authorizations["different-weights"])
+        self.assertNotEqual(authorizations["fallback"], authorizations["same-weights"])
 
     def test_tagged_runner_compares_original_git_blob_not_working_copy(self):
         original = b"#!/bin/bash\nexit 0\n"
@@ -841,7 +897,7 @@ class ReleaseTests(unittest.TestCase):
             "user_config": {"num_iterations": step, **({"mixture": mixture} if parent else {}), **flags},
             "compute_ledger": {"stages": [*ledger, stage], "train_flops": sum(row["flops"] for row in ledger) + charge},
         })
-        return {"checkpoint_id": ident, "checkpoint": str(model), "checkpoint_sha256": r.sha256(model),
+        return {"checkpoint_id": ident, "checkpoint": str(model),
                 "metadata": str(metadata), "metadata_sha256": r.sha256(metadata)}
 
     def _audit_origin(self, archives, reference=None, cap=None, action=None, model_treatment=None):
@@ -873,7 +929,7 @@ class ReleaseTests(unittest.TestCase):
             "runtime_layout": {"device_type": "cpu", "dtype": "torch.float32", "backend": "PyTorch SDPA", "world_size": 1},
             "checkpoints": [pin | {"lineage_flops": stage_ledger["train_flops"]} for pin, stage_ledger, _ in endpoints],
         })
-        record = {"checkpoint_id": terminal["checkpoint_id"], "checkpoint_sha256": terminal["checkpoint_sha256"],
+        record = {"checkpoint_id": terminal["checkpoint_id"],
                   "checkpoint_metadata_sha256": terminal["metadata_sha256"], "lineage_flops": ledger["train_flops"],
                   "source_and_tokenizer": protocol, "eligible": True}
         origin = {"receipt": str(result), "receipt_sha256": r.sha256(result), "attempt": str(attempt),
@@ -883,9 +939,9 @@ class ReleaseTests(unittest.TestCase):
     def _reference(self, chosen, control):
         winner, origin = chosen
         ref, ref_origin = control
-        winner["reference_checkpoint_sha256"] = ref["checkpoint_sha256"]
+        winner.update(reference_checkpoint_id=ref["checkpoint_id"], reference_metadata_sha256=ref["checkpoint_metadata_sha256"])
         return r._audit_reference(self.base, winner, ref, {winner["checkpoint_id"]: origin,
-                                  ref["checkpoint_id"]: ref_origin}, "rev", {}, {})
+                                  ref["checkpoint_id"]: ref_origin}, "rev", {})
 
     def test_reference_authenticates_equal_planned_cap_not_equal_pt_steps_or_realized_flops(self):
         candidate = self._audit_stage("candidate", 4, 1000)
@@ -947,7 +1003,7 @@ class ReleaseTests(unittest.TestCase):
                 winner, origin = self._audit_origin([endpoint], reference=control["checkpoint_id"], cap=1100,
                                                    model_treatment=treatment)
                 winner.update(reference_checkpoint_id=ref["checkpoint_id"],
-                              reference_checkpoint_sha256=ref["checkpoint_sha256"])
+                              reference_metadata_sha256=ref["checkpoint_metadata_sha256"])
                 for row in (winner, ref):
                     row.update(checkpoint_layout=None, receipt_sha256={}, missing_evidence=[], exclusions=[])
                 round_manifest = write_json(self.base / "round.json", {
@@ -977,11 +1033,26 @@ class ReleaseTests(unittest.TestCase):
         wrong = self._audit_stage("wrong-sft", 2, 200, other_base)
         winner = self._audit_origin([base, candidate], reference=control["checkpoint_id"])
         reference = self._audit_origin([base, control])
-        self.assertEqual(self._reference(winner, reference)["basis"], "same_parent")
+        with reject_payload_reads(*(Path(stage["checkpoint"]) for stage in (base, candidate, control))):
+            self.assertEqual(self._reference(winner, reference)["basis"], "same_parent")
+        control_parent = deepcopy(base)
+        parent_payload = decision.read_object(Path(base["metadata"]))
+        folder = self.base / "relocated-parent"
+        folder.mkdir()
+        model = folder / Path(base["checkpoint"]).name
+        model.write_bytes(b"relocated checkpoint fixture")
+        parent_meta = write_json(folder / Path(base["metadata"]).name, parent_payload)
+        control_parent.update(checkpoint=str(model), metadata=str(parent_meta))
+        self.assertEqual(self._reference(winner, self._audit_origin([control_parent, control]))["basis"], "same_parent")
+        parent_payload["user_config"]["matrix_lr"] = .04
+        write_json(parent_meta, parent_payload)
+        control_parent["metadata_sha256"] = r.sha256(parent_meta)
+        self.assertEqual(self._reference(winner, self._audit_origin([control_parent, control])),
+                         {"invalid_reason": "different_parent"})
         winner = self._audit_origin([base, candidate], reference=wrong["checkpoint_id"])
         self.assertEqual(self._reference(winner, self._audit_origin([other_base, wrong])), {"invalid_reason": "different_parent"})
         candidate_path = Path(candidate["checkpoint"])
-        candidate_path.write_bytes(b"changed archived stage")
+        candidate_path.unlink()
         self.assertEqual(self._reference(winner, self._audit_origin([other_base, wrong])),
                          {"invalid_reason": "audit_archives_unusable"})
 
@@ -1015,20 +1086,20 @@ class ReleaseTests(unittest.TestCase):
         protocol = r._scorer_protocol(decision._snapshot(files), fixed_source_sha256())
         reference = "base:reference:4"
         trial.update(checkpoint_layout=layout, source_and_tokenizer=protocol, origin_receipt_sha256="1" * 64,
-                     reference_checkpoint_id=reference, reference_checkpoint_sha256="3" * 64)
-        control = dict(trial, checkpoint_id=reference, checkpoint_sha256="3" * 64, checkpoint_metadata_sha256="4" * 64,
+                     reference_checkpoint_id=reference, reference_metadata_sha256="4" * 64)
+        control = dict(trial, checkpoint_id=reference, checkpoint_metadata_sha256="4" * 64,
                        origin_receipt_sha256="2" * 64)
         self.freeze["trials"].append(control)
         self.freeze["eligible_order"].append(reference)
         endpoints = {role: {"receipt_sha256": row["origin_receipt_sha256"], "attempt_sha256": "5" * 64,
-                            "stages": [{"checkpoint_id": row["checkpoint_id"], "checkpoint_sha256": row["checkpoint_sha256"],
+                            "stages": [{"checkpoint_id": row["checkpoint_id"],
                                         "metadata_sha256": row["checkpoint_metadata_sha256"]}]}
                      for role, row in (("candidate", trial), ("reference", control))}
         self.freeze.update(audit_reference=reference, audit_reference_status="authenticated_pair",
                            audit_reference_evidence={"checkpoint_id": reference, "basis": "same_planned_rung", "endpoints": endpoints})
         args = SimpleNamespace(execute=True, isolated_offline=True, world_size=1, model=self.ident, submission=None,
                                checkpoint_id=None, suite=suite, released=suite, panel="audit", freeze=self.freeze_path,
-                               expect_checkpoint_sha256=r.sha256(self.model_path), run_id="audit", device_type="cpu", output=None,
+                               run_id="audit", device_type="cpu", output=None,
                                summary=self.base / "audit-summary", rows=self.base / "audit-rows", stdout=self.base / "audit.log")
         with (patch.object(decision, "build_partitions", return_value=(panels, {})),
               patch("scripts.diagnostics.runtime.source_revision", return_value="rev"),
@@ -1063,7 +1134,7 @@ class ReleaseTests(unittest.TestCase):
             launch.assert_called_once()
 
     def test_post_freeze_d07_receipts_are_not_a_development_ranking_input(self):
-        request = {"checkpoint_id": self.ident, "checkpoint_sha256": r.sha256(self.model_path), "run_id": "ranking",
+        request = {"checkpoint_id": self.ident, "metadata_sha256": r.sha256(self.meta_path), "run_id": "ranking",
                    "evidence": {"release-audit": {"status": "failed", "scope": r._A100_FAILURE_SCOPE}}}
         with self.assertRaisesRegex(ValueError, "unknown diagnostic evidence slot"):
             decision._trial(self.base, request, "rev", {}, {})

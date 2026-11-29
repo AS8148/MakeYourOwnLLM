@@ -3,6 +3,7 @@
 The fixtures need no PyTorch, rollouts, optimizer, reward execution, or datasets.
 """
 
+from builtins import open as open_file
 from contextlib import ExitStack
 from copy import deepcopy
 from io import BytesIO
@@ -60,7 +61,7 @@ class FullRLAccountingTest(unittest.TestCase):
         self.budget = {"math": 18 * self.debit - 1, "code": 17 * self.debit - 2}
         self.launch = {
             "schema_version": 1, "run_id": "synthetic-accounting", "source_revision": accounting.source_revision(),
-            "parent_checkpoint_id": self.parent_id, "parent_checkpoint_sha256": accounting.sha256_file(self.parent_model),
+            "parent_checkpoint_id": self.parent_id,
             "parent_metadata_sha256": accounting.sha256_file(self.parent_meta_path), "tokenizer_sha256": "4" * 64,
             "output_tag": "candidate", "world_size": self.WORLD, "budget": self.budget, "data_fingerprints": self.data,
             "save_every": self.SAVE_EVERY,
@@ -85,7 +86,13 @@ class FullRLAccountingTest(unittest.TestCase):
         self.preflight_path.write_bytes(accounting._encode(self.preflight))
         self.origin = accounting._capture_origin(self.core, self.preflight, accounting.sha256_file(self.preflight_path))
         (self.traces / "origin.json").write_bytes(accounting._encode(self.origin))
-        self.capture()
+        def opened(path, *args, **kwargs):
+            if Path(path).suffix == ".pt":
+                self.fail(f"observer opened checkpoint payload: {path}")
+            return open_file(path, *args, **kwargs)
+
+        with patch("builtins.open", opened):
+            self.capture()
         self.reseal()
 
     def geometry(self, rank):
@@ -175,7 +182,7 @@ class FullRLAccountingTest(unittest.TestCase):
                     model_path, meta_path = accounting._paths(self.base, identity)
                     model_path.write_bytes(f"synthetic weights at save {step}; never deserialized".encode())
                     meta_path.write_bytes(accounting._encode(meta))
-                    binding = [identity, accounting.sha256_file(model_path), accounting.sha256_file(meta_path)]
+                    binding = [identity, accounting.sha256_file(meta_path)]
                     self.saves[step] = (stage, meta, binding)
                     save_frame.f_locals = {"step": step}
                     for observer in observers:
@@ -196,8 +203,8 @@ class FullRLAccountingTest(unittest.TestCase):
 
     def verify(self, **overrides):
         arguments = dict(source_revision=self.launch["source_revision"], checkpoint_id=self.final_id,
-                         checkpoint_sha256=self.final_pin[1], metadata_sha256=self.final_pin[2], metadata=self.final_meta,
-                         parent_checkpoint_sha256=self.launch["parent_checkpoint_sha256"],
+                         metadata_sha256=self.final_pin[1], metadata=self.final_meta,
+                         parent_checkpoint_id=self.parent_id,
                          parent_metadata_sha256=self.launch["parent_metadata_sha256"], parent_metadata=self.parent_meta,
                          model=self.model, world_size=self.WORLD)
         arguments["manifest_sha256"] = accounting.sha256_file(self.manifest)
@@ -216,7 +223,7 @@ class FullRLAccountingTest(unittest.TestCase):
         runtime = self.base / "runtime.json"
         runtime.write_bytes(accounting._encode({
             "schema_version": 1, "tool": "runtime", "status": "ok", "source_revision": self.launch["source_revision"],
-            "checkpoint": {"model_sha256": binding[1], "meta_sha256": binding[2],
+            "checkpoint": {"meta_sha256": binding[1],
                            "stage": "rl", "tag": "candidate", "step": step},
             "model": self.model, "ledger_semantics": {"stage_flops_per_padded_position": self.UNIT},
             "counts": {"train": {"official_estimate_flops": self.UNIT * 8,
@@ -231,10 +238,9 @@ class FullRLAccountingTest(unittest.TestCase):
         descriptor = {"estimator": {"receipt": runtime.name, "receipt_sha256": accounting.sha256_file(runtime)},
                       "rl_accounting": {"manifest": str(self.manifest.relative_to(self.base)),
                                         "manifest_sha256": accounting.sha256_file(self.manifest)}}
-        observed = {"checkpoint_id": binding[0], "checkpoint_sha256": binding[1], "metadata_sha256": binding[2],
+        observed = {"checkpoint_id": binding[0], "metadata_sha256": binding[1],
                     "model_config": self.CONFIG, "layout": {"world_size": self.WORLD}}
-        parent = {"checkpoint_id": self.parent_id, "checkpoint_sha256": self.launch["parent_checkpoint_sha256"],
-                  "metadata_sha256": self.launch["parent_metadata_sha256"]}
+        parent = {"checkpoint_id": self.parent_id, "metadata_sha256": self.launch["parent_metadata_sha256"]}
         if not full_stream:
             del descriptor["rl_accounting"]
         return release._compute_proof(self.base, stage, descriptor, self.launch["source_revision"], observed, meta,
@@ -265,22 +271,29 @@ class FullRLAccountingTest(unittest.TestCase):
                                        parent_checkpoint=self.parent_model, parent_metadata=self.parent_meta_path,
                                        estimator=self.estimator(self.STEPS)))
 
-    def test_audit_hashes_and_decodes_each_metadata_snapshot_once(self):
+    def test_audit_reads_each_metadata_snapshot_once_and_never_opens_weights(self):
         paths = (self.final_meta_path, self.parent_meta_path)
         first_reads = {path: path.read_bytes() for path in paths}
         reads = dict.fromkeys(paths, 0)
         open_path = Path.open
 
         def opened(path, *args, **kwargs):
+            if Path(path).suffix == ".pt":
+                self.fail(f"audit opened checkpoint payload: {path}")
             if path not in first_reads:
                 return open_path(path, *args, **kwargs)
             reads[path] += 1
             return BytesIO(first_reads[path] if reads[path] == 1 else b"{\"changed\": true}")
 
-        with patch.object(Path, "open", opened):
+        def builtin_opened(path, *args, **kwargs):
+            if Path(path).suffix == ".pt":
+                self.fail(f"audit opened checkpoint payload: {path}")
+            return open_file(path, *args, **kwargs)
+
+        with patch.object(Path, "open", opened), patch("builtins.open", builtin_opened):
             proof = self.audit_receipt()
         self.assertEqual(reads, dict.fromkeys(paths, 1))
-        self.assertEqual(proof["metadata_sha256"], self.final_pin[2])
+        self.assertEqual(proof["metadata_sha256"], self.final_pin[1])
 
     def test_pinned_d06_accounting_credit_needs_no_tokens_and_excludes_zero_lr(self):
         receipt = self.audit_receipt()
@@ -320,9 +333,9 @@ class FullRLAccountingTest(unittest.TestCase):
         runtime = {"schema_version": 1, "tool": "runtime", "status": "ok", "run_id": self.launch["run_id"],
                    "source_revision": self.launch["source_revision"],
                    "checkpoint": {"stage": "rl", "tag": "candidate", "step": self.STEPS,
-                                  "model_sha256": self.final_pin[1], "meta_sha256": self.final_pin[2],
+                                  "meta_sha256": self.final_pin[1],
                                   "compute_ledger": self.final_meta["compute_ledger"]}}
-        trial = {"checkpoint_id": self.final_id, "checkpoint_sha256": self.final_pin[1], "run_id": self.launch["run_id"],
+        trial = {"checkpoint_id": self.final_id, "metadata_sha256": self.final_pin[1], "run_id": self.launch["run_id"],
                  "feasibility": {"legal": True, "reproducible": True, "selected_path_admitted": True}, "evidence": {}}
 
         def reduce_round(current):
@@ -337,7 +350,7 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertNotIn("rl_ledger_binding", record["missing_evidence"])
         self.assertIn("math_no_positive_lr_credit_intersection", record["findings"])
         self.assertNotIn("code_no_positive_lr_credit_intersection", record["findings"])
-        with self.assertRaisesRegex(ValueError, "D06 metadata hash differs from D01"):
+        with self.assertRaises(ValueError):
             reduce_round(dict(probe, metadata_sha256="0" * 64))
         with self.assertRaisesRegex(ValueError, "D06 fixed RL ledger differs"):
             reduce_round(dict(probe, ledger=dict(probe["ledger"], uid="f" * 32)))
@@ -378,9 +391,9 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertIsNone(receipt["independent_flops"])
         self.assertEqual(self.credit_probe(receipt)["trajectory_credit"], "not_observed")
 
-    def test_same_id_with_wrong_parent_weights_or_ledger_is_rejected(self):
+    def test_wrong_parent_id_metadata_or_ledger_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "parent checkpoint/metadata bind"):
-            self.verify(parent_checkpoint_sha256="5" * 64)
+            self.verify(parent_checkpoint_id="rl:other:40")
         with self.assertRaisesRegex(ValueError, "parent checkpoint/metadata bind"):
             self.verify(parent_metadata_sha256="5" * 64)
         alternate = deepcopy(self.parent_meta)
@@ -486,7 +499,7 @@ class FullRLAccountingTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "RL manifest SHA-256 pin mismatch"):
                 self.verify(manifest_sha256=bad_pin)
 
-    def test_committed_v3_observer_stays_verifiable_across_revisions(self):
+    def test_committed_observer_stays_verifiable_across_revisions(self):
         root = self.base / "history"
         root.mkdir()
 
@@ -502,7 +515,7 @@ class FullRLAccountingTest(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes((accounting.ROOT / name).read_bytes())
             git("update-index", "--add", "--cacheinfo", f"100644,{git('hash-object', '-w', name)},{name}")
-        old = git("commit-tree", git("write-tree"), "-m", "Historical v3 observer")
+        old = git("commit-tree", git("write-tree"), "-m", "Historical observer")
         observer = root / accounting.OBSERVER
         old_digest = accounting.sha256_file(observer)
         self.launch["source_revision"] = old

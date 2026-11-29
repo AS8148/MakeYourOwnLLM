@@ -94,9 +94,9 @@ class HypothesesTests(unittest.TestCase):
         approvals = {"manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
         checks, stages, cumulative = [], [], 0
         for kind, batch, ck, flags in (
-            ("base", 512, {k: arm[k] for k in ("checkpoint_id", "checkpoint_sha256", "metadata_sha256")},
+            ("base", 512, {k: arm[k] for k in ("checkpoint_id", "metadata_sha256")},
              {"seed": seed, "model_tag": name, "weight_decay": decay, "mixture": "fixed"}),
-            ("sft", 32, {"checkpoint_id": f"sft:{name}-sft:2", "checkpoint_sha256": "c" * 64, "metadata_sha256": "d" * 64},
+            ("sft", 32, {"checkpoint_id": f"sft:{name}-sft:2", "metadata_sha256": "d" * 64},
              {"model_tag": name, "output_tag": f"{name}-sft", "model_step": 2, "mixture": "fixed_sft"}),
         ):
             seq_len = (sft_sequence or model_config["sequence_len"]) if kind == "sft" else model_config["sequence_len"]
@@ -124,7 +124,7 @@ class HypothesesTests(unittest.TestCase):
         graph, rate, _, decay = _model("C0")
         context = graph["sequence_len"]
         row_length = context // 2
-        arm = {"checkpoint_id": "base:short-rows:2", "checkpoint_sha256": "a" * 64, "metadata_sha256": "b" * 64}
+        arm = {"checkpoint_id": "base:short-rows:2", "metadata_sha256": "b" * 64}
         origin = self._training_slot("short-rows", "C0", arm, graph, rate, decay, 42, sft_sequence=row_length)
         terminal = d.read_object(self.root / origin["receipt"])["checkpoints"][-1] | {
             "run_id": "short-rows", "source_and_tokenizer": {"tokenizer_sha256": self.tokenizer_pin,
@@ -175,7 +175,7 @@ class HypothesesTests(unittest.TestCase):
                          "max_abs_log_probability_change": 1, "two_pass_vs_stock_max_abs_logit_error": 0})
         receipt = self.bound | {"tool": "loop-probe", "status": "ok", "example_source": {"sha256": d.sha256(path)},
             "examples": rows, "absolute_tolerance": 1e-5, "two_pass_stock_parity": True,
-            "checkpoint": {"stage": "base", "tag": "full", "step": 2, "model_sha256": full["checkpoint_sha256"],
+            "checkpoint": {"stage": "base", "tag": "full", "step": 2,
                            "meta_sha256": full["metadata_sha256"], "tokenizer_sha256": self.tokenizer_pin},
             "valid_targets": 2, "wrong_to_correct_targets": 1, "correct_to_wrong_targets": 1,
             "second_pass_effect": "changed_distribution_without_material_nll_change", "delta_nll_per_target": 0}
@@ -265,7 +265,7 @@ class HypothesesTests(unittest.TestCase):
             parity = "exact" if complete else "not_observed"
             path = fixtures.write_json(self.root / f"trace-{j}.json", self.bound | {"tool": "diagnosis-trace",
                 "layout": candidate["layout"], "checkpoint_id": candidate["checkpoint_id"],
-                "checkpoint_sha256": candidate["checkpoint_sha256"], "metadata_sha256": candidate["metadata_sha256"],
+                "metadata_sha256": candidate["metadata_sha256"],
                 "official_launch_sha256": candidate["launch"]["receipt_sha256"], "official_rows_sha256": candidate["rows_sha256"],
                 "official_summary_sha256": candidate["summary_sha256"], "official_row": row,
                 "replayed_official_row": row if complete else None,
