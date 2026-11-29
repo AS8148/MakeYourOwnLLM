@@ -483,10 +483,10 @@ The election drops an exact CodeParrot original if Python rejects its indentatio
 mate in the narrow partition independently matches its non-margin lines and significant tokens.
 Four broad-training originals met that rule in the approved input. Their valid mates stayed.
 
-The lock pins the checkout, released-suite bytes and approved raw inputs. We checked the stock
-listing order for all three pretraining catalogs, assembled and verified the full pinned
-FineMath and CodeParrot bytes, and reproduced the CodeParrot sidecar offline. The complete
-fresh-cache sequence remains untested.
+We ran the full recipe from an empty cache on CPython 3.10. All 89 raw files, both
+tokenizer files, the CodeParrot election, and all 21 fresh output fingerprints
+matched the lock. For pretraining, the fingerprints cover the ordered documents
+rather than the Parquet encoding.
 
 Stop if any listing, byte hash or fingerprint differs.
 To resolve a mismatch, verify the pinned shard or built output.
