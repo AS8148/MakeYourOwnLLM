@@ -4,7 +4,7 @@
   "action": "train",
   "cache_dir": "/tmp/cs433-focused-cache",
   "evidence_dir": "runs/step4-c1-p025-s42",
-  "lock_sha256": "ad36aaa6bb6838c116a86b54971cf92c6a1de354fc0dce4e17212213521e9dba",
+  "lock_sha256": "188a9ce132ebbef97b3b680da7dd3f0084a27607ef29cab2ee74b5db7126f17d",
   "candidate": "C1",
   "seed": 42,
   "selection_bound": true,

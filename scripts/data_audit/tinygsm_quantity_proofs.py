@@ -11,7 +11,7 @@ import re
 
 from tasks.eval_suite import extract_program
 
-from .tinygsm_ordered_events import event_claim
+from .tinygsm_ordered_events import _is_event_question, event_claim
 from .tinygsm_static_numeric import numeric_return
 
 
@@ -331,9 +331,12 @@ def _changes(q):
 
 def quantity_claim(question, *, events=False):
     """Derive a scoped mathematical value without inspecting the response."""
-    if len(question) > 720 or not question.isascii() or any(ord(ch) < 32 and ch not in ' \t\n\r' for ch in question):
+    if not _is_event_question(question):
         return None
-    q = ' '.join(question.split()).removeprefix('Student: ')
+    return _quantity_claim(' '.join(question.split()).removeprefix('Student: '), events=events)
+
+
+def _quantity_claim(q, *, events):
     low = q.lower()
     if ' per hour' in low and (answer := _motion(q)):
         return answer
@@ -370,7 +373,10 @@ def _rounding_compatible(actual, ideal, expected):
 
 def quantity_evidence(question, response, *, events=False):
     """Distinguish prompt scope, return scope, ambiguity, and verified agreement."""
-    claim = quantity_claim(question, events=events)
+    return _compare_quantity_claim(quantity_claim(question, events=events), response)
+
+
+def _compare_quantity_claim(claim, response):
     if claim is None:
         return None, 'unsupported_prompt'
     return claim, compare_quantity_return(

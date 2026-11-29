@@ -3,7 +3,7 @@
 from fractions import Fraction as F
 import re
 
-from .tinygsm_ordered_events import EventClaim, _COUNT_NOUNS, _INT, _int, _value
+from .tinygsm_ordered_events import EventClaim, _COUNT_NOUNS, _INT, _int, _is_event_question, _value
 
 
 # Case-insensitive grammar, but actual personal names retain their capitalization.
@@ -752,9 +752,12 @@ def _periods(statements, ask):
 
 def relative_residual_claim(question: str) -> EventClaim | None:
     """Return an exact, integral prompt-only claim; unsupported wording abstains."""
-    if len(question) > 720 or not question.isascii() or any(ord(ch) < 32 and ch not in ' \t\n\r' for ch in question):
+    if not _is_event_question(question):
         return None
-    q = ' '.join(question.split()).removeprefix('Student: ')
+    return _relative_residual_claim(' '.join(question.split()).removeprefix('Student: '))
+
+
+def _relative_residual_claim(q):
     if not _SIGNAL.search(q):
         return None
     try:

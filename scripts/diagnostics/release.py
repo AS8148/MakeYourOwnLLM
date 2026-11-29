@@ -16,7 +16,7 @@ from .decision import (
 )
 from .runtime import MODEL_TREATMENT_FIELDS
 
-SEAL_SHA256 = "ad36aaa6bb6838c116a86b54971cf92c6a1de354fc0dce4e17212213521e9dba"
+SEAL_SHA256 = "188a9ce132ebbef97b3b680da7dd3f0084a27607ef29cab2ee74b5db7126f17d"
 TOP_FILES = {"submission.json", "data_manifest.json", "data_card.json", "experiment.sh"}
 TOKENIZER = {"tokenizer.pkl": "tokenizer_sha256", "token_bytes.pt": "token_bytes_sha256"}
 RUNNER_PATH = "runs/experiment.sh"

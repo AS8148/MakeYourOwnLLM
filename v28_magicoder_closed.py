@@ -96,8 +96,7 @@ def closed_magicoder_contract(document):
         return None
     calendar=CALENDAR.fullmatch(q)
     matcher=calendar or STRING.fullmatch(q)
-    block=FENCE.fullmatch(a)
-    if matcher is None or block is None:
+    if matcher is None or (block:=FENCE.fullmatch(a)) is None:
         return None
     try:
         body=parsed(block[1]).body

@@ -110,6 +110,9 @@ def keep_finemath_provenance_v2(document: str, record: dict) -> bool:
     """Also hold explicit Aizu judge solutions, without claiming test leakage."""
     if not keep_finemath_provenance(document, record):
         return False
+    # Both recognized URLs require this literal delimiter, regardless of case.
+    if "://" not in document:
+        return True
     problem = _AIZU_PROBLEM.search(document)
     if problem is None:
         return True
@@ -269,7 +272,8 @@ def _returns_calculation(function):
 
 
 def _linked_euler_bundle(document):
-    if _EULER_TASK_URL.search(document, 0, 2048) is None:
+    if (document.find("://", 0, _EULER_HEADER_LIMIT) == -1
+            or _EULER_TASK_URL.search(document, 0, _EULER_HEADER_LIMIT) is None):
         return False
     try:
         tree = ast.parse(document)
@@ -393,7 +397,7 @@ def keep_codeparrot_source_v4(document: str, record: dict) -> bool:
             and _EULER_003_QUESTION.search(document, 0, _EULER_STATEMENT_LIMIT) is not None):
         return False
     header = document[:_EULER_HEADER_LIMIT].lower()
-    linked = _EULER_TASK_URL.search(header) is not None
+    linked = "://" in header and _EULER_TASK_URL.search(header) is not None
     if not linked and not any(label in header for label in ("project euler", "project_euler", "project-euler")):
         return True
     return not (_euler_docstring_task(document, linked)

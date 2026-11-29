@@ -18,12 +18,13 @@ from scripts.data_audit.tinygsm_cohort_v23 import _has_discount_defect, _has_rem
 from scripts.data_audit.tinygsm_count_savings import _headcount_defect, _savings_defect
 from scripts.data_audit.tinygsm_families import _document_key, _identity, _raw_path
 from scripts.data_audit.tinygsm_filters import _GIFT, _RATIO, _ratio_expected, keep_consistent_headcounts
-from scripts.data_audit.tinygsm_fraction_residual import fraction_residual_claim
+from scripts.data_audit.tinygsm_fraction_residual import _fraction_residual_claim
 from scripts.data_audit.tinygsm_geometry import _inverse_geometry, geometry_key
 from scripts.data_audit.tinygsm_geometry_dedup_v26 import _CONDITIONAL
+from scripts.data_audit.tinygsm_ordered_events import _is_event_question
 from scripts.data_audit.tinygsm_pitcher_proof import pitcher_evidence
-from scripts.data_audit.tinygsm_quantity_proofs import compare_quantity_return, quantity_evidence
-from scripts.data_audit.tinygsm_relative_residual import relative_residual_claim
+from scripts.data_audit.tinygsm_quantity_proofs import _compare_quantity_claim, _quantity_claim, compare_quantity_return
+from scripts.data_audit.tinygsm_relative_residual import _relative_residual_claim
 from scripts.data_audit.tinygsm_source_proofs import _compare_claim, bounded_reference, claim, norm, unpack
 from scripts.data_audit.tinygsm_train_arithmetic import has_train_arithmetic_defect
 from scripts.data_audit.tinygsm_trip_cost import has_trip_cost_defect
@@ -180,9 +181,9 @@ _QUANTITY_GRADE = {
 }
 
 
-def _residual_evidence(question, response):
-    relative = relative_residual_claim(question)
-    fractional = fraction_residual_claim(question)
+def _residual_evidence(q, response):
+    relative = _relative_residual_claim(q)
+    fractional = _fraction_residual_claim(q)
     if relative is not None and fractional is not None:
         if (relative.expected is None or fractional.expected is None
                 or (relative.unit, relative.expected, relative.discrete)
@@ -283,15 +284,16 @@ def quality(document, *, quantities=False, events=False, residual=False):
             status = 'unresolved_rounding'
         return c.family, {'wrong': 'reject', 'infeasible': 'reject', 'certified': 'computed_agreement',
                           'literal_agreement': 'literal_agreement'}.get(status, 'unresolved')
-    if quantities or events or residual:
-        parsed, status = quantity_evidence(question, response, events=events or residual)
+    # All three event grammars share the same admission and normalization.
+    if (quantities or events or residual) and _is_event_question(question):
+        parsed, status = _compare_quantity_claim(_quantity_claim(q, events=events or residual), response)
         if parsed is not None:
             if parsed.family == 'impossible_ordered_count_premise':
                 return parsed.family, 'reject'
             return parsed.family, _QUANTITY_GRADE[status]
-    if residual and reason == 'no_closed_contract':
-        reason, status = _residual_evidence(question, response)
-        return reason, _QUANTITY_GRADE[status]
+        if residual and reason == 'no_closed_contract':
+            reason, status = _residual_evidence(q, response)
+            return reason, _QUANTITY_GRADE[status]
     return reason, 'unresolved'
 
 

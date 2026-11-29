@@ -104,3 +104,25 @@ class ElectionCacheTests(TestCase):
                 with patch.dict(os.environ, NANOCHAT_BASE_DIR=f'{link}/../nanochat'):
                     self.assertTrue(selector.keep_affirmative(rows[1], None))
                     self.assertFalse(selector.keep_affirmative(rows[0], None))
+
+    def test_v9_uses_retraced_route_evidence_before_electing_originals(self):
+        question = ('Leila drove 270 miles at 30 miles per hour but returned the same distance at 45 miles an hour. '
+                    'What is her average speed (in mph) over the entire trip?')
+        first = '2 * 270 / (270 / 30 + 270 / 45)'
+        expressions = ('(30 + 45) / 2', '36', first, '270 * 2 / (270 / 30 + 270 / 45)', first)
+        expected = (('reject', False), ('literal_agreement', False), ('computed_agreement', True),
+                    ('computed_agreement', False), ('computed_agreement', True))
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, NANOCHAT_BASE_DIR=tmp):
+            shard = Path(tmp) / 'task_data/TinyGSM--TinyGSM/00000.parquet'
+            shard.parent.mkdir(parents=True)
+            pq.write_table(pa.table({
+                'question': [question] * len(expressions),
+                'code': [f'def simple_math_problem():\n    return {value}' for value in expressions],
+            }), shard, row_group_size=2)
+            with pq.ParquetFile(shard) as raw:
+                rows = [document for _, document in overlay.base._raw_documents(raw)]
+            for row, (grade, keep) in zip(rows, expected, strict=True):
+                self.assertEqual(overlay.v8.quality(row), ('no_closed_contract', 'unresolved'))
+                self.assertEqual(overlay.decision(row), ('other_retrace_average_speed', grade, keep))
+                self.assertEqual(overlay.keep_affirmative(row, row), keep)
+                self.assertFalse(overlay.keep_complement(row, row))

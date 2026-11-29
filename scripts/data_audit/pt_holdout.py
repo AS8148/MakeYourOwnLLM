@@ -31,12 +31,11 @@ from urllib.parse import urlsplit
 
 import pyarrow.parquet as pq
 
-from catalog_pt_full_capacity import _FUNCTIONS, _has_own_logic
 from nanochat.datapipe import NGRAM, NGRAM_SHORT, PIPELINE_VERSION, doc_key, load_filter, sha256_file
 from nanochat.dataset import write_parquet_docs
 from nanochat.tokenizer import RustBPETokenizer
 from scripts.prepare_data import SOURCES
-from .pretrain_quality import _has_local_example, _has_worked_arithmetic
+from .pretrain_quality import _has_local_example, _has_worked_arithmetic, _tree_has_own_logic
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -191,7 +190,7 @@ def _signals(registry, text):
         except (SyntaxError, ValueError, RecursionError, OverflowError):
             return []
         flags = ["parseable_python"]
-        if any(isinstance(fn, _FUNCTIONS) and _has_own_logic(fn) for fn in tree.body):
+        if _tree_has_own_logic(tree):
             flags.append("top_level_function_with_own_logic")
         if _has_local_example(text):
             flags.append("static_local_example")

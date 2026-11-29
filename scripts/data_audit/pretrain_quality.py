@@ -7,7 +7,9 @@ eligible broad sets; they do not certify the whole document.
 """
 
 import ast
+from enum import Enum, auto
 from fractions import Fraction
+from hashlib import sha256
 import operator
 import re
 
@@ -39,6 +41,12 @@ _DOCTEST = re.compile(r"(?m)^\s*>>>\s*([^\n]+)\n[ \t]+([^\n]+)")
 _LOGIC = (ast.For, ast.While, ast.BinOp, ast.DictComp, ast.ListComp, ast.SetComp, ast.If, ast.Subscript)
 _EARLY_EXAMPLE_BYTES = 4096
 _PYTHON_LINE_END = re.compile(rb"\r\n?|\n")
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+_INNER_SCOPES = _FUNCTIONS + (ast.ClassDef, ast.Lambda)
+_OWN_LOGIC = (
+    ast.BinOp, ast.BoolOp, ast.Compare, ast.If, ast.IfExp, ast.For, ast.AsyncFor,
+    ast.While, ast.Try, ast.Match, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp,
+)
 
 
 def _rational(expression):
@@ -93,27 +101,34 @@ def _exact_outcome(line):
     return (None, values[0]) if all(value == values[0] for value in values) else None
 
 
-def _exact_line_outcomes(lines):
-    return [(i, outcome) for i, line in enumerate(lines) if "=" in line and (outcome := _exact_outcome(line))]
-
-
-def _has_worked_pair(lines, exact):
-    for pos, (i, outcome) in enumerate(exact):
-        for j, other in exact[pos + 1:pos + 9]:
+def _arithmetic_evidence(document):
+    """Return (has_exact_line, has_worked_pair), proving each line at most once."""
+    lines = document.splitlines()
+    recent = []
+    for j, line in enumerate(lines):
+        if "=" not in line or not (outcome := _exact_outcome(line)):
+            continue
+        # A worked pair can only span 14 lines and eight subsequent exact outcomes.
+        for i, previous in reversed(recent):
             if j - i > 14:
                 break
-            if outcome == other:
-                continue
-            if any("=" not in line and len(_PROSE_WORD.findall(line)) >= 7 for line in lines[max(0, i - 2):j + 3]):
-                return True
-    return False
+            if outcome != previous and any(
+                "=" not in text and len(_PROSE_WORD.findall(text)) >= 7 for text in lines[max(0, i - 2):j + 3]
+            ):
+                return True, True
+        if len(recent) == 8:
+            recent.pop(0)
+        recent.append((j, outcome))
+    return bool(recent), False
+
+
+def _has_two_equation_cues(document):
+    first = document.find("=")
+    return first != -1 and document.find("=", first + 1) != -1
 
 
 def _has_worked_arithmetic(document):
-    if document.count("=") < 2:
-        return False
-    lines = document.splitlines()
-    return _has_worked_pair(lines, _exact_line_outcomes(lines))
+    return _has_two_equation_cues(document) and _arithmetic_evidence(document)[1]
 
 
 def _literal(node):
@@ -178,30 +193,114 @@ def _example_names(tree, functions, line_starts):
                 yield function.name
 
 
+def _has_local_example_cue(text):
+    return ">>>" in text or ("assert" in text and _ASSERT_CUE.search(text) is not None)
+
+
+def _tree_has_local_example(tree, prefix=None):
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.args.args and not node.decorator_list}
+    if not functions:
+        return False
+    candidates, line_starts = functions, None
+    if prefix is not None:
+        prefix = prefix.encode("utf-8")[:_EARLY_EXAMPLE_BYTES]
+        line_starts = [0, *(m.end() for m in _PYTHON_LINE_END.finditer(prefix))]
+        candidates = {name: function for name, function in functions.items() if _ends_in_prefix(function, line_starts)}
+    # Inspect a function's logic only if a literal example names it.
+    # Duplicate definitions are blocked below regardless of which definition is selected.
+    names = (name for name in _example_names(tree, candidates, line_starts)
+             if any(isinstance(node, _LOGIC) for node in ast.walk(candidates[name])))
+    first = next(names, None)
+    if first is None:
+        return False
+    blocked = _obvious_bindings(tree, functions)
+    return first not in blocked or any(name not in blocked for name in names)
+
+
 def _has_local_example(document, *, early=False):
     cue_text = document[:_EARLY_EXAMPLE_BYTES] if early else document
-    if ">>>" not in cue_text and ("assert" not in cue_text or not _ASSERT_CUE.search(cue_text)):
+    if "def" not in cue_text or not _has_local_example_cue(cue_text):
         return False
     try:
         tree = ast.parse(document)
     except (SyntaxError, ValueError, RecursionError):
         return False
-    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)
-                 and node.args.args and not node.decorator_list and any(isinstance(x, _LOGIC) for x in ast.walk(node))}
-    if not functions:
-        return False
-    candidates, line_starts = functions, None
-    if early:
-        prefix = cue_text.encode("utf-8")[:_EARLY_EXAMPLE_BYTES]
-        line_starts = [0, *(m.end() for m in _PYTHON_LINE_END.finditer(prefix))]
-        candidates = {name: function for name, function in functions.items() if _ends_in_prefix(function, line_starts)}
-    names = _example_names(tree, candidates, line_starts)
-    first = next(names, None)
-    if first is None:
-        return False
-    # Most files have no qualifying example; only check bindings for files that do.
-    blocked = _obvious_bindings(tree, functions)
-    return first not in blocked or any(name not in blocked for name in names)
+    return _tree_has_local_example(tree, cue_text if early else None)
+
+
+def _has_own_logic(function):
+    pending = list(function.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, _OWN_LOGIC):
+            return True
+        if not isinstance(node, _INNER_SCOPES):
+            pending.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _tree_has_own_logic(tree):
+    return any(isinstance(fn, _FUNCTIONS) and _has_own_logic(fn) for fn in tree.body)
+
+
+class _CodeEvidence(Enum):
+    INELIGIBLE = auto()
+    ILLUSTRATED = auto()
+    BROAD = auto()
+    BROAD_WITHOUT_LOGIC = auto()
+    BROAD_WITH_LOGIC = auto()
+
+
+# The focused aliases replay the same originals in separate passes. Remember only
+# pure provenance/AST evidence, keyed by the election's exact UTF-8 SHA-256;
+# neither the current tokenizer nor the current election receipt is cached here.
+# Retain the first entries when full instead of evicting every hit on a replay.
+_CODE_EVIDENCE_LIMIT = 1 << 19
+_CODE_EVIDENCE = {}
+
+
+def _code_evidence_key(document):
+    try:
+        return sha256(document.encode()).digest()
+    except UnicodeEncodeError:
+        return None
+
+
+def _classify_code(document, record, prior, needs_logic, example_cue):
+    if prior is None and not keep_codeparrot_source_v4(document, record):
+        return _CodeEvidence.INELIGIBLE
+    if "def" not in document:
+        return _CodeEvidence.BROAD_WITHOUT_LOGIC
+    if prior is _CodeEvidence.BROAD:
+        example_cue = False  # Already checked on the examples pass.
+    elif example_cue is None:
+        example_cue = _has_local_example_cue(document)
+    if not (needs_logic or example_cue):
+        return _CodeEvidence.BROAD
+    try:
+        tree = ast.parse(document)
+    except (SyntaxError, ValueError, RecursionError):
+        return _CodeEvidence.BROAD_WITHOUT_LOGIC
+    except OverflowError:
+        if example_cue:
+            raise
+        return _CodeEvidence.BROAD_WITHOUT_LOGIC
+    if example_cue and _tree_has_local_example(tree):
+        return _CodeEvidence.ILLUSTRATED
+    if not needs_logic:
+        return _CodeEvidence.BROAD
+    return _CodeEvidence.BROAD_WITH_LOGIC if _tree_has_own_logic(tree) else _CodeEvidence.BROAD_WITHOUT_LOGIC
+
+
+def _code_evidence(document, record, key, *, needs_logic=False, example_cue=None):
+    prior = _CODE_EVIDENCE.get(key)
+    if prior is not None and not (needs_logic and prior is _CodeEvidence.BROAD):
+        return prior
+    evidence = _classify_code(document, record, prior, needs_logic, example_cue)
+    if key is not None and (prior is not None or len(_CODE_EVIDENCE) < _CODE_EVIDENCE_LIMIT):
+        _CODE_EVIDENCE[key] = evidence
+    return evidence
 
 
 def keep_finemath_worked(document: str, record: dict) -> bool:
@@ -226,7 +325,8 @@ def keep_codeparrot_broad(document: str, record: dict) -> bool:
 
 def keep_finemath_worked_v2(document: str, record: dict) -> bool:
     """Keep eligible FineMath records with a worked step; exclude contest archives."""
-    return keep_finemath_provenance_v4(document, record) and _has_worked_arithmetic(document)
+    return (_has_two_equation_cues(document) and keep_finemath_provenance_v4(document, record)
+            and _arithmetic_evidence(document)[1])
 
 
 def keep_finemath_broad_v2(document: str, record: dict) -> bool:
@@ -266,7 +366,9 @@ def keep_codeparrot_broad_v3(document: str, record: dict) -> bool:
 
 def keep_codeparrot_examples_v4(document: str, record: dict) -> bool:
     """Keep local examples after excluding reproductions of Euler questions."""
-    return keep_codeparrot_source_v4(document, record) and _has_local_example(document)
+    return ("def" in document and _has_local_example_cue(document)
+            and _code_evidence(document, record, _code_evidence_key(document), example_cue=True)
+            is _CodeEvidence.ILLUSTRATED)
 
 
 def keep_codeparrot_broad_v4(document: str, record: dict) -> bool:

@@ -6,6 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 import catalog_pt_code_election as election
 import catalog_pt_full_capacity as capacity
 from nanochat.datapipe import NGRAM, NGRAM_SHORT, PIPELINE_VERSION
@@ -107,6 +110,48 @@ class TestRecipeRawPrefixes(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Acquired CodeParrot URL order'):
                     election.build(lock_path)
 
+    def _election_lock(self, base, pins):
+        tokenizer = base / 'tokenizer'
+        tokenizer.mkdir()
+        (tokenizer / 'tokenizer.pkl').write_bytes(b'tokenizer')
+        (tokenizer / 'token_bytes.pt').write_bytes(b'bytes')
+        return {'raw_inputs': {'pretrain': {'codeparrot': pins}},
+                'tokenizer_sha256': hashlib.sha256(b'tokenizer').hexdigest(),
+                'token_bytes_sha256': hashlib.sha256(b'bytes').hexdigest()}
+
+    def test_election_rejects_finalist_changed_before_token_read(self):
+        residual = 'def f(x):\n    return x + 1\n'
+        fit = 'def f(x):\n\treturn x + 1\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            raw = base / 'raw/codeparrot--codeparrot-clean/default/train/00000.parquet'
+            raw.parent.mkdir(parents=True)
+            pq.write_table(pa.table({'content': [residual, fit]}), raw)
+            replacement = base / 'replacement.parquet'
+            # The extra blank line changes the raw digest, but not the AST or significant tokens.
+            pq.write_table(pa.table({'content': [residual, fit + '\n']}), replacement)
+            pins = [{'url': 'fixture/00000.parquet', 'sha256': hashlib.sha256(raw.read_bytes()).hexdigest()}]
+            lock = self._election_lock(base, pins)
+            sidecar, lock_path = base / election.FILENAME, base / 'lock.json'
+            selected_docs = election._selected_docs
+
+            def replace_after_classification(path, rows):
+                yield from selected_docs(path, rows)
+                if replacement.exists():
+                    replacement.replace(path)
+
+            with (patch.object(election, 'get_base_dir', return_value=tmp),
+                  patch.object(capacity, '_fit_logic', side_effect=lambda text: text == fit)):
+                original = {'raw_inputs': pins, 'tokenizer_sha256': lock['tokenizer_sha256'], **election.elect([raw])}
+                payload = (json.dumps(original, indent=2) + '\n').encode('utf-8')
+                sidecar.write_bytes(payload)
+                lock['codeparrot_election_sha256'] = hashlib.sha256(payload).hexdigest()
+                lock_path.write_text(json.dumps(lock))
+                with (patch.object(election, '_selected_docs', side_effect=replace_after_classification),
+                      self.assertRaisesRegex(ValueError, r'CodeParrot raw shard changed during election at .*00000\.parquet:1$')):
+                    election.build(lock_path, acquire=False)
+            self.assertEqual(sidecar.read_bytes(), payload)
+
     def test_codeparrot_election_pin_across_producer_recipe_and_consumer(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -115,13 +160,8 @@ class TestRecipeRawPrefixes(unittest.TestCase):
             digest = lambda payload: hashlib.sha256(payload).hexdigest()
             computed = {'normalized_variant_groups': 0, 'cross_route_equivalent': [],
                         'invalid_indentation_mates': []}
-            tokenizer = base / 'tokenizer'
-            tokenizer.mkdir()
-            (tokenizer / 'tokenizer.pkl').write_bytes(b'tokenizer')
-            (tokenizer / 'token_bytes.pt').write_bytes(b'bytes')
-            lock = {'raw_inputs': {'pretrain': {'codeparrot': []}}, 'tokenizer_sha256': digest(b'tokenizer'),
-                    'token_bytes_sha256': digest(b'bytes'),
-                    'sft_mixture': {'spec': 'fixture', 'train_occurrences': 1, 'validation_rows': 1}}
+            lock = self._election_lock(base, [])
+            lock['sft_mixture'] = {'spec': 'fixture', 'train_occurrences': 1, 'validation_rows': 1}
             good = {'raw_inputs': [], 'tokenizer_sha256': lock['tokenizer_sha256'], **computed}
             payload = (json.dumps(good, indent=2) + '\n').encode('utf-8')
             lock['codeparrot_election_sha256'] = digest(payload)

@@ -12,6 +12,14 @@ import re
 from typing import NamedTuple
 
 
+_UNSUPPORTED_CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def _is_event_question(question):
+    """Check the original prompt before normalization can erase control characters."""
+    return len(question) <= 720 and question.isascii() and not _UNSUPPORTED_CONTROL.search(question)
+
+
 class EventClaim(NamedTuple):
     family: str
     unit: str
