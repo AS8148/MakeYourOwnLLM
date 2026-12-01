@@ -378,15 +378,15 @@ Attach `exposure_matches` where relevant; a loop slot also pins `examples` and `
 
 Use these outputs as inputs to the [coordinator's between-round review](experiment-plan.md#coordinator-led-run-loop), not as launch approval. Analysis agents should cite the pinned receipts and say which alternatives the evidence can and cannot distinguish. Keep protected scorer behavior and the freeze rules unchanged.
 
-To ask `after-round` whether a cheap pilot justifies further spending, name the cheap rungs, anchor and graph pair in `spending.ladder` (`cheap_rung_ids`, `anchor_rung_id`, `reference_candidate`, `candidate`). Each `spending.history` entry pins the rung's development `paired-eval` receipt plus the `endpoints` for each scored seed. In each `{seed, reference, candidate}` pair, pin the runner's `result.json` as `receipt`/`receipt_sha256` and its `attempt.json` as `attempt`/`attempt_sha256`. The result identifies what completed; the attempt gives the resolved controls and schedule.
+For a separate target-scale confirmation, use `spending.ladder` to name the cheap rungs, anchor and graph pair (`cheap_rung_ids`, `anchor_rung_id`, `reference_candidate`, `candidate`). Each `spending.history` entry pins the rung's development `paired-eval` receipt plus the `endpoints` for each scored seed. In each `{seed, reference, candidate}` pair, pin the runner's `result.json` as `receipt`/`receipt_sha256` and its `attempt.json` as `attempt`/`attempt_sha256`. The result identifies what completed; the attempt gives the resolved controls and schedule. The ladder cannot change arena membership or determine whether an arena round is complete.
 
-The ladder checks charged schedules and complete, fresh PT and SFT consumed receipts for every scored seed. It compares exact rank-local tensor and mask hashes over the common prefix. Use `exposure-match` for additional counts, never in place of capture. Matching seed-42 directions are only the first check. For promotion, the paired item lower bounds at the last cheap rung and its adjacent anchor must both exceed +1 point.
+The ladder checks charged schedules and complete, fresh PT and SFT consumed receipts for every scored seed. It compares exact rank-local tensor and mask hashes over the common prefix. Use `exposure-match` for additional counts, never in place of capture. Matching seed-42 directions are only the first check. To advance the target-scale comparison, the paired item lower bounds at the last cheap rung and its adjacent anchor must both exceed +1 point.
 
-With a weak interval, consider only an unused registered seed at that rung. With a missing adjacent rung, use only its registered seed-42 pair. An index gap between observed rungs, a seed-42 tie or reversal, or missing integrity receipts cannot be repaired by another anchor seed. Stop spending when two calibrated adjacent upper bounds fall below −1 point. The freeze still ranks eligible completed checkpoints independently.
+With a weak interval, consider only an unused registered seed at that rung. With a missing adjacent rung, use only its registered seed-42 pair. An index gap between observed rungs, a seed-42 tie or reversal, or missing integrity receipts cannot be repaired by another anchor seed. Stop spending on that confirmation when two calibrated adjacent upper bounds fall below −1 point. The freeze still ranks eligible completed checkpoints independently.
 
 #### Receipt-backed spending quotes
 
-`next_spend` prices the primary capped PT→V9 ladder. Price explicit-step anchor-only mechanism comparisons separately at independent launch review. Evidence that explains a mechanism doesn't tell you whether its follow-up fits the budget.
+`next_spend` prices the registered PT→V9 target-scale examples. Use the [arena quote](experiment-plan.md#architecture-arena) for the registered roster (C0–C11 in round one), including both fixed RL domains and both endpoint scores for each candidate. A report on a focused comparison does not establish that an arena round is complete.
 
 Before inspecting scores, register `spending.actions`. Each action sets `kind` (`complete_rung`, `replicate`, or `higher_rung`), `rung_id`, `rung_index` and `seeds`. A replicate buys one unused seed at a time. A higher rung includes 42 and buys a strictly larger whole-update PT endpoint for both roles. You can register `additional_candidate` only on a same-rung replicate, matching the reference's nominal controls and paid positions and compute. It stays out of the two-role ladder estimate.
 
@@ -455,9 +455,11 @@ Read the high/low operation bins, denominators and keyed greedy flips for both c
 
 ## D06 Fixed RL probes
 
-Use D05 to compare the SFT parent and the optional RL child on greedy accuracy. In D06, GSM8K uses parsed reward; TinyGSM and MBPP use the fixed runnable reference or training-prompt tests. For compute bounds, measure prompt minima and maxima over every built row of each active source before checkability filtering. A replay sample covers only its prefix. See the [RL allocation plan](experiment-plan.md#fixed-optional-rl) for the no-RL control and conservative bounds.
+Use D05 to compare the SFT parent and terminal RL child on greedy accuracy. Reward comes from parsed math answers or the fixed runnable reference and training-prompt tests. Compute bounds need prompt extrema over every built row of each active source, before checkability filtering; a prefix replay cannot provide them. See [target-scale RL allocation](experiment-plan.md#target-scale-rl-allocation) for the separate same-parent allocation study.
 
 ### Before authorizing RL: frozen-pool credit
+
+This gate is for additional target-scale branches. The arena runs both fixed domains for every candidate on the round's roster; observed credit is an outcome, not an admission condition.
 
 Use the exact proposed SFT parent and the prepared official pool in the pinned cache. Freeze the group budgets and prefix selection before sampling. Create a version-1 `POOL_LAUNCH` JSON with these fields:
 

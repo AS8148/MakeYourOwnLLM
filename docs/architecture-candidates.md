@@ -1,10 +1,10 @@
 # Architecture candidates under the CS-433 compute budget
 
-Start with the unchanged starter graph on the locked focused recipe (C0), then compare the deeper, narrower C1 with the shallower, wider C2. The [upstream nanochat sweep at 10¹⁸ FLOPs](https://github.com/karpathy/nanochat/blob/dc54a1a3077cab11d68fac4c5d1cd5c51f5d8c7a/dev/LOG.md#L609-L625) found that aspect ratio 64 beat 128 on validation BPB. That's the closest evidence for testing shape first; C1 and C2 still need a head-to-head comparison. The 2026 open-weight releases below give examples of changing KV bandwidth, token mixing and depth reuse separately. They use different training and evaluation setups. We have no candidate scores, device timings or training memory peaks for this plan yet.
+The [architecture arena](experiment-plan.md#architecture-arena) uses smaller versions of C0–C11 on restricted training data. C0 supplies the starter-graph control; C1 and C2 compare opposite directions in depth and width. The [upstream nanochat sweep at 10¹⁸ FLOPs](https://github.com/karpathy/nanochat/blob/dc54a1a3077cab11d68fac4c5d1cd5c51f5d8c7a/dev/LOG.md#L609-L625) found aspect ratio 64 better than 128 on validation BPB. That motivates testing shape, but does not settle which shape helps math and code here.
 
-C3 is an option if profiling finds a KV bottleneck. C4 asks whether the same FFN change that hurt upstream efficiency helps our tasks. To test projection reuse, price C5 and C9 against C0 at the same executed depth and work. Compare C6 with C0 if the question is whether a cheap read from an earlier block helps. For C7, one matched pair estimates the FFN effect under GQA; measuring the interaction takes all four arms.
+C3 tests narrower KV, and C4 tests a gated FFN. Compare C5 and C9 with C0 at the same executed depth and exposure to measure projection reuse. Compare C6 with C0 for the mid-depth read. The interaction between KV width and FFN type needs C0, C3, C4 and C7.
 
-If the reserve fits one more arm at the `1.10e18` anchor, run stock d10 (C8) against the planned C0 at that anchor only. It buys about 55% more positions, compared with single-digit differences among the other shapes. These comparisons are choices for this study; the course requirements are below.
+C8 asks how many more useful positions a smaller graph can buy at C0's PT cap. A round with C10 needs a same-backend FA3 C0 control. All 12 candidates start in the arena; see the [round and retirement rules](experiment-plan.md#architecture-arena) for later rounds.
 
 ## What stays fixed
 
@@ -51,7 +51,7 @@ Public weights and configs show which mechanisms a released graph uses. For gree
 
 ## Candidate shortlist
 
-All candidates use the fixed vocabulary and context 1024. Attention uses `--window-pattern L` except in C10. `Q/KV × h` gives the query and KV head counts and the head width. Unless noted, each candidate keeps the starter's bias-free attention, parameter-free RMSNorm, QK normalization and scale, RoPE, gated value embeddings, token smear, mid-stack backout, residual scaling, untied embeddings and logit softcap. The table lists architecture flags only; use the [experiment plan](experiment-plan.md) for layout, optimizer and schedule.
+The table lists the original 128-wide-head graphs. The arena shrinks their head width and model width while keeping the intervention and head counts. Both use the fixed vocabulary; context 1,024 is the control. Attention uses `--window-pattern L` except in C10. `Q/KV × h` gives query and KV head counts and head width. Unless noted, each variant keeps the starter's bias-free attention, RMSNorm, QK normalization and scale, RoPE, value embeddings, smear, backout, residual scaling, untied readout and logit softcap.
 
 | ID | Intervention | Slots × hidden | Q/KV × h | FFN | Construction |
 | --- | --- | ---: | ---: | --- | --- |
@@ -63,10 +63,10 @@ All candidates use the fixed vocabulary and context 1024. Attention uses `--wind
 | [C5](#c5) | Middle projection cycle | 12 × 768 | 6/6 × 128 | ReLU² 3072 | C0 + `--shared-depth`; 2 prefix + 4 projection sets visited twice + 2 suffix |
 | [C6](#c6) | Token-conditioned mid-depth read | 12 × 768 | 6/6 × 128 | ReLU² 3072 | C0 + `--mid-depth-read`; no depth sharing or extra KV |
 | [C7](#c7) | Native KV × gated FFN interaction | 12 × 768 | 6/2 × 128 | SwiGLU 2048 | C0 + `--n-kv-head 2 --mlp-type swiglu` |
-| [C8](#c8) | Stock d10 allocation probe | 10 × 640 | 5/5 × 128 | ReLU² 2560 | `--depth 10 --aspect-ratio 64`; anchor only |
+| [C8](#c8) | d10 allocation probe | 10 × 640 | 5/5 × 128 | ReLU² 2560 | `--depth 10 --aspect-ratio 64`; same PT cap as C0 |
 | [C9](#c9) | Full projection cycle | 12 × 768 | 6/6 × 128 | ReLU² 3072 | C0 + `--full-depth-cycle`; 6 projection sets visited twice, no untied end sets |
 | [C10](#c10) | Stock local/global schedule; backend-gated | 12 × 768 | 6/6 × 128 | ReLU² 3072 | C0 with `--window-pattern SSSL`; last layer full |
-| [C11](#c11) | Half Laplacian heads; reserve only | 12 × 768 | 6/6 × 128 | ReLU² 3072 | C0 + `--laplacian-heads 3`; use `V − PV` in the first three heads per layer |
+| [C11](#c11) | Half Laplacian heads | 12 × 768 | 6/6 × 128 | ReLU² 3072 | C0 + `--laplacian-heads 3`; use `V − PV` in the first three heads per layer |
 
 ### C0
 
