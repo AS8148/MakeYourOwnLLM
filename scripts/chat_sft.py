@@ -35,6 +35,7 @@ from nanochat.compute import ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FL
 from nanochat.inference import MeteredLM, load_solver_class
 from scripts.evaluate import run_suite, summarize
 from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
+from scripts.mini_views import add_view_arguments, build_sft_view, view_for_args
 from tasks.eval_suite import load_suite, format_summary
 from tasks.registry import build_sft_mixture, mixture_sources
 from nanochat.datapipe import fingerprints
@@ -77,9 +78,11 @@ parser.add_argument("--val-suite", type=str, default="data/val", help="validatio
 parser.add_argument("--save-every", type=int, default=-1, help="save a checkpoint every N steps (-1 = only at the end)")
 # Data mixture
 parser.add_argument("--mixture", type=str, default="gsm8k:4,mbpp:8,tinygsm:1,smoltalk:1", help="SFT mixture over built SFT sources, see tasks/registry.py")
+add_view_arguments(parser)
 add_training_arguments(parser)
 args = parser.parse_args()
 user_config = vars(args).copy()
+train_view = view_for_args(args, kind="sft", mixture=args.mixture)
 # -----------------------------------------------------------------------------
 
 # Compute init
@@ -186,7 +189,12 @@ for group in optimizer.param_groups:
     group["initial_lr"] = group["lr"]
 
 # SFT data mixture and DataLoader
-train_dataset, val_dataset, mixture_desc = build_sft_mixture(args.mixture)
+if train_view is None:
+    train_dataset, val_dataset, mixture_desc = build_sft_mixture(args.mixture)
+else:
+    train_dataset, val_dataset, mixture_desc = build_sft_view(train_view)
+    if min(len(train_dataset), len(val_dataset)) < ddp_world_size:
+        raise ValueError("Viewed SFT train and canonical validation must have at least one row per rank")
 print0(f"Training mixture: {len(train_dataset):,} rows: {mixture_desc}")
 print0(f"Internal validation mixture (for BPB): {len(val_dataset):,} rows")
 
@@ -202,15 +210,14 @@ if args.val_every != -1:
 packing_state = SFTPackingState()
 
 
-def build_loader(split, dataset):
+def build_loader(split, dataset, stage_batch=None):
     return sft_data_generator_bos_bestfit(
         split, dataset, tokenizer, seq_len=args.max_seq_len, microbatch=args.device_batch_size,
         rank=ddp_rank, world_size=ddp_world_size, accumulation=grad_accum_steps,
-        num_iterations=args.num_iterations, device=device, state=packing_state,
+        num_iterations=args.num_iterations, device=device, state=packing_state, stage_batch=stage_batch,
     )
 
 
-train_loader = build_loader("train", train_dataset)
 progress = 0 # will go from 0 to 1 over the course of the epoch
 
 # Learning rate schedule (linear warmup, constant, linear warmdown)
@@ -233,7 +240,6 @@ def get_muon_momentum(it):
 
 # -----------------------------------------------------------------------------
 # Training loop
-x, y = next(train_loader) # prefetch the very first batch of data
 min_val_bpb = float("inf")
 smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
@@ -250,7 +256,11 @@ if args.consumed_receipts is not None:
     from scripts.diagnostics.exposure import open_consumed_writer
 
     consumed = open_consumed_writer(args, stage="sft", rank=ddp_rank, world_size=ddp_world_size,
-                                    accumulation=grad_accum_steps, start_step=step, resolved_mixture=args.mixture)
+                                    accumulation=grad_accum_steps, start_step=step, resolved_mixture=args.mixture,
+                                    train_view=train_view)
+train_loader = build_loader("train", train_dataset,
+                            consumed.stage_batch if consumed is not None and train_view is not None else None)
+x, y = next(train_loader)  # initial native prefetch
 while True:
     flops_so_far = num_flops_per_token * total_batch_size * step
     measured = telemetry is not None and telemetry.begin(step)
@@ -273,12 +283,16 @@ while True:
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if packing_state.last_step or (args.eval_every > 0 and step % args.eval_every == 0):
+        if packing_state.last_step:
+            train_loader.close()
+            if train_view is not None:
+                train_dataset.close()
         if measured:
             telemetry.phase_start("validation_bpb_host")
         model.eval()
         val_loader = build_loader("val", val_dataset)
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
-        val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+        val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes, masked_targets=True)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb

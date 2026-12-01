@@ -357,18 +357,22 @@ class DecisionTests(unittest.TestCase):
                     {"stage": "sft", "model_tag": tag, "step": 2, "flops": 100, "parent": parent["checkpoint_id"]}]},
             })
 
-        def origin(action, arm, records, stages, parent=None, parent_origin=None, seed=137):
+        def origin(action, arm, records, stages, parent=None, parent_origin=None, seed=137, *, arena=False):
             launch = d.read_object(Path(arm["launch"]["receipt"]))
             shared = {"action": action, "run_id": arm["run_id"], "source_revision": REVISION, "schema_version": 1,
                       "lock_sha256": SEAL_SHA256, "cache_dir": str(self.root), "seed": seed, "model_config": model_config}
+            if arena:
+                shared.update(candidate="C0", mini={"head_dim": 32})
             pins = {"manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
             plan = shared | {"scope": "resolved_plan_not_execution_evidence", "stages": stages, "parent": parent,
                              **{f"{key}_sha256": launch["before"][key]["sha256"] for key in ("tokenizer", "token_bytes")}}
             attempt = write_json(self.root / f"{arm['run_id']}-{seed}-attempt.json",
                                  pins | {"scope": "attempt_not_completion_evidence", "plan": plan})
             receipt = write_json(self.root / f"{arm['run_id']}-{seed}-result.json", pins | shared | {
-                "scope": "completed_explicit_experiment_launch", "checkpoints": [
-                    {k: row[k] for k in ("checkpoint_id", "metadata_sha256")} for row in records]})
+                "scope": d.ARENA_RESULT_SCOPE if arena else "completed_explicit_experiment_launch", "checkpoints": [
+                    {k: row[k] for k in ("checkpoint_id", "metadata_sha256")} | (
+                        {"model_file_identity": list(d._stat_identity(Path(row["checkpoint"]).stat()))} if arena else {})
+                    for row in records]})
             return {"receipt": str(receipt), "receipt_sha256": d.sha256(receipt), "attempt": str(attempt),
                     "attempt_sha256": d.sha256(attempt), "stages": records,
                     **({"parent": parent_origin} if parent_origin is not None else {})}
@@ -389,6 +393,25 @@ class DecisionTests(unittest.TestCase):
                          {k: pt[k] for k in ("checkpoint_id", "metadata_sha256")})
         with self.assertRaisesRegex(ValueError, "declared initialization seed 42"):
             d._arm(self.root, fork_with_seed(42), self.panel, REVISION, seed=42)
+
+        train = origin("train", readout, [pt, readout], [
+            {"checkpoint_id": pt["checkpoint_id"], "parent": None, "user_config": {"seed": 137}},
+            {"checkpoint_id": readout["checkpoint_id"], "parent": pt["checkpoint_id"]},
+        ], arena=True)
+        parent = readout | {"result_sha256": train["receipt_sha256"], "metadata_file": readout["metadata"],
+                            "model_file_identity": list(d._stat_identity(Path(readout["checkpoint"]).stat()))}
+        prefix = d.read_object(Path(readout["metadata"]))["compute_ledger"]["stages"]
+        child = self._arm("arena-child", lambda *_: True, stage="rl", metadata={
+            "step": 2, "model_config": model_config,
+            "compute_ledger": {"train_flops": 300, "stages": prefix + [
+                {"stage": "rl", "model_tag": "arena-child", "step": 2, "flops": 100, "parent": readout["checkpoint_id"]}]},
+        })
+        child = child | {"origin": origin("rl", child, [child], [], parent, train, arena=True)}
+        pair = [{"seed": 137, "reference": readout | {"origin": train}, "candidate": child}]
+        result = self._pair(pair, arena=True)
+        self.assertEqual(result["comparison"]["training_seed_provenance"], "verified_native_ancestry")
+        with self.assertRaisesRegex(ValueError, "arena comparisons require pinned training origins"):
+            self._pair([pair[0] | {"reference": readout}], arena=True)
 
     def test_pinned_item_strata_expose_cancellation_and_select_only_a_diagnostic(self):
         import tiktoken

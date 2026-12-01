@@ -13,6 +13,7 @@ import re
 from unittest.mock import patch
 
 from .runtime import sha256_file, source_revision
+from scripts.mini_views import add_view_arguments, sft_qualified_cap, sft_train_view, view_for_args
 
 
 @dataclass(frozen=True)
@@ -70,8 +71,12 @@ def _digest_cpu_batch(inputs, targets, stage):
     x, y = inputs.numpy(), targets.numpy()
     if x.min(initial=0) < 0 or y.min(initial=0) < (0 if stage == "base" else -1):
         raise ValueError("invalid input token or target sentinel")
-    return {"x": _array_sha256(x, str(inputs.dtype)), "y": _array_sha256(y, str(targets.dtype)),
-            "mask": _array_sha256(y != -1, "torch.bool") if stage == "sft" else None}
+    return _digest_arrays(x, y, y != -1 if stage == "sft" else None)
+
+
+def _digest_arrays(x, y, mask):
+    return {"x": _array_sha256(x, f"torch.{x.dtype.name}"), "y": _array_sha256(y, f"torch.{y.dtype.name}"),
+            "mask": _array_sha256(mask, "torch.bool") if mask is not None else None}
 
 
 def batch_digest(inputs, targets, *, stage, layout):
@@ -163,7 +168,8 @@ class _Attribution:
         }
 
 
-def _pt_batches(tokenizer, mixture, layout, rank, resume, *, buffer_size=1000, tokenizer_batch_size=128):
+def _pt_batches(tokenizer, mixture, layout, rank, resume, *, buffer_size=1000, tokenizer_batch_size=128,
+                train_view=None, source_paths=None):
     """Capture and reconcile stock PT batches for one rank; trace_batches aligns ranks and applies horizons."""
     import numpy as np
 
@@ -207,7 +213,7 @@ def _pt_batches(tokenizer, mixture, layout, rank, resume, *, buffer_size=1000, t
           patch.object(dataloader, "_source_batches", record_source),
           closing(loader(RecordingTokenizer(), layout.microbatch, layout.seq_len, "train", mixture,
                          tokenizer_batch_size=tokenizer_batch_size, device="cpu", resume_state_dict=resume,
-                         buffer_size=buffer_size)) as stream):
+                         buffer_size=buffer_size, **({"source_paths": source_paths} if source_paths is not None else {}))) as stream):
         for batch, (inputs, targets, state) in enumerate(stream, 1):
             for row_index in range(layout.microbatch):
                 row = []
@@ -224,7 +230,8 @@ def _pt_batches(tokenizer, mixture, layout, rank, resume, *, buffer_size=1000, t
                         for j, (tokens, digest) in enumerate(zip(token_lists, content, strict=True)):
                             if not tokens or tokens[0] != bos:
                                 raise ValueError("PT document missing BOS")
-                            locator = (file_index, group, offset + j)
+                            locator = ((file_index, group, offset + j) if train_view is None else
+                                       train_view.pt_locator(name, file_index, group, offset + j, rank, layout.world_size))
                             buffer.append((tokens, {"source": name, "locator": locator}))
                             attribution.digest_fetch(name, locator, digest)
                             counts[name] += len(tokens)
@@ -324,7 +331,7 @@ def _sft_batches(dataset, tokenizer, token_bytes, identify, layout, rank, num_it
     with closing(sft_data_generator_bos_bestfit(
         "train", dataset, RecordingTokenizer(), seq_len=layout.seq_len, microbatch=layout.microbatch,
         rank=rank, world_size=layout.world_size, accumulation=layout.accumulation, num_iterations=num_iterations,
-        device="cpu", state=packing, buffer_size=buffer_size,
+        device="cpu", state=packing, buffer_size=buffer_size, cache_rendered=False,
     )) as stream:
         for batch, (inputs, targets) in enumerate(stream, 1):
             for row_index in range(layout.microbatch):
@@ -409,13 +416,14 @@ def _snapshot(attribution, buffer, stage, totals, batches, layout):
             **totals}
 
 
-def trace_batches(*, stage, layout, horizon, max_batches, rank_factory, milestones=(), start_batch=1, origin_step=0):
+def trace_batches(*, stage, layout, horizon, max_batches, rank_factory, milestones=(), start_batch=1,
+                  origin_step=0, include_lookahead=False):
     """Record what each loader rank emits. This does not show what training consumed."""
     endpoints = sorted(set(milestones) | {horizon})
     if (type(horizon) is not int or horizon <= 0 or type(max_batches) is not int or max_batches <= 0
             or not 1 <= start_batch <= max_batches or any(not 0 < m <= horizon for m in endpoints)):
         raise ValueError("require a positive horizon/batch cap and milestones within the requested horizon")
-    limit = min(max_batches, horizon * layout.accumulation + int(stage == "sft"))
+    limit = min(max_batches, horizon * layout.accumulation + int(stage == "sft" or include_lookahead))
     if start_batch > limit:
         raise ValueError("digest window starts after the trace limit")
     per_rank = {}
@@ -446,6 +454,10 @@ def trace_batches(*, stage, layout, horizon, max_batches, rank_factory, mileston
                                           "emitted_prefix_observed": observed >= end * layout.accumulation,
                                           "beyond_stock_stop": predicted is not None and end > predicted}
                  for end in endpoints}
+    if include_lookahead:
+        for end in endpoints:
+            projected[str(end + origin_step)]["native_lookahead_observed"] = (
+                start_batch <= end * layout.accumulation + 1 <= observed)
     for endpoint, evidence in projected.items():
         if not evidence["emitted_prefix_observed"]:
             continue
@@ -459,13 +471,14 @@ def trace_batches(*, stage, layout, horizon, max_batches, rank_factory, mileston
             "first_retained_batch": start_batch + origin_step * layout.accumulation,
             "training_comparable_through_batch": comparable_through,
             "stock_sft_completed_loop_steps_inferred": predicted, "horizons": projected,
-            "status": "ok" if all(row["emitted_prefix_observed"] and not row["beyond_stock_stop"] for row in projected.values()) else "partial"}
+            "status": "ok" if all(row["emitted_prefix_observed"] and not row["beyond_stock_stop"]
+                                  and row.get("native_lookahead_observed", True) for row in projected.values()) else "partial"}
 
 
 class ConsumedReceipt:
     """Capture batches before buffer reuse and commit them after each loop step."""
 
-    def __init__(self, *, stage, rank, layout, start_step, run_id, source_revision, inputs_sha256):
+    def __init__(self, *, stage, rank, layout, start_step, run_id, source_revision, inputs_sha256, train_view=None):
         if (stage not in {"base", "sft"} or not 0 <= rank < layout.world_size or type(start_step) is not int
                 or start_step < 0 or not run_id or not source_revision or not _sha_valid(inputs_sha256)):
             raise ValueError("invalid consumed receipt identity")
@@ -473,6 +486,8 @@ class ConsumedReceipt:
         self.identity = {"schema_version": 1, "basis": "consumed", "stage": stage, "layout": asdict(layout), "rank": rank,
                          "start_step": start_step, "run_id": run_id, "source_revision": source_revision,
                          "inputs_sha256": inputs_sha256}
+        if train_view is not None:
+            self.identity["train_view"] = train_view
         self._batches, self._pending = {}, []
         self._cuda_staging = None
         self._boundary = start_step
@@ -509,6 +524,11 @@ class ConsumedReceipt:
         if len(self._pending) == self.layout.accumulation:
             done.record(stream)
 
+    def observe_staged(self, digest):
+        if len(self._pending) >= self.layout.accumulation:
+            raise ValueError("uncommitted consumed microbatches exceed accumulation")
+        self._pending.append(digest)
+
     def complete(self, step):
         if step != self._boundary + 1 or len(self._pending) != self.layout.accumulation:
             raise ValueError("completed step skips a boundary or lacks exactly one accumulation")
@@ -522,23 +542,29 @@ class ConsumedReceipt:
         self._pending.clear()
         self._boundary = step
 
-    def artifact(self, *, checkpoint_meta_sha256):
+    def artifact(self, *, checkpoint_meta_sha256, lookahead_batch_digest=None):
         if not _sha_valid(checkpoint_meta_sha256):
             raise ValueError("receipt must bind checkpoint metadata")
         if self._pending or self._boundary == self.identity["start_step"]:
             raise ValueError("receipt must end at a nonempty completed boundary")
-        return {**self.identity, "completed_step": self._boundary,
-                "checkpoint_meta_sha256": checkpoint_meta_sha256, "batch_digests": self._batches.copy()}
+        artifact = {**self.identity, "completed_step": self._boundary,
+                    "checkpoint_meta_sha256": checkpoint_meta_sha256, "batch_digests": self._batches.copy()}
+        if "train_view" in self.identity:
+            _validate_batch_digest(lookahead_batch_digest, self.identity["stage"])
+            artifact["lookahead_batch_digest"] = lookahead_batch_digest
+        return artifact
 
 
 def _validate_batch_digest(digest, stage):
-    if not isinstance(digest, dict) or set(digest) != {"x", "y", "mask"} or not all(_sha_valid(digest[k]) for k in ("x", "y")):
+    if (not isinstance(digest, dict) or len(digest) != 3 or "mask" not in digest
+            or not _sha_valid(digest.get("x")) or not _sha_valid(digest.get("y"))):
         raise ValueError("malformed tensor digest")
     if (stage == "base" and digest["mask"] is not None) or (stage == "sft" and not _sha_valid(digest["mask"])):
         raise ValueError("invalid mask digest for the stage")
 
 
-def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, inputs_sha256=None, emitted_per_rank=None):
+def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint,
+                      inputs_sha256=None, emitted_per_rank=None, train_view=None):
     """Validate each rank capture. Retain its digests only if no emitted trace is available for comparison."""
     step = checkpoint["step"]
     if (not _sha_valid(checkpoint.get("meta_sha256"))
@@ -547,14 +573,16 @@ def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, 
     same = {"schema_version": 1, "basis": "consumed", "stage": stage, "layout": asdict(layout),
             "run_id": run_id, "source_revision": revision, "completed_step": step,
             "checkpoint_meta_sha256": checkpoint["meta_sha256"]}
-    roster, ranks, start_step = {}, set(), None
+    roster, ranks, start_step, view_id = {}, set(), None, train_view
     for receipt in receipts:
         rank, start = receipt.get("rank"), receipt.get("start_step")
         inputs = receipt.get("inputs_sha256")
         if inputs_sha256 is None:
             inputs_sha256 = inputs
+        if not ranks and emitted_per_rank is None:
+            view_id = receipt.get("train_view")
         if (any(receipt.get(key) != value for key, value in same.items())
-                or not _sha_valid(inputs) or inputs != inputs_sha256):
+                or not _sha_valid(inputs) or inputs != inputs_sha256 or receipt.get("train_view") != view_id):
             raise ValueError("consumed receipt identity, provenance or checkpoint boundary differs")
         if type(rank) is not int or not 0 <= rank < layout.world_size or rank in ranks:
             raise ValueError("invalid or duplicate consumed rank")
@@ -569,6 +597,13 @@ def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, 
         if not isinstance(actual, dict) or len(actual) != end - first:
             raise ValueError(f"rank {rank}: incomplete, extra (possibly prefetched), or unobserved consumed batches")
         emitted = emitted_per_rank[str(rank)]["batch_digests"] if emitted_per_rank is not None else None
+        if view_id is not None:
+            lookahead = receipt.get("lookahead_batch_digest")
+            _validate_batch_digest(lookahead, stage)
+            if emitted is not None and lookahead != emitted.get(str(end)):
+                raise ValueError(f"rank {rank}: native lookahead digest differs from emitted trace")
+        elif "lookahead_batch_digest" in receipt:
+            raise ValueError("native lookahead requires a train view identity")
         for i in range(first, end):
             key = str(i)
             if key not in actual or emitted is not None and key not in emitted:
@@ -581,8 +616,12 @@ def _consumed_capture(receipts, *, layout, stage, run_id, revision, checkpoint, 
             roster[rank] = actual
     if len(ranks) != layout.world_size:
         raise ValueError("consumed receipts must cover every rank and agree on the start step")
-    return {"basis": "consumed", "start_step": start_step, "completed_step": step, "inputs_sha256": inputs_sha256,
-            "padded_positions": (step - start_step) * layout.positions_per_step, "ranks": sorted(ranks)}, roster
+    summary = {"basis": "consumed", "start_step": start_step, "completed_step": step, "inputs_sha256": inputs_sha256,
+               "padded_positions": (step - start_step) * layout.positions_per_step, "ranks": sorted(ranks)}
+    if view_id is not None:
+        summary.update(train_view=view_id, native_lookahead_batch=step * layout.accumulation + 1,
+                       capture_point="native CPU transfer staging")
+    return summary, roster
 
 
 def _compare_fresh_captures(left, right, left_layout, right_layout):
@@ -611,7 +650,7 @@ def _compare_fresh_captures(left, right, left_layout, right_layout):
             "batches_per_rank": batches, "padded_positions": step * left_layout.positions_per_step}
 
 
-def verify_consumed(receipts, expected, checkpoint):
+def verify_consumed(receipts, expected, checkpoint, *, checkpoint_user_config=None):
     layout = Layout(**expected["layout"])
     if not checkpoint or not _sha_valid(expected.get("inputs_sha256")):
         raise ValueError("consumed receipts require input and checkpoint metadata digests")
@@ -621,9 +660,20 @@ def verify_consumed(receipts, expected, checkpoint):
     through = expected["stream"].get("training_comparable_through_batch")
     if through is not None and checkpoint["step"] * layout.accumulation > through:
         raise ValueError("consumed boundary exceeds the trace's comparable training prefix")
+    view = expected.get("inputs", {}).get("train_view")
+    run_id = expected["run_id"]
+    if view is not None:
+        config = checkpoint_user_config or {}
+        run_id = config.get("diagnostics_run_id")
+        if (not isinstance(run_id, str) or not run_id.strip()
+                or config.get("train_view_sha256") != view["sha256"]):
+            raise ValueError("viewed receipts require the checkpoint's diagnostics run ID and train view digest")
     summary, _ = _consumed_capture(
-        receipts, layout=layout, stage=expected["stage"], run_id=expected["run_id"], revision=expected["source_revision"],
-        checkpoint=checkpoint, inputs_sha256=expected["inputs_sha256"], emitted_per_rank=expected["stream"]["per_rank"])
+        receipts, layout=layout, stage=expected["stage"], run_id=run_id, revision=expected["source_revision"],
+        checkpoint=checkpoint, inputs_sha256=expected["inputs_sha256"], emitted_per_rank=expected["stream"]["per_rank"],
+        train_view=view)
+    if view is not None:
+        summary["run_id"] = run_id
     return dict(summary, claim="supplied rank boundary receipts match all covered emitted tensor/mask digests; not proof of update success or receipt origin")
 
 
@@ -712,6 +762,24 @@ def compare_streams(left, right, *, through_batch=None):
             "inputs_identical": left.get("inputs_sha256") == right.get("inputs_sha256") and _sha_valid(left.get("inputs_sha256"))}
 
 
+def _compare_native_lookahead(left, right, through_batch):
+    """Compare the first uncharged batch separately from the common paid range."""
+    if (through_batch is None or left["layout"] != right["layout"]
+            or not all(artifact.get("inputs", {}).get("train_view") for artifact in (left, right))):
+        return None
+    batch = through_batch + 1
+    l, r = (artifact["stream"]["per_rank"] for artifact in (left, right))
+    missing, differences = [], []
+    for rank in range(left["layout"]["world_size"]):
+        a, b = (rows[str(rank)]["batch_digests"].get(str(batch)) for rows in (l, r))
+        if a is None or b is None:
+            missing.append(rank)
+        elif a != b:
+            differences.append(rank)
+    return {"batch": batch, "missing_ranks": missing, "mismatched_ranks": differences,
+            "result": "mismatch" if differences else "not_observed" if missing else "match"}
+
+
 def _complete_prefix(comparison, through_batch, world_size):
     # Validated positive indices capped at N can share N batches only by covering 1 through N.
     return through_batch is not None and comparison["common_batches_per_rank"] == {
@@ -770,6 +838,11 @@ def _layout_check(meta, exposure):
                        and isinstance(checkpoint_mixture, dict) else trace_mixture == checkpoint_mixture)
     checks["mixture"] = {"trace": trace_mixture, "checkpoint": checkpoint_mixture,
                          "matches": mixture_matches if checkpoint_mixture is not None else None}
+    traced_view = exposure["inputs"].get("train_view")
+    checkpoint_view = meta.get("user_config", {}).get("train_view_sha256")
+    if traced_view is not None or checkpoint_view is not None:
+        digest = traced_view["sha256"] if traced_view is not None else None
+        checks["train_view_sha256"] = {"trace": digest, "checkpoint": checkpoint_view, "matches": digest == checkpoint_view}
     if kind == "sft":
         cap = meta.get("user_config", {}).get("num_iterations")
         traced_cap = exposure.get("stock_sft_num_iterations")
@@ -778,13 +851,22 @@ def _layout_check(meta, exposure):
     return checks
 
 
-def _read_inputs(stage, names, mixture):
+def _view_inputs(mixture, view, tokenizer_sha256, token_bytes_sha256):
+    return {"mixture": mixture, "tokenizer_sha256": tokenizer_sha256, "token_bytes_sha256": token_bytes_sha256,
+            "sources": view.source_descriptor(), "train_view": view.identity,
+            "payload_scope": "authenticated parent train and compact file hashes from the immutable prepared view; "
+                             "observed fetched document content separately hashed"}
+
+
+def _read_inputs(stage, names, mixture, *, view=None):
     from nanochat.common import get_base_dir
     from nanochat.datapipe import source_root
     from nanochat.dataset import list_parquet_files
 
     kind = "pretrain" if stage == "base" else "sft"
     tok = Path(get_base_dir()) / "tokenizer"
+    if view is not None:
+        return _view_inputs(mixture, view, sha256_file(tok / "tokenizer.pkl"), sha256_file(tok / "token_bytes.pt"))
     sources = {}
     for name in dict.fromkeys(names):
         root = Path(source_root(name, kind))
@@ -803,16 +885,32 @@ def _read_inputs(stage, names, mixture):
 
 
 class _ConsumedWriter:
-    def __init__(self, directory, receipt, stop_step, names, mixture):
+    def __init__(self, directory, receipt, stop_step, names, mixture, train_view):
         self.directory = directory
         self.receipt = receipt
         self.stop_step = stop_step
         self.names = names
         self.mixture = mixture
+        self.train_view = train_view
+        self._prefetched = None
+
+    def stage_batch(self, inputs, targets, *, mask=None):
+        if self.receipt._boundary < self.stop_step:
+            if self._prefetched is not None:
+                raise ValueError("native staging overwrote an uncommitted prefetched batch")
+            stage = self.receipt.identity["stage"]
+            _batch_layout_check(inputs, targets, stage, self.receipt.layout)
+            self._prefetched = _digest_arrays(inputs.numpy(), targets.numpy(), mask)
 
     def observe(self, inputs, targets):
         if self.receipt._boundary < self.stop_step:
-            self.receipt.observe(inputs, targets)
+            if self.train_view is None:
+                self.receipt.observe(inputs, targets)
+            else:
+                if self._prefetched is None:
+                    raise ValueError("paid batch lacks its native CPU transfer staging digest")
+                self.receipt.observe_staged(self._prefetched)
+                self._prefetched = None
 
     def complete(self, step):
         if step <= self.stop_step:
@@ -848,6 +946,7 @@ class _ConsumedWriter:
                 raise ValueError("; ".join(failures))
 
         metadata_sha256 = None
+        lookahead_digest = None
         if checkpoint_save_error is not None:
             error = f"checkpoint save for step {step} in {checkpoint_dir}: {checkpoint_save_error}"
         else:
@@ -855,10 +954,17 @@ class _ConsumedWriter:
             try:
                 if step != self.receipt._boundary or self.receipt._pending:
                     raise ValueError("checkpoint step is not the recorder's completed accumulation boundary")
-                digest = _hash_json(_read_inputs(stage, self.names, self.mixture))
-                if digest != identity["inputs_sha256"]:
-                    raise ValueError("input descriptor changed since the consumed recorder was opened")
+                if self.train_view is None:
+                    if _hash_json(_read_inputs(stage, self.names, self.mixture)) != identity["inputs_sha256"]:
+                        raise ValueError("input descriptor changed since the consumed recorder was opened")
+                else:
+                    self.train_view.recheck_compact()
+                    if self._prefetched is None:
+                        raise ValueError("viewed consumed receipt must record the native prefetched batch")
+                    lookahead_digest = self._prefetched
                 if rank == 0:
+                    if self.train_view is not None:
+                        self.train_view.validation_paths(require_any=False)
                     _, info = _checkpoint(Path(checkpoint_dir) / f"meta_{step:06d}.json")
                     if not info["model_present"]:
                         raise ValueError("saved checkpoint model file is missing")
@@ -874,7 +980,8 @@ class _ConsumedWriter:
         path = self.directory / f"consumed_{stage}_{step:06d}_rank{rank}.json"
         error = None
         try:
-            artifact = self.receipt.artifact(checkpoint_meta_sha256=metadata_sha256)
+            artifact = self.receipt.artifact(checkpoint_meta_sha256=metadata_sha256,
+                                            lookahead_batch_digest=lookahead_digest)
             with path.open("x", encoding="utf-8") as output:
                 json.dump(artifact, output, indent=2, sort_keys=True, allow_nan=False)
                 output.write("\n")
@@ -884,7 +991,7 @@ class _ConsumedWriter:
         check_errors(gather(error))
 
 
-def open_consumed_writer(args, *, stage, rank, world_size, accumulation, start_step, resolved_mixture):
+def open_consumed_writer(args, *, stage, rank, world_size, accumulation, start_step, resolved_mixture, train_view=None):
     """Opt in to exact rank-local X/Y capture before prefetch and seal after saves."""
     if not args.consumed_receipts:
         return None
@@ -902,12 +1009,14 @@ def open_consumed_writer(args, *, stage, rank, world_size, accumulation, start_s
         raise ValueError("only pretraining and SFT support consumed receipts")
     layout = Layout(args.max_seq_len, args.device_batch_size, world_size, accumulation)
     revision = source_revision()
-    digest = _hash_json(_read_inputs(stage, names, resolved_mixture))
+    inputs = (_read_inputs(stage, names, resolved_mixture) if train_view is None else
+              _read_inputs(stage, names, resolved_mixture, view=train_view))
     receipt = ConsumedReceipt(stage=stage, rank=rank, layout=layout, start_step=start_step,
-                              run_id=args.diagnostics_run_id, source_revision=revision, inputs_sha256=digest)
+                              run_id=args.diagnostics_run_id, source_revision=revision, inputs_sha256=_hash_json(inputs),
+                              train_view=train_view.identity if train_view is not None else None)
     directory = Path(args.consumed_receipts)
     directory.mkdir(parents=True, exist_ok=True)
-    return _ConsumedWriter(directory, receipt, start_step + args.consumed_max_steps, names, resolved_mixture)
+    return _ConsumedWriter(directory, receipt, start_step + args.consumed_max_steps, names, resolved_mixture, train_view)
 
 
 def _sft_roster(mixture):
@@ -960,7 +1069,9 @@ def _run_exposure(args):
         mixture = load_mixture(args.mixture)
         if any(not name or not math.isfinite(weight) or weight <= 0 for name, weight in mixture):
             raise ValueError("resolved PT mixture must be finite and positive")
-        inputs = _read_inputs(stage, [name for name, _ in mixture], mixture)
+        train_view = view_for_args(args, kind="pt", mixture=mixture)
+        source_paths = train_view.pt_paths(layout.world_size) if train_view is not None else None
+        inputs = _read_inputs(stage, [name for name, _ in mixture], mixture, view=train_view)
         if args.resume_meta:
             meta, checkpoint = _checkpoint(args.resume_meta)
             origin = checkpoint["step"]
@@ -969,32 +1080,58 @@ def _run_exposure(args):
             if any(check["matches"] is False for check in layout_checks.values()):
                 raise ValueError("resume metadata disagrees with requested layout, stage, or mixture")
         def make(rank):
-            return _pt_batches(tokenizer, mixture, layout, rank, resume)
+            return _pt_batches(tokenizer, mixture, layout, rank, resume, train_view=train_view, source_paths=source_paths)
         unknown = ["upstream original ID across duplicate physical rows or source aliases", "unfetched payload bytes"]
     else:
         if args.num_iterations != -1 and args.num_iterations <= 0:
             raise ValueError("--num-iterations must be -1 (stock uncapped) or a positive training cap")
-        dataset, aliases, identify, roster = _sft_roster(args.mixture)
+        train_view = view_for_args(args, kind="sft", mixture=args.mixture)
+        if train_view is None:
+            dataset, aliases, identify, roster = _sft_roster(args.mixture)
+        else:
+            dataset = sft_train_view(train_view)
+            aliases, identify = list(train_view.metadata["sources"]), dataset.identify
+            roster = {key: train_view.metadata[key] for key in ("canonical_distinct", "canonical_occurrences",
+                      "eligible_distinct", "eligible_occurrences", "order_seed", "whole_lane_max")}
+            roster["sources"] = {alias: {k: v for k, v in source.items() if k not in ("rows", "validation_files")}
+                                 for alias, source in train_view.metadata["sources"].items()}
         if len(dataset) < layout.world_size:
             raise ValueError("SFT roster is smaller than rank count; stock cursor would exceed the roster")
-        inputs = _read_inputs(stage, aliases, args.mixture)
+        inputs = _read_inputs(stage, aliases, args.mixture, view=train_view)
         token_bytes = get_token_bytes().tolist()
         if len(token_bytes) != tokenizer.get_vocab_size() or any(type(n) is not int or n < 0 for n in token_bytes):
             raise ValueError("token-byte map does not match tokenizer vocabulary")
         def make(rank):
             return _sft_batches(dataset, tokenizer, token_bytes, identify, layout, rank, args.num_iterations)
         unknown = ["independent complete-checked corpus IDs across aliases", "greedy output lengths or stop reasons"]
-    stream = trace_batches(stage=stage, layout=layout, horizon=args.horizon, max_batches=args.max_batches,
-                           rank_factory=make, milestones=args.milestone, start_batch=args.start_batch, origin_step=origin)
-    return {"schema_version": 1, "tool": args.command, "run_id": args.run_id,
+    try:
+        stream = trace_batches(stage=stage, layout=layout, horizon=args.horizon, max_batches=args.max_batches,
+                               rank_factory=make, milestones=args.milestone, start_batch=args.start_batch, origin_step=origin,
+                               include_lookahead=train_view is not None)
+    finally:
+        if stage == "sft" and train_view is not None:
+            dataset.close()
+    if train_view is not None:
+        train_view.recheck_compact()
+    result = {"schema_version": 1, "tool": args.command, "run_id": args.run_id,
             "source_revision": source_revision(), "stage": stage, "scope": "measured emitted stock CPU loader prefix",
             "status": stream.pop("status"), "basis": "emitted", "layout": asdict(layout), "inputs": inputs,
             "inputs_sha256": _hash_json(inputs), "runtime": {"device": "cpu", "torch": str(torch.__version__)},
             "resume": {"basis": "stock_approximate", "checkpoint": checkpoint, "state": resume} if resume else None,
             "stock_sft_num_iterations": args.num_iterations if stage == "sft" else None,
             "roster": roster, "stream": stream, "horizons": stream["horizons"], "consumed_boundary": None,
-            "identity_scope": "SFT source + source row index; PT source + file/index/row-group + rank-local row offset; cross-rank distinct counts not pooled",
+            "identity_scope": ("canonical PT alias and train ordinal; cross-rank distinct counts not pooled"
+                               if stage == "base" and train_view is not None else
+                               "SFT source + source row index; PT source + file/index/row-group + rank-local row offset; "
+                               "cross-rank distinct counts not pooled"),
             "not_observed": ["optimizer-consumed streams", "successful weight updates", "full horizons beyond measured prefix", *unknown]}
+    if train_view is not None:
+        if stage == "sft" and args.start_batch == 1:
+            result["mini_sft_qualified_cap"] = sft_qualified_cap(result, ceiling=args.horizon)
+        elif stage == "base":
+            result["roster"] = {alias: {key: source[key] for key in ("parent_train_rows", "eligible_rows")}
+                                for alias, source in train_view.metadata["sources"].items()}
+    return result
 
 
 def _run_replay(args):
@@ -1030,18 +1167,23 @@ def _run_replay(args):
         if args.consumed_receipt:
             if not checkpoint["model_present"]:
                 raise ValueError("consumed replay requires the checkpoint model file")
-            consumed = verify_consumed((_load_json(path) for path in args.consumed_receipt), right, checkpoint)
+            consumed = verify_consumed((_load_json(path) for path in args.consumed_receipt), right, checkpoint,
+                                       checkpoint_user_config=meta.get("user_config"))
             if not approximate:
                 through_batch = required
     elif args.consumed_receipt:
         raise ValueError("--consumed-receipt requires --checkpoint-meta")
     comparison = compare_streams(left, right, through_batch=through_batch)
     prefix_complete = through_batch is not None and _complete_prefix(comparison, through_batch, layout.world_size)
+    lookahead = _compare_native_lookahead(left, right, through_batch)
+    if lookahead is not None:
+        comparison["native_lookahead"] = lookahead
     if through_batch is not None:
         comparison["checkpoint_bounded_through_batch"] = through_batch
     result = comparison["result"]
-    unexpected = ((args.expect == "match" and result == "mismatch" and not approximate)
-                  or (args.expect == "difference" and result == "match"))
+    differs = result == "mismatch" or lookahead is not None and lookahead["result"] == "mismatch"
+    unexpected = ((args.expect == "match" and differs and not approximate)
+                  or (args.expect == "difference" and result == "match" and not differs))
     if result == "incompatible_layout" or unexpected:
         status = "failed"
     elif checks and any(check["matches"] is False for check in checks.values()):
@@ -1049,6 +1191,7 @@ def _run_replay(args):
     elif result in ("no_overlap", "diagnostic_only"):
         status = "not_observed"
     elif (approximate or checks and (consumed is None or any(check["matches"] is None for check in checks.values()))
+          or lookahead is not None and lookahead["result"] == "not_observed"
           or any(comparison["left_only_batches_per_rank"].values())
           or any(comparison["right_only_batches_per_rank"].values())
           or not prefix_complete and (left["status"] == "partial" or right["status"] == "partial")):
@@ -1058,7 +1201,8 @@ def _run_replay(args):
     revision = source_revision()
     fresh = bool(prefix_complete and not resume and consumed["start_step"] == 0
                  and revision is not None and left.get("source_revision") == right.get("source_revision") == revision
-                 and right["run_id"] == args.run_id and comparison.get("inputs_identical") is True
+                 and consumed.get("run_id", right["run_id"]) == args.run_id and comparison.get("inputs_identical") is True
+                 and (lookahead is None or lookahead["result"] == "match")
                  and all(check["matches"] is True for check in checks.values()))
     return {"schema_version": 1, "tool": "replay", "run_id": args.run_id, "source_revision": revision,
             "scope": "measured emitted stream comparison; optional consumed receipt verification", "status": status,
@@ -1128,7 +1272,8 @@ def _matched_arm(artifact, meta_path, receipt_paths):
     stop = artifact["stream"]["stock_sft_completed_loop_steps_inferred"]
     if stop is not None and step > stop:
         raise ValueError("checkpoint is beyond the observed stock SFT stopping boundary")
-    consumed = (verify_consumed((_load_json(p) for p in receipt_paths), artifact, checkpoint)
+    consumed = (verify_consumed((_load_json(p) for p in receipt_paths), artifact, checkpoint,
+                                checkpoint_user_config=meta.get("user_config"))
                 if receipt_paths else None)
     snapshot = _endpoint_snapshot(artifact, step)
     exact = consumed is not None and consumed["start_step"] == 0
@@ -1187,6 +1332,9 @@ def _run_exposure_match(args):
     common_step = min(l["checkpoint"]["step"], r["checkpoint"]["step"]) if l["layout"] == r["layout"] else None
     through_batch = None if common_step is None else common_step * l["layout"]["accumulation"]
     comparison = compare_streams(left, right, through_batch=through_batch)
+    lookahead = _compare_native_lookahead(left, right, through_batch)
+    if lookahead is not None:
+        comparison["native_lookahead"] = lookahead
     common_complete = _complete_prefix(comparison, through_batch, l["layout"]["world_size"])
     exact = all(arm["endpoint_scope"] == "matched_to_consumed_receipts" and arm["layout_bound"] for arm in (l, r))
     common = {"completed_step": common_step, "complete": common_complete, "comparison": comparison,
@@ -1216,7 +1364,7 @@ def _run_exposure_match(args):
     gap = abs(l["stage_flops"] - r["stage_flops"]) / max(l["stage_flops"], r["stage_flops"])
     matched = gap <= args.flop_relative_tolerance
     recommendation = None
-    if comparison["result"] == "mismatch":
+    if comparison["result"] == "mismatch" or lookahead is not None and lookahead["result"] == "mismatch":
         recommendation = ("localize_consumed_prefix_divergence" if common["scope"] == "matched_to_consumed_receipts"
                           else "localize_emitted_prefix_divergence")
     elif shifts and matched and l["charged_positions"] != r["charged_positions"] and comparison["inputs_identical"]:
@@ -1224,7 +1372,8 @@ def _run_exposure_match(args):
                           else "verify_consumed_before_follow_up")
     return {"schema_version": 1, "tool": "exposure-match", "run_id": args.run_id, "source_revision": source_revision(),
             "scope": "checkpoint-bound stage FLOPs, measured emitted exposure, optional exact consumed digest receipts",
-            "status": "ok" if exact and common_complete and delta is not None else "partial",
+            "status": "ok" if exact and common_complete and delta is not None
+            and (lookahead is None or lookahead["result"] != "not_observed") else "partial",
             "stage": left["stage"], "arms": {"left": l, "right": r},
             "endpoint_evidence_scope": "matched_to_consumed_receipts" if exact else "emitted_or_unobserved",
             "artifacts": {"left_sha256": left_hash, "right_sha256": right_hash},
@@ -1239,9 +1388,12 @@ def register(subparsers):
     for command, stage in (("exposure-pt", "base"), ("exposure-sft", "sft")):
         parser = subparsers.add_parser(command, help="Observe actual stock loader tensors and exposure")
         parser.add_argument("--mixture", required=True)
+        add_view_arguments(parser)
         for field in ("seq-len", "microbatch", "world-size", "accumulation", "horizon"):
             parser.add_argument(f"--{field}", type=int, required=True)
-        parser.add_argument("--milestone", type=int, action="append", default=[], help="Additional relative completed-loop step to summarize")
+        parser.add_argument("--milestone", type=int, action="append", default=[],
+                            help="Additional relative completed-loop step to summarize; repeat to share a fresh viewed PT "
+                                 "trace with shorter endpoints, including each milestone's native lookahead")
         parser.add_argument("--max-batches", type=int, default=8, help="Maximum actual microbatches per rank (default: 8)")
         parser.add_argument("--start-batch", type=int, default=1, help="Discard earlier per-batch digests, not earlier loader work")
         if stage == "base":

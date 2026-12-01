@@ -54,6 +54,8 @@ from nanochat.checkpoint_manager import (
     _patch_missing_config_keys, _patch_missing_keys, find_last_step, load_checkpoint, save_checkpoint,
 )
 from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
+from scripts.mini_views import add_view_arguments, view_for_args
+from scripts.pt_schedule import DEFAULT_MUON_MOMENTUM_WARMUP_STEPS, muon_momentum
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
@@ -71,6 +73,7 @@ parser.add_argument("--fp8", action="store_true", help="enable FP8 training (req
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
 # Data
 parser.add_argument("--mixture", type=str, default="configs/mixtures/baseline.json", help="data mixture: json file, inline json, or 'source:weight,...'")
+add_view_arguments(parser)
 # Model architecture
 add_model_architecture_arguments(parser)
 # Initialization
@@ -89,6 +92,8 @@ parser.add_argument("--matrix-optimizer", choices=("muon", "adamw"), default=Non
 parser.add_argument("--matrix-weight-decay", type=float, default=None, help="static AdamW matrix decay (required for a fresh AdamW optimizer; not scaled)")
 parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars (resid_lambdas, x0_lambdas)")
 parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
+parser.add_argument("--muon-momentum-warmup-steps", type=int, default=None,
+                    help=f"Muon momentum ramp length (default: {DEFAULT_MUON_MOMENTUM_WARMUP_STEPS} for fresh runs, saved length for resume; 0 skips the ramp)")
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
@@ -105,10 +110,16 @@ add_training_arguments(parser)
 args = parser.parse_args()
 if args.num_iterations <= 0 or args.resume_from_step < -1 or args.resume_from_step > args.num_iterations:
     parser.error("--num-iterations must be positive and not less than --resume-from-step (-1 disables resume)")
+if args.muon_momentum_warmup_steps is not None and args.muon_momentum_warmup_steps < 0:
+    parser.error("--muon-momentum-warmup-steps must be nonnegative")
 if args.resume_from_step == -1 and args.device_batch_size is None:
     args.device_batch_size = 32
 user_config = vars(args).copy()  # for logging
 consumed_terminal_only = getattr(args, "consumed_terminal_only", False)
+train_view = None
+if hasattr(args, "train_view") or hasattr(args, "train_view_sha256"):
+    mixture = load_mixture(args.mixture)
+    train_view = view_for_args(args, kind="pt", mixture=mixture)
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
 
@@ -230,6 +241,11 @@ if resuming:
     args.matrix_optimizer = saved_kind
     args.matrix_weight_decay = saved_matrix_decay
     args.weight_decay = saved_muon_decay if saved_kind == "muon" else None
+    if saved_kind == "muon":
+        saved_warmup = saved_user_config.get("muon_momentum_warmup_steps", DEFAULT_MUON_MOMENTUM_WARMUP_STEPS)
+        if args.muon_momentum_warmup_steps not in (None, saved_warmup):
+            raise ValueError("--muon-momentum-warmup-steps does not match the resumed checkpoint")
+        args.muon_momentum_warmup_steps = saved_warmup
     if args.matrix_lr is None:
         args.matrix_lr = saved_user_config.get("matrix_lr", 0.02)
 else:
@@ -242,6 +258,8 @@ if not math.isfinite(args.matrix_lr) or args.matrix_lr <= 0:
 if args.matrix_optimizer == "adamw":
     if args.weight_decay is not None:
         raise ValueError("--weight-decay applies only to Muon")
+    if args.muon_momentum_warmup_steps is not None:
+        raise ValueError("--muon-momentum-warmup-steps applies only to Muon")
     if args.matrix_weight_decay is None or not math.isfinite(args.matrix_weight_decay) or args.matrix_weight_decay < 0:
         raise ValueError("AdamW requires a finite nonnegative --matrix-weight-decay")
 elif args.matrix_optimizer == "muon":
@@ -249,6 +267,8 @@ elif args.matrix_optimizer == "muon":
         raise ValueError("--matrix-weight-decay applies only to AdamW")
     if args.weight_decay is None:
         args.weight_decay = 0.28
+    if args.muon_momentum_warmup_steps is None:
+        args.muon_momentum_warmup_steps = DEFAULT_MUON_MOMENTUM_WARMUP_STEPS
 else:
     raise ValueError("Unknown checkpoint matrix optimizer")
 if not resuming:
@@ -257,7 +277,7 @@ if not resuming:
 user_config.update(aspect_ratio=args.aspect_ratio, init_from=args.init_from, seed=args.seed,
                    device_batch_size=args.device_batch_size, matrix_optimizer=args.matrix_optimizer,
                    matrix_lr=args.matrix_lr, matrix_weight_decay=args.matrix_weight_decay,
-                   weight_decay=args.weight_decay)
+                   weight_decay=args.weight_decay, muon_momentum_warmup_steps=args.muon_momentum_warmup_steps)
 
 use_dummy_wandb = args.run == "dummy" or not master_process
 wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="cs433-llm", name=args.run, config=user_config)
@@ -477,14 +497,19 @@ if scaler is not None:
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
-mixture = load_mixture(args.mixture)
+if train_view is None:
+    mixture = load_mixture(args.mixture)
 if resuming and meta_data.get("mixture") is not None and meta_data["mixture"] != dict(mixture):
     raise ValueError("Resume requires the checkpoint's training mixture")
+if resuming and meta_data.get("user_config", {}).get("train_view_sha256") != getattr(args, "train_view_sha256", None):
+    raise ValueError("Resume requires the checkpoint's PT train view digest")
 print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device, resume_state_dict=dataloader_resume_state_dict)
-build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", mixture=mixture, device=device)
-x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
+train_paths = train_view.pt_paths(ddp_world_size) if train_view is not None else None
+val_paths = train_view.validation_paths() if train_view is not None and args.eval_every > 0 else None
+build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
+    tokenizer, args.device_batch_size, args.max_seq_len, split="val", mixture=mixture, device=device, source_paths=val_paths,
+)
 
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
@@ -499,30 +524,19 @@ print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
 print0(f"Compute budget: this run {100 * num_flops_per_token * total_tokens / TOTAL_BUDGET_FLOPS:.1f}% of B={TOTAL_BUDGET_FLOPS:.1e}, "
        f"parent checkpoint(s) {100 * parent_ledger['train_flops'] / TOTAL_BUDGET_FLOPS:.1f}%")
 
+warmdown_iters = round(args.warmdown_ratio * num_iterations)
+warmdown_start = num_iterations - warmdown_iters
+
 # Learning rate schedule (linear warmup, constant, linear warmdown)
 def get_lr_multiplier(it):
     warmup_iters = args.warmup_steps
-    warmdown_iters = round(args.warmdown_ratio * num_iterations)
     if it < warmup_iters:
         return (it + 1) / warmup_iters
-    elif it <= num_iterations - warmdown_iters:
+    elif it <= warmdown_start:
         return 1.0
     else:
         progress = (num_iterations - it) / warmdown_iters
         return progress * 1.0 + (1 - progress) * args.final_lr_frac
-
-# Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
-def get_muon_momentum(it):
-    warmdown_iters = round(args.warmdown_ratio * num_iterations)
-    warmdown_start = num_iterations - warmdown_iters
-    if it < 400:
-        frac = it / 400
-        return (1 - frac) * 0.85 + frac * 0.97
-    elif it >= warmdown_start:
-        progress = (it - warmdown_start) / warmdown_iters
-        return 0.97 * (1 - progress) + 0.90 * progress
-    else:
-        return 0.97
 
 # Weight decay scheduler for Muon optimizer (cosine decay to zero over the course of training)
 def get_weight_decay(it):
@@ -567,7 +581,14 @@ if args.consumed_receipts is not None:
     from scripts.diagnostics.exposure import open_consumed_writer
 
     consumed = open_consumed_writer(args, stage="base", rank=ddp_rank, world_size=ddp_world_size,
-                                    accumulation=grad_accum_steps, start_step=step, resolved_mixture=mixture)
+                                    accumulation=grad_accum_steps, start_step=step, resolved_mixture=mixture,
+                                    train_view=train_view)
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+    tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device,
+    resume_state_dict=dataloader_resume_state_dict, source_paths=train_paths,
+    stage_batch=consumed.stage_batch if consumed is not None and train_view is not None else None,
+)
+x, y, dataloader_state_dict = next(train_loader)  # initial native prefetch
 
 # Go!
 while True:
@@ -583,7 +604,7 @@ while True:
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
         with disable_fp8(model):
-            val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
+            val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes, masked_targets=False)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
@@ -711,12 +732,12 @@ while True:
         telemetry.phase_start("optimizer_host", event=True)
     lrm = get_lr_multiplier(step)
     if args.matrix_optimizer == "muon":
-        muon_momentum = get_muon_momentum(step)
+        momentum = muon_momentum(step, args.muon_momentum_warmup_steps, warmdown_start, warmdown_iters)
         muon_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
-            group["momentum"] = muon_momentum
+            group["momentum"] = momentum
             group["weight_decay"] = muon_weight_decay
     if scaler is not None:
         scaler.unscale_(optimizer)

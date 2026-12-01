@@ -11,10 +11,12 @@ import sys
 import time
 import unittest
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts import experiment as ex
-from scripts.diagnostics import decision
+from scripts.diagnostics import decision, release
+from scripts.pt_schedule import muon_momentum
 
 REVISION = "b" * 40
 EXAMPLE = ex.ROOT / "configs/plans/step4-c0.json"
@@ -394,6 +396,254 @@ class RunnerTests(unittest.TestCase):
         argv[argv.index("--warmdown-ratio") + 1] = "0.2"
         changed_base = base | {"argv": argv, "user_config": base["user_config"] | {"warmdown_ratio": 0.20}}
         self.assertEqual(probe, control | {"stages": [changed_base, sft]})
+
+    def test_pt_muon_ramp_override_preserves_the_comparison_budget(self):
+        control = render(self.manifest)
+        base, sft = control["stages"]
+        for steps in (40, 0):
+            with self.subTest(steps=steps):
+                probe = render(self.manifest | {"pt": self.manifest["pt"] | {"muon_momentum_warmup_steps": steps}})
+                probe_base, probe_sft = probe["stages"]
+                self.assertEqual(flag(probe_base["argv"], "muon-momentum-warmup-steps"), str(steps))
+                self.assertEqual(probe_base["user_config"]["muon_momentum_warmup_steps"], steps)
+                self.assertEqual(probe["planned_lineage_flops"], control["planned_lineage_flops"])
+                self.assertEqual(probe_base["positions"], base["positions"])
+                self.assertEqual(probe_sft, sft)
+
+    def test_default_muon_ramp_keeps_the_adamw_comparison_matched(self):
+        manifest = self.manifest | {"sft": self.manifest["sft"] | {"load_optimizer": 0}}
+        adamw = render(manifest | {"pt": manifest["pt"] | {
+            "matrix_optimizer": "adamw", "matrix_lr": 0.002, "matrix_weight_decay": 0.01,
+        }})
+        adamw["runtime_layout"] = adamw["layout"]
+        for override, matched in (({}, True), ({"muon_momentum_warmup_steps": 400}, True),
+                                  ({"muon_momentum_warmup_steps": 40}, False)):
+            muon = render(manifest | {"pt": manifest["pt"] | override})
+            muon["runtime_layout"] = muon["layout"]
+            with self.subTest(override=override):
+                self.assertEqual(release._audit_train_controls(muon, adamw, 2), matched)
+
+    def test_arena_pricing_uses_the_mini_graph_and_restricted_view(self):
+        from nanochat.dataset import load_mixture
+        from scripts.mini_views import prepare_views
+        from tests.test_mini_views import conversations, write_parent
+
+        self.manifest.pop("reference_checkpoint_id", None)
+        self.manifest["selection_bound"] = False
+        cache = Path(self.manifest["cache_dir"])
+        lock = decision.read_object(ex.ROOT / ex.LOCK)
+        v9 = lock["sft_mixture"]["spec"]
+        pt_pins = {alias: write_parent(cache, alias, "pt", [f"example {i}" for i in range(64)], ["held out"])
+                   for alias in lock["sources"]["pretrain"]}
+        _, aliases = ex._sft_recipe({"recipe": "v9"}, lock)
+        sft_pins = {alias: write_parent(cache, alias, "sft", conversations(i, 70), conversations(i, 2, 80))
+                    for i, alias in enumerate(aliases)}
+        lock["sources"] = {"pretrain": pt_pins, "sft": sft_pins}
+        with patch.dict(os.environ, {"NANOCHAT_BASE_DIR": str(cache)}):
+            mixture = load_mixture(str(ex.ROOT / ex.MIXTURE))
+            path, pin = prepare_views(self.tmp / "view", pt_mixture=mixture, sft_mixture=v9, fingerprints=lock["sources"])
+        manifest = self.manifest | {
+            "mini": {"head_dim": 32, "pt_batch_size": 32, "pt_eval_tokens": 4096, "sft_eval_tokens": 4096,
+                     "train_view": {"path": str(path), "sha256": pin}},
+            "pt": {"tag": "arena_c0", "device_batch_size": 2, "steps": 512},
+            "sft": self.manifest["sft"] | {"recipe": "v9-quarter", "steps": 24},
+        }
+        with patch.object(ex, "_recipe", return_value=lock):
+            plan = render(manifest)
+            c0, sft = plan["stages"]
+            c8 = render(manifest | {"candidate": "C8", "pt": {"tag": "arena_c8", "device_batch_size": 2,
+                                                            "cap_flops": c0["flops"]}})["stages"][0]
+        self.assertEqual(plan["trainable_parameters"], 55_640_546)
+        self.assertEqual(plan["flops_per_position"], 97_913_520)
+        self.assertEqual((c0["positions"], sft["positions"]), (16_777_216, 786_432))
+        self.assertEqual(c8["positions"], 720 * 32768)
+        self.assertLess(c8["flops"], c0["flops"])
+        self.assertAlmostEqual(float(flag(c0["argv"], "weight-decay")), 1.12)
+        self.assertEqual(flag(c0["argv"], "muon-momentum-warmup-steps"), "40")
+        self.assertEqual(flag(sft["argv"], "mixture"), v9)
+        for stage in (c0, sft, c8):
+            self.assertEqual(flag(stage["argv"], "train-view-sha256"), pin)
+        with self.assertRaisesRegex(ValueError, "requires pinned mini replay"):
+            ex._authorize(plan, "a" * 64, None, None, allow_downloads=False, isolated_offline=False)
+
+    def _mini_replay_fixture(self):
+        from nanochat.dataset import load_mixture
+        from scripts.diagnostics import exposure
+        from scripts.mini_views import prepare_views
+        from tests.test_mini_views import ToyTokenizer, conversations, write_parent
+
+        base = self.tmp / "arena cache"
+        tok_dir = base / "tokenizer"
+        tok_dir.mkdir(parents=True)
+        tokenizer_pins = {}
+        for filename, key in (("tokenizer.pkl", "tokenizer_sha256"), ("token_bytes.pt", "token_bytes_sha256")):
+            path = tok_dir / filename
+            path.write_bytes(filename.encode())
+            tokenizer_pins[key] = ex.sha256(path)
+        pt_mixture = self.tmp / "pt.json"
+        write_json(pt_mixture, {"sources": {"pt_z": 7, "pt_a": 3}})
+        sft_mixture = "toy_sft:1"
+        fingerprints = {
+            "pretrain": {alias: write_parent(base, alias, "pt", [f"{20 + i} {300 + offset}" for i in range(128)])
+                         for offset, alias in enumerate(("pt_z", "pt_a"))},
+            "sft": {"toy_sft": write_parent(base, "toy_sft", "sft", conversations(1, 80))},
+        }
+        with patch.dict(os.environ, {"NANOCHAT_BASE_DIR": str(base)}):
+            view, view_pin = prepare_views(self.tmp / "view", pt_mixture=load_mixture(str(pt_mixture)),
+                                           sft_mixture=sft_mixture, fingerprints=fingerprints, pt_exponent=1)
+        plan = dict(action="train", cache_dir=str(base), evidence_dir=self.manifest["evidence_dir"],
+                    run_id="paying-arm", source_revision=REVISION, layout={"world_size": 2},
+                    model_config={"sequence_len": 8}, mini={}, mini_replay={}, stages=[], **tokenizer_pins)
+        for stage, kind, mixture in (("base", "pretrain", str(pt_mixture)), ("sft", "sft", sft_mixture)):
+            plan["stages"].append({
+                "checkpoint_id": f"{stage}:arena_{stage}:2", "data": {kind: fingerprints[kind]}, "accumulation": 2,
+                "user_config": dict(num_iterations=2, mixture=mixture, device_batch_size=1, train_view=str(view),
+                                    train_view_sha256=view_pin,
+                                    consumed_receipts=str(Path(plan["evidence_dir"]) / f"{stage}-consumed")),
+            })
+
+        def emit(kind, steps, *milestones):
+            stage = "base" if kind == "pt" else "sft"
+            args = SimpleNamespace(command=f"exposure-{kind}", stage=stage, run_id="other-arm-emitter",
+                                   mixture=str(pt_mixture) if kind == "pt" else sft_mixture,
+                                   horizon=steps, max_batches=steps * 2 + 1, milestone=milestones, start_batch=1,
+                                   num_iterations=steps, resume_meta=None, seq_len=8, microbatch=1, world_size=2,
+                                   accumulation=2, train_view=str(view), train_view_sha256=view_pin)
+            with (patch.dict(os.environ, {"NANOCHAT_BASE_DIR": str(base)}),
+                  patch.object(exposure, "source_revision", return_value=REVISION),
+                  patch("nanochat.tokenizer.get_tokenizer", return_value=ToyTokenizer()),
+                  patch("nanochat.tokenizer.get_token_bytes", return_value=SimpleNamespace(tolist=lambda: [1] * 512))):
+                return exposure._run_exposure(args)
+
+        def pin(kind, value):
+            path = self.tmp / f"replay-{kind}.json"
+            plan["mini_replay"][kind] = {"path": str(path), "sha256": write_json(path, value)}
+
+        return plan, emit, pin
+
+    def test_mini_pt_replay_shares_declared_prefix_with_exact_native_lookahead(self):
+        plan, emit, pin = self._mini_replay_fixture()
+        exact_pt, longest_pt, sft = emit("pt", 2), emit("pt", 3, 2), emit("sft", 2)
+        pt, _ = plan["stages"]
+        base = Path(plan["cache_dir"])
+        pin("sft", sft)
+        pin("pt", exact_pt)
+        mixture, exact = ex._train_inputs(plan, self.manifest, ex.ROOT, base)
+        self.assertEqual(mixture, [("pt_z", 0.7), ("pt_a", 0.3)])
+        pin("pt", longest_pt)
+        _, shared = ex._train_inputs(plan, self.manifest, ex.ROOT, base)
+        self.assertEqual(shared, exact)
+        longer_stage = pt | {"user_config": pt["user_config"] | {"num_iterations": 3}}
+        with patch.dict(os.environ, {"NANOCHAT_BASE_DIR": str(base)}):
+            _, _, longest = ex._mini_replay(plan, longer_stage, "pt", mixture, ex.ROOT)
+        _, view, borrowed = shared["base"]
+        for rank, (paid, lookahead) in borrowed.items():
+            self.assertEqual(set(paid), {"1", "2", "3", "4"})
+            self.assertEqual(lookahead, longest[rank][0]["5"])
+            self.assertEqual(set(longest[rank][0]), {"1", "2", "3", "4", "5", "6"})
+
+        directory = Path(pt["user_config"]["consumed_receipts"])
+        directory.mkdir(parents=True)
+        meta_sha = "b" * 64
+        for rank, exact_rank in exact_pt["stream"]["per_rank"].items():
+            batches = exact_rank["batch_digests"].copy()
+            lookahead = batches.pop("5")
+            receipt = dict(schema_version=1, basis="consumed", stage="base", start_step=0, completed_step=2,
+                           rank=int(rank), layout=exact_pt["layout"], run_id=plan["run_id"], source_revision=REVISION,
+                           checkpoint_meta_sha256=meta_sha, inputs_sha256=exact_pt["inputs_sha256"], train_view=view,
+                           batch_digests=batches, lookahead_batch_digest=lookahead)
+            path = directory / f"consumed_base_000002_rank{rank}.json"
+            write_json(path, receipt)
+        self.assertEqual(len(ex._consumed_pins(plan, pt, "base", 2, meta_sha, shared["base"])), 2)
+        for change in ({"lookahead_batch_digest": dict(lookahead, y="0" * 64)},
+                       {"batch_digests": batches | {"4": dict(batches["4"], x="0" * 64)}},
+                       {"train_view": dict(view, sha256="0" * 64)}):
+            with self.subTest(change=tuple(change)):
+                write_json(path, receipt | change)
+                with self.assertRaisesRegex(ValueError, "consumed tensors differ.*rank 1"):
+                    ex._consumed_pins(plan, pt, "base", 2, meta_sha, shared["base"])
+
+    def test_mini_replay_rejects_invalid_evidence_before_any_run(self):
+        from scripts.diagnostics.exposure import _hash_json
+
+        plan, emit, pin = self._mini_replay_fixture()
+        pt, sft = emit("pt", 3, 2), emit("sft", 2)
+
+        def rejects(kind, report, message, bad_pin=None):
+            pin("pt", pt)
+            pin("sft", sft)
+            pin(kind, report)
+            if bad_pin is not None:
+                plan["mini_replay"][kind]["sha256"] = bad_pin
+            with (patch.object(ex, "_authorize", return_value={"scope": ex.APPROVAL_SCOPE}),
+                  patch.object(ex, "_source_gate"), patch.object(ex, "_environment", return_value={}),
+                  patch.object(ex, "_run") as run, self.assertRaisesRegex(ValueError, message)):
+                ex.execute(plan, self.manifest, "a" * 64, None, None)
+            run.assert_not_called()
+            self.assertFalse(Path(plan["evidence_dir"]).exists())
+
+        def rank_one(receipt):
+            return receipt["stream"]["per_rank"]["1"]
+
+        for replacement in ("01", "999"):
+            with self.subTest(replacement=replacement):
+                wrong = deepcopy(pt)
+                b = rank_one(wrong)["batch_digests"]
+                b[replacement] = b.pop("1")
+                rejects("pt", wrong, "rank 1, batch 1")
+        wrong = deepcopy(pt)
+        rank_one(wrong)["batch_digests"]["5"]["y"] = "not a hash"
+        rejects("pt", wrong, "rank 1, batch 5")
+        wrong = deepcopy(sft)
+        rank_one(wrong)["batch_digests"]["2"]["mask"] = None
+        rejects("sft", wrong, "rank 1, batch 2")
+        wrong = deepcopy(pt)
+        del wrong["stream"]["horizons"]["2"]
+        rejects("pt", wrong, "milestone at step 2")
+        wrong = deepcopy(pt)
+        del rank_one(wrong)["horizons"]["2"]
+        rejects("pt", wrong, "milestone on rank 1 at step 2")
+
+        rejects("pt", pt, "missing SHA-256 pin", bad_pin="not a hash")
+        rejects("pt", pt, "digest mismatch", bad_pin="0" * 64)
+        rejects("pt", pt | {"inputs_sha256": "0" * 64}, "exact input descriptor")
+        for change in ({"mixture": list(reversed(pt["inputs"]["mixture"]))},
+                       {"mixture": [["pt_z", 0.6], ["pt_a", 0.4]]},
+                       {"sources": pt["inputs"]["sources"] | {
+                           "pt_z": pt["inputs"]["sources"]["pt_z"] | {"manifest_sha256": "0" * 64}}},
+                       {"tokenizer_sha256": "0" * 64}):
+            with self.subTest(descriptor_field=tuple(change)):
+                inputs = pt["inputs"] | change
+                rejects("pt", pt | {"inputs": inputs, "inputs_sha256": _hash_json(inputs)}, "exact input descriptor")
+
+        rejects("sft", emit("sft", 3, 2), "exact training cap")
+        for change in ({"first_stop_flag_batch": 3},
+                       {"terminal_state": rank_one(sft)["terminal_state"] | {"approx_progress": 5 / 6}}):
+            wrong = deepcopy(sft)
+            rank_one(wrong).update(change)
+            rejects("sft", wrong, "wrong native stop or cap progress on rank 1")
+
+    def test_pt_muon_ramp_requires_nonnegative_integer_and_muon(self):
+        for value in (-1, True, 40.0, None):
+            manifest = self.manifest | {"pt": self.manifest["pt"] | {"muon_momentum_warmup_steps": value}}
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "must be an integer >= 0"):
+                render(manifest)
+        manifest = self.manifest | {"pt": self.manifest["pt"] | {"matrix_optimizer": "adamw", "muon_momentum_warmup_steps": 40}}
+        with self.assertRaisesRegex(ValueError, "only for Muon PT"):
+            render(manifest)
+
+    def test_muon_momentum_at_ramp_and_cooldown_boundaries(self):
+        # 512 updates, 65% cooldown: the short ramp reaches the plateau before
+        # cooldown, and the legacy ramp still follows its original branch order.
+        for steps, expected in (
+            (40, {0: 0.85, 20: 0.91, 40: 0.97, 179: 0.97, 399: 0.92375375, 400: 0.92354354}),
+            (400, {399: 0.9697, 400: 0.92354354}),
+            (0, {0: 0.97, 179: 0.97, 400: 0.92354354}),
+        ):
+            for step, value in expected.items():
+                with self.subTest(steps=steps, step=step):
+                    self.assertAlmostEqual(muon_momentum(step, steps, 179, 333), value)
+        self.assertAlmostEqual(muon_momentum(511, 40, 512, 0), 0.97)
 
     def test_sft_initial_lr_override_changes_only_sft_schedule(self):
         control = render(self.manifest)
@@ -1082,6 +1332,41 @@ class RunnerTests(unittest.TestCase):
         self.assertNotIn("--execute", plan["commands"]["capture_after_pinning_preflight"])
         follow["rl"]["data_fingerprints"]["mbpp"] = "f" * 64
         with self.assertRaisesRegex(ValueError, "each active official prepared stream"):
+            render(follow)
+
+    def test_arena_rl_uses_both_domains_without_the_credit_gate(self):
+        checkpoint = self._pinned_checkpoint()
+        result_path = Path(checkpoint["result"]["path"])
+        result = decision.read_object(result_path)
+        base = Path(result["cache_dir"])
+        model_path, meta_path = ex._checkpoint_paths(base, checkpoint["checkpoint_id"])
+        config, *_ = ex._model_details("C0", head_dim=32)
+        metadata = decision.read_object(meta_path) | {"model_config": config}
+        checkpoint["metadata_sha256"] = write_json(meta_path, metadata)
+        result["checkpoints"][0]["metadata_sha256"] = checkpoint["metadata_sha256"]
+        result["checkpoints"][0]["model_file_identity"] = list(decision._stat_identity(model_path.stat()))
+        checkpoint["result"]["sha256"] = write_json(result_path, result | {
+            "scope": ex.MINI_RESULT_SCOPE, "mini": {"head_dim": 32}, "model_config": config,
+        })
+        with self.assertRaisesRegex(ValueError, "completed pinned launch"):
+            ex._checkpoint(ex.ROOT, base, checkpoint, REVISION)
+        follow = {key: self.manifest[key] for key in (*ex.COMMON, *ex.LINEAGE, "source_revision")}
+        follow.update(action="rl", parent=checkpoint, reference_checkpoint_id=checkpoint["checkpoint_id"])
+        follow["rl"] = {"tag": "arena_rl", "math_tokens": 1_100_000, "code_tokens": 1_100_000,
+                        "data_fingerprints": {alias: "e" * 64 for alias in ("gsm8k", "tinygsm", "mbpp")}}
+        plan = render(follow)
+        self.assertEqual(plan["model_config"], config)
+        self.assertEqual(plan["rl_launch"]["budget"], {"math": 1_100_000, "code": 1_100_000})
+        self.assertNotIn("D06_usable_credit", ex._approval_checks(plan))
+        self.assertIn("native_fixed_rl_geometry", ex._approval_checks(plan))
+        with self.assertRaisesRegex(ValueError, "pinned rl qualification"):
+            ex._authorize(plan, "a" * 64, None, None, allow_downloads=False, isolated_offline=True)
+        follow["rl"]["code_tokens"] = 0
+        with self.assertRaisesRegex(ValueError, "both fixed RL domains"):
+            render(follow)
+        follow["rl"]["code_tokens"] = 1_100_000
+        model_path.write_bytes(b"synthetic-replacement-weights")
+        with self.assertRaisesRegex(ValueError, "arena checkpoint weights changed"):
             render(follow)
 
     def test_model_treatment_is_inherited_and_conflicting_declarations_or_result_are_rejected(self):

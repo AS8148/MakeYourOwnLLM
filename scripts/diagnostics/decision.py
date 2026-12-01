@@ -54,6 +54,7 @@ RELEASED_SHA256 = {
     "math_val.jsonl": "51f486f5817e0890d6d12718afe7f50489f28c8626777a0e3c5add9c2c014a32",
     "code_val.jsonl": "2d8b9a099ac3cee47d71c8ca27f4958eeafb34da17b54eccdc84289b9f9909e1",
 }
+ARENA_RESULT_SCOPE = "completed_mini_arena_development_launch"
 SUBSETS = {
     "math/arithmetic": 200, "math/gsm8k_easy": 147,
     "code/python_math": 200, "code/mbpp_easy": 91,
@@ -775,7 +776,7 @@ def _seed_metadata(base, origin, checkpoint, path):
     return _pinned_receipt(path, checkpoint["metadata_sha256"], kind="seed metadata")
 
 
-def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache):
+def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache, *, arena_trace=None):
     """Follow a pinned native fork to the PT checkpoint that actually initialized its weights."""
     from .release import SEAL_SHA256
 
@@ -783,7 +784,9 @@ def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache
     attempt = _artifact_object(base, origin, "attempt")
     plan = attempt["plan"]
     action = result.get("action")
-    require(result.get("schema_version") == 1 and result.get("scope") == "completed_explicit_experiment_launch"
+    arena = arena_trace is not None
+    scope = ARENA_RESULT_SCOPE if arena else "completed_explicit_experiment_launch"
+    require(result.get("schema_version") == 1 and result.get("scope") == scope
             and action in ("train", "sft", "rl") and result.get("source_revision") == revision
             and result.get("lock_sha256") == SEAL_SHA256 and type(result.get("seed")) is int and result["seed"] == seed
             and attempt.get("scope") == "attempt_not_completion_evidence"
@@ -793,6 +796,10 @@ def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache
                     "cache_dir", "lock_sha256", "candidate", "seed", "layout", "model_config"))
             and all(plan.get(k) == protocol[k] for k in ("tokenizer_sha256", "token_bytes_sha256")),
             f"paired seed origin does not bind a completed native launch and attempt for seed {seed}")
+    if arena:
+        require(action in ("train", "rl") and isinstance(plan.get("mini"), dict) and result.get("mini") == plan["mini"],
+                "arena seed origin does not bind the planned training view")
+        arena_trace.append((plan, result))
     records = result["checkpoints"]
     require([row["checkpoint_id"].split(":")[0] for row in records] == {
                 "train": ["base", "sft"], "sft": ["sft"], "rl": ["rl"]}[action]
@@ -800,6 +807,10 @@ def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache
             and sum(all(row.get(k) == checkpoint[k] for k in _CHECKPOINT_PINS) for row in records) == 1
             and meta.get("model_config") == plan["model_config"],
             "paired seed origin does not bind the scored checkpoint and metadata")
+    if arena:
+        record = next(row for row in records if row["checkpoint_id"] == checkpoint["checkpoint_id"])
+        require(checkpoint["model_file_identity"] == record["model_file_identity"],
+                "arena scoring origin does not bind the completed weights")
     ledger = _seed_ledger(meta, checkpoint["checkpoint_id"])
     stages = plan.get("stages", [])
     require(action == "rl" or [stage.get("checkpoint_id") for stage in stages] ==
@@ -831,17 +842,22 @@ def _native_seed(base, origin, checkpoint, meta, seed, revision, protocol, cache
     parent_meta = _seed_metadata(base, parent_origin, parent, Path(parent["metadata_file"]))
     require(_seed_ledger(parent_meta, parent["checkpoint_id"]) == ledger[:-1],
             "paired fork metadata differs from its pinned parent lineage")
-    return _native_seed(base, parent_origin, parent, parent_meta, seed, revision, protocol, cache)
+    return _native_seed(base, parent_origin, parent, parent_meta, seed, revision, protocol, cache, arena_trace=arena_trace)
 
 
-def _arm_seed(base, entry, arm, meta, seed, revision, cache):
+def _arm_seed(base, entry, arm, meta, seed, revision, cache, *, arena=False):
     if "origin" not in entry:
+        require(not arena, "arena comparisons require pinned training origins")
         require(arm["checkpoint_id"].startswith("base:"), "multi-seed scores for derived checkpoints require a pinned native origin")
         return {"seed": seed, "basis": "fresh_pt_checkpoint_metadata",
                 "initialization_checkpoint": _fresh_seed(meta, arm, seed)}
     origin = entry["origin"]
+    cache = {} if cache is None else cache
+    arena_trace = [] if arena else None
     initialization = _native_seed(base, origin, arm, meta, seed, revision, arm["source_and_tokenizer"],
-                                  cache if cache is not None else {})
+                                  cache, arena_trace=arena_trace)
+    if arena:
+        cache["arena", arm["checkpoint_id"]] = arena_trace
     return {"seed": seed, "basis": "completed_native_training_ancestry",
             "receipt_sha256": origin["receipt_sha256"], "attempt_sha256": origin["attempt_sha256"],
             "initialization_checkpoint": initialization}
@@ -852,7 +868,7 @@ def _checkpoint_pair(model, metadata, step):
             and model.is_file() and model.resolve().parent == metadata.resolve().parent)
 
 
-def _arm(base, entry, panel, revision, *, seed=None, origin_cache=None):
+def _arm(base, entry, panel, revision, *, seed=None, origin_cache=None, arena=False):
     ident = entry.get("checkpoint_id")
     require(checkpoint_id(ident), "expected an explicit stage:tag:step")
     _layout(entry["layout"])
@@ -888,8 +904,10 @@ def _arm(base, entry, panel, revision, *, seed=None, origin_cache=None):
         **({"strata_bindings": launch["strata_bindings"]} if "strata_bindings" in launch else {}),
         "lineage_flops": flops, "meter": summary["summary"]["inference_tokens_per_problem"],
     }
+    if arena:
+        arm["model_file_identity"] = [launch["before"]["checkpoint"][key] for key in _FILE_IDENTITY_FIELDS]
     if seed is not None:
-        arm["training_seed_binding"] = _arm_seed(base, entry, arm, meta, seed, revision, origin_cache)
+        arm["training_seed_binding"] = _arm_seed(base, entry, arm, meta, seed, revision, origin_cache, arena=arena)
     return arm, rows
 
 
@@ -993,6 +1011,43 @@ def _diagnoses(path, panel_sha256, arms, source_revision, opponents):
             "diagnosis_sha256": index_sha256}
 
 
+def _arena_pair_controls(reference, candidate, cache):
+    from scripts.mini_arena_cost import arena_window_controls_match
+
+    ref_stage = reference["checkpoint_id"].split(":", 1)[0]
+    child_stage = candidate["checkpoint_id"].split(":", 1)[0]
+    require((ref_stage, child_stage) in (("sft", "sft"), ("rl", "rl"), ("sft", "rl")),
+            "arena scoring compares SFT, terminal RL, or a child against its own SFT parent")
+    left, right = (cache["arena", arm["checkpoint_id"]] for arm in (reference, candidate))
+    if ref_stage == "sft" and child_stage == "rl":
+        parent = right[0][0]["parent"]
+        require(all(parent[key] == reference[key] for key in (*_CHECKPOINT_PINS, "model_file_identity")),
+                "arena RL gain must use the exact SFT parent")
+        return
+
+    by_candidate = {trace[0][0]["candidate"]: trace for trace in (left, right)}
+    if len(by_candidate) == 1 or "C10" not in by_candidate:
+        return
+    require("C0" in by_candidate, "C10 architecture effects require an all-global C0 control")
+    c10, c0 = by_candidate["C10"], by_candidate["C0"]
+
+    def resource(result):
+        return {"layout": result["runtime_layout"], "fa3_kernel_sha256": result.get("fa3_kernel_sha256")}
+
+    def rl_resource(trace):
+        plan, result = trace[0]
+        launch = plan["rl_launch"]
+        return resource(result) | {"source_fingerprints": launch["data_fingerprints"],
+                                   "requested_tokens_by_domain": launch["budget"]}
+
+    (train_c10, result_c10), (train_c0, result_c0) = c10[-1], c0[-1]
+    require(arena_window_controls_match(
+        train_c10, train_c0, c10_train=resource(result_c10), c0_train=resource(result_c0),
+        c10_rl=rl_resource(c10) if child_stage == "rl" else None,
+        c0_rl=rl_resource(c0) if child_stage == "rl" else None,
+    ), "C10 comparison needs matched native FA3 C0 training and RL controls")
+
+
 def _paired(args):
     from . import strata
 
@@ -1003,8 +1058,11 @@ def _paired(args):
     config = read_object(args.pairs)
     require(config.get("schema_version") == 1 and text(config.get("source_revision"))
             and config.get("panel_sha256") == panel["panel_sha256"], "invalid or mismatched paired-eval input")
+    arena = config.get("arena", False)
+    require(type(arena) is bool and (not arena or args.panel == "development"), "arena comparisons are development only")
     seeds = config["paired_seeds"]
-    require(isinstance(seeds, list) and seeds and all(type(s) is int and s in (42, 137, 271) for s in seeds)
+    require(isinstance(seeds, list) and seeds and
+            all(type(s) is int and (-(2**63) <= s < 2**64 if arena else s in (42, 137, 271)) for s in seeds)
             and len(set(seeds)) == len(seeds), "declare unique planned paired seeds")
     raw = config["pairs"]
     require([row["seed"] for row in raw] == seeds and all(type(row["seed"]) is int for row in raw),
@@ -1018,7 +1076,7 @@ def _paired(args):
         require(plan["pairs"] == declared_pairs and plan["contrast_id"] == config.get("contrast_id"),
                 "paired contrast or arm orientation differs from the strata prerun")
     unpaired = [pair for pair in raw if pair.get("reference") is None]
-    require(not unpaired or (len(raw) == 1 and seeds == [42] and args.panel != "audit"),
+    require(not unpaired or (not arena and len(raw) == 1 and seeds == [42] and args.panel != "audit"),
             "unpaired result allowed only for a single seed-42 fallback or acceptance evaluation")
     require(args.panel != "audit" or seeds == [42], "audit is only for the frozen seed-42 pair")
     if args.panel == "audit":
@@ -1049,10 +1107,13 @@ def _paired(args):
             arms[candidate["checkpoint_id"]] = (candidate, b)
             by_seed.append({"seed": pair["seed"], "reference": None, "candidate": candidate, "macro_delta": None})
             continue
-        seed = pair["seed"] if len(seeds) > 1 else None
-        ref, a = _arm(args.pairs.parent, reference, panel, config["source_revision"], seed=seed, origin_cache=origin_cache)
+        seed = pair["seed"] if arena or len(seeds) > 1 else None
+        ref, a = _arm(args.pairs.parent, reference, panel, config["source_revision"], seed=seed,
+                      origin_cache=origin_cache, arena=arena)
         candidate, b = _arm(args.pairs.parent, pair["candidate"], panel, config["source_revision"],
-                            seed=seed, origin_cache=origin_cache)
+                            seed=seed, origin_cache=origin_cache, arena=arena)
+        if arena:
+            _arena_pair_controls(ref, candidate, origin_cache)
         require(ref["checkpoint_id"] != candidate["checkpoint_id"], "a paired control must be distinct")
         for arm, rows in ((ref, a), (candidate, b)):
             if args.panel == "audit":
@@ -1118,7 +1179,7 @@ def _paired(args):
     families = {f: {"delta": sum(r["families"][f] for r in by_seed) / len(seeds),
                     "item_interval_95": intervals["families"][f]} for f in ("math", "code")}
     seed_provenance = "single_pair"
-    if len(seeds) > 1:
+    if arena or len(seeds) > 1:
         native = all(arm["training_seed_binding"]["basis"] == "completed_native_training_ancestry"
                      for arm, _ in arms.values())
         seed_provenance = "verified_native_ancestry" if native else "standalone_metadata_diagnostic"
