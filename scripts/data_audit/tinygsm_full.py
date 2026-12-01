@@ -210,7 +210,7 @@ def quality(document, *, quantities=False, events=False, residual=False):
     if program != response.removeprefix('```python\n').removesuffix('\n```'):
         return 'extraction_scope', 'unresolved'
     if not keep_consistent_headcounts(document, None):
-        return 'headcount_premise', 'reject'
+        return 'class_partition_premise', 'reject'
     if ' gives away ' in q and (m := _GIFT.fullmatch(q)) and int(m['given']) > int(m['total']):
         return 'stock_premise', 'reject'
     if (fmt := classify_reference_format(q, response)) != NumericProof.UNKNOWN:
@@ -245,7 +245,8 @@ def quality(document, *, quantities=False, events=False, residual=False):
     elif target := _oracle(q):
         expected, headcount = target
         if headcount and expected.denominator != 1:
-            return 'headcount_premise', 'reject'
+            # This oracle asks for a subgroup in one actual class, not a ratio or average.
+            return 'class_ratio_premise', 'reject'
         reason = 'scalar_oracle'
     elif ' parts ' in q and (m := _RATIO.fullmatch(q)):
         reason, expected = 'same_unit_ratio', _ratio_expected(m)
@@ -255,7 +256,7 @@ def quality(document, *, quantities=False, events=False, residual=False):
     elif (contract := _further_contract(q)) and contract[0] == 'salary':
         reason, expected = 'first_year_salary', contract[1]
     elif contract and contract[0] == 'headcount' and contract[1].denominator != 1:
-        return 'headcount_premise', 'reject'
+        return 'affine_student_count_premise', 'reject'
     elif contract and contract[0] == 'sales':
         if (outcome := bounded_reference(response)) is not None:
             actual = outcome[0]

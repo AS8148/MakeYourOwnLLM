@@ -1,10 +1,14 @@
 """Close remaining small, valid-domain MBPP witnesses without evaluating references."""
+from collections import Counter
 import ast
 import re
 
 from approved_catalog_contracts import _FENCE, _MARKER, _body, _single_function
-from approved_mbpp_affirmative import full_fixture_agreement
+from approved_mbpp_affirmative import _UNBOUND_PARALLELOGRAM, full_fixture_agreement
 from approved_mbpp_full_contracts import full_contradiction, keep_reference, shape, signature
+from v28_positive_contracts import FAILED, assertion, parsed
+
+_RIGHT_LIST_ROTATION = 'rotate a given list by specified number of items to the right direction'
 
 _EXTRA = {
     'find the maximum element in a sorted and rotated array': ('rotation_loses_duplicate_plateau', 3, '', 'x,lo,hi', '''
@@ -77,6 +81,52 @@ return count
 _EXTRA = {p:(lab,n,_body(module),shape(args,body)) for p,(lab,n,module,args,body) in _EXTRA.items()}
 
 
+def _product_factors(value):
+    match value:
+        case ast.BinOp(left=left, op=ast.Mult(), right=right):
+            yield from _product_factors(left)
+            yield from _product_factors(right)
+        case ast.Name(id=name):
+            yield name
+        case ast.Constant(value=2):
+            yield 2
+        case _:
+            yield None
+
+
+def _perimeter_uses_product(fn, params):
+    match fn.body:
+        case [ast.Return(value=value)]:
+            pass
+        case [ast.Assign(targets=[ast.Name(id=target)], value=value), ast.Return(value=ast.Name(id=result))] if target == result:
+            pass
+        case _:
+            return False
+    return Counter(_product_factors(value)) == Counter((*params, 2))
+
+
+def _fixture_contradiction(source, raw_test, *, rotation):
+    try:
+        ref = _single_function(parsed(source))
+        tests = parsed(raw_test).body
+        if not ref or len(tests) != 1 or not isinstance(tests[0], ast.Assert) or tests[0].msg is not None:
+            return None
+        fn, params = ref
+        name, args, output = assertion(tests[0])
+        if name != fn.name or len(args) != len(params):
+            return None
+        if rotation:
+            if (len(args) in (2, 3) and isinstance(items := args[0], list) and isinstance(output, list)
+                    and all(type(offset) is int for offset in args[1:])
+                    and (len(items) != len(output) or Counter(items) != Counter(output))):
+                return 'right_list_rotation_changes_elements'
+        elif len(args) == 2 and _perimeter_uses_product(fn, params):
+            return 'parallelogram_perimeter_uses_product'
+    except FAILED:
+        return None
+    return None
+
+
 def normal_contradiction(document):
     return full_contradiction(document) or _additional_contradiction(document)
 
@@ -84,9 +134,17 @@ def normal_contradiction(document):
 def _additional_contradiction(document):
     user,response=(m['content'] for m in document['messages'])
     prompt,marker,raw_test=user.partition(_MARKER)
-    if (not marker or not (match:=re.fullmatch(r'Write a (?:python )?function to (.+)\.',prompt,re.I))
-            or (case:=_EXTRA.get(match[1].lower())) is None or (src:=re.fullmatch(_FENCE,response,re.S)) is None):
+    if not marker or not (match:=re.fullmatch(r'Write a (?:python )?function to (.+)\.',prompt,re.I)):
         return None
+    intent = match[1].lower()
+    case = _EXTRA.get(intent)
+    rotation = intent == _RIGHT_LIST_ROTATION
+    if case is None and not rotation and not _UNBOUND_PARALLELOGRAM.fullmatch(prompt):
+        return None
+    if (src:=re.fullmatch(_FENCE,response,re.S)) is None:
+        return None
+    if case is None:
+        return _fixture_contradiction(src[1], raw_test, rotation=rotation)
     tag,n,module,expected=case
     try:
         ref=_single_function(ast.parse(src[1]),module=module)

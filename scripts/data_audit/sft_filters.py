@@ -3,6 +3,7 @@
 import ast
 from ipaddress import IPv4Address
 import re
+from symtable import symtable
 
 from scripts.data_audit.mbpp_boundary import has_boundary_defect
 from scripts.data_audit.mbpp_coordinates import has_coordinate_defect
@@ -38,29 +39,114 @@ def keep_magicoder_python(document, _record):
             or _substantive_python(response) or bool(_PORT_REQUEST.search(prompt)))
 
 
-_EULER_LAMINAE_ATTRIBUTION = re.compile(r"\binspired by project euler problem [1-9][0-9]{0,4}\b")
-_LAMINAE_DEFINITION = re.compile(r"^def count_square_laminae\(", re.MULTILINE)
-_PALINDROME_DEFINITION = re.compile(r"^def is_palindrome\(", re.MULTILINE)
+# Project Euler 173 asks for one fixed instance, not a function of an arbitrary tile limit.
+_LAMINAE_COUNT = (
+    r"(?:how many (?:different |distinct )?square laminae (?:can|could) be formed"
+    r"|(?:count|(?:find|determine|return|calculate) the number of) "
+    r"(?:different |distinct )?square laminae)"
+)
+_EULER_173_LIMIT = r"(?:using|with) (?:up to|at most|no more than) (?:one million|1(?:[, _]?000){2}) (?:square )?tiles"
+_EULER_173_QUESTION = re.compile(
+    rf"(?:^|[.!?:]\s+)(?:{_EULER_173_LIMIT},?\s+{_LAMINAE_COUNT}"
+    rf"|{_LAMINAE_COUNT}[^.!?]*\b{_EULER_173_LIMIT})\b",
+    re.MULTILINE,
+)
+_LAMINAE_TASK = re.compile(_LAMINAE_COUNT)
+_EULER_173_SOURCE = re.compile(r"\bproject euler (?:problem )?#?173\b|\bprojecteuler\.net/problem=173\b")
+
+# LeetCode 234: require the head-to-boolean task plus attribution or both canonical examples.
+_LINKED_LIST_PALINDROME = re.compile(
+    r"\b(?:if|whether) (?:an? |the )?(?:given )?(?:singly[- ])?linked list is (?:a palindrome|palindromic)\b"
+    r"|\bhead of (?:an? |the )?singly[- ]linked list\b[^.!?]{0,100}"
+    r"\breturn true if it is a palindrome or false otherwise\b"
+)
+_BOOLEAN_RESULT = re.compile(r"\breturns?\s+(?:a |either )?`?(?:bool(?:ean)?|true|false)\b")
+_LEETCODE_234_SOURCE = re.compile(
+    r"\bspecific leetcode problem\b|\bleetcode (?:problem )?#?234\b"
+    r"|\bleetcode\.com/problems/palindrome-linked-list\b"
+)
+_LEETCODE_234_EXAMPLES = tuple(
+    re.compile(rf"\[\s*{values}\s*\][^[]{{0,80}}?\b{result}\b")
+    for values, result in ((r"1,\s*2,\s*2,\s*1", "true"), (r"1,\s*2", "false"))
+)
+
+# LeetCode 387 and 929: examples provide evidence only together with the output contract.
+_FIRST_UNIQUE_INDEX = re.compile(
+    r"\bindex of the first (?:unique|non[- ]repeating) character\b"
+    r"|\bindex of (?:the )?first character that (?:appears|occurs) (?:only )?once\b"
+)
+_NO_UNIQUE_INDEX = re.compile(r"\breturn\s+`?-1\b|\bor\s+`?-1 if\b")
+_FIRST_UNIQUE_EXAMPLES = tuple(
+    re.compile(
+        rf"""["']{value}["'][^.?!]{{0,100}}?(?:\b(?:index|output(?: should be)?)\s*:?|[-=]>)\s*`?{result}\b"""
+    )
+    for value, result in (("leetcode", 0), ("loveleetcode", 2))
+)
+_UNIQUE_EMAIL_COUNT = re.compile(
+    r"\b(?:number of|count(?: of)?) (?:unique|different|distinct)(?:,? formatted)? (?:e-?mail )?addresses\b"
+)
+_EMAIL_PLUS_RULE = re.compile(
+    r"\b(?:ignore|discard|drop|remove)\b[^.\n]{0,60}\bafter\b[^.\n]{0,28}\+"
+    r"|\bafter the (?:first )?plus sign\b[^.\n]{0,35}\b(?:ignored|discarded|dropped|removed)\b"
+)
+_EMAIL_DOT_RULE = re.compile(r"\b(?:remove|strip|ignore|without)\b[^.\n]{0,40}\b(?:dots|periods)\b")
+_LEETCODE_929_EXAMPLE = re.compile(
+    r"""\[\s*["']test\.email\+alex@leetcode\.com["']\s*,\s*"""
+    r"""["']test\.e\.mail\+bob\.cathy@leetcode\.com["']\s*,\s*"""
+    r"""["']testemail\+david@lee\.tcode\.com["']\s*\]"""
+)
+
+
+def _reproduces_magicoder_benchmark(prompt):
+    if "square laminae" in prompt and _EULER_173_QUESTION.search(prompt):
+        return True
+    if ("linked list" in prompt and "palindrom" in prompt
+            and _LINKED_LIST_PALINDROME.search(prompt) and _BOOLEAN_RESULT.search(prompt)):
+        if _LEETCODE_234_SOURCE.search(prompt) or all(example.search(prompt) for example in _LEETCODE_234_EXAMPLES):
+            return True
+    if "loveleetcode" in prompt and _FIRST_UNIQUE_INDEX.search(prompt) and _NO_UNIQUE_INDEX.search(prompt):
+        if all(example.search(prompt) for example in _FIRST_UNIQUE_EXAMPLES):
+            return True
+    return (
+        "testemail+david@lee.tcode.com" in prompt and _LEETCODE_929_EXAMPLE.search(prompt) is not None
+        and _UNIQUE_EMAIL_COUNT.search(prompt) is not None
+        and _EMAIL_PLUS_RULE.search(prompt) is not None and _EMAIL_DOT_RULE.search(prompt) is not None
+    )
+
+
+def _laminae_uses_unbound_sqrt(response):
+    # The independently defective adaptation calls bare sqrt without binding it anywhere.
+    if "sqrt" not in response:
+        return False
+    source = response
+    if "```" in response:
+        source = "\n".join(
+            body for tag, body in _FENCE.findall(response) if not tag.strip() or tag.strip().casefold() in _PYTHON
+        )
+    try:
+        module = symtable(source, "<Magicoder response>", "exec")
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+    if any(
+        symbol.get_name() == "sqrt" and (symbol.is_assigned() or symbol.is_imported() or symbol.is_declared_global())
+        for symbol in module.get_symbols()
+    ):
+        return False
+    return any(
+        symbol.get_name() == "sqrt" and symbol.is_global() and symbol.is_referenced()
+        for child in module.get_children() for symbol in child.get_symbols()
+    )
 
 
 def keep_magicoder_python_v2(document, record):
-    """Also hold explicitly attributed benchmark-derived tasks in two complete contracts."""
+    """Hold reproduced benchmark questions and independently defective laminae code."""
     user, assistant = document["messages"]
     prompt = user["content"].casefold()
-    definition = None
-    if ("project euler" in prompt and _EULER_LAMINAE_ATTRIBUTION.search(prompt)
-            and "square lamina" in prompt and "how many different square laminae can be formed" in prompt
-            and "using up to a given number of tiles" in prompt):
-        # This parameterized adaptation names its source but is not the original fixed-input prompt.
-        definition = _LAMINAE_DEFINITION
-    elif ("for a specific leetcode problem" in prompt
-            and "determine if a given singly-linked list is a palindrome" in prompt
-            and "returns a boolean indicating whether the linked list is a palindrome" in prompt):
-        definition = _PALINDROME_DEFINITION
-    if definition is not None and any(
-        tag.strip().casefold() in _PYTHON and definition.search(body)
-        for tag, body in _FENCE.findall(assistant["content"])
-    ):
+    if _reproduces_magicoder_benchmark(prompt):
+        return False
+    if ("square laminae" in prompt
+            and _EULER_173_SOURCE.search(prompt) and _LAMINAE_TASK.search(prompt)
+            and _laminae_uses_unbound_sqrt(assistant["content"])):
         return False
     return keep_magicoder_python(document, record)
 

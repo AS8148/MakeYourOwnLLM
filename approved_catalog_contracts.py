@@ -194,7 +194,6 @@ def magicoder_bounded_disagreement(document):
         if len(means) != 1:
             return None
         discrepancies = []
-        seen = set()
         for line in prompt['examples'].splitlines():
             if (m := _CASE.fullmatch(line)) is None:
                 return None
@@ -207,14 +206,11 @@ def magicoder_bounded_disagreement(document):
                    or any(type(x) is not int or abs(x) > 10**7 for x in xs)
                    for xs, length in zip(args, lengths, strict=True)):
                 return None
-            seen.add(tuple(map(tuple, args)))
             values = args[means[0]]
             expected, obtained = Fraction(m['out']), Fraction(sum(values), len(values))
-            if not low <= expected <= high:
-                return None
-            if not low <= obtained <= high:
+            if expected != obtained or not low <= obtained <= high:
                 discrepancies.append((args, str(expected), str(obtained)))
-        return tuple(discrepancies) if len(seen) >= 2 and discrepancies else None
+        return tuple(discrepancies) if discrepancies else None
     except (SyntaxError, ValueError, RecursionError):
         return None
 

@@ -10,42 +10,71 @@ from scripts.data_audit.sft_filters import keep_magicoder_python_v2
 _MONEY = r'[0-9]{1,6}(?:\.[0-9]{1,2})?'
 _COUNT = r'[1-9][0-9]{0,3}'
 _ITEM = r'[a-zA-Z]+(?:[- ][a-zA-Z]+){0,2}'
+_TIMES_X = r'(?: *\* *)?x'
 _FOBAR = rf'\s+If we know the answer to the above question is (?P<total>{_MONEY}), what is the value of unknown variable x\?'
 _PRICE = re.compile(rf'(?P<name>[A-Z][a-z]+) buys (?P<n>{_COUNT}) (?P<item>{_ITEM}) that cost \$x each\.\s+(?P<pronoun>He|She) also buys \$(?P<fixed>{_MONEY}) in (?P<other>{_ITEM})\.\s+How much does (?P=pronoun) spend\?' + _FOBAR, re.I)
 _TWO_PRICES = re.compile(rf'(?P<name>[A-Z][a-z]+) is going (?:food|grocery) shopping\. If (?P<pronoun>he|she) buys (?P<k>{_COUNT}) (?P<other>{_ITEM}) for \$(?P<price>{_MONEY}) each and (?P<n>{_COUNT}) (?P<item>{_ITEM}) for \$x each, how much does (?P=pronoun) spend\?' + _FOBAR, re.I)
 
 
+def _purchase_sum(unit_cost, claim):
+    return (rf'(?:{unit_cost} \+ \$(?P<fixed_{claim}_last>{_MONEY})'
+            rf'|\$(?P<fixed_{claim}_first>{_MONEY}) \+ {unit_cost})')
+
+
 def price_contract(prompt, answer):
     """Verify two closed purchase templates and each displayed arithmetic claim."""
-    if '$x' not in prompt or not (m := _PRICE.fullmatch(prompt) or _TWO_PRICES.fullmatch(prompt)):
+    if (len(prompt) > 400 or len(answer) > 1400 or '$x' not in prompt
+            or not (m := _PRICE.fullmatch(prompt) or _TWO_PRICES.fullmatch(prompt))):
         return None
     p = m.groupdict()
     n, total = int(p['n']), Fraction(p['total'])
     q = re.escape
+    unit_cost = rf'{n}{_TIMES_X}'
+    name, item, other, pro = q(p['name']), q(p['item']), q(p['other']), p['pronoun']
     if 'fixed' in p:
         fixed = Fraction(p['fixed'])
-        prefix = rf"{q(p['name'])} buys {n} {q(p['item'])} that cost \$x each, so the total cost of the {q(p['item'])} is {n}x dollars\.\s+{p['pronoun']} also buys \${q(p['fixed'])} in {q(p['other'])}\.\s+"
-        prefix += rf"The total amount {p['pronoun']} spends is the sum of the cost of the {q(p['item'])} and the cost of the {q(p['other'])}: {n}x \+ \$(?P<a>{_MONEY})\.\s+"
-        eq = rf'{n}x \+ \$(?P<b>{_MONEY})'
-        middle = f"the total amount {p['pronoun']} spends is"
+        explanation = (
+            rf"{name} buys {n} {item} that cost \$x each, "
+            rf"(?:so the total cost of the {item} is {unit_cost}(?: dollars)?"
+            rf"|which means {pro} spends {unit_cost} dollars on {item})\.\s+"
+            rf"{pro} also buys \${q(p['fixed'])} in {other}\.\s+"
+            rf"The total amount {pro} spends is the sum of (?:the cost of the {item} and the cost of the {other}"
+            rf"|the amount spent on {item} and {other}): ")
     else:
-        fixed = int(p['k']) * Fraction(p['price'])
-        prefix = rf"{q(p['name'])} buys {p['k']} {q(p['other'])} for \${q(p['price'])} each, which means {p['pronoun']} spends {p['k']} \* \${q(p['price'])} = \$(?P<a>{_MONEY}) on {q(p['other'])}\.\s+"
-        prefix += rf"{p['pronoun']} also buys {n} {q(p['item'])} for \$x each, which means {p['pronoun']} spends {n} \* \$x = \${n}x on {q(p['item'])}\.\s+"
-        prefix += rf"The total amount {p['pronoun']} spends is the sum of the amount spent on {q(p['other'])} and the amount spent on {q(p['item'])}: \$(?P<b>{_MONEY}) \+ \${n}x\.\s+"
-        eq = rf'\$(?P<c>{_MONEY}) \+ \${n}x'
-        middle = 'the total amount spent is'
-    joint = re.fullmatch(prefix + rf'We are given that {middle} \$(?P<total>{_MONEY}), so we can write: {eq} = \$(?P<echo>{_MONEY})\.\s+'
-        + rf'Subtracting \$(?P<subtract>{_MONEY}) from both sides, we get: \$?{n}x = \$(?P<remaining>{_MONEY})\.\s+'
+        k, price = p['k'], q(p['price'])
+        fixed = int(k) * Fraction(p['price'])
+        product = rf'{k} \* \${price} = \$(?P<fixed_product>{_MONEY})'
+        variable_product = rf'{n} \* \$x = \${unit_cost}'
+        explanation = (
+            rf"{name} buys {k} {other} for \${price} each, "
+            rf"(?:(?:which means|so) {pro} spends {product} on {other}|"
+            rf"so the cost of the {other} is {product.replace('fixed_product', 'fixed_cost')})\.\s+"
+            rf"{pro} also buys {n} {item} for \$x each, "
+            rf"(?:(?:which means|so) {pro} spends {variable_product} on {item}"
+            rf"|so the cost of the {item} is {variable_product})\.\s+"
+            rf"The total amount {pro} spends is the sum of (?:the amount spent on {other} and the amount spent on {item}"
+            rf"|the amount {pro} spends on {other} and the amount {pro} spends on {item}"
+            rf"|the cost of the {other} and the cost of the {item}): ")
+        unit_cost = rf'\${unit_cost}'
+    middle = rf'the total amount (?:{pro} spends|spent) is'
+    equation = _purchase_sum(unit_cost, 'equation')
+    simplified = _purchase_sum(unit_cost, 'simplified')
+    joint = re.fullmatch(
+        explanation + _purchase_sum(unit_cost, 'breakdown') + r'\.\s+'
+        + rf'We are given that {middle} \$(?P<total>{_MONEY}), so we can write: {equation} = \$(?P<echo>{_MONEY})\.\s+'
+        + rf'(?:Simplifying the left side, we get: {simplified} = \$(?P<simplified>{_MONEY})\.\s+)?'
+        + rf'Subtracting \$(?P<fixed_subtracted>{_MONEY}) from both sides, we get: \$?{n}{_TIMES_X} = \$(?P<remaining>{_MONEY})\.\s+'
         + rf'Dividing both sides by \$?{n}, we get: x = \$(?P<solution>{_MONEY})\.\s+The value of x is \$(?P<value>{_MONEY})\.\s+'
         + rf'#### (?P<marker>{_MONEY})\s+The answer is: (?P<label>{_MONEY})\s*', answer, re.I)
     if joint is None or total < fixed:
         return None
-    v = (total - fixed) / n
-    want = dict(a=fixed, b=fixed, total=total, echo=total, subtract=fixed, remaining=total-fixed, solution=v, value=v, marker=v, label=v)
-    if 'fixed' not in p:
-        want['c'] = fixed
-    return (n, str(fixed), str(total), str(v)) if all(Fraction(joint[k]) == x for k, x in want.items()) else None
+    remaining = total - fixed
+    v = remaining / n
+    want = dict(total=total, echo=total, simplified=total, remaining=remaining, solution=v, value=v, marker=v, label=v)
+    for claim, raw in joint.groupdict().items():
+        if raw is not None and Fraction(raw) != (fixed if claim.startswith('fixed_') else want[claim]):
+            return None
+    return n, str(fixed), str(total), str(v)
 
 
 def keep_metamath_price_inverse(document, _record):
@@ -60,6 +89,20 @@ _WORD_OP = {'plus': '+', 'minus': '-', 'times': '*', 'multiplied by': '*', 'divi
 _BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 _REMAINDER = re.compile(r'what is the remainder (?:when ([0-9]+) is divided by ([1-9][0-9]*)|of ([0-9]+) / ([1-9][0-9]*))[?.]?', re.I)
 _REMAINDER_ANSWER = re.compile(r'(?:To find the remainder, we (?:need to divide ([0-9]+) by ([1-9][0-9]*)|can perform the division):?[.]? )?([0-9]+) divided by ([1-9][0-9]*) equals ([0-9]+)(?:,)? with a remainder of ([0-9]+)\.(?: Therefore, the remainder is ([0-9]+)\.)?', re.I)
+_REMAINDER_EXPLAINED = re.compile(
+    r'When ([0-9]+) is divided by ([1-9][0-9]*), the result is ([0-9]+) with a remainder of ([0-9]+)\.'
+    r'(?: This is because ([0-9]+) times ([0-9]+) equals ([0-9]+), and '
+    r'([0-9]+) minus ([0-9]+) equals ([0-9]+), which is the remainder\.)?', re.I)
+_SELF_DIVISION_ANSWER = re.compile(
+    r'([+-]?[0-9]+ */ *[+-]?[0-9]+) is a fraction where the numerator and denominator are equal, '
+    r'making it equal to ([0-9]+)\. Any non-zero number divided by itself equals ([0-9]+)', re.I)
+_MULTIPLICATIVE_IDENTITY = re.compile(
+    rf'Since (?P<one>{_SCALAR.pattern}) equals 1, multiplying it by (?P<factor>{_SCALAR.pattern}) does not change '
+    rf'the value of (?P<unchanged>{_SCALAR.pattern})\. Therefore, the value of the expression '
+    rf'(?P<expression>{_ARITH.pattern}) is simply (?P<out>{_SCALAR.pattern})\. '
+    r'This illustrates the identity property of multiplication, where multiplying any value by 1 leaves the value unchanged',
+    re.I,
+)
 _PARITY = re.compile(r'is ([0-9]+) an odd number or is \1 an even number[?.]?', re.I)
 _PARITY_ANSWER = re.compile(r'([0-9]+) is an (odd|even) number\. This is evident since it ends in ([0-9]), and all numbers ending in 1, 3, 5, 7, or 9 are odd\.', re.I)
 _TRANSLATE = str.maketrans({'−': '-', '×': '*', '÷': '/'})
@@ -98,24 +141,45 @@ def direct_turn(prompt, answer):
     a = ' '.join(answer.translate(_TRANSLATE).split())
     if m := _REMAINDER.fullmatch(q):
         x, y = map(int, (m[1], m[2]) if m[1] is not None else (m[3], m[4]))
-        m = _REMAINDER_ANSWER.fullmatch(a)
-        if m and tuple(map(int, m.groups()[2:6])) == (x, y, *divmod(x, y)) and (m[1] is None or (int(m[1]), int(m[2])) == (x, y)) and (m[7] is None or int(m[7]) == x % y):
-            return ('remainder', x, y, x % y)
+        quotient, remainder = divmod(x, y)
+        if m := _REMAINDER_ANSWER.fullmatch(a):
+            if (tuple(map(int, m.groups()[2:6])) == (x, y, quotient, remainder)
+                    and (m[1] is None or (int(m[1]), int(m[2])) == (x, y))
+                    and (m[7] is None or int(m[7]) == remainder)):
+                return ('remainder', x, y, remainder)
+        elif m := _REMAINDER_EXPLAINED.fullmatch(a):
+            product = y * quotient
+            if (tuple(map(int, m.groups()[:4])) == (x, y, quotient, remainder)
+                    and (m[5] is None or tuple(map(int, m.groups()[4:])) == (y, quotient, product, x, product, remainder))):
+                return ('remainder', x, y, remainder)
         return None
     if m := _PARITY.fullmatch(q):
         x = int(m[1]); want = 'odd' if x % 2 else 'even'
         if (z := _PARITY_ANSWER.fullmatch(a)) and (int(z[1]), z[2].lower(), int(z[3])) == (x, want, x % 10):
             return ('parity', x, want)
         return None
-    q = re.sub(r'^(?:what (?:is|equals)|calculate(?: the equation)?|evaluate|compute|simplify|work out|find the value of)[: ]+', '', q, flags=re.I)
+    q = re.sub(r'^(?:what is(?: the value of(?: the expression)?)?|what equals|calculate(?: the equation)?|'
+               r'evaluate|compute|simplify|work out|find the value of)[: ]+', '', q, flags=re.I)
     q = _symbolic(q.rstrip('?.').strip('`$ ').removesuffix('='))
     if not (expr := _expression(q)) or not expr[2]:
         return None
     a = a.rstrip('.').strip('`$ ')
     end = _expression(a) if _SCALAR.fullmatch(a) else None
-    if end is None and (m := re.fullmatch(rf'(.+?)\s*(?:=|equals|is)\s*({_SCALAR.pattern})',a,re.I)):
+    if end is None and (m := re.fullmatch(rf'(.+?)\s*(?:=|equals|is(?: equal to)?)\s*({_SCALAR.pattern})', a, re.I)):
         src = _expression(_symbolic(m[1]))
         end = _expression(m[2]) if src and src[0] == expr[0] else None
+    if end is None and (m := _SELF_DIVISION_ANSWER.fullmatch(a)):
+        src = _expression(m[1])
+        if src and src[:2] == (expr[0], 1) and int(m[3]) == 1:
+            end = _expression(m[2])
+    if end is None and (m := _MULTIPLICATIVE_IDENTITY.fullmatch(a)):
+        one = _expression(m['one'])
+        factors = _expression(f"({m['one']}) * ({m['factor']})")
+        echo = _expression(m['expression'])
+        unchanged = _expression(m['unchanged'])
+        if (one and one[1] == 1 and factors and echo and factors[0] == echo[0] == expr[0]
+                and unchanged and unchanged[1] == expr[1]):
+            end = _expression(m['out'])
     if end and end[1] == expr[1]:
         return ('arithmetic', q, str(expr[1]))
     return None
