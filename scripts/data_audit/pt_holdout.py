@@ -1128,7 +1128,7 @@ def evaluate(panel_dir, panel_sha256, arm, checkpoint_dir, step, metadata_sha256
             _require(parquet.metadata.num_rows == n, f"panel row count mismatch: {alias}")
         stats = Counter()
         batches = _document_batches(path, n, tokenizer, byte_lengths, length, batch_size, device, stats)
-        bpb = evaluate_bpb(model, batches, (n + batch_size - 1) // batch_size, token_bytes)
+        bpb = evaluate_bpb(model, batches, (n + batch_size - 1) // batch_size, token_bytes, masked_targets=True)
         _require(next(batches, None) is None and stats["rows"] == n and stats["original_bytes"] == entry["utf8_bytes"]
                  and stats["evaluated_bytes"] > 0 and math.isfinite(bpb), f"incomplete BPB evidence: {alias}")
         reports[alias] = {**stats, "bpb": bpb}

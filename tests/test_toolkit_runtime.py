@@ -12,7 +12,7 @@ import torch
 
 from nanochat.gpt import GPT, GPTConfig, Linear
 from scripts.diagnostics.runtime import (
-    _eval_workload, _probe_eval_feasibility, _run_eval_feasibility,
+    _c10_fa3_config, _eval_workload, _probe_eval_feasibility, _run_eval_feasibility,
     _independent_window_attention, _load_runtime_checkpoint, _run, _run_fa3_window, _window_cache_checks,
     MODEL_TREATMENT_FIELDS, causal_pairs, fa3_kernel_identity, probe_model, provision_model, sha256_file,
 )
@@ -428,8 +428,25 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(output_path.read_text(), "old receipt")
             run.assert_not_called()
 
+    def test_fa3_window_exact_registered_graphs(self):
+        from nanochat.gpt import build_model_config
+
+        for width in (192, 384, 768):
+            exact = asdict(build_model_config(aspect_ratio=width // 12, head_dim=width // 6, window_pattern="SSSL"))
+            self.assertEqual(asdict(_c10_fa3_config(exact)), exact)
+            for change in ({"window_pattern": "L"}, {"n_kv_head": 3}, {"n_head": 8},
+                           {"sequence_len": 2048}, {"sequence_len": 1024.0}, {"n_layer": 8},
+                           {"qk_scale": 0.9}, {"n_embd": 256}):
+                with self.subTest(width=width, change=change), self.assertRaisesRegex(ValueError, "exact resolved"):
+                    _c10_fa3_config(exact | change)
+        with self.assertRaisesRegex(ValueError, "exact resolved"):
+            _c10_fa3_config([])
+
     def test_fa3_window_command_refuses_cpu_and_sdpa_without_loading_a_model(self):
         args = argparse.Namespace(world_size=1)
+        with patch("torch.cuda.is_available") as cuda, self.assertRaisesRegex(ValueError, "--microbatch"):
+            _run_fa3_window(argparse.Namespace(world_size=1, microbatch=0))
+        cuda.assert_not_called()
         with patch("torch.cuda.is_available", return_value=False), \
                 self.assertRaisesRegex(ValueError, "requires BF16 CUDA and stock FA3"):
             _run_fa3_window(args)

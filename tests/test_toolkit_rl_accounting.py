@@ -1,6 +1,6 @@
-"""Exercise the observer, writer, and release verifier with synthetic scalars.
+"""Exercise accounting and development qualification without real data, rewards or GPU runs.
 
-The fixtures need no PyTorch, rollouts, optimizer, reward execution, or datasets.
+The native renderer and bounded stock engine tests use synthetic inputs on CPU.
 """
 
 from builtins import open as open_file
@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -318,6 +319,25 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertEqual(unobserved["trajectory_credit"], "not_observed")
         self.assertEqual(unobserved["domains"], {d: dict.fromkeys(accounting.CREDIT_FIELDS) for d in accounting.DOMAINS})
 
+    def test_completed_both_domain_zero_credit_is_preserved_as_full_stream(self):
+        def zero_advantages(records):
+            for row in records:
+                if row[1] in accounting.DOMAINS:
+                    row[11][1] = [0] * len(row[11][1])
+
+        for rank in range(self.WORLD):
+            self.change_rank(zero_advantages, rank=rank)
+        proof = self.verify()
+        self.assertEqual(proof["scope"], accounting.FULL_STREAM_SCOPE)
+        self.assertTrue(proof["selected_checkpoint_is_terminal"])
+        self.assertEqual(proof["remaining_budget_tokens"], {"math": 0, "code": 0})
+        for domain in accounting.DOMAINS:
+            counts = proof["trajectory_credit"]["domains"][domain]
+            self.assertGreater(counts["updates"], 0)
+            self.assertGreater(counts["valid_targets"], 0)
+            self.assertEqual(counts["nonzero_credit_targets"], 0)
+            self.assertEqual(counts["positive_lr_nonzero_credit_targets"], 0)
+
     def test_verified_credit_binds_exact_ledger_and_metadata_in_round_consumer(self):
         # Give math zero centered advantage and run the normal capture and reduction.
         def zero_math_advantages(records):
@@ -621,6 +641,315 @@ class FullRLAccountingTest(unittest.TestCase):
     def test_network_backed_logging_is_not_a_capture_option(self):
         with self.assertRaisesRegex(ValueError, "stock dummy logging"):
             accounting._launch(self.launch | {"stock_run": "wandb"})
+
+
+class DevelopmentRLQualificationTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.base = Path(directory.name)
+        self.launch = {"schema_version": 1, "run_id": "mini-C0-rl", "source_revision": "a" * 40,
+                       "parent_checkpoint_id": "sft:mini-C0-sft:6", "parent_metadata_sha256": "1" * 64,
+                       "tokenizer_sha256": "2" * 64, "output_tag": "mini-C0-rl", "world_size": 1,
+                       "device_type": "cuda", "budget": {"math": 1_000_000, "code": 1_000_000},
+                       "data_fingerprints": {name: "3" * 64 for name in ("gsm8k", "tinygsm", "mbpp")}}
+        self.core = {"launch": self.launch, "course_revision": "b" * 40, "editable_model_sha256": "4" * 64}
+        model = {"official_matmul_parameters": 1_000_000, "windows_left_distance": [1024] * 6,
+                 "config": {"vocab_size": 32768, "n_layer": 6, "n_embd": 384, "n_head": 3,
+                            "n_kv_head": 3, "sequence_len": 1024}}
+        self.extrema = {"gsm8k": {"rows": 40, "min_prompt": 70, "max_prompt": 768},
+                        "tinygsm": {"rows": 40, "min_prompt": 80, "max_prompt": 600},
+                        "mbpp": {"rows": 40, "min_prompt": 90, "max_prompt": 769}}
+        self.launch_pin = accounting._sha(accounting._encode(self.core))
+        self.proof = {"schema_version": 1, "tool": "rl-accounting-preflight", "status": "ok",
+                      "scope": accounting.PREFLIGHT_SCOPE, "run_id": self.launch["run_id"],
+                      "launch_sha256": self.launch_pin, "source_revision": self.launch["source_revision"],
+                      "course_revision": self.core["course_revision"],
+                      "editable_model_sha256": self.core["editable_model_sha256"], "extrema": self.extrema,
+                      "model": model, "inherited_flops": 1_000,
+                      "bound": accounting._upper_bound(self.launch, self.extrema, model, 1_000),
+                      "prompt_handoff": accounting.PROMPT_HANDOFF_SCOPE,
+                      "input_identities": {name: {"train.jsonl": [1, i, 20, 3, 4]}
+                                           for i, name in enumerate(self.extrema, 1)}}
+        self.launch_file, self.preflight_file, self.receipt_file = (self.base / name for name in
+                                                                 ("launch.json", "preflight.json", "receipt.json"))
+        self.write(self.launch_file, self.launch)
+        self.preflight_pin = self.write(self.preflight_file, self.proof)
+
+    @staticmethod
+    def write(path, data):
+        raw = accounting._encode(data)
+        path.write_bytes(raw)
+        return accounting._sha(raw)
+
+    def receipt(self, backend="sdpa"):
+        workload = accounting._runtime_workload(self.launch, self.proof)
+        runtime = {"layout": {"backend": "FA3" if backend == "fa3" else "PyTorch SDPA",
+                              "world_size": 1, "dtype": "torch.bfloat16", "device_type": "cuda",
+                              "batch_size": 256, "device": "Synthetic A100", "torch_version": "2.9.1"},
+                   "device_uuid": "GPU-test", "capability": [8, 0], "total_memory": 40 << 30, "cuda_version": "12.8",
+                   "fa3_kernel_sha256": "5" * 64 if backend == "fa3" else None}
+        return {"schema_version": 1, "tool": "rl-accounting-qualify", "status": "ok",
+                "scope": accounting.QUALIFICATION_SCOPE, "run_id": self.launch["run_id"],
+                "launch_sha256": self.launch_pin, "source_revision": self.launch["source_revision"],
+                "preflight_sha256": self.preflight_pin, "attention_backend": backend, "workload": workload,
+                "runtime": runtime, "parent_file_identity": [1, 2, 500, 3, 4], "resident_optimizer_state_bytes": 300,
+                "rollout": {"observed": accounting._rollout_expected(workload), "seconds": 1,
+                            "peak_allocated_bytes": 3 << 30, "peak_reserved_bytes": 3 << 30},
+                "policy": {"observed": accounting._policy_expected(workload), "seconds": 1,
+                           "peak_allocated_bytes": 5 << 30, "peak_reserved_bytes": 5 << 30}}
+
+    def verify(self, pin, **kwargs):
+        with patch.object(accounting, "_origin", return_value=self.core):
+            return accounting.validate_runtime_qualification(
+                self.receipt_file, receipt_sha256=pin, launch_path=self.launch_file,
+                preflight_path=self.preflight_file, preflight_sha256=self.preflight_pin,
+                **({"attention_backend": "sdpa"} | kwargs))
+
+    def test_engine_final_forward_and_shifted_policy_use_different_context_boundaries(self):
+        for prompt, rollout_fits, policy_fits in [(768, True, True), (769, False, True), (770, False, False)]:
+            with self.subTest(prompt=prompt):
+                self.extrema["mbpp"]["max_prompt"] = prompt
+                shape = accounting._runtime_workload(self.launch, self.proof)
+                self.assertEqual(shape["rollout_rows"], 16 * 16)
+                self.assertEqual(shape["policy_rows"], 32)
+                self.assertEqual(shape["max_prompt_by_domain"], {"math": 768, "code": prompt})
+                self.assertEqual(shape["short_prompt"], prompt - 1)
+                self.assertEqual(shape["ragged_cache_shape"], [6, 256, prompt + 257, 3, 128])
+                self.assertEqual(shape["ragged_kv_bytes"], 2 * 6 * 256 * (prompt + 257) * 3 * 128 * 2)
+                self.assertEqual(shape["final_decode_position"], prompt + 255)
+                self.assertEqual(shape["policy_positions"], prompt + 255)
+                self.assertEqual(shape["policy_fp32_logits_bytes"], 32 * (prompt + 255) * 32768 * 4)
+                self.assertEqual(shape["rollout_within_nominal_context"], rollout_fits)
+                self.assertEqual(shape["policy_within_nominal_context"], policy_fits)
+                self.assertEqual(shape["max_terminal_debit_tokens"]["code"], 999_999 + 256 * (prompt + 256))
+
+    def test_receipt_binds_preflight_workload_and_observed_layout(self):
+        proof = self.receipt()
+        pin = self.write(self.receipt_file, proof)
+        self.assertEqual(self.verify(pin, observed_layout=proof["runtime"]["layout"]), proof)
+        qualified = accounting._capture_origin(self.core, self.proof, self.preflight_pin, proof, pin)
+        self.assertEqual(qualified["runtime_qualification_sha256"], pin)
+        self.assertEqual(qualified["runtime_qualification"], proof)
+        canonical = accounting._capture_origin(self.core, self.proof, self.preflight_pin)
+        self.assertNotIn("runtime_qualification_sha256", canonical)
+        self.assertEqual({k: qualified[k] for k in canonical}, canonical)
+        with self.assertRaisesRegex(ValueError, "backend, dtype, kernel or hardware"):
+            self.verify(pin, observed_layout=proof["runtime"]["layout"] | {"device": "another GPU"})
+        with self.assertRaisesRegex(ValueError, "SHA-256 pin mismatch"):
+            self.verify("0" * 64)
+        self.write(self.preflight_file, self.proof | {"prompt_handoff": "other"})
+        with self.assertRaisesRegex(ValueError, "SHA-256 pin mismatch"):
+            self.verify(pin)
+
+    def test_native_fa3_requires_expected_backend_and_fingerprint(self):
+        proof = self.receipt("fa3")
+        pin = self.write(self.receipt_file, proof)
+        self.assertEqual(self.verify(pin, attention_backend="fa3", observed_fa3_kernel_sha256="5" * 64), proof)
+        with self.assertRaisesRegex(ValueError, "backend, dtype, kernel or hardware"):
+            self.verify(pin)
+        with self.assertRaisesRegex(ValueError, "backend, dtype, kernel or hardware"):
+            self.verify(pin, attention_backend="fa3", observed_fa3_kernel_sha256="6" * 64)
+
+    def test_receipt_rejects_incomplete_probe_even_if_pinned(self):
+        for phase, key, changed in (("rollout", "decode_forwards", 255),
+                                    ("rollout", "max_final_cache_length", 1024),
+                                    ("policy", "shape", [32, 1023]),
+                                    ("policy", "batches", 1)):
+            with self.subTest(phase=phase, key=key):
+                proof = self.receipt()
+                proof[phase]["observed"][key] = changed
+                with self.assertRaisesRegex(ValueError, f"inconsistent development RL {phase}"):
+                    self.verify(self.write(self.receipt_file, proof))
+
+    def test_only_explicit_fixed_both_domain_single_rank_sft_fork_qualifies(self):
+        with self.assertRaisesRegex(ValueError, "explicit --execute"):
+            accounting._qualify(NS(execute=False))
+        for changed in ({"budget": {"math": 1_000_000, "code": 0}}, {"world_size": 2},
+                        {"parent_checkpoint_id": "rl:another:1"}, {"device_type": "cpu"}):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, "positive budgets in both domains"):
+                accounting._runtime_workload(self.launch | changed, self.proof)
+        budget = {"math": 1_100_000, "code": 1_400_000}
+        workload = accounting._runtime_workload(self.launch | {"budget": budget}, self.proof)
+        self.assertEqual(workload["requested_tokens_by_domain"], budget)
+        self.assertEqual(workload["max_terminal_debit_tokens"]["code"], 1_399_999 + 256 * (769 + 256))
+        with self.assertRaisesRegex(ValueError, "native stock prompt preflight"):
+            accounting._runtime_workload(self.launch, self.proof | {"prompt_handoff": None})
+        with self.assertRaisesRegex(ValueError, "pinned built RL artifact identities"):
+            accounting._runtime_workload(self.launch, self.proof | {"input_identities": {}})
+
+    def test_minimally_checks_preflight_file_identity_without_rehashing_prepared_bytes(self):
+        train = self.base / "train.jsonl"
+        train.write_text("pinned train content\n")
+        outputs = [("tinygsm", [(train, "unused dummy digest")])]
+        proof = {"input_identities": {"tinygsm": {train.name: accounting._input_identity(train)}}}
+        with patch.object(accounting, "_prepared_outputs", return_value=outputs), \
+                patch.object(accounting, "sha256_file", side_effect=AssertionError("unexpected full scan")):
+            accounting._check_preflight_inputs(self.base, self.launch, proof)
+            train.write_text("different artifact content length\n")
+            with self.assertRaisesRegex(ValueError, "changed identity"):
+                accounting._check_preflight_inputs(self.base, self.launch, proof)
+
+    def test_shared_extrema_reuse_binds_exact_sources_tokenizer_and_file_identities(self):
+        tokenizer = self.base / "tokenizer/tokenizer.pkl"
+        tokenizer.parent.mkdir()
+        tokenizer.write_bytes(b"pinned tokenizer")
+        prepared = []
+        for name in self.extrema:
+            directory = self.base / "data" / "rl" / name
+            directory.mkdir(parents=True)
+            train = directory / "train.jsonl"
+            train.write_bytes(b"pinned data")
+            files = [("train.jsonl", accounting.sha256_file(train))]
+            manifest = {"spec": {"registry": name}, "pipeline_version": "1.1"}
+            pin_bytes = json.dumps({"spec": manifest["spec"], "version": "1.1", "outputs": files}, sort_keys=True).encode()
+            manifest["fingerprint"] = self.launch["data_fingerprints"][name] = accounting._sha(pin_bytes)
+            manifest["outputs"] = [{"file": file, "content_sha256": pin} for file, pin in files]
+            self.write(directory / "manifest.json", manifest)
+            prepared.append(train)
+        self.launch["tokenizer_sha256"] = accounting.sha256_file(tokenizer)
+        facts = {"extrema": self.extrema, "prompt_handoff": accounting.PROMPT_HANDOFF_SCOPE,
+                 "input_identities": {p.parent.name: {p.name: accounting._input_identity(p)} for p in prepared},
+                 "tokenizer_file_identity": accounting._input_identity(tokenizer), "tokenizer_vocab_size": 32768,
+                 "tiktoken_version": "stub-test"}
+        shared = self.base / "shared-extrema.json"
+
+        def scanned(_base, _launch):
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "")
+            return facts
+
+        with patch.object(accounting, "_origin", return_value=self.core), patch.object(accounting, "_base_dir", return_value=self.base), \
+                patch.object(accounting, "_render_extrema", side_effect=scanned) as scan, \
+                patch.object(accounting, "_read_parent", side_effect=AssertionError("shared extrema must not read a parent")), \
+                patch.object(accounting, "_meta_graph", side_effect=AssertionError("shared extrema has no model")):
+            receipt = accounting._extrema(NS(command="rl-accounting-extrema", run_id="shared", launch=self.launch_file))
+            scan.assert_called_once_with(self.base, self.launch)
+        receipt_pin = self.write(shared, receipt)
+        args = NS(command="rl-accounting-preflight", run_id=self.launch["run_id"], launch=self.launch_file,
+                  extrema=shared, extrema_sha256=receipt_pin)
+        path_open = Path.open
+
+        def open_without_payloads(path, *pos, **kwargs):
+            if path in prepared or path == tokenizer:
+                self.fail(f"reusing shared extrema opened payload: {path}")
+            return path_open(path, *pos, **kwargs)
+
+        def preflight(core):
+            with patch.object(accounting, "_origin", return_value=core):
+                self.write(self.launch_file, core["launch"])
+                return accounting._preflight(NS(**(vars(args) | {"run_id": core["launch"]["run_id"]})))
+
+        with patch.object(accounting, "_base_dir", return_value=self.base), \
+                patch.object(accounting, "_read_parent", return_value=({}, {"train_flops": 1_000})), \
+                patch.object(accounting, "_meta_graph", return_value=self.proof["model"]), \
+                patch.object(accounting, "version", return_value="stub-test"), \
+                patch.object(accounting, "_render_extrema", side_effect=AssertionError("unexpected row scan")), \
+                patch.object(accounting, "sha256_file", side_effect=AssertionError("unexpected payload hash")), \
+                patch.object(Path, "open", open_without_payloads):
+            first = preflight(self.core)
+            other = self.core | {"launch": self.launch | {"run_id": "mini-C1-rl", "parent_checkpoint_id": "sft:mini-C1-sft:6",
+                                                          "output_tag": "mini-C1-rl", "parent_metadata_sha256": "6" * 64}}
+            second = preflight(other)
+            self.assertNotEqual(first["launch_sha256"], second["launch_sha256"])
+            self.assertEqual(first["extrema"], second["extrema"])
+            self.assertEqual(first["extrema_sha256"], second["extrema_sha256"])
+            for drift in (self.core | {"observer_sha256": "8" * 64}, self.core | {"course_revision": "c" * 40},
+                          self.core | {"launch": self.launch | {"tokenizer_sha256": "9" * 64}},
+                          self.core | {"launch": self.launch | {"data_fingerprints": self.launch["data_fingerprints"] | {"gsm8k": "9" * 64}}}):
+                with self.subTest(drift=drift), self.assertRaisesRegex(ValueError, "do not match pinned sources"):
+                    preflight(drift)
+            args.extrema_sha256 = "0" * 64
+            with self.assertRaisesRegex(ValueError, "pin mismatch"):
+                preflight(self.core)
+            args.extrema_sha256 = receipt_pin
+            with patch.object(accounting, "version", return_value="changed"):
+                with self.assertRaisesRegex(ValueError, "tokenizer file or renderer runtime changed"):
+                    preflight(self.core)
+        tokenizer.write_bytes(b"changed tokenizer bytes")
+        with patch.object(accounting, "version", return_value="stub-test"), patch.object(Path, "open", open_without_payloads):
+            with self.assertRaisesRegex(ValueError, "tokenizer file or renderer runtime changed"):
+                accounting._preflight_extrema(args, self.base, self.core)
+        prepared[0].write_bytes(b"changed data bytes")
+        with patch.object(accounting, "version", return_value="stub-test"), patch.object(Path, "open", open_without_payloads):
+            with self.assertRaisesRegex(ValueError, "artifacts changed identity"):
+                accounting._preflight_extrema(args, self.base, self.core)
+        with self.assertRaisesRegex(ValueError, "must be paired"):
+            accounting._preflight_extrema(NS(extrema=shared), self.base, self.core)
+
+    def test_native_extrema_match_stock_problem_and_tokenizer_without_running_tinygsm(self):
+        try:
+            from nanochat import rl
+            from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
+            from tiktoken import Encoding
+        except ModuleNotFoundError as e:
+            self.skipTest(f"native benchmark dependencies unavailable: {e}")
+        vocab = {name: 256 + i for i, name in enumerate(SPECIAL_TOKENS)}
+        encoding = Encoding(name="rl-test-bytes", pat_str=".", mergeable_ranks={bytes([i]): i for i in range(256)},
+                            special_tokens=vocab)
+        tokenizer = RustBPETokenizer(encoding, "<|bos|>")
+        train = self.base / "train.jsonl"
+        train.write_bytes(b'{"question":"abc","answer":"never execute"}\n\n'
+                          + accounting._encode({"question": "x" * 2050, "answer": "never execute"}) + b"\n")
+        tokenizer_path = self.base / "tokenizer/tokenizer.pkl"
+        tokenizer_path.parent.mkdir()
+        tokenizer_path.write_bytes(b"synthetic tokenizer")
+        outputs = [("tinygsm", [(train, accounting.sha256_file(train))])]
+        with patch.object(rl, "execute_code", side_effect=AssertionError("TinyGSM must not execute")), \
+                patch.object(RustBPETokenizer, "from_directory", return_value=tokenizer), \
+                patch.object(accounting, "_check_tokenizer", return_value=tokenizer_path), \
+                patch.object(accounting, "_prepared_outputs", return_value=outputs), \
+                patch.object(rl, "make_problem", wraps=rl.make_problem) as make_problem:
+            facts = accounting._render_extrema(self.base, self.launch)
+        self.assertEqual(facts["extrema"], {"tinygsm": {"rows": 2, "min_prompt": 7, "max_prompt": 2049}})
+        self.assertEqual(facts["input_identities"], {"tinygsm": {"train.jsonl": accounting._input_identity(train)}})
+        self.assertEqual(facts["tokenizer_vocab_size"], len(vocab) + 256)
+        self.assertEqual([call.args[:2] for call in make_problem.call_args_list], [("tinygsm", 0), ("tinygsm", 1)])
+        short = accounting._stock_conversation({"question": "abc", "answer": "equally unrendered"})
+        prefix = [vocab["<|bos|>"], vocab["<|user_start|>"], 97, 98, 99,
+                  vocab["<|user_end|>"], vocab["<|assistant_start|>"]]
+        self.assertEqual(tokenizer.render_for_completion(short), prefix)
+        with patch.object(rl, "make_problem", return_value={"id": "tinygsm/0",
+                          "conversation": accounting._stock_conversation({"question": "changed", "answer": "none"})}):
+            with self.assertRaisesRegex(ValueError, "does not match preflight rendering"):
+                accounting._verify_prompt_handoff("tinygsm", [(0, short, prefix)], tokenizer)
+
+    def test_probe_uses_native_engine_and_forwards_the_last_column_for_all_rows(self):
+        try:
+            import torch
+            from nanochat import engine, rl
+        except ModuleNotFoundError as e:
+            self.skipTest(f"native benchmark dependencies unavailable: {e}")
+
+        class Model(torch.nn.Module):
+            config = NS(n_kv_head=1, n_head=1, n_embd=2, n_layer=1, vocab_size=16)
+
+            def __init__(self):
+                super().__init__()
+                self.forward_history = []
+
+            def get_device(self):
+                return torch.device("cpu")
+
+            def forward(self, ids, *, kv_cache):
+                self.forward_history.append((list(ids.shape), kv_cache.cache_seqlens.tolist()))
+                kv_cache.advance(ids.size(1))
+                return torch.zeros((*ids.shape, self.config.vocab_size))
+
+        model = Model()
+        specials = {f"<|{name}|>": i for i, name in enumerate(
+            ("assistant_end", "python_start", "python_end", "output_start", "output_end"), start=1)}
+        tokenizer = NS(encode_special=specials.__getitem__, get_bos_token_id=lambda: 0)
+        workload = {"long_prompt": 4, "short_prompt": 3, "ragged_cache_shape": [1, 4, 8, 1, 2],
+                    "rollout_rows": 4, "final_decode_position": 6}
+        with patch.multiple(accounting, PROBLEMS=2, SAMPLES=2, MAX_NEW=3), \
+                patch.multiple(rl, NUM_SAMPLES=2, MAX_NEW_TOKENS=3), \
+                patch.object(engine, "COMPUTE_DTYPE", torch.bfloat16), \
+                patch.object(engine, "use_calculator", side_effect=AssertionError("must not execute tool")):
+            observed = accounting._probe_rollout(model, tokenizer, workload, ordinary=6, assistant_end=1)
+            self.assertEqual(observed, accounting._rollout_expected(workload))
+        self.assertEqual(model.forward_history, [([1, 3], [0]), ([1, 4], [0]),
+                                                 ([4, 1], [3, 3, 4, 4]), ([4, 1], [4, 4, 5, 5]),
+                                                 ([4, 1], [5, 5, 6, 6])])
 
 
 if __name__ == "__main__":

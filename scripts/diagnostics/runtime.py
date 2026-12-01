@@ -1191,6 +1191,7 @@ def register(subparsers):
     fa3 = subparsers.add_parser("fa3-window", help="Qualify C10's real short window on stock BF16 CUDA FA3")
     fa3.add_argument("--config", type=Path, required=True, help="JSON object containing the plan's resolved C10 model_config")
     fa3.add_argument("--world-size", type=int, default=1, help="Intended homogeneous launch world size (probe runs on one GPU)")
+    fa3.add_argument("--microbatch", type=int, help="Training sequences per probed rank (default: stock 1, mini 2)")
     fa3.set_defaults(handler=_run_fa3_window)
 
     feasibility = subparsers.add_parser("eval-feasibility", help="Try the fixed 256-row ragged evaluator cache on inert tokens")
@@ -1281,11 +1282,27 @@ def _window_cache_checks(model, ids, *, left, atol, rtol):
     return {"prefill": [prefill], "ordinary_decode": ordinary_checks, "ragged_decode": ragged_checks}
 
 
+def _c10_fa3_config(config):
+    from nanochat.gpt import build_model_config
+
+    width = config.get("n_embd") if isinstance(config, dict) else None
+    if type(width) is int and width in (192, 384, 768):
+        cfg = build_model_config(depth=12, aspect_ratio=width // 12, head_dim=width // 6, max_seq_len=1024,
+                                 n_kv_head=6, window_pattern="SSSL")
+        exact = asdict(cfg)
+        if config == exact and all(type(config[key]) is type(value) for key, value in exact.items()):
+            return cfg
+    raise ValueError("FA3 qualification requires the exact resolved d12×192, d12×384 or d12×768 C10 SSSL config")
+
+
 def _run_fa3_window(args):
     import torch
 
     if args.world_size < 1:
         raise ValueError("--world-size must be positive")
+    train_batch = getattr(args, "microbatch", None)
+    if train_batch is not None and (type(train_batch) is not int or train_batch < 1):
+        raise ValueError("--microbatch must be a positive integer")
     if any(key in os.environ for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE")):
         raise ValueError("Run FA3 qualification outside an existing distributed job")
     if not torch.cuda.is_available():
@@ -1295,16 +1312,13 @@ def _run_fa3_window(args):
     with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), redirect_stdout(sys.stderr):
         from nanochat.common import COMPUTE_DTYPE
         from nanochat.flash_attention import HAS_FA3, USE_FA3
-        from nanochat.gpt import build_model_config
         from .decision import _official_layout
         from scripts.experiment import ROOT, _source_gate
 
         if not HAS_FA3 or not USE_FA3 or COMPUTE_DTYPE != torch.bfloat16:
             raise ValueError("FA3 qualification requires stock BF16 CUDA FA3 from a local kernel; SDPA is not a qualification fallback")
-        cfg = build_model_config(window_pattern="SSSL")
         config = json.loads(args.config.read_text(encoding="utf-8"))
-        if config != asdict(cfg):
-            raise ValueError("FA3 qualification requires the exact resolved d12×768 C10 SSSL config")
+        cfg = _c10_fa3_config(config)
         layout = _official_layout("cuda", args.world_size)
         revision = source_revision()
         if revision is None:
@@ -1317,7 +1331,9 @@ def _run_fa3_window(args):
     if model.window_sizes != [(left, 0), (left, 0), (left, 0), (1024, 0)] * 3:
         raise ValueError("Unexpected C10 local/global window pattern")
     rng = torch.Generator(device=device).manual_seed(42)
-    tokens = torch.randint(cfg.vocab_size, (1, cfg.sequence_len + 1), generator=rng, device=device)
+    if train_batch is None:
+        train_batch = 1 if cfg.n_embd == 768 else 2
+    tokens = torch.randint(cfg.vocab_size, (train_batch, cfg.sequence_len + 1), generator=rng, device=device)
     model.train()
     loss = model(tokens[:, :-1], tokens[:, 1:])
     params = tuple(model.parameters())
@@ -1351,7 +1367,7 @@ def _run_fa3_window(args):
             "fa3_kernel_sha256": kernel_sha256,
             "observations": {"train_loss": loss_value, "missing_gradients": absent,
                              "finite_gradients": all(finite[1:]), "training_positions": cfg.sequence_len,
-                             "training_batch_size": 1, "ragged_batch_size": 2, "distributed_execution": False,
+                             "training_batch_size": train_batch, "ragged_batch_size": 2, "distributed_execution": False,
                              "fields_compared": "Representative logits around the local edge and a sentinel attention edge",
                              "native_attention_edge": edge,
                              "reference": "uncached math SDPA with an independent explicit causal local mask",

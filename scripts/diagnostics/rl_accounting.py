@@ -14,13 +14,19 @@ instructions (for example, idle rows inside generate_multi are not billed per pr
 New captures require a committed observer. A seal can be verified against its
 launch revision's observer blob; a digest from uncommitted observer bytes is
 unconfirmed and is not accepted as full-stream evidence.
+
+The development-only qualification exercises the same CUDA BF16 rollout and
+policy geometry using synthetic tokens, independently of reward or eligibility.
+It loads but never updates the pinned SFT parent or executes dataset programs.
 """
 
 import ast
 from contextlib import ExitStack, redirect_stdout
+from dataclasses import asdict
 from fractions import Fraction
 from functools import lru_cache
 import hashlib
+from importlib.metadata import version
 from itertools import islice
 import json
 import math
@@ -30,9 +36,11 @@ import re
 import runpy
 import subprocess
 import sys
+from time import perf_counter
+from unittest.mock import patch
 
-from .decision import COURSE_REVISION, check_course_files
-from .runtime import sha256_file, source_revision
+from .decision import COURSE_REVISION, _official_layout, _stat_identity, check_course_files
+from .runtime import _checked_identity, fa3_kernel_identity, sha256_file, source_revision
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,6 +68,14 @@ CREDIT_FIELDS = ("updates", "positive_lr_updates", "valid_targets", "nonzero_cre
 ISOLATION = {"scope": "operator_attested_external_isolation", "network_disabled": True,
              "isolated_from_host_and_secrets": True, "pinned_inputs_immutable": True, "verified_by_tool": False}
 PREFLIGHT_SCOPE = "all_built_rl_prompt_extrema_and_meta_graph"
+EXTREMA_SCOPE = "shared_fixed_rl_native_prompt_extrema"
+PROMPT_HANDOFF_SCOPE = "native_stock_make_problem_completion_prefix"
+QUALIFICATION_SCOPE = "development_fixed_rl_native_cuda_runtime"
+_NATIVE_BACKENDS = {"sdpa": "PyTorch SDPA", "fa3": "FA3"}
+_POLICY_PASSES = 2  # first backward and steady-state gradient accumulation
+_EXTREMA_FIELDS = ("extrema", "input_identities", "prompt_handoff", "tokenizer_file_identity",
+                  "tokenizer_vocab_size", "tiktoken_version")
+_OFFLINE_CPU = {"CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1"}
 
 
 def _require(condition, message):
@@ -209,6 +225,25 @@ def _prepared_outputs(base, launch):
         yield name, [(root / file, wanted) for file, wanted in outputs]
 
 
+def _input_identity(path):
+    return list(_checked_identity(path))
+
+
+def _valid_file_identity(identity):
+    return isinstance(identity, list) and len(identity) == 5 and all(_int(n) for n in identity)
+
+
+def _check_preflight_inputs(base, launch, proof):
+    identities = {name: {path.name: _input_identity(path) for path, _ in outputs}
+                  for name, outputs in _prepared_outputs(base, launch)}
+    _require(identities == proof.get("input_identities"),
+             "prepared RL artifacts changed identity since the development preflight")
+    if "tokenizer_file_identity" in proof:
+        _require(_input_identity(base / "tokenizer/tokenizer.pkl") == proof["tokenizer_file_identity"]
+                 and proof["tiktoken_version"] == version("tiktoken"),
+                 "RL tokenizer file or renderer runtime changed since prompt extrema were measured")
+
+
 def _check_tokenizer(base, launch):
     path = base / "tokenizer/tokenizer.pkl"
     _require(sha256_file(path) == launch["tokenizer_sha256"], "RL tokenizer pin mismatch")
@@ -221,41 +256,86 @@ def _check_data(base, launch):
             _require(sha256_file(path) == wanted, f"RL prepared input pin mismatch: {name}/{path.name}")
 
 
-def _render_extrema(base, launch, config):
-    # Deliberately no ProblemStream/make_problem: TinyGSM eligibility executes programs.
-    # Every built train row is a superset of those the stock loop may actually use.
+def _stock_conversation(row):
+    if "messages" in row:
+        return row
+    return {"messages": [{"role": "user", "content": row["question"]},
+                         {"role": "assistant", "content": row["answer"]}]}
+
+
+def _verify_prompt_handoff(name, witnesses, tokenizer):
+    from nanochat import rl
+
+    # make_problem hands the indexed conversation to the stock renderer unless
+    # it rejects eligibility. For TinyGSM, supply a numeric eligibility result
+    # to check that handoff without ever entering python_math_reference.
+    with ExitStack() as stack:
+        if name == "tinygsm":
+            stack.enter_context(patch.object(rl, "python_math_reference", lambda _conversation: 0.0))
+        for i, conversation, prompt in witnesses:
+            problem = rl.make_problem(name, i, conversation)
+            if problem is None and name != "tinygsm":
+                continue  # rejected rows still belong to the conservative extrema
+            _require(problem is not None and problem["id"] == f"{name}/{i}"
+                     and tokenizer.render_for_completion(problem["conversation"]) == prompt,
+                     f"native RL problem prompt does not match preflight rendering: {name}/{i}")
+
+
+def _render_extrema(base, launch):
+    # Every built train row is a superset of those that the fixed seeded streams
+    # can admit. Never instantiate ProblemStream or execute a TinyGSM reference.
     from nanochat.tokenizer import RustBPETokenizer
 
+    tokenizer_path = base / "tokenizer/tokenizer.pkl"
+    tokenizer_identity = _input_identity(tokenizer_path)
     tokenizer = RustBPETokenizer.from_directory(_check_tokenizer(base, launch).parent)
-    _require(tokenizer.get_vocab_size() == config["vocab_size"], "pinned tokenizer and parent model vocabulary differ")
-    extrema = {}
+    extrema, identities = {}, {}
     for name, outputs in _prepared_outputs(base, launch):
         (train, wanted), *other = outputs
-        least, most, rows = None, 0, 0
+        least = most = None
+        rows = 0
+        train_identity = _input_identity(train)
+        identities[name] = {train.name: train_identity}
         hashed = hashlib.sha256()
         with train.open("rb") as stream:
+            _require(list(_stat_identity(os.fstat(stream.fileno()))) == train_identity,
+                     f"RL prepared input changed while opening: {train}")
             for raw in stream:
                 hashed.update(raw)
                 if not raw.strip():
                     continue
-                row = json.loads(raw)
-                if "messages" not in row:  # stock CustomJSON shorthand
-                    row = {"messages": [{"role": "user", "content": row["question"]},
-                                        {"role": "assistant", "content": row["answer"]}]}
-                size = len(tokenizer.render_for_completion(row))
-                least = size if least is None else min(least, size)
-                most = max(most, size)
+                row = _stock_conversation(json.loads(raw))
+                prompt = tokenizer.render_for_completion(row)
+                if least is None or len(prompt) < len(least[2]):
+                    least = (rows, row, prompt)
+                if most is None or len(prompt) > len(most[2]):
+                    most = (rows, row, prompt)
                 rows += 1
-        _require(rows and hashed.hexdigest() == wanted, f"RL rendered artifact is empty or not pinned: {name}")
+            _require(list(_stat_identity(os.fstat(stream.fileno()))) == train_identity,
+                     f"RL prepared input changed while reading: {train}")
+        _require(rows and hashed.hexdigest() == wanted and _input_identity(train) == train_identity,
+                 f"RL rendered artifact is empty, changed, or not pinned: {name}")
         for path, pin in other:
-            _require(sha256_file(path) == pin, f"RL prepared input pin mismatch: {name}/{path.name}")
-        extrema[name] = {"rows": rows, "min_prompt": least, "max_prompt": most}
-    return extrema
+            identity = _input_identity(path)
+            _require(sha256_file(path) == pin and _input_identity(path) == identity,
+                     f"RL prepared input changed or pin mismatch: {name}/{path.name}")
+            identities[name][path.name] = identity
+        _verify_prompt_handoff(name, (least,) if least[0] == most[0] else (least, most), tokenizer)
+        extrema[name] = {"rows": rows, "min_prompt": len(least[2]), "max_prompt": len(most[2])}
+    _require(_input_identity(tokenizer_path) == tokenizer_identity,
+             "RL tokenizer file changed while scanning prompt extrema")
+    return {"extrema": extrema, "input_identities": identities, "prompt_handoff": PROMPT_HANDOFF_SCOPE,
+            "tokenizer_file_identity": tokenizer_identity, "tokenizer_vocab_size": tokenizer.get_vocab_size(),
+            "tiktoken_version": version("tiktoken")}
+
+
+def _model_description(graph):
+    return {"config": asdict(graph.config), "official_matmul_parameters": graph.num_matmul_params(),
+            "windows_left_distance": [w for w, _ in graph.window_sizes]}
 
 
 def _meta_graph(meta):
     """Build the fixed loader's actual module structure without weights or forwards."""
-    from dataclasses import asdict
     import torch
     from nanochat.checkpoint_manager import _patch_missing_config_keys
     from nanochat.gpt import GPT, GPTConfig
@@ -264,8 +344,7 @@ def _meta_graph(meta):
     _patch_missing_config_keys(config)
     with torch.device("meta"):
         graph = GPT(GPTConfig(**config))
-    model = {"config": asdict(graph.config), "official_matmul_parameters": graph.num_matmul_params(),
-             "windows_left_distance": [w for w, _ in graph.window_sizes]}
+    model = _model_description(graph)
     _, unit = _geometry(model, model["config"])
     _require(graph.estimate_flops() == unit, "meta graph policy estimate disagrees with independent formula")
     return model
@@ -302,21 +381,54 @@ def _upper_bound(launch, extrema, model, inherited):
     return {"max_steps": steps, "upper_rl_flops": charge, "upper_lineage_flops": int(inherited) + sum(charge.values())}
 
 
+def _extrema_pins(core):
+    launch = core["launch"]
+    return ({key: value for key, value in core.items() if key != "launch"}
+            | {key: launch[key] for key in ("source_revision", "tokenizer_sha256", "data_fingerprints")})
+
+
+def _extrema(args):
+    core = _origin(_object(args.launch), capture=True)
+    # Source-only evidence must not import the CUDA kernel loader against a
+    # visible GPU, even when the source pins came from a planned CUDA launch.
+    with patch.dict(os.environ, _OFFLINE_CPU), redirect_stdout(sys.stderr):
+        facts = _render_extrema(_base_dir(), core["launch"])
+    return _receipt(args, "ok", EXTREMA_SCOPE, inputs=_extrema_pins(core), **facts)
+
+
+def _preflight_extrema(args, base, core):
+    path = getattr(args, "extrema", None)
+    pin = getattr(args, "extrema_sha256", None)
+    _require((path is None) == (pin is None), "shared RL prompt-extrema receipt and SHA-256 pin must be paired")
+    if path is None:
+        return _render_extrema(base, core["launch"])
+    receipt = _object(path, expected_sha256=pin)
+    _require(receipt.get("schema_version") == 1 and receipt.get("tool") == "rl-accounting-extrema"
+             and receipt.get("status") == "ok" and receipt.get("scope") == EXTREMA_SCOPE
+             and receipt.get("prompt_handoff") == PROMPT_HANDOFF_SCOPE and receipt.get("inputs") == _extrema_pins(core)
+             and _valid_file_identity(receipt.get("tokenizer_file_identity")),
+             "shared RL prompt extrema do not match pinned sources, tokenizer or native renderer")
+    _check_preflight_inputs(base, core["launch"], receipt)
+    return {key: receipt[key] for key in _EXTREMA_FIELDS} | {"extrema_sha256": pin}
+
+
 def _preflight(args):
     launch = _launch(_object(args.launch))
     _require(launch["run_id"] == args.run_id, "RL preflight run ID mismatch")
     core = _origin(launch, capture=True)
     base = _base_dir()
     meta, ledger = _read_parent(base, launch)
-    with redirect_stdout(sys.stderr):
+    with patch.dict(os.environ, _OFFLINE_CPU), redirect_stdout(sys.stderr):
         model = _meta_graph(meta)
-        extrema = _render_extrema(base, launch, model["config"])
+        facts = _preflight_extrema(args, base, core)
+    _require(facts["tokenizer_vocab_size"] == model["config"]["vocab_size"],
+             "pinned tokenizer and parent model vocabulary differ")
     inherited = ledger["train_flops"]
-    bound = _upper_bound(launch, extrema, model, inherited)
+    bound = _upper_bound(launch, facts["extrema"], model, inherited)
     return _receipt(args, "ok" if bound["upper_lineage_flops"] <= CAP else "failed", PREFLIGHT_SCOPE,
                     source_revision=launch["source_revision"], course_revision=core["course_revision"],
                     editable_model_sha256=core["editable_model_sha256"],
-                    launch_sha256=_sha(_encode(core)), model=model, extrema=extrema, inherited_flops=inherited, bound=bound)
+                    launch_sha256=_sha(_encode(core)), model=model, inherited_flops=inherited, bound=bound, **facts)
 
 
 def _check_preflight(core, proof):
@@ -327,16 +439,318 @@ def _check_preflight(core, proof):
              and proof.get("course_revision") == core["course_revision"]
              and proof.get("editable_model_sha256") == core["editable_model_sha256"]
              and proof["launch_sha256"] == _sha(_encode(core)), "missing compliant preflight for this pinned RL launch")
+    if "extrema_sha256" in proof:
+        _require(_digest(proof["extrema_sha256"]) and proof.get("prompt_handoff") == PROMPT_HANDOFF_SCOPE
+                 and _valid_file_identity(proof.get("tokenizer_file_identity"))
+                 and proof.get("tokenizer_vocab_size") == proof["model"]["config"]["vocab_size"],
+                 "missing shared RL prompt-extrema provenance")
     bound = _upper_bound(launch, proof["extrema"], proof["model"], proof["inherited_flops"])
     _require(bound == proof["bound"] and bound["upper_lineage_flops"] <= CAP,
              "conservative RL preflight bound exceeds the strict cap or is inconsistent")
     return bound
 
 
-def _capture_origin(core, proof, pin):
+def _runtime_workload(launch, proof):
+    _require(_id(launch["parent_checkpoint_id"])[0] == "sft" and all(launch["budget"][d] > 0 for d in DOMAINS)
+             and launch.get("device_type") == "cuda" and launch["world_size"] == 1,
+             "development RL qualification requires a fresh SFT fork, positive budgets in both domains and one CUDA rank")
+    _require(proof.get("prompt_handoff") == PROMPT_HANDOFF_SCOPE,
+             "development RL qualification requires native stock prompt preflight evidence")
+    identities = proof.get("input_identities")
+    _require(isinstance(identities, dict) and identities.keys() == launch["data_fingerprints"].keys()
+             and all(isinstance(rows, dict) and rows.keys() in ({"train.jsonl"}, {"train.jsonl", "val.jsonl"})
+                     and all(_valid_file_identity(identity) for identity in rows.values()) for rows in identities.values()),
+             "missing pinned built RL artifact identities")
+    extrema = proof["extrema"]
+    maximum = {d: max(extrema[s]["max_prompt"] for s in SOURCES[d]) for d in DOMAINS}
+    prompt = max(maximum.values())
+    shortest = min(row["min_prompt"] for row in extrema.values())
+    config = proof["model"]["config"]
+    vocab, layers, width, heads, kv_heads, nominal = (config[name] for name in
+        ("vocab_size", "n_layer", "n_embd", "n_head", "n_kv_head", "sequence_len"))
+    _require(all(_int(n, 1) for n in (vocab, layers, width, heads, kv_heads, nominal))
+             and width % heads == heads % kv_heads == 0, "invalid stock RL runtime model dimensions")
+    # The policy shifts out the last token. Engine.generate_multi forwards the
+    # last generated column and allocates one further slot; neither path clamps
+    # to nominal sequence_len.
+    rollout_rows = PROBLEMS * SAMPLES
+    position_count = prompt + MAX_NEW
+    policy_positions = position_count - 1
+    shape = [layers, rollout_rows, position_count + 1, kv_heads, width // heads]
+    debit = {d: rollout_rows * (maximum[d] + MAX_NEW) for d in DOMAINS}
+    return {"max_prompt_by_domain": maximum, "long_prompt": prompt, "short_prompt": max(shortest, prompt - 1),
+            "continuation_columns": MAX_NEW, "rollout_rows": rollout_rows, "ragged_cache_shape": shape,
+            "ragged_kv_bytes": 2 * math.prod(shape) * 2,  # K and V, BF16
+            "final_decode_position": position_count - 1, "nominal_context": nominal,
+            "rollout_within_nominal_context": position_count <= nominal,
+            "policy_within_nominal_context": policy_positions <= nominal,
+            "policy_rows": TRAIN_ROWS, "policy_positions": policy_positions,
+            "policy_fp32_logits_bytes": TRAIN_ROWS * policy_positions * vocab * 4,
+            "requested_tokens_by_domain": launch["budget"], "max_update_debit_tokens": debit,
+            "max_terminal_debit_tokens": {d: math.ceil(launch["budget"][d]) - 1 + debit[d] for d in DOMAINS}}
+
+
+def _no_distributed_qualification():
+    _require(not ({"RANK", "WORLD_SIZE", "LOCAL_RANK"} & os.environ.keys()),
+             "development RL qualification and qualified capture require a non-DDP CUDA process")
+
+
+def _observe_runtime(attention_backend):
+    import torch
+    from nanochat import flash_attention
+
+    _no_distributed_qualification()
+    _require(attention_backend in _NATIVE_BACKENDS and flash_attention._override_impl is None,
+             "development RL requires the expected unmodified native attention backend")
+    layout = _official_layout("cuda", 1)
+    _require(layout["backend"] == _NATIVE_BACKENDS[attention_backend] and layout["dtype"] == "torch.bfloat16"
+             and torch.cuda.current_device() == 0 and torch.cuda.is_bf16_supported(including_emulation=False),
+             "development RL requires the intended native CUDA BF16 layout without fallback")
+    props = torch.cuda.get_device_properties(0)
+    uuid = getattr(props, "uuid", None)
+    return {"layout": layout, "device_uuid": str(uuid) if uuid else None, "capability": [props.major, props.minor],
+            "total_memory": props.total_memory, "cuda_version": torch.version.cuda,
+            "fa3_kernel_sha256": fa3_kernel_identity() if attention_backend == "fa3" else None}
+
+
+def _rollout_expected(workload):
+    return {"prefills": PROBLEMS, "decode_forwards": MAX_NEW, "cache_shape": workload["ragged_cache_shape"],
+            "cache_dtype": "torch.bfloat16", "max_final_cache_length": workload["final_decode_position"] + 1,
+            "min_final_cache_length": workload["short_prompt"] + MAX_NEW}
+
+
+def _policy_expected(workload):
+    return {"batches": _POLICY_PASSES, "shape": [workload["policy_rows"], workload["policy_positions"]],
+            "finite_loss_and_gradients": True}
+
+
+def _check_qualification(core, proof, preflight_pin, receipt, *, attention_backend=None,
+                         observed_layout=None, observed_fa3_kernel_sha256=None):
+    launch = core["launch"]
+    workload = _runtime_workload(launch, proof)
+    _require(receipt.get("schema_version") == 1 and receipt.get("tool") == "rl-accounting-qualify"
+             and receipt.get("scope") == QUALIFICATION_SCOPE and receipt.get("status") == "ok"
+             and receipt.get("run_id") == launch["run_id"] and receipt.get("launch_sha256") == _sha(_encode(core))
+             and receipt.get("preflight_sha256") == preflight_pin and receipt.get("source_revision") == launch["source_revision"]
+             and receipt.get("workload") == workload, "runtime qualification does not cover this pinned RL workload")
+    backend = receipt.get("attention_backend")
+    runtime = receipt["runtime"]
+    layout, kernel = runtime["layout"], runtime["fa3_kernel_sha256"]
+    identity = receipt["parent_file_identity"]
+    _require(backend in _NATIVE_BACKENDS and (attention_backend is None or backend == attention_backend)
+             and layout["device_type"] == "cuda" and layout["world_size"] == 1
+             and layout["dtype"] == "torch.bfloat16" and layout["backend"] == _NATIVE_BACKENDS[backend]
+             and (observed_layout is None or layout == observed_layout)
+             and (_digest(kernel) if backend == "fa3" else kernel is None)
+             and (observed_fa3_kernel_sha256 is None or kernel == observed_fa3_kernel_sha256),
+             "runtime qualification backend, dtype, kernel or hardware differs from the requested layout")
+    _require(isinstance(runtime["device_uuid"], (str, type(None))) and _int(runtime["total_memory"], 1)
+             and isinstance(runtime["capability"], list) and len(runtime["capability"]) == 2
+             and _int(runtime["capability"][0], 8) and _int(runtime["capability"][1])
+             and isinstance(runtime["cuda_version"], str) and isinstance(layout["device"], str)
+             and isinstance(layout["torch_version"], str)
+             and _valid_file_identity(identity) and identity[2] > 0,
+             "missing development RL hardware or checkpoint file identity")
+    _require(_int(receipt["resident_optimizer_state_bytes"], 1), "missing resident optimizer memory evidence")
+    for key, expected, minimum in (
+        ("rollout", _rollout_expected(workload), workload["ragged_kv_bytes"]),
+        ("policy", _policy_expected(workload), workload["policy_fp32_logits_bytes"]),
+    ):
+        phase = receipt[key]
+        _require(phase["observed"] == expected and _number(phase["seconds"])
+                 and _int(phase["peak_allocated_bytes"], minimum + receipt["resident_optimizer_state_bytes"])
+                 and _int(phase["peak_reserved_bytes"], phase["peak_allocated_bytes"])
+                 and phase["peak_reserved_bytes"] <= runtime["total_memory"],
+                 f"incomplete or inconsistent development RL {key} runtime evidence")
+    return receipt
+
+
+def validate_runtime_qualification(receipt_path, *, receipt_sha256, launch_path, preflight_path, preflight_sha256,
+                                   attention_backend, observed_layout=None, observed_fa3_kernel_sha256=None):
+    """Validate pinned development qualification without loading weights, data or CUDA."""
+    _require(_digest(receipt_sha256) and _digest(preflight_sha256), "missing RL preflight or runtime qualification pin")
+    core = _origin(_object(launch_path))
+    proof = _object(preflight_path, expected_sha256=preflight_sha256)
+    _check_preflight(core, proof)
+    receipt = _object(receipt_path, expected_sha256=receipt_sha256)
+    return _check_qualification(core, proof, preflight_sha256, receipt, attention_backend=attention_backend,
+                                observed_layout=observed_layout, observed_fa3_kernel_sha256=observed_fa3_kernel_sha256)
+
+
+def _resident_optimizer_state(model):
+    import torch
+    from nanochat.rl import setup_optimizer
+
+    # The single-rank stock optimizer lazily creates these persistent buffers
+    # on step one. Reserve those same shapes/dtypes without running an update.
+    buffers = []
+    for group in setup_optimizer(model).param_groups:
+        params = group["params"]
+        if group["kind"] == "adamw":
+            for param in params:
+                buffers.extend((torch.zeros_like(param), torch.zeros_like(param)))
+        else:
+            _require(group["kind"] == "muon", "unknown stock RL optimizer group")
+            param = params[0]
+            m, n = param.shape
+            reduced = (m, 1) if m >= n else (1, n)
+            buffers.extend((param.new_zeros((len(params), m, n)), param.new_zeros((len(params), *reduced))))
+    return buffers
+
+
+def _probe_rollout(model, tokenizer, workload, ordinary, assistant_end):
+    import torch
+    from nanochat import engine, rl
+
+    model.eval()
+    longest, shortest = (workload[k] for k in ("long_prompt", "short_prompt"))
+    prompts = [[ordinary] * shortest, *([ordinary] * longest for _ in range(PROBLEMS - 1))]
+    native_sample = engine.sample_next_token
+    native_forward = model.forward
+    calls = prefills = forwards = 0
+    final_cache = {}
+
+    def sample(*args, **kwargs):
+        nonlocal calls
+        sampled = native_sample(*args, **kwargs)
+        # Keep the native sampling workload, but prevent data-dependent early
+        # exit or calculator execution; one row ends so its cache still advances.
+        sampled.fill_(ordinary)
+        if calls == 0:
+            sampled[0, 0] = assistant_end
+        calls += 1
+        return sampled
+
+    def forward(ids, *, kv_cache):
+        nonlocal prefills, forwards
+        logits = native_forward(ids, kv_cache=kv_cache)
+        if kv_cache.ragged:
+            forwards += 1
+            if forwards == MAX_NEW:
+                expected_shape = workload["ragged_cache_shape"]
+                _require(list(kv_cache.k_cache.shape) == list(kv_cache.v_cache.shape) == expected_shape
+                         and kv_cache.k_cache.dtype == kv_cache.v_cache.dtype == torch.bfloat16
+                         and kv_cache.cache_seqlens.dtype == torch.int32
+                         and list(ids.shape) == [workload["rollout_rows"], 1] and bool(logits.isfinite().all()),
+                         "stock RL did not reach the exact ragged final forward on the qualified layout")
+                final_cache.update(cache_shape=expected_shape, cache_dtype=str(kv_cache.k_cache.dtype),
+                                   max_final_cache_length=int(kv_cache.cache_seqlens.max()),
+                                   min_final_cache_length=int(kv_cache.cache_seqlens.min()))
+        else:
+            prefills += 1
+        return logits
+
+    with patch.object(engine, "sample_next_token", sample), patch.object(model, "forward", forward):
+        completions, steps = engine.Engine(model, tokenizer).generate_multi(
+            prompts, num_samples=rl.NUM_SAMPLES, max_tokens=rl.MAX_NEW_TOKENS,
+            temperature=rl.TEMPERATURE, top_k=rl.TOP_K, seeds=list(range(PROBLEMS)))
+    _require(steps == [MAX_NEW] * PROBLEMS and calls == PROBLEMS * MAX_NEW and not completions[0][0]
+             and all(len(c) == MAX_NEW for c in islice((c for group in completions for c in group), 1, None)),
+             "synthetic stock RL rollout did not exercise all continuation columns")
+    return {"prefills": prefills, "decode_forwards": forwards, **final_cache}
+
+
+def _probe_policy(model, workload, ordinary, assistant_end):
+    import torch
+
+    model.train()
+    device = model.get_device()
+    length = workload["policy_positions"] + 1
+    prompt = workload["long_prompt"]
+    rows = workload["policy_rows"]
+    # Same padding, target clone, integer mask and FP32 advantages as stock.
+    longest = [ordinary] * length
+    shortest = [ordinary] * prompt + [assistant_end] * (length - prompt)
+    sequences = [shortest, *([longest] * (rows - 1))]
+    full_mask = [0] * prompt + [1] * (length - prompt)
+    masks = [[0] * prompt + [1] + [0] * (length - prompt - 1), *([full_mask] * (rows - 1))]
+    num_valid = 1 + (rows - 1) * (length - prompt)
+    for _ in range(_POLICY_PASSES):
+        ids = torch.tensor(sequences, dtype=torch.long, device=device)
+        mask = torch.tensor(masks, dtype=torch.long, device=device)
+        advantages = torch.tensor([0.5, -0.5] * (rows // 2), dtype=torch.float, device=device)
+        inputs, targets = ids[:, :-1], ids[:, 1:].clone()
+        targets[mask[:, 1:] == 0] = -1
+        logp = -model(inputs, targets, loss_reduction="none").view_as(inputs)
+        loss = -(logp * advantages.unsqueeze(-1)).sum() / num_valid
+        loss.backward()
+    grads = tuple(p.grad for p in model.parameters())
+    _require(all(g is not None for g in grads)
+             and bool(torch.stack([loss.detach().isfinite(), *(g.isfinite().all() for g in grads)]).all()),
+             "nonfinite or missing synthetic stock RL policy loss/gradient")
+    return {"batches": _POLICY_PASSES, "shape": list(inputs.shape), "finite_loss_and_gradients": True}
+
+
+def _measure_cuda(device, probe, *args):
+    import torch
+
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    start = perf_counter()
+    observed = probe(*args)
+    torch.cuda.synchronize(device)
+    return {"observed": observed, "seconds": perf_counter() - start,
+            "peak_allocated_bytes": torch.cuda.max_memory_allocated(device),
+            "peak_reserved_bytes": torch.cuda.max_memory_reserved(device)}
+
+
+def _qualify(args):
+    _require(args.execute, "explicit --execute is required to run the development RL CUDA qualification")
+    _no_distributed_qualification()
+    launch = _launch(_object(args.launch))
+    _require(launch["run_id"] == args.run_id and _digest(args.preflight_sha256),
+             "RL qualification run ID mismatch or missing preflight pin")
+    core = _origin(launch, capture=True)
+    proof = _object(args.preflight, expected_sha256=args.preflight_sha256)
+    _check_preflight(core, proof)
+    workload = _runtime_workload(launch, proof)
+    base = _base_dir()
+    _check_preflight_inputs(base, launch, proof)
+    if "tokenizer_file_identity" not in proof:
+        _check_tokenizer(base, launch)
+    parent_path, _ = _paths(base, launch["parent_checkpoint_id"])
+    parent_identity = _input_identity(parent_path)
+    stage, tag, step = _id(launch["parent_checkpoint_id"])
+    with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), redirect_stdout(sys.stderr):
+        from nanochat import rl
+        from nanochat.checkpoint_manager import load_model
+        from nanochat.common import compute_init
+
+        runtime = _observe_runtime(args.attention_backend)
+        _, _, _, _, device = compute_init("cuda")
+        model, tokenizer, meta = load_model(stage, device, phase="eval", model_tag=tag, step=step)
+        _, ledger = _read_parent(base, launch)
+        _require(_input_identity(parent_path) == parent_identity and _ledger(meta, launch["parent_checkpoint_id"])[0] == ledger
+                 and _model_description(model) == proof["model"] and ledger["train_flops"] == proof["inherited_flops"],
+                 "loaded RL parent differs from the pinned stock preflight")
+        _require((rl.PROBLEMS_PER_STEP, rl.NUM_SAMPLES, rl.TRAIN_ROWS, rl.MAX_NEW_TOKENS)
+                 == (PROBLEMS, SAMPLES, TRAIN_ROWS, MAX_NEW), "fixed RL geometry changed")
+        reserved = {tokenizer.get_bos_token_id(), *(tokenizer.encode_special(f"<|{name}|>") for name in
+                    ("assistant_end", "python_start", "python_end", "output_start", "output_end"))}
+        ordinary = next(i for i in range(model.config.vocab_size) if i not in reserved)
+        assistant_end = tokenizer.encode_special("<|assistant_end|>")
+        buffers = _resident_optimizer_state(model)
+        resident_bytes = sum(t.numel() * t.element_size() for t in buffers)
+        rollout = _measure_cuda(device, _probe_rollout, model, tokenizer, workload, ordinary, assistant_end)
+        policy = _measure_cuda(device, _probe_policy, model, workload, ordinary, assistant_end)
+        del buffers
+    result = _receipt(args, "ok", QUALIFICATION_SCOPE, attention_backend=args.attention_backend,
+                      source_revision=launch["source_revision"], launch_sha256=_sha(_encode(core)),
+                      preflight_sha256=args.preflight_sha256, workload=workload, runtime=runtime,
+                      parent_file_identity=parent_identity, resident_optimizer_state_bytes=resident_bytes,
+                      rollout=rollout, policy=policy)
+    return _check_qualification(core, proof, args.preflight_sha256, result)
+
+
+def _capture_origin(core, proof, pin, qualification=None, qualification_pin=None):
     _require(_digest(pin), "missing RL preflight SHA-256 pin")
     _check_preflight(core, proof)
-    return core | {"preflight_sha256": pin, "preflight": proof, "isolation": ISOLATION}
+    origin = core | {"preflight_sha256": pin, "preflight": proof, "isolation": ISOLATION}
+    if qualification is not None or qualification_pin is not None:
+        _require(isinstance(qualification, dict) and _digest(qualification_pin), "missing pinned RL runtime qualification")
+        _check_qualification(core, proof, pin, qualification)
+        origin.update(runtime_qualification=qualification, runtime_qualification_sha256=qualification_pin)
+    return origin
 
 
 class _RankWriter:
@@ -449,6 +863,11 @@ class _Observer:
         if kind == "load":
             _require(self.checkpoint_dir.is_dir() and _object(self.directory / "origin.json") == self.origin,
                      "stock RL output was not reserved for this launch")
+            if "runtime_qualification" in self.origin:
+                launch = self.origin["launch"]
+                path, _ = _paths(self.base, launch["parent_checkpoint_id"])
+                _require(_input_identity(path) == self.origin["runtime_qualification"]["parent_file_identity"],
+                         "stock RL parent changed before load after runtime qualification")
         elif kind == "start" and self.writer is None:
             launch = self.origin["launch"]
             self.rank = values["ddp_rank"]
@@ -467,6 +886,12 @@ class _Observer:
             preflight_model = self.origin["preflight"]["model"]
             _require(geometry == _geometry(preflight_model, preflight_model["config"])[0],
                      "actual loaded RL graph differs from preflight cost")
+            if "runtime_qualification" in self.origin:
+                _require(_model_description(model) == preflight_model and model.get_device().type == "cuda"
+                         and model.get_device().index == 0, "loaded stock RL model differs from qualified layout")
+                path, _ = _paths(self.base, launch["parent_checkpoint_id"])
+                _require(_input_identity(path) == self.origin["runtime_qualification"]["parent_file_identity"],
+                         "stock RL parent changed during load after runtime qualification")
             handle = self.stack.enter_context(_rank_path(self.directory, self.rank).open("xb"))
             self.writer = _RankWriter(handle, self.origin, self.rank, geometry)
         elif kind == "generation":
@@ -525,8 +950,14 @@ def _capture(args):
     _require(args.isolated_offline, "--isolated-offline is required: stock code rewards are not a security sandbox")
     launch = _launch(_object(args.launch))
     _require(launch["run_id"] == args.run_id, "RL capture run ID mismatch")
+    qualification_path = getattr(args, "runtime_qualification", None)
+    qualification_pin = getattr(args, "runtime_qualification_sha256", None)
+    _require((qualification_path is None) == (qualification_pin is None), "runtime qualification and SHA-256 pin must be paired")
+    qualification = (_object(qualification_path, expected_sha256=qualification_pin)
+                     if qualification_path is not None else None)
     origin = _capture_origin(_origin(launch, capture=True),
-                             _object(args.preflight, expected_sha256=args.preflight_sha256), args.preflight_sha256)
+                             _object(args.preflight, expected_sha256=args.preflight_sha256), args.preflight_sha256,
+                             qualification, qualification_pin)
     proof = origin["preflight"]
     rank = _launcher_rank(launch)
     base = _base_dir()
@@ -539,8 +970,19 @@ def _capture(args):
                  "preflight inherited charge or graph differs from pinned parent")
     parent_model, _ = _paths(base, launch["parent_checkpoint_id"])
     _require(parent_model.is_file(), f"missing stock RL parent checkpoint: {parent_model}")
-    _check_tokenizer(base, launch)
-    _check_data(base, launch)
+    if qualification is None or "tokenizer_file_identity" not in proof:
+        _check_tokenizer(base, launch)
+    if qualification is None:
+        _check_data(base, launch)
+    else:
+        # The development receipt binds preflight's hashes and the actual
+        # immutable file identities. Canonical capture still rehashes all data.
+        _check_preflight_inputs(base, launch, proof)
+        _require(_input_identity(parent_model) == qualification["parent_file_identity"],
+                 "stock RL parent changed since runtime qualification")
+        with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), redirect_stdout(sys.stderr):
+            _require(_observe_runtime(qualification["attention_backend"]) == qualification["runtime"],
+                     "stock RL capture hardware or runtime differs from qualification")
     stage, tag, parent_step = _id(launch["parent_checkpoint_id"])
     stock_args = [str(STOCK), "--source", stage, "--model-tag", tag, "--model-step", str(parent_step),
                   "--output-tag", launch["output_tag"], "--math-tokens", str(launch["budget"]["math"]),
@@ -600,7 +1042,8 @@ def _seal(args):
     launch = _launch(_object(args.launch))
     _require(launch["run_id"] == args.run_id, "RL seal run ID mismatch")
     origin = _object(args.capture_dir / "origin.json")
-    _require(origin == _capture_origin(_origin(launch), origin["preflight"], origin["preflight_sha256"]),
+    _require(origin == _capture_origin(_origin(launch), origin["preflight"], origin["preflight_sha256"],
+                                       origin.get("runtime_qualification"), origin.get("runtime_qualification_sha256")),
              "RL seal launch or isolation differs from captured origin")
     seal = _seal_streams(args.capture_dir, origin)
     path = args.capture_dir / "manifest.json"
@@ -776,6 +1219,11 @@ def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoin
              "missing declared isolated RL capture or preflight pin")
     proof = origin["preflight"]
     bound = _check_preflight(core, proof)
+    qualification_pin = origin.get("runtime_qualification_sha256")
+    qualification = origin.get("runtime_qualification")
+    if qualification_pin is not None or qualification is not None:
+        _require(_digest(qualification_pin) and isinstance(qualification, dict), "missing pinned RL runtime qualification")
+        _check_qualification(core, proof, origin["preflight_sha256"], qualification)
     terminal = manifest["final"]
     terminal_kind, terminal_tag, terminal_steps = _id(terminal[0])
     _require(terminal_kind == "rl" and terminal_tag == launch["output_tag"] and len(terminal) == 2
@@ -890,6 +1338,8 @@ def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoin
             "terminal_checkpoint_id": terminal[0], "terminal_steps": terminal_steps,
             "selected_checkpoint_is_terminal": steps == terminal_steps, "isolation": ISOLATION,
             "preflight_sha256": origin["preflight_sha256"],
+            **({"extrema_sha256": proof["extrema_sha256"]} if "extrema_sha256" in proof else {}),
+            **({"runtime_qualification_sha256": qualification_pin} if qualification_pin is not None else {}),
             "tokenizer_sha256": launch["tokenizer_sha256"],
             "flops_per_padded_position": unit, "domain_tokens": done, "steps": steps, "world_size": world,
             "manifest_sha256": manifest_sha256, "run_id": launch["run_id"],
@@ -954,14 +1404,29 @@ def _audit(args):
 
 
 def register(subparsers):
+    extrema = subparsers.add_parser("rl-accounting-extrema", help="scan the pinned stock RL prompts once for shared preflights")
+    extrema.add_argument("--launch", type=Path, required=True, help="RL launch providing only source, tokenizer and revision pins")
+    extrema.set_defaults(handler=_extrema)
     preflight = subparsers.add_parser("rl-accounting-preflight", help="bound stock RL using pinned built prompts and meta graph")
     preflight.add_argument("--launch", type=Path, required=True)
+    preflight.add_argument("--extrema", type=Path, help="reuse a shared pinned prompt-extrema receipt without scanning data")
+    preflight.add_argument("--extrema-sha256")
     preflight.set_defaults(handler=_preflight)
+    qualify = subparsers.add_parser("rl-accounting-qualify",
+                                    help="opt-in development stock RL CUDA geometry probe; no training or rewards")
+    qualify.add_argument("--launch", type=Path, required=True)
+    qualify.add_argument("--preflight", type=Path, required=True)
+    qualify.add_argument("--preflight-sha256", required=True)
+    qualify.add_argument("--attention-backend", choices=_NATIVE_BACKENDS, required=True)
+    qualify.add_argument("--execute", action="store_true", help="authorize the synthetic CUDA workload")
+    qualify.set_defaults(handler=_qualify)
     capture = subparsers.add_parser("rl-accounting-capture", help="opt-in scalar observation of the unchanged stock RL launch")
     capture.add_argument("--launch", type=Path, required=True, help="JSON launch with explicit checkpoint, input and source pins")
     capture.add_argument("--capture-dir", type=Path, required=True, help="shared rank-stream output directory")
     capture.add_argument("--preflight", type=Path, required=True)
     capture.add_argument("--preflight-sha256", required=True)
+    capture.add_argument("--runtime-qualification", type=Path, help="pinned development-only native runtime receipt")
+    capture.add_argument("--runtime-qualification-sha256")
     capture.add_argument("--execute", action="store_true", help="authorize the unchanged stock RL launch")
     capture.add_argument("--isolated-offline", action="store_true",
                          help="attest external network-off, host/secrets isolation, and read-only pinned inputs")
