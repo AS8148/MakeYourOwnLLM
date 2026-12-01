@@ -198,10 +198,77 @@ class TestRecipeRawPrefixes(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Generated CodeParrot election SHA-256'):
                     election.build(lock_path, acquire=False)
             self.assertEqual(sidecar.read_bytes(), payload)
-            self.assertFalse(sidecar.with_suffix('.tmp').exists())
             del good['invalid_indentation_mates']
             sidecar.write_text(json.dumps(good))
             with self.assertRaisesRegex(ValueError, 'CodeParrot election SHA-256 mismatch'):
                 exposure()
             with self.assertRaisesRegex(KeyError, 'invalid_indentation_mates'):
                 capacity._nonrepresentative_code_copies(base)
+            with patch.object(election, 'get_base_dir', return_value=tmp), patch.object(election, 'elect', return_value=computed):
+                election.build(lock_path, acquire=False)
+            self.assertEqual(sidecar.read_bytes(), payload)
+
+    def test_stage_preserves_existing_sidecar_and_requires_pinned_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lock = self._election_lock(base, [])
+            lock['codeparrot_election_sha256'] = '0' * 64
+            lock_path = base / 'lock.json'
+            lock_path.write_text(json.dumps(lock))
+            computed = {'normalized_variant_groups': 0, 'cross_route_equivalent': [],
+                        'invalid_indentation_mates': []}
+            sidecar = base / election.FILENAME
+            with patch.object(election, 'get_base_dir', return_value=tmp), patch.object(election, 'elect', return_value=computed):
+                with self.assertRaisesRegex(ValueError, 'does not match the release lock'):
+                    election.build(lock_path, acquire=False)
+                election.build(lock_path, acquire=False, workers=1, stage=True)
+                original = sidecar.read_bytes()
+                self.assertEqual(json.loads(original), {'raw_inputs': [], 'tokenizer_sha256': lock['tokenizer_sha256'], **computed})
+                with self.assertRaises(FileExistsError):
+                    election.build(lock_path, acquire=False, workers=1, stage=True)
+                self.assertEqual(sidecar.read_bytes(), original)
+                sidecar.unlink()
+                (base / 'tokenizer' / 'tokenizer.pkl').write_bytes(b'not the pinned tokenizer')
+                with self.assertRaisesRegex(ValueError, 'Fixed tokenizer pin mismatch'):
+                    election.build(lock_path, acquire=False, workers=1, stage=True)
+                self.assertFalse(sidecar.exists())
+
+    def test_stage_never_publishes_a_partial_write(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lock_path = base / 'lock.json'
+            lock_path.write_text(json.dumps(self._election_lock(base, [])))
+            sidecar = base / election.FILENAME
+            write_bytes = Path.write_bytes
+
+            def partial_write(path, payload):
+                write_bytes(path, payload[:5])
+                raise OSError('simulated disk full')
+
+            with (patch.object(election, 'get_base_dir', return_value=tmp),
+                  patch.object(election, 'elect', return_value={}),
+                  patch.object(Path, 'write_bytes', partial_write)):
+                with self.assertRaisesRegex(OSError, 'simulated disk full'):
+                    election.build(lock_path, acquire=False, workers=1, stage=True)
+            self.assertFalse(sidecar.exists())
+            with (patch.object(election, 'get_base_dir', return_value=tmp),
+                  patch.object(election, 'elect', return_value={})):
+                election.build(lock_path, acquire=False, workers=1, stage=True)
+            self.assertEqual(json.loads(sidecar.read_text())['raw_inputs'], [])
+
+    def test_stage_never_overwrites_an_output_published_during_election(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            lock_path = base / 'lock.json'
+            lock_path.write_text(json.dumps(self._election_lock(base, [])))
+            sidecar = base / election.FILENAME
+
+            def concurrent_election(paths):
+                sidecar.write_bytes(b'already published')
+                return {}
+
+            with (patch.object(election, 'get_base_dir', return_value=tmp),
+                  patch.object(election, 'elect', side_effect=concurrent_election)):
+                with self.assertRaises(FileExistsError):
+                    election.build(lock_path, acquire=False, workers=1, stage=True)
+            self.assertEqual(sidecar.read_bytes(), b'already published')

@@ -2,27 +2,27 @@
   "comment": "Focused math and Python corpus. Complementary partitions preserve eligible supply while allowing targeted exposure; keep the curriculum FineWeb source unchanged.",
   "pretrain": {
     "fineweb": {"registry": "fineweb", "num_shards": 4},
-    "catalog_finemath_broad_other": {"registry": "finemath", "num_shards": 64, "filter": "catalog_pt_full_capacity:keep_finemath_other"},
-    "quota_finemath_worked_reach": {"registry": "finemath", "num_shards": 64, "filter": "scripts.data_audit.pretrain_quality:keep_finemath_worked_v2"},
-    "catalog_codeparrot_broad_other": {"registry": "codeparrot", "num_shards": 10, "filter": "catalog_pt_full_capacity:keep_codeparrot_other"},
-    "catalog_codeparrot_examples_four": {"registry": "codeparrot", "num_shards": 10, "filter": "scripts.data_audit.pretrain_quality:keep_codeparrot_examples_v4"},
-    "catalog_codeparrot_context_logic_four": {"registry": "codeparrot", "num_shards": 10, "filter": "catalog_pt_full_capacity:keep_codeparrot_fit_logic"},
-    "catalog_finemath_context_exact_v2": {"registry": "finemath", "num_shards": 64, "filter": "catalog_finemath_context_v2:keep_finemath_fit_exact_v2", "seed": 1342}
+    "catalog_finemath_broad_other": {"registry": "finemath", "num_shards": 64, "filter": "catalog_pt_full_capacity:keep_finemath_other", "notes": "Recognize seasonal contest archives and attributed problem mirrors."},
+    "quota_finemath_worked_reach": {"registry": "finemath", "num_shards": 64, "filter": "scripts.data_audit.pretrain_quality:keep_finemath_worked_v2", "notes": "Recognize seasonal contest archives and attributed problem mirrors."},
+    "catalog_codeparrot_broad_other": {"registry": "codeparrot", "num_shards": 10, "filter": "catalog_pt_full_capacity:keep_codeparrot_other", "data_flops": 183524064000000000, "notes": "Recognize attributed benchmark files across comment and docstring formats. Shared DeepSeek review cost for the CodeParrot and FineMath aliases, declared once."},
+    "catalog_codeparrot_examples_four": {"registry": "codeparrot", "num_shards": 10, "filter": "scripts.data_audit.pretrain_quality:keep_codeparrot_examples_v4", "notes": "Recognize attributed benchmark files across comment and docstring formats."},
+    "catalog_codeparrot_context_logic_four": {"registry": "codeparrot", "num_shards": 10, "filter": "catalog_pt_full_capacity:keep_codeparrot_fit_logic", "notes": "Recognize attributed benchmark files across comment and docstring formats."},
+    "catalog_finemath_context_exact_v2": {"registry": "finemath", "num_shards": 64, "filter": "catalog_finemath_context_v2:keep_finemath_fit_exact_v2", "seed": 1342, "notes": "Recognize seasonal contest archives and attributed problem mirrors."}
   },
   "sft": {
     "focused_gsm8k_worked_v2": {"registry": "gsm8k", "filter": "scripts.data_audit.gsm8k_filters:keep_worked_arithmetic_v2"},
-    "focused_gsm8k_broad_v2": {"registry": "gsm8k", "filter": "scripts.data_audit.gsm8k_filters:keep_broad_arithmetic_v2"},
-    "focused_mbpp_v18_affirmative_r2": {"registry": "mbpp", "filter": "approved_mbpp_remaining_normal:keep_affirmative"},
-    "focused_mbpp_v18_residual_r2": {"registry": "mbpp", "filter": "approved_mbpp_remaining_normal:keep_residual"},
+    "focused_gsm8k_broad_v2": {"registry": "gsm8k", "filter": "scripts.data_audit.gsm8k_filters:keep_broad_arithmetic_v2", "data_flops": 184377712000000000, "notes": "Shared DeepSeek review cost for GSM8K and TinyGSM selection and weighting, declared once. The selector is unchanged."},
+    "focused_mbpp_v18_affirmative_r2": {"registry": "mbpp", "filter": "approved_mbpp_remaining_normal:keep_affirmative", "data_flops": 136367296000000000, "notes": "Reject contradictions in perimeter and rotation contracts before routing. Shared DeepSeek review cost for both MBPP aliases, declared once."},
+    "focused_mbpp_v18_residual_r2": {"registry": "mbpp", "filter": "approved_mbpp_remaining_normal:keep_residual", "notes": "Reject contradictions in perimeter and rotation contracts before routing."},
     "focused_tinygsm_affirmative_v9": {"registry": "tinygsm", "filter": "scripts.data_audit.tinygsm_retrace_overlay:keep_affirmative"},
     "focused_tinygsm_complement_v9": {"registry": "tinygsm", "filter": "scripts.data_audit.tinygsm_retrace_overlay:keep_complement"},
-    "focused_magicoder_python_complement_v4": {"registry": "magicoder", "filter": "approved_catalog_contracts:keep_magicoder"},
-    "audit_magicoder_lifo": {"registry": "magicoder", "filter": "scripts.data_audit.catalog_contracts:keep_magicoder_lifo"},
-    "audit_magicoder_closed_operations_v1": {"registry": "magicoder", "filter": "v28_magicoder_closed:keep_closed_magicoder"},
-    "audit_metamath_price_inverse": {"registry": "metamathqa", "filter": "scripts.data_audit.catalog_contracts:keep_metamath_price_inverse"},
+    "focused_magicoder_python_complement_v4": {"registry": "magicoder", "filter": "approved_catalog_contracts:keep_magicoder", "notes": "Verify mean examples and declared ranges; distinguish reproduced benchmark tasks from attribution."},
+    "audit_magicoder_lifo": {"registry": "magicoder", "filter": "scripts.data_audit.catalog_contracts:keep_magicoder_lifo", "notes": "Apply the corrected Magicoder source checks."},
+    "audit_magicoder_closed_operations_v1": {"registry": "magicoder", "filter": "v28_magicoder_closed:keep_closed_magicoder", "notes": "Apply the corrected Magicoder source checks."},
+    "audit_metamath_price_inverse": {"registry": "metamathqa", "filter": "scripts.data_audit.catalog_contracts:keep_metamath_price_inverse", "data_flops": 87723328000000000, "notes": "Verify equivalent arithmetic forms. Shared DeepSeek review cost for Magicoder, MetaMathQA and SmolTalk, declared on one active alias."},
     "audit_metamath_closed_operations_v1": {"registry": "metamathqa", "filter": "v28_metamath_closed:keep_closed_metamath"},
-    "audit_smoltalk_direct": {"registry": "smoltalk", "filter": "scripts.data_audit.catalog_contracts:keep_smoltalk_direct"},
-    "audit_smoltalk_worked_v1": {"registry": "smoltalk", "filter": "approved_smol_worked:keep_smoltalk_worked"},
-    "audit_metamath_inverse_operations_v1": {"registry": "metamathqa", "filter": "approved_metamath_inverse:keep_inverse_operation"}
+    "audit_smoltalk_direct": {"registry": "smoltalk", "filter": "scripts.data_audit.catalog_contracts:keep_smoltalk_direct", "notes": "Accept equivalent direct arithmetic answers when the result is exact."},
+    "audit_smoltalk_worked_v1": {"registry": "smoltalk", "filter": "approved_smol_worked:keep_smoltalk_worked", "notes": "Verify each turn in supported worked arithmetic conversations."},
+    "audit_metamath_inverse_operations_v1": {"registry": "metamathqa", "filter": "approved_metamath_inverse:keep_inverse_operation", "notes": "Verify equivalent arithmetic forms."}
   }
 }

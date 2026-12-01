@@ -1,8 +1,11 @@
 import unittest
 from unittest.mock import patch
 
+from approved_catalog_contracts import magicoder_bounded_disagreement
 from approved_mbpp_full_contracts import full_contradiction
 from approved_mbpp_remaining_normal import normal_contradiction
+from approved_metamath_inverse import inverse_operation
+from scripts.data_audit.catalog_contracts import direct_contract, price_contract
 from v28_magicoder_closed import closed_magicoder_contract, keep_closed_magicoder
 from v28_magicoder_complement import keep_remaining_magicoder
 from v28_metamath_closed import math_contract
@@ -67,6 +70,122 @@ def has_city(text, city, term):
 
 
 class ClosedOperations(unittest.TestCase):
+    def test_bounded_mean_rejects_wrong_claims_but_not_unproved_code(self):
+        prompt = '''Complete `mean`. The result should be a number between 0 and 10, inclusive.
+Function Signature:
+```python
+def mean(x):
+    pass
+```
+
+Input:
+- `x`: A list of integers. The length of the list is always 2.
+
+Output:
+- Return a single value within the interval [0-10].
+
+Example:
+```python
+mean([4, 6]) => {claimed}
+mean([0, 2]) => 1
+```'''
+        answer = '```python\ndef mean(x):\n    return sum(x) / len(x)\n```'
+        for claimed in ('6', '11'):
+            with self.subTest(claimed=claimed):
+                doc = conversation(prompt.format(claimed=claimed), answer)
+                self.assertEqual(magicoder_bounded_disagreement(doc), ((([4, 6],), claimed, '5'),))
+        single_example = prompt.format(claimed=6).replace('\nmean([0, 2]) => 1', '')
+        self.assertEqual(magicoder_bounded_disagreement(conversation(single_example, answer)),
+                         ((([4, 6],), '6', '5'),))
+        self.assertIsNone(magicoder_bounded_disagreement(conversation(prompt.format(claimed=5), answer)))
+        self.assertIsNone(magicoder_bounded_disagreement(conversation(
+            prompt.format(claimed=11).replace('mean([0, 2])', 'mean([0])'), answer)))
+        self.assertIsNone(magicoder_bounded_disagreement(conversation(
+            prompt.format(claimed=11), answer.replace('sum(x) / len(x)', 'sum(x) / 2'))))
+
+    def test_single_price_verifies_explicit_multiplication_and_labels(self):
+        prompt = ('John buys 3 t-shirts that cost $x each.  He also buys $50 in pants.  How much does he spend?\n'
+                  'If we know the answer to the above question is 110, what is the value of unknown variable x?')
+        answer = ('John buys 3 t-shirts that cost $x each, so the total cost of the t-shirts is 3*x.\n'
+                  'He also buys $50 in pants.\n'
+                  'The total amount he spends is the sum of the cost of the t-shirts and the cost of the pants: 3*x + $50.\n'
+                  'We are given that the total amount he spends is $110, so we can write: 3*x + $50 = $110.\n'
+                  'Subtracting $50 from both sides, we get: 3*x = $60.\n'
+                  'Dividing both sides by 3, we get: x = $20.\n'
+                  'The value of x is $20.\n#### 20\nThe answer is: 20')
+        self.assertEqual(price_contract(prompt, answer), (3, '50', '110', '20'))
+        revised = answer.replace('so the total cost of the t-shirts is 3*x.',
+                                 'which means he spends 3*x dollars on t-shirts.').replace(
+                                     'he spends is $110', 'spent is $110').replace(
+                                         'the cost of the t-shirts and the cost of the pants',
+                                         'the amount spent on t-shirts and pants')
+        self.assertEqual(price_contract(prompt, revised), (3, '50', '110', '20'))
+        self.assertIsNone(price_contract(prompt, revised.replace('3*x = $60', '4*x = $60')))
+        self.assertIsNone(price_contract(prompt, revised.replace('The answer is: 20', 'The answer is: 21')))
+
+    def test_two_prices_checks_commutative_restatement(self):
+        prompt = ('Alex is going food shopping. If he buys 3 apples for $2 each and 4 oranges for $x each, '
+                  'how much does he spend?\n'
+                  'If we know the answer to the above question is 18, what is the value of unknown variable x?')
+        answer = ('Alex buys 3 apples for $2 each, so the cost of the apples is 3 * $2 = $6.\n'
+                  'He also buys 4 oranges for $x each, so the cost of the oranges is 4 * $x = $4x.\n'
+                  'The total amount he spends is the sum of the cost of the apples and the cost of the oranges: $6 + $4x.\n'
+                  'We are given that the total amount he spends is $18, so we can write: $6 + $4x = $18.\n'
+                  'Simplifying the left side, we get: $4x + $6 = $18.\n'
+                  'Subtracting $6 from both sides, we get: $4x = $12.\n'
+                  'Dividing both sides by $4, we get: x = $3.\n'
+                  'The value of x is $3.\n#### 3\nThe answer is: 3')
+        self.assertEqual(price_contract(prompt, answer), (4, '6', '18', '3'))
+        for wrong in ('$4x - $6 = $18', '$4x + $5 = $18', '$4x + $6 = $17'):
+            with self.subTest(wrong=wrong):
+                self.assertIsNone(price_contract(prompt, answer.replace('$4x + $6 = $18', wrong)))
+
+    def test_raffle_checks_each_form_of_retained_share(self):
+        prompt = ('Tim won a $x raffle. He gave away 20% to his friend. How much did he keep?\n'
+                  'If we know the answer to the above question is 80, what is the value of unknown variable x?')
+        for explanation, wrong in (
+            ('gave away 0.2*x dollars.\n'
+             'The amount he kept is the remaining amount after giving away 0.2*x dollars, which is 100% - 20% = 80% of x.',
+             ('after giving away 0.2*x', 'after giving away 0.3*x')),
+            ('gave away 0.2x.\n'
+             'The amount he kept is the difference between the total amount he won and the amount he gave away: x - 0.2x = 0.8x.',
+             ('x - 0.2x = 0.8x', '0.2x - x = 0.8x')),
+            ('kept 100% - 20% = 80% of the money.\nThe amount he kept is 80% of x, or 0.8x.',
+             ('or 0.8x', 'or 0.2x')),
+        ):
+            with self.subTest(explanation=explanation):
+                answer = ('Tim won a $x raffle.\nHe gave away 20% of it to his friend, which means he '
+                          f'{explanation}\nWe are given that the amount he kept is $80, so we can write: 0.8*x = 80.\n'
+                          'Dividing both sides by 0.8, we get: x = 100.\n'
+                          'The value of x is 100.\n#### 100\nThe answer is: 100')
+                self.assertEqual(inverse_operation(conversation(prompt, answer)), ('fraction_retained', (20, '80'), '100'))
+                self.assertIsNone(inverse_operation(conversation(prompt, answer.replace(*wrong))))
+                self.assertIsNone(inverse_operation(conversation(prompt, answer.replace('by 0.8,', 'by 0.2,'))))
+
+    def test_direct_dialogue_checks_every_claim_and_requires_every_turn(self):
+        prompt = 'What is 169/169.'
+        unit = ('169/169 is a fraction where the numerator and denominator are equal, making it equal to 1. '
+                'Any non-zero number divided by itself equals 1.')
+        remainder_prompt = 'What is the remainder when 17 is divided by 3.'
+        remainder = ('When 17 is divided by 3, the result is 5 with a remainder of 2. \n\n'
+                     'This is because 3 times 5 equals 15, and 17 minus 15 equals 2, which is the remainder.')
+        first = conversation(prompt, unit)
+        second = conversation(remainder_prompt, remainder)
+        document = {'messages': first['messages'] + second['messages']}
+        self.assertEqual(direct_contract(document), [('arithmetic', '169/169', '1'), ('remainder', 17, 3, 2)])
+        self.assertEqual(document['messages'][3]['content'], remainder)
+        for bad_turn in (
+            conversation(prompt, unit.replace('169/169', '170/170')),
+            conversation('What is 0/0.', unit.replace('169/169', '0/0')),
+            conversation(prompt, unit.replace('itself equals 1', 'itself equals 2')),
+            conversation(remainder_prompt, remainder.replace('result is 5', 'result is 4')),
+            conversation(remainder_prompt, remainder.replace('5 equals 15', '5 equals 14')),
+            conversation(remainder_prompt, remainder.replace('15 equals 2', '15 equals 3')),
+            conversation('Why do people use remainders?', 'They are useful in calendars.'),
+        ):
+            with self.subTest(bad_turn=bad_turn):
+                self.assertIsNone(direct_contract({'messages': document['messages'] + bad_turn['messages']}))
+
     def test_mbpp_contradiction_lookups_include_earlier_gates(self):
         for intent, reference, fixture, full_tag, normal_tag in (
             ('accept the strings which contains all vowels',

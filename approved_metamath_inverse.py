@@ -2,6 +2,8 @@
 from fractions import Fraction
 import re
 
+from scripts.data_audit.catalog_contracts import _TIMES_X
+
 _I = r'[1-9][0-9]{0,5}'
 _N = r'[0-9]{1,6}(?:\.[0-9]{1,5})?'
 _NAME = r'[A-Z][a-z]+'
@@ -62,14 +64,29 @@ def inverse_operation(document):
         lend, share, total = Fraction(given,100), Fraction(kept,100), Fraction(m['total'])
         expected = total/share
         pro, poss = m['lower'], m['poss']
-        template = (
-            rf"{m['name']} won \$x in the raffle\.\s+{m['pro']} gave away {given}% of {poss} winnings to {poss} friend, "
-            rf'which means {pro} gave away (?P<lend>{_N})x\.\s+'
-            rf'The amount {pro} kept is the remaining {kept}% of {poss} winnings, which is (?P<share>{_N})x\.\s+'
-            rf'We are given that the amount {pro} kept is \$(?P<total>{_N}), so we can write: (?P<s2>{_N})x = (?P<t2>{_N})\.\s+'
+        start = (
+            rf"{m['name']} won (?:\$x in the raffle|a \$x raffle)\.\s+"
+            rf"{m['pro']} gave away {given}% (?:of {poss} winnings|of it) to {poss} friend, which means {pro} ")
+        gift = rf'gave away (?P<lend>{_N}){_TIMES_X}(?: dollars)?\.\s+The amount {pro} kept is '
+        retained_pct = rf'100% - {given}% = {kept}%'
+        retained_amount = rf'(?P<share>{_N}){_TIMES_X}'
+        explanations = (
+            (gift + rf'the remaining {kept}% of {poss} winnings, which is {retained_amount}', dict(lend=lend, share=share)),
+            (gift + rf'the difference between the total amount {pro} won and the amount {pro} gave away: '
+             rf'x - (?P<difference>{_N}){_TIMES_X} = {retained_amount}', dict(lend=lend, difference=lend, share=share)),
+            (gift + rf'the remaining amount after giving away (?P<echo>{_N}){_TIMES_X} dollars, which is {retained_pct} of x',
+             dict(lend=lend, echo=lend)),
+            (rf'kept {retained_pct} of the money\.\s+The amount {pro} kept is {kept}% of x, or {retained_amount}',
+             dict(share=share)),
+        )
+        calculation = (
+            rf'\.\s+We are given that the amount {pro} kept is \$(?P<total>{_N}), so we can write: '
+            rf'(?P<s2>{_N}){_TIMES_X} = (?P<t2>{_N})\.\s+'
             rf'Dividing both sides by (?P<s3>{_N}), we get: x = (?P<solved>{_N})\.\s+')
-        if _finished(template,a,expected,total=total,t2=total,solved=expected,lend=lend,share=share,s2=share,s3=share):
-            return ('fraction_retained', (given,str(total)), str(expected))
+        for explanation, claims in explanations:
+            if _finished(start + explanation + calculation, a, expected,
+                         total=total, t2=total, solved=expected, s2=share, s3=share, **claims):
+                return ('fraction_retained', (given, str(total)), str(expected))
     return None
 
 

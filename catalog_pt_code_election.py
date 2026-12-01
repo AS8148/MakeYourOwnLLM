@@ -13,6 +13,7 @@ from hashlib import sha256
 from io import StringIO
 import json
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import token
 import tokenize
 
@@ -229,19 +230,21 @@ def elect(paths):
                 cross_route_equivalent=election, invalid_indentation_mates=confirmed)
 
 
-def build(lock_path, *, acquire=True, workers=4):
+def build(lock_path, *, acquire=True, workers=4, stage=False):
     base = Path(get_base_dir())
+    dest = base / FILENAME
+    if stage and (dest.exists() or dest.is_symlink()):
+        raise FileExistsError(f'Use a new build cache; election already exists at {dest}')
     lock = json.loads(lock_path.read_text())
-    expected = lock['codeparrot_election_sha256']
     pins = lock['raw_inputs']['pretrain']['codeparrot']
-    spec = {'registry': 'codeparrot', 'num_shards': len(pins)}
     if acquire:
+        spec = {'registry': 'codeparrot', 'num_shards': len(pins)}
         parts, _ = prepare_data.pretrain_parts('codeparrot', spec, workers)
         if [info['url'] for info, _ in parts] != [pin['url'] for pin in pins]:
             raise ValueError('Acquired CodeParrot URL order does not match the release lock')
     raw = base / 'raw/codeparrot--codeparrot-clean/default/train'
     paths = [raw / f'{i:05d}.parquet' for i in range(len(pins))]
-    for path, pin in zip(paths, pins, strict=True):
+    for path, pin in zip(paths, pins):
         if sha256_file(path) != pin['sha256']:
             raise ValueError(f'CodeParrot raw pin mismatch at {path}')
     for name, key in (('tokenizer.pkl', 'tokenizer_sha256'), ('token_bytes.pt','token_bytes_sha256')):
@@ -249,13 +252,20 @@ def build(lock_path, *, acquire=True, workers=4):
             raise ValueError(f'Fixed tokenizer pin mismatch for {name}')
     result = {'raw_inputs': pins, 'tokenizer_sha256': lock['tokenizer_sha256'], **elect(paths)}
     payload = (json.dumps(result, indent=2) + '\n').encode('utf-8')
-    if sha256(payload).hexdigest() != expected:
+    digest = sha256(payload).hexdigest()
+    if not stage and digest != lock['codeparrot_election_sha256']:
         raise ValueError('Generated CodeParrot election SHA-256 does not match the release lock')
-    dest = base / FILENAME
-    tmp = dest.with_suffix('.tmp')
-    tmp.write_bytes(payload)
-    tmp.replace(dest)
-    print(f'{dest}: {len(result["cross_route_equivalent"])} equivalence elections', flush=True)
+    with TemporaryDirectory(dir=base) as directory:
+        tmp = Path(directory) / FILENAME
+        tmp.write_bytes(payload)
+        if stage:
+            dest.hardlink_to(tmp)
+        else:
+            tmp.replace(dest)
+    if stage:
+        print(f'{dest}: candidate SHA-256 {digest}', flush=True)
+    else:
+        print(f'{dest}: {len(result["cross_route_equivalent"])} equivalence elections', flush=True)
     return result
 
 
@@ -264,5 +274,7 @@ if __name__ == '__main__':
     parser.add_argument('--release-lock', type=Path, default=Path('configs/data/focused.lock.json'))
     parser.add_argument('--num-workers',type=int,default=4)
     parser.add_argument('--offline',action='store_true',help='Use already acquired canonical raw inputs only')
+    parser.add_argument('--stage', action='store_true',
+                        help='Write a candidate election to a new cache, not a verified release')
     args = parser.parse_args()
-    build(args.release_lock, acquire=not args.offline, workers=args.num_workers)
+    build(args.release_lock, acquire=not args.offline, workers=args.num_workers, stage=args.stage)

@@ -427,6 +427,128 @@ class PretrainSelectionTests(unittest.TestCase):
         self.assertTrue(keep_codeparrot_broad_v4(document, {}))
         self.assertFalse(keep_codeparrot_examples_v4(document, {}))
 
+    def test_codeparrot_rejects_euler_attribution_in_comments_and_prose(self):
+        for header in (
+            "# problem 41_variant\n# Project Euler\n",
+            '"""This script solves the Project Euler problem "Counting sums".\n'
+            'The problem is: How many sums can be constructed\nfrom 100 different values?"""\n',
+            '"""Project Euler solution\n\nProblem 41: Counting sums\n'
+            'A sequence of integers is given below.\n"""\n',
+            "# https://projecteuler.net/problem=41\n"
+            "# A sequence of integers is given.\n"
+            "# How many terms appear in the first 1000 positions?\n",
+        ):
+            with self.subTest(header=header):
+                self.assertFalse(keep_codeparrot_broad_v4(header + "def f(x):\n    return sum(x)\n", {}))
+        notes = "# Project Euler links\n# https://projecteuler.net/problem=41\n"
+        self.assertTrue(keep_codeparrot_broad_v4(notes + "def f(x):\n    return sum(x)\n", {}))
+
+    def test_codeparrot_v4_recognizes_nonoverlapping_and_wrapped_euler_requests(self):
+        for statement in (
+            "Project Euler problem 1\nOverview: What follows is the original problem. "
+            "Find the sum of all the multiples of 3 or 5 below 1000.",
+            "The integers 1 to 10 can all divide the example number without remainder.\n\n"
+            "What is the smallest positive integer divisible by all the numbers from 1 to 20?\n\n"
+            "https://projecteuler.net/problem=5",
+            "Project Euler Problem 56: https://projecteuler.net/problem=56\n\n"
+            "Considering powers with natural bases and exponents below 100,\n"
+            "what is the maximum digital sum?",
+        ):
+            with self.subTest(statement=statement):
+                document = f'"""{statement}"""\n\ndef f(x):\n    return x + 1\n'
+                self.assertFalse(keep_codeparrot_broad_v4(document, {}))
+
+    def test_codeparrot_v4_keeps_related_reading_and_setup_comments(self):
+        for prefix in ("Related reading: ", ""):
+            with self.subTest(prefix=prefix):
+                document = (
+                    f"# {prefix}https://projecteuler.net/problem=10\n"
+                    "# To run these generic utilities:\n"
+                    "# Find the Python 3 interpreter in your current virtual environment.\n"
+                    "def triangle(n):\n    return n * (n + 1) // 2\n"
+                )
+                self.assertTrue(keep_codeparrot_broad_v4(document, {}))
+
+    def test_finemath_rejects_dated_contest_problem_headings(self):
+        for date in ("2021 Fall ", "2021\u00a0"):
+            with self.subTest(date=date):
+                contest = f"# {date}AMC 10B Problems/Problem 23\n\n## Problem\nWrite an equation."
+                self.assertFalse(keep_finemath_provenance_v4(contest, {}))
+
+    def test_finemath_requires_canonical_attribution_and_contiguous_mirror_content(self):
+        url = "https://leetcode.ca/all/885.html"
+        source = f"Formatted question description: {url}"
+        title = "# 885. Grid Walk"
+        body = "Given a row of cells, return its length.\n\nExample 1:\n\nInput: [1,2]\nOutput: 2"
+        for header in (title, f"{title}\n\nMedium\n\n## Description", "## The Task", ""):
+            with self.subTest(header=header):
+                self.assertFalse(keep_finemath_provenance_v4(f"{source}\n\n{header}\n\n{body}", {}))
+        self.assertFalse(keep_finemath_provenance_v4(
+            f"{title}\n\n{source}\n\nGiven a row of cells, return its length.\n\nConstraints:\n• 1 <= length <= 10",
+            {},
+        ))
+        for document in (
+            f"{source}\n\n{title.replace('885', '705')}\n\n{body}",
+            f"{title.replace('885', '705')}\n\n{source}\n\n{body}",
+            f"{title}\n\n## Description\n\n{body}\n\nSee {url} for another example.",
+            f"{title}\n\n## Description\n\n{body}\n\n{source}",
+            f"{source.replace(url, 'https://example.org/redirect?next=' + url)}\n\n{title}\n\n{body}",
+            f"{source}/extra\n\n{title}\n\n{body}",
+            f"{source}\n\n{title}\n\nNo task is reproduced here.",
+            f"{source}\n\n{title}\n\nThe grid is described here.\n\n## A separate task\n\n{body}",
+            f"{title}\n\n{body}\n\nleetcode.ca",
+        ):
+            with self.subTest(document=document):
+                self.assertTrue(keep_finemath_provenance_v4(document, {}))
+
+    def test_finemath_requires_both_site_provenance_and_problem_layout(self):
+        notice = (
+            "All contents and pictures on this website come from the Internet and are updated regularly "
+            "every week. They are for personal study and research only, and should not be used for "
+            "commercial purposes. Thank you for your cooperation."
+        )
+        title = "# 4201. Parcel Weights"
+        statement = "Given each parcel's weight in grams, return the total weight."
+        example = "Example 1:\n\n```Input: [12,8]\nOutput: 20\n```"
+        constraints = "Constraints:\n\n• Each weight is between 1 and 30 grams."
+        footer = "Easy\n\nleetcode.ca"
+        page = "\n\n".join((notice, title, statement, example, constraints, footer))
+        self.assertFalse(keep_finemath_provenance_v4(page, {}))
+        self.assertFalse(keep_finemath_provenance_v4(page.replace("\n", "\r\n") + "\r\n", {}))
+        for omitted in (notice, title, statement, "Example 1:", "Output: 20", constraints):
+            with self.subTest(omitted=omitted):
+                self.assertTrue(keep_finemath_provenance_v4(page.replace(omitted, ""), {}))
+        for citation in ("Related reading: leetcode.ca", "leetcode.ca.example", "leetcode.ca\n\nMy own notes"):
+            with self.subTest(citation=citation):
+                self.assertTrue(keep_finemath_provenance_v4(page.removesuffix("leetcode.ca") + citation, {}))
+
+    def test_finemath_requires_lc1213_statement_and_both_published_examples(self):
+        statement = (
+            "Given three integer arrays `arr1`, `arr2` and `arr3`\u00a0**sorted** in **strictly increasing** order, "
+            "return a sorted array of **only** the integers that appeared in **all** three arrays."
+        )
+        first = (
+            "**Example 1:**\n\n```\n"
+            "Input: arr1 = [1, 2, 3, 4, 5], arr2 = [1, 2, 5, 7, 9], arr3 = [1, 3, 4, 5, 8]\n"
+            "Output: [1, 5]\nExplanation: Only 1 and 5 appeared in the three arrays.\n```"
+        )
+        second = (
+            "**Example 2:**\n\n```\n"
+            "Input: arr1 = [197,418,523,876,1356], arr2 = [501,880,1593,1710,1870], "
+            "arr3 = [521,682,1337,1395,1764]\nOutput: []\n```"
+        )
+        copy = "\n\n".join((statement, first, second))
+        self.assertFalse(keep_finemath_provenance_v4(copy, {}))
+        for control in (
+            "\n\n".join((statement, first)),
+            "\n\n".join((statement, second)),
+            copy.replace("arr3 = [521,682,1337,1395,1764]", "arr3 = [521,682,1250,1395,1764]"),
+            copy.replace("return a sorted array of", "count"),
+            copy.replace(second, "## Independently chosen examples\n\n" + second),
+        ):
+            with self.subTest(control=control):
+                self.assertTrue(keep_finemath_provenance_v4(control, {}))
+
     def test_finemath_rejects_contest_revision_archive_not_article(self):
         article = "A revision of a worked example\n\nThis article explains how to check an equation by substitution."
         archive = '# Difference between revisions of "2019 AMC 10A Problems"\n\n' + article

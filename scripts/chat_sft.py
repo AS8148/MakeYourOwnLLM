@@ -36,6 +36,7 @@ from nanochat.inference import MeteredLM, load_solver_class
 from scripts.evaluate import run_suite, summarize
 from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
 from scripts.mini_views import add_view_arguments, build_sft_view, view_for_args
+from scripts.sft_validation import match_validation
 from tasks.eval_suite import load_suite, format_summary
 from tasks.registry import build_sft_mixture, mixture_sources
 from nanochat.datapipe import fingerprints
@@ -193,10 +194,17 @@ if train_view is None:
     train_dataset, val_dataset, mixture_desc = build_sft_mixture(args.mixture)
 else:
     train_dataset, val_dataset, mixture_desc = build_sft_view(train_view)
-    if min(len(train_dataset), len(val_dataset)) < ddp_world_size:
-        raise ValueError("Viewed SFT train and canonical validation must have at least one row per rank")
+    if len(train_dataset) < ddp_world_size:
+        raise ValueError("Viewed SFT train must have at least one row per rank")
 print0(f"Training mixture: {len(train_dataset):,} rows: {mixture_desc}")
-print0(f"Internal validation mixture (for BPB): {len(val_dataset):,} rows")
+val_dataset, val_source_rows, no_holdout_rows = match_validation(
+    train_dataset, val_dataset, view=train_view, world_size=ddp_world_size,
+)
+if val_source_rows:
+    print0(f"Internal validation for BPB (training-row shares): {val_source_rows}; "
+           f"{no_holdout_rows:,} training rows without holdout")
+else:
+    print0(f"No internal holdout; BPB is a training-set proxy ({len(val_dataset):,} rows)")
 
 # Validation-suite scoring (greedy decoding) for checkpoint selection
 val_items = []
