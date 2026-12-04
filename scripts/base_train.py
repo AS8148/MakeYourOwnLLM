@@ -36,6 +36,7 @@ import torch.distributed as dist
 
 from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
+from nanochat.dataloader import STARTER_SEED
 from nanochat.dataset import load_mixture, format_mixture
 from nanochat.compute import new_ledger, ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
 from nanochat.datapipe import fingerprints
@@ -67,6 +68,8 @@ parser.add_argument("--max-seq-len", type=int, default=1024, help="max context l
 parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSSL'). Use S only with Flash Attention 3 (H100)")
 # Initialization
 parser.add_argument("--init-from", type=str, default=None, help="continue from a base checkpoint '<model_tag>[:<step>]' (architecture args are then taken from it)")
+parser.add_argument("--seed", type=int, default=STARTER_SEED,
+                    help="seed of the initial weights and of the data order (default = starter's)")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, required=True, help="number of optimization steps (the training length)")
 # Optimization
@@ -95,6 +98,9 @@ user_config = vars(args).copy()  # for logging
 
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+# Same seed on every rank, so that all ranks build the same initial model. compute_init has just
+# seeded torch with 42 and drawn nothing since, so --seed 42 gives the starter's initial weights.
+torch.manual_seed(args.seed) # also seeds every CUDA device
 master_process = ddp_rank == 0 # this process will do logging, checkpointing etc.
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
 get_max_memory = torch.cuda.max_memory_allocated if device_type == "cuda" else lambda: 0
@@ -190,6 +196,12 @@ resuming = args.resume_from_step != -1
 if resuming:
     print0(f"Resuming optimization from step {args.resume_from_step}")
     model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+    # The data order depends on the seed: resuming with another seed would read different data
+    checkpoint_seed = meta_data["user_config"].get("seed", STARTER_SEED) # the starter saved no seed
+    assert checkpoint_seed == args.seed, (
+        f"Step {args.resume_from_step} of {checkpoint_dir} was trained with --seed "
+        f"{checkpoint_seed}, not {args.seed}: resume with --seed {checkpoint_seed}, "
+        f"or start a new --model-tag")
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data # free up this memory after the copy
     parent_ledger = ledger_from_meta({"compute_ledger": meta_data["parent_ledger"]})
@@ -365,7 +377,7 @@ if scaler is not None:
 mixture = load_mixture(args.mixture)
 print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device, resume_state_dict=dataloader_resume_state_dict)
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device, resume_state_dict=dataloader_resume_state_dict, seed=args.seed)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", mixture=mixture, device=device)
 x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 

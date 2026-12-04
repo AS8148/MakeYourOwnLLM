@@ -496,6 +496,10 @@ torchrun --standalone --nproc_per_node=8 -m scripts.base_train -- --depth 12 ...
   check them with your architecture flags: `python -m scripts.check_flops --depth 12` (§6).
 - **Data loading** (packing, order of the documents within a run): [`nanochat/dataloader.py`](nanochat/dataloader.py),
   [`nanochat/dataset.py`](nanochat/dataset.py).
+- **Seed**: `--seed 1` sets the initial weights and the order of the training data: every epoch of a source visits
+  its parquet row groups in a permutation of (seed, source, epoch), the same on every GPU. The default `42` keeps
+  the starter's weights and file-by-file order, so it reproduces the baseline. `--resume-from-step` needs the seed
+  of the checkpoint.
 - **Your own training script**: allowed, if it records its FLOPs in the ledger (§7).
 
 ### 5.4 Supervised fine-tuning: `scripts/chat_sft.py`
@@ -523,6 +527,8 @@ python -m scripts.chat_sft --model-tag d12 --mixture "gsm8k:4,mbpp:8,tinygsm:1,s
 - **Optimizer**: the one of pretraining (the same `setup_optimizer`, §5.3). It continues from the pretraining
   optimizer's state; `--load-optimizer 0` starts it fresh.
 - **Checkpoints to choose from**: `--save-every 25`; then select the best one with `scripts/evaluate.py` (§4.3).
+- **Seed**: `--seed 1` changes the order in which the mixture's conversations are visited, not which rows a
+  fractional source takes. The default `42` is the baseline's order. It is independent of the pretraining seed.
 
 ### 5.5 Reinforcement learning (optional, fixed): `scripts/chat_rl.py`
 
@@ -835,7 +841,7 @@ Checklist:
 │   ├── registry.py                      # SFT mixtures
 │   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
 │   └── customjson.py, common.py
-└── tests/                               # behavioural tests of our filters, data config and scripts (pytest)
+└── tests/                               # behavioural tests of our filters, data config, scripts, seeds (pytest)
 ```
 
 ---
