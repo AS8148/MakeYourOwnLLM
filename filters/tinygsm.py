@@ -8,7 +8,10 @@ holding one ```python block with a function `solution()` that returns the answer
 - tinygsm_train: every other problem;
 - tinygsm_linear: the problems of tinygsm_train whose program is linear (below);
 - tinygsm_short_linear: the linear problems with at most MAX_SHORT_OPERATIONS binary operations.
-All four drop the problems of the course exclusion list (filters/common.py).
+All four drop the problems of the course exclusion list (filters/common.py) and the problems whose
+program does not parse (rule (a) below): a reference answer that is not valid Python teaches
+nothing and cannot be scored. Every other problem is in exactly one of tinygsm_train and
+tinygsm_dev.
 
 A program is linear when
   (a) it parses;
@@ -216,30 +219,40 @@ def linear_rejection_reason(document):
 # Filters
 
 
-def keep_train(document, record):
+def _in_train_split(document):
     """True for a problem outside the dev split and outside the course exclusion list."""
     if in_dev_split(document, DEV_PER_THOUSAND):
         return False
     return not in_course_exclusion_list(document, COURSE_SOURCE)
 
 
+def _program_parses(document):
+    """True when the assistant program parses (rule (a), the reason "syntax error" otherwise)."""
+    return parse_python(assistant_program(document)) is not None
+
+
+def keep_train(document, record):
+    """True for a problem outside the dev split and the exclusion list, whose program parses."""
+    return _in_train_split(document) and _program_parses(document)
+
+
 def keep_linear(document, record):
-    """True for a training problem whose program is linear."""
-    if not keep_train(document, record):
-        return False
-    return linear_rejection_reason(document) is None
+    """True for a training problem whose program is linear (a linear program parses)."""
+    return _in_train_split(document) and linear_rejection_reason(document) is None
 
 
 def keep_short_linear(document, record):
     """True for a training problem with a linear program of at most MAX_SHORT_OPERATIONS steps."""
-    if not keep_train(document, record):
+    if not _in_train_split(document):
         return False
     reason, operations = _linear_check(assistant_program(document))
     return reason is None and operations <= MAX_SHORT_OPERATIONS
 
 
 def keep_dev(document, record):
-    """True for a problem in the dev split and outside the course exclusion list."""
+    """True for a problem in the dev split, outside the exclusion list, whose program parses."""
     if not in_dev_split(document, DEV_PER_THOUSAND):
         return False
-    return not in_course_exclusion_list(document, COURSE_SOURCE)
+    if in_course_exclusion_list(document, COURSE_SOURCE):
+        return False
+    return _program_parses(document)

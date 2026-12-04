@@ -396,7 +396,7 @@ python -m pytest tests/            # one kept and one dropped hand-written examp
 | pretrain | `codeparrot_parsable` | `filters.codeparrot:keep_parsable_python` | files that `ast.parse` accepts under Python 3.10 |
 | sft | `gsm8k_train`, `gsm8k_dev` | `filters.gsm8k:keep_train`, `keep_dev` | 95% and 5% of the problems |
 | sft | `gsm8k_short` | `filters.gsm8k:keep_short` | `gsm8k_train` problems with at most 2 calculator calls |
-| sft | `tinygsm_train`, `tinygsm_dev` | `filters.tinygsm:keep_train`, `keep_dev` | 99.8% and 0.2% of the problems |
+| sft | `tinygsm_train`, `tinygsm_dev` | `filters.tinygsm:keep_train`, `keep_dev` | 99.8% and 0.2% of the problems whose program parses |
 | sft | `tinygsm_linear` | `filters.tinygsm:keep_linear` | `tinygsm_train` problems whose program is linear |
 | sft | `tinygsm_short_linear` | `filters.tinygsm:keep_short_linear` | linear programs with at most 2 binary operations |
 | sft | `mbpp_train` | `filters.mbpp:keep_train` | every problem that is not on the course exclusion list |
@@ -419,11 +419,24 @@ keep the arithmetic and drop the rest (loops, calls, `//`), and the short ones s
 select, never rewrite (§8). The dev sets (`gsm8k_dev`, `tinygsm_dev`) are chosen from the pipeline's
 document key (`nanochat.datapipe.doc_key`) alone, so every alias of a dataset holds out the same problems and no
 training alias contains a dev problem; they give a signal for data decisions that is independent of the
-validation suite. Every GSM8K, TinyGSM and MBPP alias also drops the documents of the course's exclusion list
+validation suite. TinyGSM problems whose reference program does not parse are dropped from every alias: they
+cannot be scored and teach invalid Python. Every GSM8K, TinyGSM and MBPP alias also drops the documents of the course's exclusion list
 (`nanochat/rl_exclude.json`), which the pipeline applies only to the RL problems: they overlap the evaluation
 pools whether they are used in RL or in SFT. CodeParrot files that do not parse (Python 2, syntax errors) teach
 syntax that the Python 3 of the evaluation rejects; the decision depends on the Python minor version, which
 `.python-version` fixes.
+
+**Dev suite.** [`scripts/build_dev_suite.py`](scripts/build_dev_suite.py) turns the built `gsm8k_dev` and
+`tinygsm_dev` into an evaluation suite in the format of `data/val`, scored by the official evaluation:
+
+```bash
+python -m scripts.build_dev_suite                     # writes $NANOCHAT_BASE_DIR/dev_suite
+python -m scripts.evaluate --model sft:d12 --suite $NANOCHAT_BASE_DIR/dev_suite
+```
+
+GSM8K problems become math items, split into `gsm8k_dev_short` (at most 2 calculator calls) and
+`gsm8k_dev_long`; TinyGSM problems become `python_math_dev` code items whose test compares `solution()` with
+the value of the reference program, run once in the course sandbox (problems whose reference fails are dropped).
 
 ### 5.2 Tokenizer (fixed)
 
@@ -811,6 +824,7 @@ Checklist:
 │   ├── chat_rl.py                       # the fixed RL stage (--math-tokens, --code-tokens)    [do not modify]
 │   ├── evaluate.py                      # official evaluation + budget report                [do not modify]
 │   ├── make_submission.py               # package a submission
+│   ├── build_dev_suite.py               # our dev suite from gsm8k_dev and tinygsm_dev (§5.1)
 │   ├── check_flops.py                   # verify FLOP estimates of your architecture
 │   ├── plan_budget.py                   # plan C_total of an experiment design before running it
 │   ├── decontaminate.py                 # n-gram overlap check against the evaluation suite
@@ -821,7 +835,7 @@ Checklist:
 │   ├── registry.py                      # SFT mixtures
 │   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
 │   └── customjson.py, common.py
-└── tests/                               # behavioural tests of the filters and the data config (pytest)
+└── tests/                               # behavioural tests of our filters, data config and scripts (pytest)
 ```
 
 ---

@@ -119,10 +119,19 @@ def tinygsm_conversation(program, question=QUESTION):
 def training_problem(program):
     """A conversation with `program`, checked to be outside the dev split."""
     conversation = tinygsm_conversation(program)
-    assert tinygsm.keep_train(conversation, None), (
-        "pick another question: this one is in the dev split"
-    )
+    in_dev = filters.common.in_dev_split(conversation, tinygsm.DEV_PER_THOUSAND)
+    assert not in_dev, "pick another question: this one is in the dev split"
     return conversation
+
+
+def dev_problem(program):
+    """A conversation with `program` and the first question of a series that is in the dev split."""
+    for n in range(10_000):
+        question = f"Leo packs {n} boxes of 6 cups. How many cups does he pack?"
+        conversation = tinygsm_conversation(program, question=question)
+        if filters.common.in_dev_split(conversation, tinygsm.DEV_PER_THOUSAND):
+            return conversation
+    raise AssertionError("no question of the series falls in the dev split")
 
 
 def pen_problems(count):
@@ -210,9 +219,33 @@ def test_tinygsm_short_linear_drops_augmented_assignment_making_three_operations
     assert not tinygsm.keep_short_linear(conversation, None)
 
 
-def test_tinygsm_train_and_dev_split_every_problem_exactly_once():
-    for conversation in pen_problems(5000):
-        assert tinygsm.keep_train(conversation, None) != tinygsm.keep_dev(conversation, None)
+def test_tinygsm_train_keeps_parsable_program_that_is_not_linear():
+    program = "def solution():\n    pens = 9\n    return pens // 2"
+    assert tinygsm.keep_train(training_problem(program), None)
+
+
+def test_tinygsm_train_drops_program_that_does_not_parse():
+    conversation = training_problem("def solution(:\n    return 4 * 2")
+    assert not tinygsm.keep_train(conversation, None)
+
+
+def test_tinygsm_dev_keeps_parsable_program_that_is_not_linear():
+    conversation = dev_problem("def solution():\n    cups = 6\n    return round(cups * 2.5)")
+    assert tinygsm.keep_dev(conversation, None)
+
+
+def test_tinygsm_dev_drops_program_that_does_not_parse():
+    conversation = dev_problem("def solution(:\n    return 6 * 2")
+    assert not tinygsm.keep_dev(conversation, None)
+
+
+def test_tinygsm_train_dev_and_unparsable_programs_partition_the_problems():
+    for n, conversation in enumerate(pen_problems(5000)):
+        if n % 2:  # every other problem gets a program that does not parse
+            conversation["messages"][-1]["content"] = "```python\ndef solution(:\n    return 2\n```"
+        unparsable = tinygsm.linear_rejection_reason(conversation) == "syntax error"
+        kept = [tinygsm.keep_train(conversation, None), tinygsm.keep_dev(conversation, None)]
+        assert kept.count(True) + unparsable == 1
 
 
 def test_tinygsm_aliases_hold_out_the_same_dev_problems():
