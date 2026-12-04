@@ -397,6 +397,7 @@ while True:
         ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "sft", flops_so_far,
                                   run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
                                   mixture=args.mixture, parent=f"{args.source}:{args.model_tag}:{args.model_step}",
+                                  seed=args.seed,
                                   data={"sft": fingerprints(mixture_sources(args.mixture), "sft")})
         save_checkpoint(
             checkpoint_dir,

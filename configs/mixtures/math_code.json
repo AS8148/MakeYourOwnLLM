@@ -1,0 +1,8 @@
+{
+  "comment": "Our initial pretraining mixture: the course's untuned example weights (example_math_code.json), with our code source codeparrot_parsable. Weights are token proportions.",
+  "sources": {
+    "fineweb": 0.5,
+    "finemath": 0.3,
+    "codeparrot_parsable": 0.2
+  }
+}

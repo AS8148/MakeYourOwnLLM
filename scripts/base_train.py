@@ -555,6 +555,7 @@ while True:
         ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,
                                   run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
                                   mixture=dict(mixture), **loader_options, init_from=args.init_from,
+                                  seed=args.seed,
                                   data={"pretrain": fingerprints(pretrain_sources, "pretrain")})
         save_checkpoint(
             checkpoint_dir,

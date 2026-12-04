@@ -66,11 +66,15 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
     if load_optimizer:
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
         optimizer_data = torch.load(optimizer_path, map_location=device)
-    # Load the metadata
+    meta_data = load_metadata(checkpoint_dir, step)
+    return model_data, optimizer_data, meta_data
+
+
+def load_metadata(checkpoint_dir, step):
+    """The metadata of one checkpoint (config, compute ledger, ...), without loading any weights."""
     meta_path = os.path.join(checkpoint_dir, f"meta_{step:06d}.json")
     with open(meta_path, "r", encoding="utf-8") as f:
-        meta_data = json.load(f)
-    return model_data, optimizer_data, meta_data
+        return json.load(f)
 
 
 def build_model(checkpoint_dir, step, device, phase, tokenizer_dir=None):

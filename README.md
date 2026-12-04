@@ -603,6 +603,27 @@ model learned in training.
 
 See [section 4](#4-evaluation-step-by-step-and-how-we-grade).
 
+#### Our run records and results table
+
+Every evaluated run gets a **run record**, one JSON file that holds what a number of the report needs:
+the recipe name, the git commit (and whether the tree had uncommitted changes), the evaluated
+checkpoint, the seeds, the compute-ledger stages of the checkpoint (stage, model tag, step, seed,
+mixture, tokens, FLOPs, loader options, data fingerprints), the budget report and the scores.
+[`scripts/record_run.py`](scripts/record_run.py) writes it from the output of `scripts.evaluate` and the
+checkpoint's metadata (no weights are loaded); [`scripts/summarize_runs.py`](scripts/summarize_runs.py)
+groups records by recipe and prints, for each, the seeds and the mean ± sample standard deviation over
+runs of the final score, of each family and subset, and of C_total as a share of the budget:
+
+```bash
+python -m scripts.evaluate --model sft:d12_math_code --output results/d12_math_code_evaluation.json
+python -m scripts.record_run --evaluation results/d12_math_code_evaluation.json --recipe math_code \
+    --output results/d12_math_code_run_record.json
+python -m scripts.summarize_runs results/ --output results/table.csv   # every *run_record.json below
+```
+
+The saved table (csv or json) has one row per recipe and one per run. Outside a git checkout, give
+the commit with `record_run --commit <sha>`. `runs/experiment.sh` writes both files (§9).
+
 ---
 
 ## 6. Compute accounting
@@ -810,6 +831,55 @@ Checklist:
 - [ ] `make_submission` printed no data warnings (all sources found, fingerprints match), and the data card notes are filled in
 - [ ] the experiment runner rebuilds the submitted model from scratch (try it at small scale, e.g. with a smaller `--depth`)
 
+#### Our runner: `runs/experiment.sh`
+
+[`runs/experiment.sh`](runs/experiment.sh) rebuilds our model from scratch, from the repository root: the data
+of [`configs/data/math_code.json`](configs/data/math_code.json) and the fixed RL problems, the tokenizer,
+pretraining of a d12 for 6,285 steps (85% of the budget) on the mixture
+[`configs/mixtures/math_code.json`](configs/mixtures/math_code.json) (`fineweb` 0.5, `finemath` 0.3,
+`codeparrot_parsable` 0.2: the course's example weights on our sources), one pass of SFT on
+`gsm8k_train:16,mbpp_train:8,tinygsm_train:0.134` (about 42M tokens, like the baseline's SFT), the
+evaluation on the validation suite, the run record (§5.7) and the submission.
+
+```bash
+NPROC=4 bash runs/experiment.sh                                  # the recipe, on 4 GPUs
+DATA_ONLY=1 bash runs/experiment.sh                              # data and tokenizer only (CPU)
+DEPTH=4 PRETRAIN_STEPS=300 TAG=d4_trial bash runs/experiment.sh  # small trial of the whole runner
+```
+
+Its environment variables (the defaults are the recipe):
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `NANOCHAT_BASE_DIR` | `~/.cache/nanochat` | where data, tokenizer and checkpoints go |
+| `NPROC` | `1` | GPUs on the node (`torchrun` when more than 1) |
+| `SEED` | `42` | initial weights and data order of pretraining and SFT (`--seed`, §5.3–5.4) |
+| `DEPTH`, `PRETRAIN_STEPS` | `12`, `6285` | model size and pretraining length, for small trials |
+| `TAG` | `d${DEPTH}_math_code` | tag of the base and SFT checkpoints |
+| `RECIPE` | `math_code` | recipe name in the run record |
+| `WANDB_RUN` | `dummy` | wandb run name (`dummy` = no logging) |
+| `RESULTS_DIR`, `SUBMISSION_DIR` | `results`, `submission` | evaluation JSON and run record; the submission |
+| `DATA_ONLY` | empty | `1` stops after data and tokenizer |
+| `SKIP_PRETRAIN` | empty | `1` reuses the finished base checkpoint `$TAG` |
+| `PRETRAIN_SAVE_EVERY`, `PRETRAIN_RESUME_FROM_STEP` | `-1`, `-1` | save every N steps; continue from a saved step |
+
+- **Python environment**: the runner installs it with uv, as the baseline does, unless a virtual environment
+  is already active (`$VIRTUAL_ENV`), e.g. a shared one on a cluster.
+- **Data first, on CPU**: built sources and an existing tokenizer are skipped (the tokenizer is fixed and
+  deterministic). Clusters often stop a job whose GPU stays idle, so run `DATA_ONLY=1` in a CPU job first, then
+  the full runner on the same `NANOCHAT_BASE_DIR`.
+- **Small trial** (the last item of the checklist above): `DEPTH=4 PRETRAIN_STEPS=300` runs every stage
+  on a 4-layer model; then `python -m scripts.evaluate --submission submission/` must print `OK, within budget`.
+- **Restarting a long run**: `PRETRAIN_SAVE_EVERY=500`; after an interruption, rerun with
+  `PRETRAIN_RESUME_FROM_STEP=<last saved step>` (same other variables), or `SKIP_PRETRAIN=1` once pretraining
+  has finished. SFT is short and is simply rerun.
+- Long documents are cropped (`--long-documents crop`, the starter's packing).
+
+**Why.** This is the initial recipe, the reference for our data experiments: the course's untuned example
+mixture, and an SFT of the baseline's size whose tokens are half in the math format and half in the code
+format, because each family is half of the score. Pretraining takes 85% of the budget at d12 and leaves room
+for SFT and RL arms.
+
 ---
 
 ## 10. Repository layout
@@ -820,7 +890,8 @@ Checklist:
 │   ├── data/*.json                      # data configs: which sources to build (baseline, example, smoke)
 │   ├── data/math_code.json              # our data config: sources and their filters (§5.1)
 │   ├── plans/example.json               # an experiment design for scripts/plan_budget.py
-│   └── mixtures/*.json                  # pretraining data mixtures (token proportions of built sources)
+│   ├── mixtures/*.json                  # pretraining data mixtures (token proportions of built sources)
+│   └── mixtures/math_code.json          # our pretraining mixture (§9)
 ├── data/val/                            # the validation suite (math_val.jsonl, code_val.jsonl)  [do not modify]
 ├── filters/                             # our selection filters, one module per dataset (§5.1)
 │   ├── common.py                        # Python parsing, dev split, course exclusion list
@@ -842,6 +913,7 @@ Checklist:
 │   └── checkpoint_manager.py, common.py, loss_eval.py, flash_attention.py, fp8.py
 ├── runs/
 │   ├── baseline.sh                      # the baseline (GPU), an example of an experiment runner
+│   ├── experiment.sh                    # our experiment runner: rebuilds our model from scratch (§9)
 │   └── smoke_cpu.sh                     # end-to-end smoke test (laptop or GPU, ~10 min)
 ├── scripts/
 │   ├── prepare_data.py                  # the dataset catalog; builds data with the pipeline     [do not modify]
@@ -851,6 +923,8 @@ Checklist:
 │   ├── chat_rl.py                       # the fixed RL stage (--math-tokens, --code-tokens)    [do not modify]
 │   ├── evaluate.py                      # official evaluation + budget report                [do not modify]
 │   ├── make_submission.py               # package a submission
+│   ├── record_run.py                    # the run record of an evaluated model: commit, ledger, scores (§5.7)
+│   ├── summarize_runs.py                # mean ± std of run records per recipe, family and subset (§5.7)
 │   ├── build_dev_suite.py               # our dev suite from gsm8k_dev and tinygsm_dev (§5.1)
 │   ├── delivered_token_shares.py        # fetched vs delivered token shares of a mixture, crop vs split (§5.3)
 │   ├── check_flops.py                   # verify FLOP estimates of your architecture
@@ -863,7 +937,8 @@ Checklist:
 │   ├── registry.py                      # SFT mixtures
 │   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
 │   └── customjson.py, common.py
-└── tests/                               # behavioural tests: filters, data config, scripts, seeds, loader (pytest)
+└── tests/                               # behavioural tests: filters, data config, scripts, seeds, loader,
+                                         #   runner, run records (pytest)
 ```
 
 ---
