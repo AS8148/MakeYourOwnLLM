@@ -36,6 +36,8 @@ from nanochat.tokenizer import get_tokenizer
 
 # The default buffer_size of the loader, which base_train uses
 BASE_TRAIN_BUFFER_SIZE = 1000
+# A replay of a few minutes on CPU (33M tokens at the default batch shape)
+DEFAULT_NUM_BATCHES = 1000
 
 
 def replay_loader(args, mixture, final_mixture, final_mixture_start_batch, long_documents):
@@ -92,7 +94,8 @@ def print_phase(long_documents, phase):
         )
 
 
-def main():
+def parse_args():
+    """The command-line options of the tool."""
     parser = argparse.ArgumentParser(description="Token shares a mixture delivers, crop vs split")
     parser.add_argument("--mixture", type=str, required=True, help="as in base_train")
     parser.add_argument(
@@ -107,7 +110,9 @@ def main():
     parser.add_argument("--device-batch-size", type=int, default=32, help="rows per batch")
     parser.add_argument("--max-seq-len", type=int, default=1024, help="tokens per row")
     length = parser.add_mutually_exclusive_group()
-    length.add_argument("--num-batches", type=int, default=None, help="batches (default 1000)")
+    length.add_argument(
+        "--num-batches", type=int, default=None, help=f"batches (default {DEFAULT_NUM_BATCHES})"
+    )
     length.add_argument("--num-tokens", type=int, default=None, help="or tokens, rounded up")
     parser.add_argument(
         "--buffer-size",
@@ -119,29 +124,101 @@ def main():
         "--seed", type=int, default=STARTER_SEED, help="data order, as in base_train"
     )
     parser.add_argument("--output", type=str, required=True, help="JSON file of the results")
-    args = parser.parse_args()
+    return parser.parse_args()
 
-    # Length of the replay
+
+def replay_num_batches(args):
+    """The number of batches to replay: --num-batches, or --num-tokens in whole batches."""
     tokens_per_batch = args.device_batch_size * args.max_seq_len
     if args.num_tokens is not None:
-        args.num_batches = math.ceil(args.num_tokens / tokens_per_batch)
-    elif args.num_batches is None:
-        args.num_batches = 1000
-    assert args.num_batches > 0, f"--num-batches must be positive, not {args.num_batches}"
+        return math.ceil(args.num_tokens / tokens_per_batch)
+    if args.num_batches is None:
+        return DEFAULT_NUM_BATCHES
+    return args.num_batches
 
-    # Mixtures and switch point, in batches as the loader counts them
+
+def mixture_schedule(args):
+    """
+    The mixture, the final mixture and the batch at which the final mixture takes over, counted
+    in batches as the loader counts them; (mixture, None, None) without --final-mixture.
+    """
     mixture = load_mixture(args.mixture)
     assert (args.final_mixture is None) == (args.final_mixture_start is None), (
         "--final-mixture and --final-mixture-start go together"
     )
-    final_mixture, final_mixture_start_batch = None, None
-    if args.final_mixture is not None:
-        final_mixture = load_mixture(args.final_mixture)
-        final_mixture_start_batch = round(args.final_mixture_start * args.num_batches)
-        assert 0 < final_mixture_start_batch < args.num_batches, (
-            f"--final-mixture-start {args.final_mixture_start} puts the switch at batch "
-            f"{final_mixture_start_batch} of {args.num_batches}: leave batches to both mixtures"
+    if args.final_mixture is None:
+        return mixture, None, None
+    final_mixture = load_mixture(args.final_mixture)
+    final_mixture_start_batch = round(args.final_mixture_start * args.num_batches)
+    assert 0 < final_mixture_start_batch < args.num_batches, (
+        f"--final-mixture-start {args.final_mixture_start} puts the switch at batch "
+        f"{final_mixture_start_batch} of {args.num_batches}: leave batches to both mixtures"
+    )
+    return mixture, final_mixture, final_mixture_start_batch
+
+
+def whole_run_weights(mixture, final_mixture, final_mixture_start_batch, num_batches):
+    """The weight of each source over the whole run; every batch has the same number of tokens."""
+    first_weights = dict(mixture)
+    if final_mixture is None:
+        return first_weights
+    final_weights = dict(final_mixture)
+    first_fraction = final_mixture_start_batch / num_batches
+    sources = list(dict.fromkeys(name for name, _ in mixture + final_mixture))
+    return {
+        name: first_fraction * first_weights.get(name, 0.0)
+        + (1 - first_fraction) * final_weights.get(name, 0.0)
+        for name in sources
+    }
+
+
+def replay_phases(args, mixture, final_mixture, final_mixture_start_batch, long_documents):
+    """
+    Replay the loader with one packing mode and return its phases: with a schedule the first
+    and the final mixture, then always the whole run.
+    """
+    switch_state, end_state = replay_loader(
+        args, mixture, final_mixture, final_mixture_start_batch, long_documents
+    )
+    phases = []
+    if final_mixture is not None:
+        phases.append(
+            {
+                "name": "first mixture",
+                "batches": [0, final_mixture_start_batch],
+                "sources": phase_table(dict(mixture), None, switch_state),
+            }
         )
+        phases.append(
+            {
+                "name": "final mixture",
+                "batches": [final_mixture_start_batch, args.num_batches],
+                "sources": phase_table(dict(final_mixture), switch_state, end_state),
+            }
+        )
+    whole_run = whole_run_weights(
+        mixture, final_mixture, final_mixture_start_batch, args.num_batches
+    )
+    phases.append(
+        {
+            "name": "whole run",
+            "batches": [0, args.num_batches],
+            "sources": phase_table(whole_run, None, end_state),
+        }
+    )
+    return phases
+
+
+def main():
+    """Replay the train loader with crop and with split, print the shares and write the report."""
+    args = parse_args()
+
+    # Length of the replay
+    args.num_batches = replay_num_batches(args)
+    assert args.num_batches > 0, f"--num-batches must be positive, not {args.num_batches}"
+
+    # Mixtures and switch point
+    mixture, final_mixture, final_mixture_start_batch = mixture_schedule(args)
     sources = list(dict.fromkeys(name for name, _ in mixture + (final_mixture or [])))
     print(f"Mixture: {format_mixture(mixture)}")
     if final_mixture is not None:
@@ -151,47 +228,11 @@ def main():
         )
     print(f"{args.num_batches:,} batches of {args.device_batch_size} x {args.max_seq_len} tokens")
 
-    # Whole-run weights of a schedule: each batch has the same number of tokens
-    first_weights = dict(mixture)
-    if final_mixture is None:
-        whole_run_weights = first_weights
-    else:
-        final_weights = dict(final_mixture)
-        first_fraction = final_mixture_start_batch / args.num_batches
-        whole_run_weights = {
-            name: first_fraction * first_weights.get(name, 0.0)
-            + (1 - first_fraction) * final_weights.get(name, 0.0)
-            for name in sources
-        }
-
     # One replay per packing mode
     results = {}
     for long_documents in LONG_DOCUMENT_MODES:
-        switch_state, end_state = replay_loader(
+        phases = replay_phases(
             args, mixture, final_mixture, final_mixture_start_batch, long_documents
-        )
-        phases = []
-        if final_mixture is not None:
-            phases.append(
-                {
-                    "name": "first mixture",
-                    "batches": [0, final_mixture_start_batch],
-                    "sources": phase_table(first_weights, None, switch_state),
-                }
-            )
-            phases.append(
-                {
-                    "name": "final mixture",
-                    "batches": [final_mixture_start_batch, args.num_batches],
-                    "sources": phase_table(final_weights, switch_state, end_state),
-                }
-            )
-        phases.append(
-            {
-                "name": "whole run",
-                "batches": [0, args.num_batches],
-                "sources": phase_table(whole_run_weights, None, end_state),
-            }
         )
         for phase in phases:
             print_phase(long_documents, phase)

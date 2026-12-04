@@ -635,6 +635,17 @@ def test_delivered_token_shares_tool_reports_both_modes_and_phases(base_dir, mon
                 }
     first, final, whole = report["results"]["split"]
     assert first["sources"]["math"]["fetched_tokens"] == 0
+    # each phase is reported against the weights of its own mixture
+    assert {name: row["weight"] for name, row in first["sources"].items()} == {
+        "web": 0.5,
+        "code": 0.5,
+        "math": 0.0,
+    }
+    assert {name: row["weight"] for name, row in final["sources"].items()} == {
+        "web": 0.2,
+        "code": 0.4,
+        "math": 0.4,
+    }
     assert whole["sources"]["code"]["weight"] == pytest.approx(0.75 * 0.5 + 0.25 * 0.4)
     assert first["sources"]["code"]["delivered_share"] == pytest.approx(0.5, abs=0.03)
     assert report["results"]["crop"][0]["sources"]["code"]["delivered_share"] < 0.4

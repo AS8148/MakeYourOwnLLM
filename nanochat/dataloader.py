@@ -77,6 +77,9 @@ STARTER_SEED = 42
 # What packing does with the rest of a document cut to fill a row (the first is the starter's)
 LONG_DOCUMENT_MODES = ("crop", "split")
 
+# -----------------------------------------------------------------------------
+# Reading the sources
+
 def _source_batches(name, split, resume_state, tokenizer_batch_size):
     """
     Infinite iterator over document batches of a single source.
@@ -170,6 +173,215 @@ def _shuffled_source_batches(name, split, resume_state, tokenizer_batch_size, se
         epoch += 1
 
 
+def _source_iterators(split, source_names, resume_sources, tokenizer_batch_size, seed):
+    """
+    The document-batch iterator and the current state of every source, in the starter's order,
+    or in the seeded order for the "train" split with a seed other than STARTER_SEED.
+    """
+    if split == "train" and seed != STARTER_SEED:
+        iterators = {
+            name: _shuffled_source_batches(
+                name, split, resume_sources.get(name), tokenizer_batch_size, seed)
+            for name in source_names
+        }
+        # position -1 = nothing read yet, so a resume starts at the first row group of the list
+        initial_state = {"position": -1, "epoch": 1}
+    else:
+        iterators = {
+            name: _source_batches(name, split, resume_sources.get(name), tokenizer_batch_size)
+            for name in source_names
+        }
+        initial_state = {"pq_idx": 0, "rg_idx": 0, "epoch": 1}
+    source_states = {name: dict(resume_sources.get(name, initial_state)) for name in source_names}
+    return iterators, source_states
+
+# -----------------------------------------------------------------------------
+# Packing documents of a mixture into rows
+
+class _MixturePacker:
+    """
+    The document buffer of the loader and the per-source token counts that balance the mixture.
+    Refills fetch from the source most behind its target share of fetched tokens; fill_row packs
+    the buffer into a row by best fit, with "crop" or "split" (see the module docstring).
+    Counts per source: tokens fetched (source_tokens), tokens delivered into rows
+    (delivered_tokens), and both counts at the switch to the final mixture once it has happened.
+    """
+
+    def __init__(self, tokenizer, tokenizer_threads, row_capacity, buffer_size, long_documents,
+                 mixture, final_mixture, iterators, source_states, resume_state_dict):
+        """An empty buffer; the counts start at zero, or at those of resume_state_dict."""
+        self.tokenizer = tokenizer
+        self.tokenizer_threads = tokenizer_threads
+        self.bos_token = tokenizer.get_bos_token_id()
+        self.row_capacity = row_capacity
+        self.buffer_size = buffer_size
+        self.long_documents = long_documents
+        self.mixture = mixture
+        self.final_mixture = final_mixture
+        self.iterators = iterators
+        self.source_states = source_states
+        self.source_names = list(iterators)
+        self.source_tokens = {name: 0 for name in self.source_names}
+        self.delivered_tokens = {name: 0 for name in self.source_names}
+        # Tokens fetched and delivered per source when the final mixture took over (None before)
+        self.final_mixture_start_tokens = None
+        self.final_mixture_start_delivered = None
+        if resume_state_dict is not None:
+            fetched = resume_state_dict["tokens"]
+            self.source_tokens.update({k: v for k, v in fetched.items() if k in self.source_tokens})
+            delivered = resume_state_dict.get("delivered_tokens", {})
+            self.delivered_tokens.update(
+                {k: v for k, v in delivered.items() if k in self.delivered_tokens})
+            self.final_mixture_start_tokens = resume_state_dict.get("final_mixture_start_tokens")
+            self.final_mixture_start_delivered = resume_state_dict.get(
+                "final_mixture_start_delivered_tokens")
+        self.doc_buffer = []
+        self.buffer_sources = [] # the source of each document of doc_buffer
+
+    def switch_to_final_mixture(self):
+        """
+        Balance towards the final mixture, on the tokens counted since the switch. The loader calls
+        it before every micro-batch from the switch on; the counts at the switch are recorded once
+        (a loader resumed after the switch has them from its state).
+        """
+        if self.final_mixture_start_tokens is None:
+            self.final_mixture_start_tokens = dict(self.source_tokens)
+            self.final_mixture_start_delivered = dict(self.delivered_tokens)
+
+    def balance_targets(self, counts, counts_at_switch):
+        """
+        The mixture and the token counts that "most behind its target share" uses: the first
+        mixture on all counts, or after the switch the final mixture on the counts since the switch.
+        """
+        if self.final_mixture_start_tokens is None:
+            return self.mixture, counts
+        since_switch = {name: n - counts_at_switch.get(name, 0) for name, n in counts.items()}
+        return self.final_mixture, since_switch
+
+    def refill_buffer(self):
+        """Add the next document batch of one source to the buffer (with "split", as pieces)."""
+        # pick the source that is most behind its target share of fetched tokens
+        active_mixture, counts = self.balance_targets(
+            self.source_tokens, self.final_mixture_start_tokens)
+        total_tokens = sum(counts[name] for name, _ in active_mixture)
+        name = max(active_mixture, key=lambda nw: nw[1] * (total_tokens + 1) - counts[nw[0]])[0]
+        doc_batch, self.source_states[name] = next(self.iterators[name])
+        token_lists = self.tokenizer.encode(
+            doc_batch, prepend=self.bos_token, num_threads=self.tokenizer_threads)
+        for tokens in token_lists:
+            if self.long_documents == "split":
+                # Pieces of at most one row: an empty row takes a whole piece, so long documents
+                # do not wait in the buffer until they are its shortest entry
+                row_capacity = self.row_capacity
+                pieces = [tokens[i:i + row_capacity] for i in range(0, len(tokens), row_capacity)]
+            else:
+                pieces = [tokens]
+            for piece in pieces:
+                self.doc_buffer.append(piece)
+                self.buffer_sources.append(name)
+            self.source_tokens[name] += len(tokens)
+
+    def delivered_deficits(self):
+        """
+        How far each source is behind its target share of delivered tokens (the deficit of the
+        fetch balance, on delivered tokens), the active mixture's sources first. A source outside
+        the active mixture (left in the buffer by the first one) has weight 0.
+        """
+        active_mixture, counts = self.balance_targets(
+            self.delivered_tokens, self.final_mixture_start_delivered)
+        weights = dict(active_mixture)
+        total_tokens = sum(counts[name] for name in weights)
+        names = list(weights) + [name for name in self.source_names if name not in weights]
+        return {name: weights.get(name, 0.0) * (total_tokens + 1) - counts[name] for name in names}
+
+    def largest_fitting_entry(self, remaining):
+        """Index of the largest entry that fits in `remaining` tokens, or -1 (nanochat's pick)."""
+        best_idx = -1
+        best_len = 0
+        for i, doc in enumerate(self.doc_buffer):
+            doc_len = len(doc)
+            if doc_len <= remaining and doc_len > best_len:
+                best_idx = i
+                best_len = doc_len
+        return best_idx
+
+    def balanced_fitting_entry(self, remaining, deficits):
+        """
+        Index of the entry that "split" places in `remaining` free tokens of a row, or -1 if none
+        fits: among the sources with an entry that fits, the one most behind its target share of
+        delivered tokens, and its largest entry that fits (oldest first among equals).
+        """
+        buffer_sources = self.buffer_sources # a local name: this loop runs over the whole buffer
+        largest = {} # source -> (length, index) of its largest entry that fits
+        for i, doc in enumerate(self.doc_buffer):
+            doc_len = len(doc)
+            if doc_len <= remaining:
+                name = buffer_sources[i]
+                if doc_len > largest.get(name, (0, -1))[0]:
+                    largest[name] = (doc_len, i)
+        if not largest:
+            return -1
+        name = max(largest, key=lambda name: deficits[name])
+        return largest[name][1]
+
+    def fill_row(self, row):
+        """Fill a row (a tensor of row_capacity tokens) from the buffer, refilling it as needed."""
+        pos = 0
+        while pos < self.row_capacity:
+            # Ensure buffer has documents
+            while len(self.doc_buffer) < self.buffer_size:
+                self.refill_buffer()
+
+            remaining = self.row_capacity - pos
+
+            if self.long_documents == "split":
+                # The buffer can be full of one source (a refill of long documents is many
+                # pieces): fetch until the source most behind its delivered share has entries,
+                # otherwise the others would fill rows in bursts. The fetch balance still
+                # chooses what is fetched; the source most behind on delivered tokens is also
+                # behind on fetched ones, since it has nothing left in the buffer
+                deficits = self.delivered_deficits()
+                while max(deficits, key=deficits.get) not in self.buffer_sources:
+                    self.refill_buffer()
+                best_idx = self.balanced_fitting_entry(remaining, deficits)
+            else:
+                # Find largest doc that fits entirely
+                best_idx = self.largest_fitting_entry(remaining)
+
+            if best_idx >= 0:
+                doc = self.doc_buffer.pop(best_idx)
+                doc_len = len(doc)
+                row[pos:pos + doc_len] = torch.tensor(doc, dtype=torch.long)
+                pos += doc_len
+                self.delivered_tokens[self.buffer_sources.pop(best_idx)] += doc_len
+            else:
+                # No doc fits - crop shortest in buffer to fill remaining and minimize waste
+                shortest_idx = min(
+                    range(len(self.doc_buffer)), key=lambda i: len(self.doc_buffer[i]))
+                doc = self.doc_buffer.pop(shortest_idx)
+                row[pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
+                pos += remaining
+                name = self.buffer_sources.pop(shortest_idx)
+                self.delivered_tokens[name] += remaining
+                if self.long_documents == "split":
+                    # The rest is packed later like any document, without a BOS of its own
+                    self.doc_buffer.append(doc[remaining:])
+                    self.buffer_sources.append(name)
+
+    def state_dict(self, batch_index):
+        """The loader state after micro-batch batch_index, which resume_state_dict takes back."""
+        return {
+            "sources": {name: dict(s) for name, s in self.source_states.items()},
+            "tokens": dict(self.source_tokens), # fetched: what the mixture balances
+            "delivered_tokens": dict(self.delivered_tokens), # placed into rows: what the model sees
+            "batch_index": batch_index,
+            "final_mixture_start_tokens": self.final_mixture_start_tokens,
+            "final_mixture_start_delivered_tokens": self.final_mixture_start_delivered,
+        }
+
+# -----------------------------------------------------------------------------
+# The loader
+
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split, mixture,
     tokenizer_threads=4, tokenizer_batch_size=128,
@@ -190,7 +402,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     The validation split ignores long_documents and the schedule, so that validation bpb stays
     comparable with the starter's.
 
-    Algorithm for each row:
+    Algorithm for each row (_MixturePacker.fill_row):
     1. From buffered docs, pick the LARGEST doc that fits entirely
     2. Repeat until no doc fits
     3. When nothing fits, crop a doc to fill remaining space exactly
@@ -217,93 +429,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     # after the switch
     source_names = list(dict.fromkeys(name for name, _ in mixture + (final_mixture or [])))
     resume_sources = resume_state_dict["sources"] if resume_state_dict is not None else {}
-    if split == "train" and seed != STARTER_SEED:
-        iterators = {
-            name: _shuffled_source_batches(
-                name, split, resume_sources.get(name), tokenizer_batch_size, seed)
-            for name in source_names
-        }
-        # position -1 = nothing read yet, so a resume starts at the first row group of the list
-        initial_state = {"position": -1, "epoch": 1}
-    else:
-        iterators = {name: _source_batches(name, split, resume_sources.get(name), tokenizer_batch_size) for name in source_names}
-        initial_state = {"pq_idx": 0, "rg_idx": 0, "epoch": 1}
-    source_states = {name: dict(resume_sources.get(name, initial_state)) for name in source_names}
-    source_tokens = {name: 0 for name in source_names}
-    delivered_tokens = {name: 0 for name in source_names}
-    batch_index = 0
-    final_mixture_start_tokens = None # tokens fetched per source when the final mixture took over
-    final_mixture_start_delivered = None # tokens delivered per source at the same moment
-    if resume_state_dict is not None:
-        source_tokens.update({k: v for k, v in resume_state_dict["tokens"].items() if k in source_tokens})
-        delivered = resume_state_dict.get("delivered_tokens", {})
-        delivered_tokens.update({k: v for k, v in delivered.items() if k in delivered_tokens})
-        batch_index = resume_state_dict.get("batch_index", 0)
-        final_mixture_start_tokens = resume_state_dict.get("final_mixture_start_tokens")
-        final_mixture_start_delivered = resume_state_dict.get(
-            "final_mixture_start_delivered_tokens")
-    bos_token = tokenizer.get_bos_token_id()
-    doc_buffer = []
-    buffer_sources = [] # the source of each document of doc_buffer
-
-    def balance_targets(counts, counts_at_switch):
-        """
-        The mixture and the token counts that "most behind its target share" uses: the first
-        mixture on all counts, or after the switch the final mixture on the counts since the switch.
-        """
-        if final_mixture_start_tokens is None:
-            return mixture, counts
-        since_switch = {name: n - counts_at_switch.get(name, 0) for name, n in counts.items()}
-        return final_mixture, since_switch
-
-    def refill_buffer():
-        # pick the source that is most behind its target share of fetched tokens
-        active_mixture, counts = balance_targets(source_tokens, final_mixture_start_tokens)
-        total_tokens = sum(counts[name] for name, _ in active_mixture)
-        name = max(active_mixture, key=lambda nw: nw[1] * (total_tokens + 1) - counts[nw[0]])[0]
-        doc_batch, source_states[name] = next(iterators[name])
-        token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
-        for tokens in token_lists:
-            if long_documents == "split":
-                # Pieces of at most one row: an empty row takes a whole piece, so long documents
-                # do not wait in the buffer until they are its shortest entry
-                pieces = [tokens[i:i + row_capacity] for i in range(0, len(tokens), row_capacity)]
-            else:
-                pieces = [tokens]
-            for piece in pieces:
-                doc_buffer.append(piece)
-                buffer_sources.append(name)
-            source_tokens[name] += len(tokens)
-
-    def delivered_deficits():
-        """
-        How far each source is behind its target share of delivered tokens (the deficit of the
-        fetch balance, on delivered tokens), the active mixture's sources first. A source outside
-        the active mixture (left in the buffer by the first one) has weight 0.
-        """
-        active_mixture, counts = balance_targets(delivered_tokens, final_mixture_start_delivered)
-        weights = dict(active_mixture)
-        total_tokens = sum(counts[name] for name in weights)
-        names = list(weights) + [name for name in source_names if name not in weights]
-        return {name: weights.get(name, 0.0) * (total_tokens + 1) - counts[name] for name in names}
-
-    def balanced_fitting_entry(remaining, deficits):
-        """
-        Index of the entry that "split" places in `remaining` free tokens of a row, or -1 if none
-        fits: among the sources with an entry that fits, the one most behind its target share of
-        delivered tokens, and its largest entry that fits (oldest first among equals).
-        """
-        largest = {} # source -> (length, index) of its largest entry that fits
-        for i, doc in enumerate(doc_buffer):
-            doc_len = len(doc)
-            if doc_len <= remaining:
-                name = buffer_sources[i]
-                if doc_len > largest.get(name, (0, -1))[0]:
-                    largest[name] = (doc_len, i)
-        if not largest:
-            return -1
-        name = max(largest, key=lambda name: deficits[name])
-        return largest[name][1]
+    iterators, source_states = _source_iterators(
+        split, source_names, resume_sources, tokenizer_batch_size, seed)
+    packer = _MixturePacker(
+        tokenizer, tokenizer_threads, row_capacity, buffer_size, long_documents,
+        mixture, final_mixture, iterators, source_states, resume_state_dict)
+    batch_index = resume_state_dict.get("batch_index", 0) if resume_state_dict is not None else 0
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
@@ -317,71 +448,16 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     targets = gpu_buffer[B * T:].view(B, T)
 
     while True:
-        switch_now = final_mixture is not None and batch_index >= final_mixture_start_batch
-        if switch_now and final_mixture_start_tokens is None:
-            final_mixture_start_tokens = dict(source_tokens)
-            final_mixture_start_delivered = dict(delivered_tokens)
+        if final_mixture is not None and batch_index >= final_mixture_start_batch:
+            packer.switch_to_final_mixture()
         for row_idx in range(B):
-            pos = 0
-            while pos < row_capacity:
-                # Ensure buffer has documents
-                while len(doc_buffer) < buffer_size:
-                    refill_buffer()
-                if long_documents == "split":
-                    # The buffer can be full of one source (a refill of long documents is many
-                    # pieces): fetch until the source most behind its delivered share has entries,
-                    # otherwise the others would fill rows in bursts. The fetch balance still
-                    # chooses what is fetched; the source most behind on delivered tokens is also
-                    # behind on fetched ones, since it has nothing left in the buffer
-                    deficits = delivered_deficits()
-                    while max(deficits, key=deficits.get) not in buffer_sources:
-                        refill_buffer()
-
-                remaining = row_capacity - pos
-
-                if long_documents == "split":
-                    best_idx = balanced_fitting_entry(remaining, deficits)
-                else:
-                    # Find largest doc that fits entirely
-                    best_idx = -1
-                    best_len = 0
-                    for i, doc in enumerate(doc_buffer):
-                        doc_len = len(doc)
-                        if doc_len <= remaining and doc_len > best_len:
-                            best_idx = i
-                            best_len = doc_len
-
-                if best_idx >= 0:
-                    doc = doc_buffer.pop(best_idx)
-                    doc_len = len(doc)
-                    row_buffer[row_idx, pos:pos + doc_len] = torch.tensor(doc, dtype=torch.long)
-                    pos += doc_len
-                    delivered_tokens[buffer_sources.pop(best_idx)] += doc_len
-                else:
-                    # No doc fits - crop shortest in buffer to fill remaining and minimize waste
-                    shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
-                    doc = doc_buffer.pop(shortest_idx)
-                    row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
-                    pos += remaining
-                    name = buffer_sources.pop(shortest_idx)
-                    delivered_tokens[name] += remaining
-                    if long_documents == "split":
-                        # The rest is packed later like any document, without a BOS of its own
-                        doc_buffer.append(doc[remaining:])
-                        buffer_sources.append(name)
+            packer.fill_row(row_buffer[row_idx])
 
         # Copy to pinned CPU buffer, then single HtoD transfer
         cpu_inputs.copy_(row_buffer[:, :-1])
         cpu_targets.copy_(row_buffer[:, 1:])
 
-        state_dict = {
-            "sources": {name: dict(s) for name, s in source_states.items()},
-            "tokens": dict(source_tokens), # fetched: what the mixture balances
-            "delivered_tokens": dict(delivered_tokens), # placed into rows: what the model sees
-            "batch_index": batch_index,
-            "final_mixture_start_tokens": final_mixture_start_tokens,
-            "final_mixture_start_delivered_tokens": final_mixture_start_delivered,
-        }
+        state_dict = packer.state_dict(batch_index)
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
@@ -393,6 +469,8 @@ def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
     for inputs, targets, state_dict in tokenizing_distributed_data_loader_with_state_bos_bestfit(*args, **kwargs):
         yield inputs, targets
 
+# -----------------------------------------------------------------------------
+# Token counts of a loader state
 
 def token_counts(state_dict, since=None):
     """
