@@ -1,8 +1,8 @@
 # CS-433: Team plan, version 3
 
-*Frozen by Luca on 4 December 2026. It replaces `team-plan-20261203.md`. Decisions D1–D7 (section 11) are signed
-at step 00. Nothing here is implemented yet: the repository is at `1a6cfb7` on `main`, and no model has been
-trained. Later changes are recorded as deviations in the step logs, not by editing this file.*
+*Frozen by Luca on 4 December 2026 and updated the same day with his later decisions (TinyGSM unfiltered in the
+initial recipe, wider linear rule, annealing arm, experiments in sequence, stop and push after every step). It
+replaces `team-plan-20261203.md`. The decisions and their dates are in `notes/steps/00-decisions.md`.*
 
 Sources checked for every rule quoted below: the handout (`notes/workflow-dati-20261202/pdf.txt`, cited as
 `pdf:line`), the repository at `1a6cfb7`, and `notes/regole-codice-progetto2.md` (cited as "code rule N").
@@ -30,8 +30,8 @@ What changed from the plan of 3 December:
 4. **One table says which data each decision uses** (section 5). The official validation suite is not the only
    signal any more, and the report states where its score is optimistic.
 5. **Corrected numbers**: d12 and d14 at equal FLOPs, the cost of the SFT-share curve, the seed counts.
-6. **The SFT arms no longer wait for RegMix**; they run in parallel on bases with the initial mixture. The dates
-   in section 8 are indicative: compute is not a constraint (up to 20 H200 in parallel).
+6. **One experiment at a time.** RegMix first, then the SFT arms on bases pretrained with the mixture RegMix
+   chose. The dates in section 8 are indicative: compute is not a constraint (up to 20 H200 in parallel).
 7. **The safe submission is the output of the runner itself**, run on an empty base directory.
 8. **The open-weight model is pointed at the code data (Magicoder for `mbpp_easy`), not at TinyGSM.** It needs a
    written exception to code rule 9. Architecture variants are screened in the lab; model size is in the main line.
@@ -155,9 +155,10 @@ Proposed on 4 December; they become valid when the team signs them in `notes/ste
 
 - **CodeParrot.** Keep a file iff `ast.parse(text)` returns under Python 3.10; `SyntaxError`, `ValueError`,
   `RecursionError` and `MemoryError` mean "drop". This also drops Python 2 files; the share is measured at step 03.
-- **TinyGSM linear.** Keep a conversation iff the assistant program (a) parses; (b) is one function `solution`
-  without arguments; (c) has a body made of an optional docstring, assignments `name = expression` and one final
-  `return expression`; (d) uses in expressions only numbers, names assigned earlier, `+ − × ÷`, unary minus and
+- **TinyGSM linear** (an arm of step 11, not part of the initial recipe). Keep a conversation iff the assistant
+  program (a) parses; (b) is one function `solution` without arguments; (c) has a body made of an optional
+  docstring, assignments `name = expression` (also written `x += e`, `-=`, `*=`, `/=`, or with a type annotation)
+  and one final `return expression`; (d) uses in expressions only numbers, names assigned earlier, `+ − × ÷`, unary minus and
   parentheses; (e) evaluates with `fractions.Fraction` without an error (no division by zero, no unknown name).
   The value of the result is not a criterion.
 - **TinyGSM short linear.** Linear and at most 2 binary operations in the whole program.
@@ -177,6 +178,7 @@ Proposed on 4 December; they become valid when the team signs them in `notes/ste
 | Noise split | 3 baseline bases × 3 SFT seeds: how much noise comes from pretraining, how much from SFT |
 | 2×2 | 5 pretraining seeds per pretraining recipe, 1 SFT per cell and base |
 | RegMix at d12 | 16 mixtures × 3 seeds, plus 3 seeds on the predicted optimum |
+| Annealing arm | constant vs annealed mixture, 3 seeds each |
 | SFT arms | the same 5 bases for every arm, compared in pairs |
 | Final d12 vs d14 | 5 seeds per size |
 | Submission | the best of the 5 final runs on the validation suite; its seed is then written in the runner |
@@ -212,6 +214,11 @@ runai submit cs433-<name> -p course-ee-559-project02-civilla --image <image> \
 ```
 
 GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU jobs first.
+
+**How the steps run (Luca, 4 December).** Opus agents write the code; the orchestrator checks it and writes the
+log. One experiment at a time, in the order of the steps: only the seeds of one experiment run in parallel. No
+training starts before the code of steps 01–06 is closed. After every step the work stops and waits for Luca's
+OK; then the step is committed and `data-v1` is pushed.
 
 ### 00. Decisions and forum post — 4–5 Dec — owner: Luca, with the team
 - **Objective:** freeze names, data rules and open choices before any code.
@@ -254,6 +261,8 @@ GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU
 
 ### 03. Data build and audit — 5–6 Dec — owner: data person
 - **Objective:** build every source of `math_code.json` once; measure what the later steps need.
+- **First, before the build:** a CPU job counts how many TinyGSM programs each rule of the linear filter drops
+  (counts per reason, no example is read). The team reads the counts and signs the rule, or changes it.
 - **Input:** commit of step 02; raw downloads already under `base/raw`.
 - **Jobs:** `cs433-data-build` (CPU, `--gpu 0`): pretraining sources on the pod's local disk, then copied to NFS
   (the `_Spill` reader keeps stale bytes across parts, `datapipe.py:165-170,182-187,353`; the buffer is 4 KB on
@@ -292,6 +301,8 @@ GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU
 - **Success:** tests (no token lost or duplicated on tiny data; `crop` identical to the starter; resume); with
   `split`, delivered shares within 1 point of the mixture weights.
 - **Log:** the table; the design choice on BOS. **Adoption is decided in step 10**, not here.
+- **Mixture schedule (for the annealing arm of step 10):** an option of `base_train` that switches to a second
+  mixture for the last part of the run, recorded in the checkpoint and consistent with resume; off by default.
 
 ### 06. Runner, launcher, results — 6 Dec — owner: training person
 - **Objective:** `runs/experiment.sh` for the initial recipe; a launcher for N configs × N seeds; a results table.
@@ -303,10 +314,12 @@ GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU
   (`pdf:806-808`).
 - **Initial recipe (D7):** pretraining `fineweb:0.5,finemath:0.3,codeparrot_parsable:0.2` (the course's untuned
   example, `configs/mixtures/example_math_code.json`), 6,285 steps; SFT
-  `gsm8k_train:16,mbpp_train:8,tinygsm_linear:0.15`. The TinyGSM fraction is set at step 03 to give about 90,000
-  rows. In tokens: 20M GSM8K + 22M TinyGSM + 0.5M MBPP ≈ 43M, the same C_SFT as the baseline (44.6M). Half of the
-  tokens are in the math format and half in the code format, because each family is half of the score. The 2×2
-  then compares what is in the SFT, not how long it is. Weak point: 16 epochs of GSM8K; step 11 tests it.
+  `gsm8k_train:16,mbpp_train:8,tinygsm_train:0.13`: **TinyGSM is not filtered** in the initial recipe. The
+  fraction is set at step 03 to give about 90,000 rows. In tokens: 20M GSM8K + 22M TinyGSM + 0.5M MBPP ≈ 43M, the
+  same C_SFT as the baseline (44.6M). Half of the tokens are in the math format and half in the code format,
+  because each family is half of the score. The 2×2 then compares what is in the SFT, not how long it is. Weak
+  point: 16 epochs of GSM8K; step 11 tests it. The filters of section 6 are arms of step 11 and enter the recipe
+  only if they win.
 - **Success:** the runner passes `make_submission.check_runner` (`scripts/make_submission.py:63-72`); a depth-4
   run of the runner on an empty base directory ends with `OK, within budget` and no data warnings.
 - **Log:** the runner text; the launcher command lines.
@@ -328,7 +341,7 @@ GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU
 - **Success:** `evaluate --submission` prints `OK, within budget`; `make_submission` prints no warning; the data
   card has `how_used` and `notes` filled; the score is above the baseline mean of step 07 by more than 2 of its
   standard deviations. If not, the safe submission becomes the best 2×2 cell of step 09, re-run at full budget.
-- **Log:** ledger, fingerprints, score, wall time per stage. The base checkpoint is reused as base seed 42.
+- **Log:** ledger, fingerprints, score, wall time per stage. The bases of step 11 are trained later, with the mixture of step 10.
 
 ### 09. The 2×2, error analysis, early RL — 7–8 Dec — owner: analysis person — **needs Luca's OK**
 - **Objective:** does SFT or pretraining matter more? What fails per subset?
@@ -365,22 +378,30 @@ GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU
 - **Success:** leave-one-out error below the seed standard deviation; the check run lands within 2 standard
   errors of the prediction, or the miss is reported and the best grid mixture is used.
 - **Log:** all 54 results, the fit, the decision. FLOPs ≈ 5.7e19.
+- **Annealing arm, after the decision:** the chosen mixture held constant against the same mixture with more
+  math and code in the last 20% of pretraining and the same total shares per source, so that only the order
+  changes. 3 seeds each, baseline scale. Adopted only if it wins by the rule of section 7. The phase weights are
+  fixed in the log of this step before the runs.
 - **Optional, off the decision path:** the same 16 mixtures at d8 (2 seeds, ~0.5 h each, 9.7e18 FLOPs), to report
   whether a proxy 3× cheaper ranks the mixtures like d12.
 
-### 11. SFT arms — 8–10 Dec — owner: analysis person — **needs Luca's OK**
-- **Objective:** the SFT recipe. Runs in parallel with step 10, on bases with the **initial** mixture.
-- **Input:** 5 bases of 6,285 steps (seed 42 from step 08, seeds 1–4 new).
-- **Arms:** baseline SFT; initial SFT; `tinygsm_linear` at 0.15 / 0.5 / 1 with GSM8K fixed (volume, and the
-  format check of step 09 as the math share falls from 47% to 12%); `tinygsm_linear` vs the same number of rows
-  of `tinygsm_train`; `gsm8k_train` ×4 / ×8 / ×16 and `gsm8k_short` added; `metamathqa` at 0 / 0.1 / 0.5 / 1 (the
-  only large source in the math format, 240K problems, no calculator calls); + `magicoder`.
-  About 12 arms × 5 bases, 5–25 min each. Main arms for the report: `tinygsm_short_linear` and `gsm8k_short`
-  ("data at the difficulty of the target"). Code arms are added after the `mbpp_easy` diagnosis of step 09.
+### 11. SFT arms — after step 10 — owner: analysis person — **needs Luca's OK**
+- **Objective:** the SFT recipe, chosen on the pretraining it will be used with.
+- **Input:** 5 new bases of 6,285 steps (seeds 42, 1–4), pretrained with the mixture chosen in step 10.
+- **Order:** (1) baseline SFT vs initial SFT, to confirm at full scale what the 2×2 showed at a third of the
+  budget; (2) the arms, each changing one thing from the initial recipe, on the same 5 bases; (3) one run with
+  all adopted changes together against the initial recipe: they are kept only if together they still win.
+- **Arms:** `tinygsm_train` at 0.13 / 0.5 / 1 with GSM8K fixed (volume, and the format check of step 09 as the
+  math share falls from 47% to 12%); **the filters**: `tinygsm_linear` and `tinygsm_short_linear` against the
+  same number of rows of `tinygsm_train`; `gsm8k_train` ×4 / ×8 / ×16 and `gsm8k_short` added; `metamathqa` at
+  0 / 0.1 / 0.5 / 1 (the only large source in the math format, 240K problems, no calculator calls);
+  + `magicoder`. About 13 arms × 5 bases, 5–25 min each. Main arms for the report: `tinygsm_short_linear` and
+  `gsm8k_short` ("data at the difficulty of the target"). Code arms are added after the `mbpp_easy` diagnosis
+  of step 09.
 - **Output:** one table, arms × subsets, mean ± std, dev accuracy next to validation.
 - **Success:** every arm is adopted, rejected or "within noise" by the rule of section 7; the SFT recipe is
   written as one mixture string.
-- **Log:** table; C_SFT per arm; decisions. FLOPs ≈ 1.0e19 (4 bases) + ~7e18 (arms).
+- **Log:** table; C_SFT per arm; decisions. FLOPs ≈ 1.3e19 (5 bases) + ~8e18 (arms).
 - **Note:** these arms do not have the same total budget (85% + their SFT). They are a dose-response on fixed
   bases; the iso-budget comparison is step 12.
 
@@ -405,8 +426,8 @@ GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU
 - **Objective:** choose the size (and confirm the SFT share) at full budget.
 - **Jobs:** 5 seeds × {d10, d12, d14} with the frozen recipe (15 lineages, ~5 h each); if step 12 left two SFT
   shares, the second share on d12 only. The runner reads the seed from `SEED`, with a default.
-- **Free check:** the d12 runs against the 5 bases of step 11 with the same SFT compare the chosen mixture with
-  the initial one at full budget, where RegMix was not run.
+- **Not checked here:** the mixture was chosen at a third of the budget (step 10); the finals do not compare
+  mixtures at full budget.
 - **Success:** the size is chosen on the mean by the rule of section 7; if within noise, d12 (cheaper to
   re-run, more tokens per parameter). Each of the 5 runs of a size executes the commands of the runner at the
   frozen commit, with its seed; the submitted checkpoint is the best of the chosen size.
@@ -432,7 +453,7 @@ GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU
 - **Success:** every number traces to a result JSON; the README matches the code; tag on the commit of step 15
   plus documentation only.
 
-## 9. Optional levers (after step 08, never on the critical path)
+## 9. Optional levers (after step 11, never on the critical path)
 
 | Lever | Rules | When | Cost | Expected gain | Verdict |
 |---|---|---|---|---|---|
@@ -443,7 +464,7 @@ GPU jobs never build data: an idle GPU is killed after 2 h. Data is built in CPU
 | **C3. Checkpoint choice** | Allowed (`pdf:533,612`) | Step 12 | Evaluation only | Best-of-one-run is mostly noise | As "number of SFT steps on the mean curve" |
 | **C4. SFT learning rate** | Allowed (`pdf:528-530`) | Step 12 | ~3 GPU-h | ±1–2 points, unknown | Main line |
 | **C5. RL** | Fixed stage, we choose tokens and start (`pdf:553-560`) | Early arm in step 09; grid in step 12 | 0.7% of B and ~1 h per arm at d12 | Modest on `gsm8k_easy` and `python_math`; none on `arithmetic` | Main line |
-| **C6. Annealing** (more math/code at the end) | Order is ours (`pdf:821-822`, `README.md:531`) | Only if step 10 ends by 9 Dec | Loader schedule + resume tests; 6 runs at baseline scale | Small, uncertain | Default: no |
+| **C6. Annealing** (more math/code at the end) | Order is ours (`pdf:821-822`, `README.md:531`) | Step 10, after the mixture is chosen | Loader schedule + resume tests (step 05); 6 runs at baseline scale | Small, uncertain | Main line since 4 Dec; adopted only if it wins |
 
 ## 10. Who does what
 
@@ -467,4 +488,4 @@ filled in at step 00.
 - **D4.** The data rules of section 6 and the dev shares.
 - **D5.** The Ed post of step 00.
 - **D6.** Model-based selection of Magicoder (lever A): the exception to code rule 9 for the committed list.
-- **D7.** The initial recipe of step 06 and the 85 / 13 / 2 split.
+- **D7.** The initial recipe of step 06 (TinyGSM unfiltered) and the 85 / 13 / 2 split.
