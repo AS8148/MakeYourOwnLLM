@@ -1,0 +1,20 @@
+{
+  "comment": "Data of our math and code recipe: filters in filters/, one module per dataset. Build with: python -m scripts.prepare_data --config configs/data/math_code.json",
+  "pretrain": {
+    "fineweb": {"registry": "fineweb", "num_shards": 4},
+    "finemath": {"registry": "finemath", "num_shards": 16},
+    "codeparrot_parsable": {"registry": "codeparrot", "num_shards": 10, "filter": "filters.codeparrot:keep_parsable_python"}
+  },
+  "sft": {
+    "gsm8k_train": {"registry": "gsm8k", "filter": "filters.gsm8k:keep_train"},
+    "gsm8k_short": {"registry": "gsm8k", "filter": "filters.gsm8k:keep_short"},
+    "gsm8k_dev": {"registry": "gsm8k", "filter": "filters.gsm8k:keep_dev"},
+    "tinygsm_train": {"registry": "tinygsm", "filter": "filters.tinygsm:keep_train"},
+    "tinygsm_linear": {"registry": "tinygsm", "filter": "filters.tinygsm:keep_linear"},
+    "tinygsm_short_linear": {"registry": "tinygsm", "filter": "filters.tinygsm:keep_short_linear"},
+    "tinygsm_dev": {"registry": "tinygsm", "filter": "filters.tinygsm:keep_dev"},
+    "mbpp_train": {"registry": "mbpp", "filter": "filters.mbpp:keep_train"},
+    "metamathqa": {"registry": "metamathqa"},
+    "magicoder": {"registry": "magicoder"}
+  }
+}

@@ -377,6 +377,54 @@ can see when you start repeating a small, high-quality source.
 
 You cannot use other data or create new data (§8).
 
+#### Our data: `configs/data/math_code.json` and `filters/`
+
+Our sources are declared in [`configs/data/math_code.json`](configs/data/math_code.json); the filters it names
+live in the package [`filters/`](filters/), one module per catalog dataset. Build them (CPU work) and check the
+filters from the repository root:
+
+```bash
+python -m scripts.prepare_data --config configs/data/math_code.json
+uv sync --extra gpu --group dev    # installs pytest (the dev group)
+python -m pytest tests/            # one kept and one dropped hand-written example per rule
+```
+
+| Kind | Alias | Filter | Keeps |
+|---|---|---|---|
+| pretrain | `fineweb` | – | the baseline's 4 shards (the tokenizer is trained on them) |
+| pretrain | `finemath` | – | the first 16 of the 64 files |
+| pretrain | `codeparrot_parsable` | `filters.codeparrot:keep_parsable_python` | files that `ast.parse` accepts under Python 3.10 |
+| sft | `gsm8k_train`, `gsm8k_dev` | `filters.gsm8k:keep_train`, `keep_dev` | 95% and 5% of the problems |
+| sft | `gsm8k_short` | `filters.gsm8k:keep_short` | `gsm8k_train` problems with at most 2 calculator calls |
+| sft | `tinygsm_train`, `tinygsm_dev` | `filters.tinygsm:keep_train`, `keep_dev` | 99.8% and 0.2% of the problems |
+| sft | `tinygsm_linear` | `filters.tinygsm:keep_linear` | `tinygsm_train` problems whose program is linear |
+| sft | `tinygsm_short_linear` | `filters.tinygsm:keep_short_linear` | linear programs with at most 2 binary operations |
+| sft | `mbpp_train` | `filters.mbpp:keep_train` | every problem that is not on the course exclusion list |
+| sft | `metamathqa`, `magicoder` | – | every problem |
+
+A TinyGSM program is *linear* when it is one function `solution()` without parameters whose body is an optional
+docstring, assignments to a plain name (`x = e`, `x: T = e`, or `x += e`, `-=`, `*=`, `/=` on a name assigned
+earlier) and one final `return expression`; expressions use only int and float literals, names assigned earlier,
+`+ - * /`, unary minus and parentheses; and evaluating it exactly with fractions (float literals read as written,
+so `0.1 + 0.2 - 0.3` is 0) raises no error. An augmented assignment counts as one binary operation for
+`tinygsm_short_linear`. `filters.tinygsm.linear_rejection_reason` names the first rule a program breaks (one of
+`REJECTION_REASONS`), so a build can be audited by counts per reason. The full rule is in the docstring of
+[`filters/tinygsm.py`](filters/tinygsm.py).
+
+**Why.** Half of the score is math answered in text (`arithmetic`, `gsm8k_easy`) and half is code
+(`python_math`, a `solution()` program for a word problem, and `mbpp_easy`). The filters select catalog data in
+those formats and at that difficulty: GSM8K solutions with at most 2 calculator calls match `gsm8k_easy` (at most
+2 calculation steps), and TinyGSM is already in the `solution()` format of `python_math`; its linear programs
+keep the arithmetic and drop the rest (loops, calls, `//`), and the short ones stop at 2 steps as well. They only
+select, never rewrite (§8). The dev sets (`gsm8k_dev`, `tinygsm_dev`) are chosen from the pipeline's
+document key (`nanochat.datapipe.doc_key`) alone, so every alias of a dataset holds out the same problems and no
+training alias contains a dev problem; they give a signal for data decisions that is independent of the
+validation suite. Every GSM8K, TinyGSM and MBPP alias also drops the documents of the course's exclusion list
+(`nanochat/rl_exclude.json`), which the pipeline applies only to the RL problems: they overlap the evaluation
+pools whether they are used in RL or in SFT. CodeParrot files that do not parse (Python 2, syntax errors) teach
+syntax that the Python 3 of the evaluation rejects; the decision depends on the Python minor version, which
+`.python-version` fixes.
+
 ### 5.2 Tokenizer (fixed)
 
 Every team uses the same tokenizer: the baseline's BPE tokenizer with 32,768 tokens, trained on 2B characters of the
@@ -730,9 +778,16 @@ Checklist:
 ├── README.md
 ├── configs/
 │   ├── data/*.json                      # data configs: which sources to build (baseline, example, smoke)
+│   ├── data/math_code.json              # our data config: sources and their filters (§5.1)
 │   ├── plans/example.json               # an experiment design for scripts/plan_budget.py
 │   └── mixtures/*.json                  # pretraining data mixtures (token proportions of built sources)
 ├── data/val/                            # the validation suite (math_val.jsonl, code_val.jsonl)  [do not modify]
+├── filters/                             # our selection filters, one module per dataset (§5.1)
+│   ├── common.py                        # Python parsing, dev split, course exclusion list
+│   ├── codeparrot.py                    # keep_parsable_python
+│   ├── gsm8k.py                         # keep_train, keep_short, keep_dev
+│   ├── tinygsm.py                       # keep_train, keep_linear, keep_short_linear, keep_dev
+│   └── mbpp.py                          # keep_train
 ├── nanochat/
 │   ├── compute.py                       # budget + FLOP accounting + ledger                   [do not modify]
 │   ├── inference.py                     # MeteredLM, metered model access of the solver       [do not modify]
@@ -766,6 +821,7 @@ Checklist:
 │   ├── registry.py                      # SFT mixtures
 │   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
 │   └── customjson.py, common.py
+└── tests/                               # behavioural tests of the filters and the data config (pytest)
 ```
 
 ---
