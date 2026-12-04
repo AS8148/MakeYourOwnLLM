@@ -479,6 +479,27 @@ torchrun --standalone --nproc_per_node=8 -m scripts.base_train -- --depth 12 ...
   1024). `--device-batch-size` only sets the memory use, not the result.
 - **Data mixture**: `--mixture "fineweb:0.6,finemath:0.3,codeparrot:0.1"`, the token proportions of built pretraining
   sources, or a JSON file like [`configs/mixtures/example_math_code.json`](configs/mixtures/example_math_code.json).
+  The proportions are kept on the tokens the loader *fetches*; packing then decides what is *delivered* to the
+  model (next item).
+- **Long documents**: `--long-documents split` cuts every document longer than a row into row-sized pieces when it
+  is fetched (only the first piece keeps the BOS), packs the part of an entry cut at the end of a row later, and
+  fills each row from the source most behind its share of the tokens delivered so far. Every fetched token is
+  trained on once, every few dozen rows carry each source at its weight, and rows may start in the middle of a
+  document. The default `crop` (the starter's) discards the rest of a cut document, and documents longer than
+  a row wait in the buffer until they are cut: sources of long documents (code) then deliver fewer tokens than
+  their weight. The final log line and the checkpoint metadata (`token_shares`) give the fetched and delivered
+  shares per source. To measure them for a mixture without training, on CPU:
+  ```bash
+  python -m scripts.delivered_token_shares --mixture configs/mixtures/example_math_code.json --output shares.json
+  ```
+- **Mixture schedule**: `--final-mixture "fineweb:0.3,finemath:0.4,codeparrot:0.3" --final-mixture-start 0.8`
+  switches to a second mixture of built sources at 80% of `--num-iterations`. After the switch the sources are
+  balanced towards the final weights on the tokens fetched since the switch. The switch is exact for what is
+  fetched (the first micro-batch of that step). With `split` the rows follow the final weights within a few dozen
+  rows; with `crop` they first use up the documents already in the loader's buffer. The ledger records the sources of
+  both mixtures. Default: one mixture.
+  `--resume-from-step` needs the same `--mixture`, `--final-mixture`, `--final-mixture-start`, `--long-documents`
+  and `--num-iterations` as the checkpoint. Validation always uses `--mixture` and cropping, as in the starter.
 - **Learning rates and weight decay**: `--matrix-lr 0.03` (Muon), `--embedding-lr`, `--unembedding-lr`,
   `--scalar-lr` (AdamW), `--weight-decay 0.2`, `--warmup-steps 100`, `--warmdown-ratio 0.4`, `--final-lr-frac 0`.
 - **Optimizer**: Muon and AdamW only, both in [`nanochat/optim.py`](nanochat/optim.py). Do not modify that file, and
@@ -814,7 +835,7 @@ Checklist:
 │   ├── datapipe.py                      # the standard data pipeline + manifests              [do not modify]
 │   ├── gpt.py                           # the Transformer (+ FLOP estimates)
 │   ├── optim.py                         # Muon + AdamW, the optimizers you may use            [do not modify]
-│   ├── dataset.py, dataloader.py        # data sources, mixtures, packing
+│   ├── dataset.py, dataloader.py        # data sources, mixtures and their schedule, packing
 │   ├── tokenizer.py                     # BPE tokenizer + chat template (fixed)               [do not modify]
 │   ├── engine.py                        # KV-cache inference with calculator tool            [do not modify]
 │   ├── rl.py, rl_exclude.json           # the fixed RL stage: problems, rewards, algorithm    [do not modify]
@@ -831,6 +852,7 @@ Checklist:
 │   ├── evaluate.py                      # official evaluation + budget report                [do not modify]
 │   ├── make_submission.py               # package a submission
 │   ├── build_dev_suite.py               # our dev suite from gsm8k_dev and tinygsm_dev (§5.1)
+│   ├── delivered_token_shares.py        # fetched vs delivered token shares of a mixture, crop vs split (§5.3)
 │   ├── check_flops.py                   # verify FLOP estimates of your architecture
 │   ├── plan_budget.py                   # plan C_total of an experiment design before running it
 │   ├── decontaminate.py                 # n-gram overlap check against the evaluation suite
@@ -841,7 +863,7 @@ Checklist:
 │   ├── registry.py                      # SFT mixtures
 │   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
 │   └── customjson.py, common.py
-└── tests/                               # behavioural tests of our filters, data config, scripts, seeds (pytest)
+└── tests/                               # behavioural tests: filters, data config, scripts, seeds, loader (pytest)
 ```
 
 ---

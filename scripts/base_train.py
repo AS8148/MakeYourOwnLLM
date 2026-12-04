@@ -17,6 +17,11 @@ The data mixture is given by --mixture (see nanochat/dataset.py), e.g.
 python -m scripts.base_train --mixture configs/mixtures/baseline.json
 python -m scripts.base_train --mixture "fineweb:0.7,finemath:0.2,codeparrot:0.1"
 
+Documents longer than a row are cropped, as in nanochat, unless --long-documents split. A second
+mixture can take over for the last part of the run, e.g. from 80% of the steps:
+python -m scripts.base_train --mixture "fineweb:0.7,finemath:0.2,codeparrot:0.1" \
+    --final-mixture "fineweb:0.3,finemath:0.4,codeparrot:0.3" --final-mixture-start 0.8
+
 Every FLOP spent here is recorded in the checkpoint's compute ledger (see nanochat/compute.py).
 """
 
@@ -36,7 +41,7 @@ import torch.distributed as dist
 
 from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
-from nanochat.dataloader import STARTER_SEED
+from nanochat.dataloader import STARTER_SEED, LONG_DOCUMENT_MODES, token_shares
 from nanochat.dataset import load_mixture, format_mixture
 from nanochat.compute import new_ledger, ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
 from nanochat.datapipe import fingerprints
@@ -60,6 +65,15 @@ parser.add_argument("--fp8", action="store_true", help="enable FP8 training (req
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
 # Data
 parser.add_argument("--mixture", type=str, default="configs/mixtures/baseline.json", help="data mixture: json file, inline json, or 'source:weight,...'")
+parser.add_argument("--long-documents", type=str, default="crop", choices=LONG_DOCUMENT_MODES,
+                    help="rest of a document cut to fill a row: crop = discard it (starter), "
+                         "split = pack it later without a BOS")
+parser.add_argument("--final-mixture", type=str, default=None,
+                    help="mixture of the last part of the run, same formats as --mixture "
+                         "(default: none, --mixture for the whole run)")
+parser.add_argument("--final-mixture-start", type=float, default=None,
+                    help="fraction of --num-iterations at which --final-mixture takes over, "
+                         "e.g. 0.8 for the last 20%% of the steps")
 # Model architecture
 parser.add_argument("--depth", type=int, default=12, help="depth of the Transformer model")
 parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
@@ -376,8 +390,49 @@ if scaler is not None:
 # Initialize the DataLoaders for train/val
 mixture = load_mixture(args.mixture)
 print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
+# Mixture schedule: the loader counts micro-batches per rank, so the switch step becomes the index
+# of the first micro-batch of that step (micro_batches_per_step is grad_accum_steps below)
+assert (args.final_mixture is None) == (args.final_mixture_start is None), (
+    "--final-mixture and --final-mixture-start go together")
+final_mixture, final_mixture_step, final_mixture_start_batch = None, None, None
+if args.final_mixture is not None:
+    final_mixture = load_mixture(args.final_mixture)
+    final_mixture_step = round(args.final_mixture_start * args.num_iterations)
+    assert 0 < final_mixture_step < args.num_iterations, (
+        f"--final-mixture-start {args.final_mixture_start} puts the switch at step "
+        f"{final_mixture_step} of {args.num_iterations}: choose a fraction that leaves steps "
+        f"to both mixtures")
+    micro_batches_per_step = batch_size // (args.device_batch_size * ddp_world_size)
+    final_mixture_start_batch = final_mixture_step * micro_batches_per_step
+    print0(f"Final data mixture from step {final_mixture_step:,} (micro-batch "
+           f"{final_mixture_start_batch:,} of each rank): {format_mixture(final_mixture)}")
+# Every source the run may read, for the compute ledger
+pretrain_sources = list(dict.fromkeys(name for name, _ in mixture + (final_mixture or [])))
+# Loader options that differ from the starter's, saved in the ledger stage and the metadata
+loader_options = {}
+if args.long_documents != "crop":
+    loader_options["long_documents"] = args.long_documents
+if final_mixture is not None:
+    loader_options.update(final_mixture=dict(final_mixture), final_mixture_step=final_mixture_step)
+if resuming:
+    # Other data options would change the balance of the sources, and the ledger would miss
+    # the sources read before the resume
+    for key, saved, given in [
+        ("mixture", meta_data["mixture"], dict(mixture)),
+        ("final_mixture", meta_data.get("final_mixture"), loader_options.get("final_mixture")),
+        ("final_mixture_step", meta_data.get("final_mixture_step"), final_mixture_step),
+        ("long_documents", meta_data.get("long_documents", "crop"), args.long_documents),
+    ]:
+        assert saved == given, (
+            f"Step {args.resume_from_step} of {checkpoint_dir} was trained with {key} {saved}, "
+            f"not {given}: resume with the same --mixture, --final-mixture, --final-mixture-start, "
+            f"--long-documents and --num-iterations, or start a new --model-tag")
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device, resume_state_dict=dataloader_resume_state_dict, seed=args.seed)
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+    tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture,
+    device=device, resume_state_dict=dataloader_resume_state_dict, seed=args.seed,
+    long_documents=args.long_documents, final_mixture=final_mixture,
+    final_mixture_start_batch=final_mixture_start_batch)
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", mixture=mixture, device=device)
 x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
@@ -499,8 +554,8 @@ while True:
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
         ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,
                                   run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
-                                  mixture=dict(mixture), init_from=args.init_from,
-                                  data={"pretrain": fingerprints([name for name, _ in mixture], "pretrain")})
+                                  mixture=dict(mixture), **loader_options, init_from=args.init_from,
+                                  data={"pretrain": fingerprints(pretrain_sources, "pretrain")})
         save_checkpoint(
             checkpoint_dir,
             step,
@@ -517,6 +572,8 @@ while True:
                 "total_batch_size": total_batch_size, # tokens per step
                 "dataloader_state_dict": dataloader_state_dict,
                 "mixture": dict(mixture),
+                **loader_options,
+                "token_shares": token_shares(dataloader_state_dict), # fetched and delivered, rank 0
                 "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
                 "parent_ledger": parent_ledger, # compute of the parent checkpoint (needed to resume)
                 "loop_state": { # all loop state (other than step) so that we can resume training
@@ -629,6 +686,11 @@ print0(f"Total training time: {total_training_time/60:.2f}m")
 print0(f"Training FLOPs of this run: {num_flops_per_token * total_batch_size * num_iterations:.3e} | cumulative incl. parents: {parent_ledger['train_flops'] + num_flops_per_token * total_batch_size * num_iterations:.3e} ({100 * (parent_ledger['train_flops'] + num_flops_per_token * total_batch_size * num_iterations) / TOTAL_BUDGET_FLOPS:.1f}% of budget)")
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
+# The mixture weights apply to the fetched tokens; cropped documents make the delivered ones differ
+shares = token_shares(dataloader_state_dict)
+print0("Token shares of rank 0, fetched -> delivered: " + ", ".join(
+    f"{name} {shares['fetched'][name]:.3f} -> {shares['delivered'][name]:.3f}"
+    for name in shares["fetched"]))
 
 # cleanup
 wandb_run.finish() # wandb run finish

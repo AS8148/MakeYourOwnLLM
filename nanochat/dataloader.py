@@ -15,11 +15,52 @@ Data order (--seed of scripts/base_train.py, train split only):
      permutation that depends only on (seed, source name, epoch), so runs with different seeds see
      the same data in different orders. The validation split always uses the starter's order.
 
-BOS-aligned bestfit packing (unchanged from nanochat):
-   - Every row starts with BOS token
+Mixture schedule (--final-mixture of scripts/base_train.py, train split only):
+   - From a given micro-batch on, the sources are balanced towards a second mixture, which may
+     contain other sources. "Most behind its target share" then counts only the tokens fetched
+     since the switch, so the final phase gets the final weights whatever the first phase fetched.
+   - The switch changes which source is fetched next, from the first row of that micro-batch.
+     Rows after it first drain the entries already in the buffer (fetched under the first
+     mixture). With "split", delivery is balanced too, from the switch on, on the tokens delivered
+     since the switch, so the delivered shares follow the final mixture within a few dozen rows.
+     With "crop", the delivered tokens change over within the content of the buffer, which fills
+     up with documents longer than a row.
+
+BOS-aligned bestfit packing (nanochat's):
+   - Every row starts with BOS token (with "crop", the default; see "split" below)
    - Documents packed using best-fit algorithm to minimize cropping
-   - When no document fits remaining space, crops a document to fill exactly
+   - When no document fits remaining space, cuts the shortest document to fill exactly
    - 100% utilization (no padding)
+   - Long documents (--long-documents of scripts/base_train.py). "crop" (nanochat's) discards the
+     rest of a cut document. A document longer than a row never fits, so it waits in the buffer
+     until it is the shortest entry, and then most of it is lost: sources of long documents (code)
+     deliver fewer tokens than their weight. "split" (train split only) delivers every fetched
+     token once, and every source at its weight over every few dozen rows:
+       - when fetched, a document longer than a row is cut into consecutive pieces of one row
+         (T + 1 tokens) and a last, shorter piece, which enter the buffer in document order, so
+         every entry fits a row;
+       - every pick balances what is delivered: among the sources with an entry that fits the
+         space left in the row, the one most behind its target share of delivered tokens (the
+         deficit of the fetch balance, on delivered tokens; after a switch, the final mixture on
+         the tokens delivered since the switch), and its largest entry that fits, oldest first
+         among equals. A source with nothing that fits is skipped, so no space is left empty;
+       - a refill brings tokenizer_batch_size documents of one source, possibly hundreds of
+         pieces, so the buffer can hold too little of the others: before every pick, the loader
+         also fetches until the source most behind its delivered share has an entry. What it
+         fetches is still chosen by the fetch balance (that source, having nothing buffered, is
+         behind on fetched tokens too);
+       - when nothing fits, the shortest entry is cut and its rest goes back to the buffer.
+     Only the first piece of a document keeps its BOS (BOS marks the start of a real document), so
+     a row may start with a continuation piece, and a piece may follow another document in a row
+     without a BOS between them. Order: the tokens of a piece stay in order, and the full-row
+     pieces of a document that are delivered whole (as one row each) come out in document order;
+     the last piece, and the parts of an entry cut at the end of a row, may come earlier or later.
+     Each pick scans the buffer once, as nanochat's best-fit does.
+   - buffer_size counts buffer entries (documents, or pieces with "split"). A refill can add more
+     entries than buffer_size (a long document adds many pieces); the buffer is refilled when it
+     is below, and with "split" also as said above.
+   - The loader state counts, per source, the tokens fetched (what the mixture balances) and the
+     tokens delivered into rows (what the model trains on); see token_shares.
 """
 
 import random
@@ -33,6 +74,8 @@ from nanochat.dataset import list_parquet_files
 # The seed that keeps the starter's data order (42 is also the seed compute_init gives torch), so
 # that the default --seed of base_train reproduces the baseline's batches
 STARTER_SEED = 42
+# What packing does with the rest of a document cut to fill a row (the first is the starter's)
+LONG_DOCUMENT_MODES = ("crop", "split")
 
 def _source_batches(name, split, resume_state, tokenizer_batch_size):
     """
@@ -131,7 +174,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split, mixture,
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
-    buffer_size=1000, seed=STARTER_SEED
+    buffer_size=1000, seed=STARTER_SEED,
+    long_documents="crop", final_mixture=None, final_mixture_start_batch=None,
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping over a mixture of sources.
@@ -139,6 +183,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     mixture: list of (source_name, weight) with weights summing to 1 (see dataset.load_mixture).
     For the "val" split, sources without validation files are skipped (and weights renormalized).
     seed: order of the row groups of the "train" split (STARTER_SEED = the starter's order).
+    long_documents: "crop" (the starter's) or "split", see the module docstring.
+    final_mixture, final_mixture_start_batch: the mixture schedule of the module docstring; the
+    switch happens at the micro-batch of index final_mixture_start_batch (counted per rank from
+    the start of the run, resumes included). None = a single mixture.
+    The validation split ignores long_documents and the schedule, so that validation bpb stays
+    comparable with the starter's.
 
     Algorithm for each row:
     1. From buffered docs, pick the LARGEST doc that fits entirely
@@ -146,43 +196,114 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     3. When nothing fits, crop a doc to fill remaining space exactly
 
     Yields (inputs, targets, state_dict); state_dict can be passed back as resume_state_dict.
+    state_dict["batch_index"] is the index of the yielded micro-batch, and a loader resumed from
+    a state yields its first micro-batch with that same index: base_train saves the state of a
+    micro-batch it has prefetched but not trained on, and the resumed run trains on a new one.
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
+    assert long_documents in LONG_DOCUMENT_MODES, f"long_documents: one of {LONG_DOCUMENT_MODES}"
+    assert (final_mixture is None) == (final_mixture_start_batch is None), (
+        "final_mixture and final_mixture_start_batch go together")
     if split == "val":
         mixture = [(name, w) for name, w in mixture if list_parquet_files(name, "val")]
         assert mixture, "None of the sources in the mixture has validation files"
         total = sum(w for _, w in mixture)
         mixture = [(name, w / total) for name, w in mixture]
+        long_documents, final_mixture = "crop", None
 
     row_capacity = T + 1
+    # Every source of both mixtures has an iterator from the start; a generator reads nothing
+    # until it is first asked for documents, so a source of the final mixture only is read only
+    # after the switch
+    source_names = list(dict.fromkeys(name for name, _ in mixture + (final_mixture or [])))
     resume_sources = resume_state_dict["sources"] if resume_state_dict is not None else {}
     if split == "train" and seed != STARTER_SEED:
         iterators = {
             name: _shuffled_source_batches(
                 name, split, resume_sources.get(name), tokenizer_batch_size, seed)
-            for name, _ in mixture
+            for name in source_names
         }
         # position -1 = nothing read yet, so a resume starts at the first row group of the list
         initial_state = {"position": -1, "epoch": 1}
     else:
-        iterators = {name: _source_batches(name, split, resume_sources.get(name), tokenizer_batch_size) for name, _ in mixture}
+        iterators = {name: _source_batches(name, split, resume_sources.get(name), tokenizer_batch_size) for name in source_names}
         initial_state = {"pq_idx": 0, "rg_idx": 0, "epoch": 1}
-    source_states = {name: dict(resume_sources.get(name, initial_state)) for name, _ in mixture}
-    source_tokens = {name: 0 for name, _ in mixture}
+    source_states = {name: dict(resume_sources.get(name, initial_state)) for name in source_names}
+    source_tokens = {name: 0 for name in source_names}
+    delivered_tokens = {name: 0 for name in source_names}
+    batch_index = 0
+    final_mixture_start_tokens = None # tokens fetched per source when the final mixture took over
+    final_mixture_start_delivered = None # tokens delivered per source at the same moment
     if resume_state_dict is not None:
         source_tokens.update({k: v for k, v in resume_state_dict["tokens"].items() if k in source_tokens})
+        delivered = resume_state_dict.get("delivered_tokens", {})
+        delivered_tokens.update({k: v for k, v in delivered.items() if k in delivered_tokens})
+        batch_index = resume_state_dict.get("batch_index", 0)
+        final_mixture_start_tokens = resume_state_dict.get("final_mixture_start_tokens")
+        final_mixture_start_delivered = resume_state_dict.get(
+            "final_mixture_start_delivered_tokens")
     bos_token = tokenizer.get_bos_token_id()
     doc_buffer = []
+    buffer_sources = [] # the source of each document of doc_buffer
+
+    def balance_targets(counts, counts_at_switch):
+        """
+        The mixture and the token counts that "most behind its target share" uses: the first
+        mixture on all counts, or after the switch the final mixture on the counts since the switch.
+        """
+        if final_mixture_start_tokens is None:
+            return mixture, counts
+        since_switch = {name: n - counts_at_switch.get(name, 0) for name, n in counts.items()}
+        return final_mixture, since_switch
 
     def refill_buffer():
-        # pick the source that is most behind its target share of tokens
-        total_tokens = sum(source_tokens.values())
-        name = max(mixture, key=lambda nw: nw[1] * (total_tokens + 1) - source_tokens[nw[0]])[0]
+        # pick the source that is most behind its target share of fetched tokens
+        active_mixture, counts = balance_targets(source_tokens, final_mixture_start_tokens)
+        total_tokens = sum(counts[name] for name, _ in active_mixture)
+        name = max(active_mixture, key=lambda nw: nw[1] * (total_tokens + 1) - counts[nw[0]])[0]
         doc_batch, source_states[name] = next(iterators[name])
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
-            doc_buffer.append(tokens)
+            if long_documents == "split":
+                # Pieces of at most one row: an empty row takes a whole piece, so long documents
+                # do not wait in the buffer until they are its shortest entry
+                pieces = [tokens[i:i + row_capacity] for i in range(0, len(tokens), row_capacity)]
+            else:
+                pieces = [tokens]
+            for piece in pieces:
+                doc_buffer.append(piece)
+                buffer_sources.append(name)
             source_tokens[name] += len(tokens)
+
+    def delivered_deficits():
+        """
+        How far each source is behind its target share of delivered tokens (the deficit of the
+        fetch balance, on delivered tokens), the active mixture's sources first. A source outside
+        the active mixture (left in the buffer by the first one) has weight 0.
+        """
+        active_mixture, counts = balance_targets(delivered_tokens, final_mixture_start_delivered)
+        weights = dict(active_mixture)
+        total_tokens = sum(counts[name] for name in weights)
+        names = list(weights) + [name for name in source_names if name not in weights]
+        return {name: weights.get(name, 0.0) * (total_tokens + 1) - counts[name] for name in names}
+
+    def balanced_fitting_entry(remaining, deficits):
+        """
+        Index of the entry that "split" places in `remaining` free tokens of a row, or -1 if none
+        fits: among the sources with an entry that fits, the one most behind its target share of
+        delivered tokens, and its largest entry that fits (oldest first among equals).
+        """
+        largest = {} # source -> (length, index) of its largest entry that fits
+        for i, doc in enumerate(doc_buffer):
+            doc_len = len(doc)
+            if doc_len <= remaining:
+                name = buffer_sources[i]
+                if doc_len > largest.get(name, (0, -1))[0]:
+                    largest[name] = (doc_len, i)
+        if not largest:
+            return -1
+        name = max(largest, key=lambda name: deficits[name])
+        return largest[name][1]
 
     # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
     # This gives us contiguous views and a single HtoD transfer
@@ -196,35 +317,58 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     targets = gpu_buffer[B * T:].view(B, T)
 
     while True:
+        switch_now = final_mixture is not None and batch_index >= final_mixture_start_batch
+        if switch_now and final_mixture_start_tokens is None:
+            final_mixture_start_tokens = dict(source_tokens)
+            final_mixture_start_delivered = dict(delivered_tokens)
         for row_idx in range(B):
             pos = 0
             while pos < row_capacity:
                 # Ensure buffer has documents
                 while len(doc_buffer) < buffer_size:
                     refill_buffer()
+                if long_documents == "split":
+                    # The buffer can be full of one source (a refill of long documents is many
+                    # pieces): fetch until the source most behind its delivered share has entries,
+                    # otherwise the others would fill rows in bursts. The fetch balance still
+                    # chooses what is fetched; the source most behind on delivered tokens is also
+                    # behind on fetched ones, since it has nothing left in the buffer
+                    deficits = delivered_deficits()
+                    while max(deficits, key=deficits.get) not in buffer_sources:
+                        refill_buffer()
 
                 remaining = row_capacity - pos
 
-                # Find largest doc that fits entirely
-                best_idx = -1
-                best_len = 0
-                for i, doc in enumerate(doc_buffer):
-                    doc_len = len(doc)
-                    if doc_len <= remaining and doc_len > best_len:
-                        best_idx = i
-                        best_len = doc_len
+                if long_documents == "split":
+                    best_idx = balanced_fitting_entry(remaining, deficits)
+                else:
+                    # Find largest doc that fits entirely
+                    best_idx = -1
+                    best_len = 0
+                    for i, doc in enumerate(doc_buffer):
+                        doc_len = len(doc)
+                        if doc_len <= remaining and doc_len > best_len:
+                            best_idx = i
+                            best_len = doc_len
 
                 if best_idx >= 0:
                     doc = doc_buffer.pop(best_idx)
                     doc_len = len(doc)
                     row_buffer[row_idx, pos:pos + doc_len] = torch.tensor(doc, dtype=torch.long)
                     pos += doc_len
+                    delivered_tokens[buffer_sources.pop(best_idx)] += doc_len
                 else:
                     # No doc fits - crop shortest in buffer to fill remaining and minimize waste
                     shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                     doc = doc_buffer.pop(shortest_idx)
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
+                    name = buffer_sources.pop(shortest_idx)
+                    delivered_tokens[name] += remaining
+                    if long_documents == "split":
+                        # The rest is packed later like any document, without a BOS of its own
+                        doc_buffer.append(doc[remaining:])
+                        buffer_sources.append(name)
 
         # Copy to pinned CPU buffer, then single HtoD transfer
         cpu_inputs.copy_(row_buffer[:, :-1])
@@ -232,14 +376,41 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
         state_dict = {
             "sources": {name: dict(s) for name, s in source_states.items()},
-            "tokens": dict(source_tokens),
+            "tokens": dict(source_tokens), # fetched: what the mixture balances
+            "delivered_tokens": dict(delivered_tokens), # placed into rows: what the model sees
+            "batch_index": batch_index,
+            "final_mixture_start_tokens": final_mixture_start_tokens,
+            "final_mixture_start_delivered_tokens": final_mixture_start_delivered,
         }
 
         # Single HtoD copy into persistent GPU buffer and yield
         gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
         yield inputs, targets, state_dict
+        batch_index += 1
 
 def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
     """Helper that omits state_dict from yields."""
     for inputs, targets, state_dict in tokenizing_distributed_data_loader_with_state_bos_bestfit(*args, **kwargs):
         yield inputs, targets
+
+
+def token_counts(state_dict, since=None):
+    """
+    Tokens fetched and delivered per source, {"fetched": {...}, "delivered": {...}}, from the start
+    of the run (since=None) or from an earlier state of the same loader to state_dict. The counts
+    are those of one rank: the ranks read different rows of the same sources.
+    """
+    counts = {}
+    for kind, key in (("fetched", "tokens"), ("delivered", "delivered_tokens")):
+        before = since[key] if since is not None else {}
+        counts[kind] = {name: n - before.get(name, 0) for name, n in state_dict[key].items()}
+    return counts
+
+
+def token_shares(state_dict, since=None):
+    """The counts of token_counts as shares of their total, per kind."""
+    shares = {}
+    for kind, counts in token_counts(state_dict, since).items():
+        total = sum(counts.values())
+        shares[kind] = {name: n / total if total > 0 else 0.0 for name, n in counts.items()}
+    return shares
