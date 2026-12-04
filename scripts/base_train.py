@@ -29,33 +29,19 @@ import math
 import argparse
 from dataclasses import asdict
 from contextlib import contextmanager
-from pathlib import Path
 
 import wandb
 import torch
 import torch.distributed as dist
 
-from nanochat.gpt import (
-    GPT,
-    GPTConfig,
-    Linear,
-    MODEL_ARCHITECTURE_DEFAULTS,
-    add_model_architecture_arguments,
-    build_model_config,
-    build_scaling_reference_config,
-)
+from nanochat.gpt import GPT, GPTConfig, Linear
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.dataset import load_mixture, format_mixture
 from nanochat.compute import new_ledger, ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
 from nanochat.datapipe import fingerprints
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import (
-    _patch_missing_config_keys, _patch_missing_keys, find_last_step, load_checkpoint, save_checkpoint,
-)
-from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
-from scripts.mini_views import add_view_arguments, view_for_args
-from scripts.pt_schedule import DEFAULT_MUON_MOMENTUM_WARMUP_STEPS, muon_momentum
+from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, find_last_step
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
@@ -73,27 +59,25 @@ parser.add_argument("--fp8", action="store_true", help="enable FP8 training (req
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
 # Data
 parser.add_argument("--mixture", type=str, default="configs/mixtures/baseline.json", help="data mixture: json file, inline json, or 'source:weight,...'")
-add_view_arguments(parser)
 # Model architecture
-add_model_architecture_arguments(parser)
+parser.add_argument("--depth", type=int, default=12, help="depth of the Transformer model")
+parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = depth * aspect_ratio")
+parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
+parser.add_argument("--max-seq-len", type=int, default=1024, help="max context length")
+parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSSL'). Use S only with Flash Attention 3 (H100)")
 # Initialization
-parser.add_argument("--seed", type=int, default=None, help="explicit initialization seed (default: existing seed 42)")
-parser.add_argument("--init-from", type=str, default=None, help="initialize weights from a base checkpoint '<model_tag>[:<step>]' with a fresh optimizer (architecture is taken from the checkpoint)")
+parser.add_argument("--init-from", type=str, default=None, help="continue from a base checkpoint '<model_tag>[:<step>]' (architecture args are then taken from it)")
 # Training horizon (only one used, in order of precedence)
 parser.add_argument("--num-iterations", type=int, required=True, help="number of optimization steps (the training length)")
 # Optimization
-parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: 32 for fresh runs, saved size for resume)")
+parser.add_argument("--device-batch-size", type=int, default=32, help="per-device batch size. good number to reduce to 16,8,4,... if you OOM on VRAM.")
 parser.add_argument("--batch-size", type=int, default=-1, help="sequences per optimization step, each of --max-seq-len tokens (-1 = chosen from the model size: 512 for a d12)")
 parser.add_argument("--embedding-lr", type=float, default=0.3, help="learning rate for embedding parameters (Adam)")
 parser.add_argument("--unembedding-lr", type=float, default=0.008, help="learning rate for unembedding parameters (Adam)")
-parser.add_argument("--weight-decay", type=float, default=None, help="reference Muon matrix decay before scaling and scheduling (default: 0.28)")
-parser.add_argument("--matrix-lr", type=float, default=None, help="matrix learning rate before batch scaling and scheduling (default: 0.02)")
-parser.add_argument("--matrix-optimizer", choices=("muon", "adamw"), default=None, help="matrix optimizer (default: Muon, or the saved kind on resume)")
-parser.add_argument("--matrix-weight-decay", type=float, default=None, help="static AdamW matrix decay (required for a fresh AdamW optimizer; not scaled)")
+parser.add_argument("--weight-decay", type=float, default=0.28, help="cautious weight decay for the Muon optimizer (for weights)")
+parser.add_argument("--matrix-lr", type=float, default=0.02, help="learning rate for matrix parameters (Muon)")
 parser.add_argument("--scalar-lr", type=float, default=0.5, help="learning rate for scalars (resid_lambdas, x0_lambdas)")
 parser.add_argument("--warmup-steps", type=int, default=40, help="number of steps for LR warmup")
-parser.add_argument("--muon-momentum-warmup-steps", type=int, default=None,
-                    help=f"Muon momentum ramp length (default: {DEFAULT_MUON_MOMENTUM_WARMUP_STEPS} for fresh runs, saved length for resume; 0 skips the ramp)")
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
@@ -102,24 +86,10 @@ parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bp
 parser.add_argument("--eval-tokens", type=int, default=20*524288, help="number of tokens to evaluate val loss on")
 parser.add_argument("--sample-every", type=int, default=2000, help="sample from model every N steps (-1 = disable)")
 parser.add_argument("--save-every", type=int, default=-1, help="save checkpoints every N steps (-1 = only at end)")
-parser.add_argument("--consumed-terminal-only", action="store_true", default=argparse.SUPPRESS,
-                    help="record the complete consumed stream but only seal its terminal checkpoint")
 # Output
 parser.add_argument("--model-tag", type=str, default=None, help="override model tag for checkpoint directory name")
-add_training_arguments(parser)
 args = parser.parse_args()
-if args.num_iterations <= 0 or args.resume_from_step < -1 or args.resume_from_step > args.num_iterations:
-    parser.error("--num-iterations must be positive and not less than --resume-from-step (-1 disables resume)")
-if args.muon_momentum_warmup_steps is not None and args.muon_momentum_warmup_steps < 0:
-    parser.error("--muon-momentum-warmup-steps must be nonnegative")
-if args.resume_from_step == -1 and args.device_batch_size is None:
-    args.device_batch_size = 32
 user_config = vars(args).copy()  # for logging
-consumed_terminal_only = getattr(args, "consumed_terminal_only", False)
-train_view = None
-if hasattr(args, "train_view") or hasattr(args, "train_view_sha256"):
-    mixture = load_mixture(args.mixture)
-    train_view = view_for_args(args, kind="pt", mixture=mixture)
 # -----------------------------------------------------------------------------
 # Compute init and wandb logging
 
@@ -136,6 +106,10 @@ else:
     gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/MPS
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 
+# wandb logging init
+use_dummy_wandb = args.run == "dummy" or not master_process
+wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="cs433-llm", name=args.run, config=user_config)
+
 # Flash Attention status
 from nanochat.flash_attention import USE_FA3
 using_fa3 = USE_FA3
@@ -148,6 +122,9 @@ else:
     else:
         print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback")
     print0("WARNING: Training will be less efficient without FA3")
+    if args.window_pattern != "L":
+        print0(f"WARNING: SDPA has no support for sliding window attention (window_pattern='{args.window_pattern}'). Your GPU utilization will be terrible.")
+        print0("WARNING: Recommend using --window-pattern L for full context attention without alternating sliding window patterns.")
     print0("!" * 80)
 
 # -----------------------------------------------------------------------------
@@ -160,148 +137,61 @@ print0(f"Vocab size: {vocab_size:,}")
 # -----------------------------------------------------------------------------
 # Initialize the Model
 
-# Build the saved graph before applying its checkpoint weights. Architecture
-# flags apply to fresh models; on resume the CLI model tag selects the checkpoint.
-base_dir = get_base_dir()
-resuming = args.resume_from_step != -1
-model_data, init_meta, meta_data = None, None, None
-if resuming:
-    output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
-    checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
-    shard_prefix = f"optim_{args.resume_from_step:06d}_rank"
-    shards = {path.name for path in Path(checkpoint_dir).glob(f"{shard_prefix}*.pt")}
-    expected_shards = {f"{shard_prefix}{rank}.pt" for rank in range(ddp_world_size)}
-    if shards != expected_shards:
-        raise ValueError("Resume requires the checkpoint's exact optimizer rank roster")
-    print0(f"Resuming optimization from step {args.resume_from_step}")
-    model_data, optimizer_data, meta_data = load_checkpoint(
-        checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank,
+def build_model_meta(depth):
+    """Build a model on meta device for a given depth (shapes/dtypes only, no data)."""
+    # Model dim is nudged up to nearest multiple of head_dim for clean division
+    # (FA3 requires head_dim divisible by 8, and this guarantees head_dim == args.head_dim exactly)
+    base_dim = depth * args.aspect_ratio
+    model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
+    num_heads = model_dim // args.head_dim
+    config = GPTConfig(
+        sequence_len=args.max_seq_len, vocab_size=vocab_size,
+        n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
+        window_pattern=args.window_pattern,
     )
-    if meta_data.get("step") != args.resume_from_step or meta_data.get("world_size", ddp_world_size) != ddp_world_size:
-        raise ValueError("Resume step or world size does not match checkpoint metadata")
-    saved_device_batch, saved_batch = meta_data["device_batch_size"], meta_data["batch_size"]
-    if args.device_batch_size not in (None, saved_device_batch) or args.batch_size not in (-1, saved_batch):
-        raise ValueError("Resume requires the checkpoint's batch and device-batch sizes")
-    args.device_batch_size, args.batch_size = saved_device_batch, saved_batch
-elif args.init_from is not None:
+    with torch.device("meta"):
+        model_meta = GPT(config)
+    return model_meta
+
+# If we continue from another base checkpoint, its architecture overrides the CLI arguments
+base_dir = get_base_dir()
+init_data, init_meta = None, None
+if args.init_from is not None:
     init_tag, _, init_step = args.init_from.partition(":")
     init_dir = os.path.join(base_dir, "base_checkpoints", init_tag)
     init_step = int(init_step) if init_step else find_last_step(init_dir)
     print0(f"Initializing from base checkpoint {init_dir} at step {init_step}")
-    model_data, _, init_meta = load_checkpoint(init_dir, init_step, device, load_optimizer=False)
+    init_data, _, init_meta = load_checkpoint(init_dir, init_step, device, load_optimizer=False)
+    init_data = {k.removeprefix("_orig_mod."): v for k, v in init_data.items()}
+    init_cfg = init_meta["model_config"]
+    args.depth, args.max_seq_len, args.window_pattern = init_cfg["n_layer"], init_cfg["sequence_len"], init_cfg["window_pattern"]
+    args.head_dim = init_cfg["n_embd"] // init_cfg["n_head"]
+    args.aspect_ratio = init_cfg["n_embd"] // init_cfg["n_layer"] # rounds back up to n_embd in build_model_meta
 
-source_meta = meta_data if resuming else init_meta
-if source_meta is None:
-    model_config = build_model_config(
-        vocab_size=vocab_size, **{name: getattr(args, name) for name in MODEL_ARCHITECTURE_DEFAULTS},
-    )
-else:
-    checkpoint_config = dict(source_meta["model_config"])
-    _patch_missing_config_keys(checkpoint_config)
-    model_config = GPTConfig(**checkpoint_config)
-    if model_config.vocab_size != vocab_size:
-        raise ValueError(f"Checkpoint vocab size {model_config.vocab_size} does not match tokenizer size {vocab_size}")
-    args.depth = model_config.n_layer
-    args.max_seq_len = model_config.sequence_len
-    args.head_dim = model_config.n_embd // model_config.n_head
-    # The d12 anchor uses the aspect ratio before head alignment. If a saved
-    # init-from ratio doesn't match the checkpoint graph, infer it from the
-    # checkpoint shape as in the stock init-from path.
-    saved_ratio = source_meta.get("user_config", {}).get("aspect_ratio")
-    if type(saved_ratio) is int and saved_ratio > 0 and -(-args.depth * saved_ratio // args.head_dim) == model_config.n_head:
-        args.aspect_ratio = saved_ratio
-    else:
-        args.aspect_ratio = max(1, model_config.n_embd // model_config.n_layer)
-    if resuming:
-        args.init_from = source_meta.get("user_config", {}).get("init_from", args.init_from)
-        saved_seed = source_meta.get("user_config", {}).get("seed")
-        if args.seed is not None and args.seed != (42 if saved_seed is None else saved_seed):
-            raise ValueError("--seed does not match the resumed checkpoint")
-        if args.seed is None:
-            args.seed = saved_seed
-
-if not using_fa3 and "S" in model_config.window_pattern.upper():
-    print0(f"WARNING: PyTorch SDPA honors the resolved sliding window pattern "
-           f"{model_config.window_pattern!r} with a mask, but may still compute masked attention pairs.")
-
-# Exact resume inherits optimizer settings. Init-from loads weights and
-# configures the optimizer as a fresh run would.
-explicit_matrix_lr = args.matrix_lr
-if resuming:
-    saved_user_config = meta_data.get("user_config", {})
-    saved_kind = meta_data.get("matrix_optimizer", "muon")
-    saved_matrix_decay = meta_data.get("matrix_weight_decay")
-    saved_muon_decay = saved_user_config.get("weight_decay", 0.28)
-    if args.matrix_optimizer not in (None, saved_kind):
-        raise ValueError("--matrix-optimizer does not match the resumed checkpoint")
-    if args.matrix_weight_decay not in (None, saved_matrix_decay):
-        raise ValueError("--matrix-weight-decay does not match the resumed checkpoint")
-    if args.weight_decay not in (None, saved_muon_decay):
-        raise ValueError("--weight-decay does not match the resumed checkpoint")
-    args.matrix_optimizer = saved_kind
-    args.matrix_weight_decay = saved_matrix_decay
-    args.weight_decay = saved_muon_decay if saved_kind == "muon" else None
-    if saved_kind == "muon":
-        saved_warmup = saved_user_config.get("muon_momentum_warmup_steps", DEFAULT_MUON_MOMENTUM_WARMUP_STEPS)
-        if args.muon_momentum_warmup_steps not in (None, saved_warmup):
-            raise ValueError("--muon-momentum-warmup-steps does not match the resumed checkpoint")
-        args.muon_momentum_warmup_steps = saved_warmup
-    if args.matrix_lr is None:
-        args.matrix_lr = saved_user_config.get("matrix_lr", 0.02)
-else:
-    if args.matrix_optimizer is None:
-        args.matrix_optimizer = "muon"
-    if args.matrix_lr is None:
-        args.matrix_lr = 0.02
-if not math.isfinite(args.matrix_lr) or args.matrix_lr <= 0:
-    raise ValueError("--matrix-lr must be finite and positive")
-if args.matrix_optimizer == "adamw":
-    if args.weight_decay is not None:
-        raise ValueError("--weight-decay applies only to Muon")
-    if args.muon_momentum_warmup_steps is not None:
-        raise ValueError("--muon-momentum-warmup-steps applies only to Muon")
-    if args.matrix_weight_decay is None or not math.isfinite(args.matrix_weight_decay) or args.matrix_weight_decay < 0:
-        raise ValueError("AdamW requires a finite nonnegative --matrix-weight-decay")
-elif args.matrix_optimizer == "muon":
-    if args.matrix_weight_decay is not None:
-        raise ValueError("--matrix-weight-decay applies only to AdamW")
-    if args.weight_decay is None:
-        args.weight_decay = 0.28
-    if args.muon_momentum_warmup_steps is None:
-        args.muon_momentum_warmup_steps = DEFAULT_MUON_MOMENTUM_WARMUP_STEPS
-else:
-    raise ValueError("Unknown checkpoint matrix optimizer")
-if not resuming:
-    output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
-    checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
-user_config.update(aspect_ratio=args.aspect_ratio, init_from=args.init_from, seed=args.seed,
-                   device_batch_size=args.device_batch_size, matrix_optimizer=args.matrix_optimizer,
-                   matrix_lr=args.matrix_lr, matrix_weight_decay=args.matrix_weight_decay,
-                   weight_decay=args.weight_decay, muon_momentum_warmup_steps=args.muon_momentum_warmup_steps)
-
-use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="cs433-llm", name=args.run, config=user_config)
-
-if args.seed is not None:
-    # All DDP ranks must begin with the same model initialization.
-    torch.manual_seed(args.seed)
-
-with torch.device("meta"):
-    model = GPT(model_config)
+# Build the model, move to device, init the weights
+model = build_model_meta(args.depth) # 1) Build on meta device (only shapes/dtypes, no data)
+model_config = model.config
 model_config_kwargs = asdict(model_config)
 print0(f"Model config:\n{json.dumps(model_config_kwargs, indent=2)}")
-model.to_empty(device=device)
-model.init_weights()
-if model_data is not None:
-    model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
-    with torch.device(device):
-        _patch_missing_keys(model_data, model_config)
-    model.load_state_dict(model_data, strict=True, assign=True)
-    del model_data
+model.to_empty(device=device) # 2) All tensors get storage on target device but with uninitialized (garbage) data
+model.init_weights() # 3) All tensors get initialized
+if init_data is not None:
+    assert init_meta["model_config"] == model_config_kwargs, f"Architecture mismatch with --init-from checkpoint: {init_meta['model_config']}"
+    model.load_state_dict(init_data, strict=True, assign=True)
+    del init_data
 
-# Resume charges this run from its original start; init-from starts a new stage.
+# The compute ledger: everything that was spent to produce the parent checkpoint (if any)
 parent_ledger = ledger_from_meta(init_meta) if init_meta is not None else new_ledger()
+
+# If we are resuming, overwrite the model parameters with those of the checkpoint
+output_dirname = args.model_tag if args.model_tag else f"d{args.depth}" # e.g. d12
+checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+resuming = args.resume_from_step != -1
 if resuming:
+    print0(f"Resuming optimization from step {args.resume_from_step}")
+    model_data, optimizer_data, meta_data = load_checkpoint(checkpoint_dir, args.resume_from_step, device, load_optimizer=True, rank=ddp_rank)
+    model.load_state_dict(model_data, strict=True, assign=True)
+    del model_data # free up this memory after the copy
     parent_ledger = ledger_from_meta({"compute_ledger": meta_data["parent_ledger"]})
 
 # -----------------------------------------------------------------------------
@@ -396,26 +286,25 @@ param_counts = model.num_scaling_params()
 print0(f"Parameter counts:")
 for key, value in param_counts.items():
     print0(f"{key:24s}: {value:,}")
-print0(f"Matrix weights: {model.num_stored_matmul_params():,} stored, {model.num_matmul_params():,} executed uses/position")
+num_params = param_counts['total']
 num_flops_per_token = model.estimate_flops()
 print0(f"Estimated FLOPs per token: {num_flops_per_token:e}")
 
 # 1) Use scaling laws to determine the compute-optimal training horizon in tokens (it sets the default batch size and the
 # weight decay below; the actual training length is --num-iterations). Compute-optimal models have ~12 tokens per
 # scaling parameter (nanochat's measured ratio), so the optimal horizon is 12 * Params.
-# Transformer matrices + lm_head give the cleanest scaling laws (see dev/LOG.md Jan 27, 2026).
-def get_scaling_params(counts):
-    return counts['transformer_matrices'] + counts['lm_head']
-
-
-num_scaling_params = get_scaling_params(param_counts)
+def get_scaling_params(m):
+    # As for which params to use exactly, transformer matrices + lm_head gives cleanest scaling laws (see dev/LOG.md Jan 27, 2026)
+    params_counts = m.num_scaling_params()
+    scaling_params = params_counts['transformer_matrices'] + params_counts['lm_head']
+    return scaling_params
+num_scaling_params = get_scaling_params(model)
 ratio_for_scaling = 12 # the data:param ratio used for these extrapolations
 target_tokens = int(ratio_for_scaling * num_scaling_params) # optimal tokens for the model we are about to train
 
 # Our reference model is d12, this is where a lot of hyperparameters are tuned and then transfered to higher depths (muP style)
-with torch.device("meta"):
-    d12_ref = GPT(build_scaling_reference_config(model_config, aspect_ratio=args.aspect_ratio))
-D_REF = ratio_for_scaling * get_scaling_params(d12_ref.num_scaling_params()) # compute-optimal d12 training horizon in tokens (measured empirically)
+d12_ref = build_model_meta(12) # creates the model on meta device
+D_REF = ratio_for_scaling * get_scaling_params(d12_ref) # compute-optimal d12 training horizon in tokens (measured empirically)
 B_REF = 2**19 # optimal batch size at d12 ~= 524,288 tokens (measured empirically)
 
 # 2) Now that we have the token horizon, we can calculate the optimal batch size
@@ -428,17 +317,6 @@ if batch_size == -1:
     batch_size = max(1, 2 ** round(math.log2(predicted_batch_size)) // args.max_seq_len) # nearest power of 2 (tokens), in sequences
     print0(f"Auto-computed optimal batch size: {batch_size:,} sequences of {args.max_seq_len:,} tokens")
 total_batch_size = batch_size * args.max_seq_len # tokens per optimization step
-if resuming:
-    if (batch_size <= 0 or args.device_batch_size <= 0 or batch_size % (args.device_batch_size * ddp_world_size)
-            or meta_data["max_seq_len"] != args.max_seq_len or meta_data["total_batch_size"] != total_batch_size):
-        raise ValueError("Resume checkpoint has an inconsistent training layout")
-    positions = total_batch_size * args.resume_from_step
-    if meta_data.get("compute_ledger") is not None:
-        stages = meta_data["compute_ledger"]["stages"]
-        terminal = stages[-1] if stages else {}
-        if (terminal.get("stage") != "base_train" or terminal.get("step") != args.resume_from_step
-                or terminal.get("tokens") != positions or terminal.get("flops") != float(num_flops_per_token * positions)):
-            raise ValueError("Resume checkpoint has inconsistent charged positions or FLOPs")
 
 # 3) Knowing the batch size, we can now calculate a learning rate correction (bigger batch size allows higher learning rates)
 batch_lr_scale = 1.0
@@ -456,38 +334,25 @@ if batch_ratio != 1.0:
 # Above, we used learning rate scaling η ∝ √(B/B_ref). So it's a matter of ~10 lines of math to derive that to keep T_epoch constant, we need:
 # λ = λ_ref · √(B/B_ref) · (D_ref/D)
 # Note that these papers study AdamW, *not* Muon. We are blindly following AdamW theory for scaling hoping it ~works for Muon too.
-weight_decay_scaled = None
-if args.matrix_optimizer == "muon":
-    weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
-    if weight_decay_scaled != args.weight_decay:
-        print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
+weight_decay_scaled = args.weight_decay * math.sqrt(total_batch_size / B_REF) * (D_REF / target_tokens)
+if weight_decay_scaled != args.weight_decay:
+    print0(f"Scaling weight decay from {args.weight_decay:.6f} to {weight_decay_scaled:.6f} for depth {args.depth}")
 
 # -----------------------------------------------------------------------------
+# Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
 optimizer = model.setup_optimizer(
     # AdamW hyperparameters
     unembedding_lr=args.unembedding_lr * batch_lr_scale,
     embedding_lr=args.embedding_lr * batch_lr_scale,
     scalar_lr=args.scalar_lr * batch_lr_scale,
+    # Muon hyperparameters
     matrix_lr=args.matrix_lr * batch_lr_scale,
-    matrix_optimizer=args.matrix_optimizer,
-    weight_decay=weight_decay_scaled if args.matrix_optimizer == "muon" else args.matrix_weight_decay,
+    weight_decay=weight_decay_scaled,
 )
 
 if resuming:
-    saved_groups = optimizer_data["param_groups"]
-    if [g["kind"] for g in saved_groups] != [g["kind"] for g in optimizer.param_groups]:
-        raise ValueError("Saved optimizer groups do not match the resolved matrix optimizer")
-    saved_matrix = saved_groups[-1]
-    if args.matrix_optimizer == "adamw" and saved_matrix["weight_decay"] != args.matrix_weight_decay:
-        raise ValueError("Saved AdamW group decay does not match checkpoint metadata")
-    if explicit_matrix_lr is not None and saved_matrix["initial_lr"] != explicit_matrix_lr * batch_lr_scale:
-        raise ValueError("--matrix-lr does not match the resumed checkpoint")
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
-matrix_initial_lr = optimizer.param_groups[-1]["initial_lr"]
-matrix_decay_note = (f"static decay {args.matrix_weight_decay:g}" if args.matrix_optimizer == "adamw"
-                     else f"initial cosine-decayed weight decay {weight_decay_scaled:g}")
-print0(f"Matrix optimizer: {args.matrix_optimizer} | initial LR {matrix_initial_lr:g} | {matrix_decay_note}")
 
 # -----------------------------------------------------------------------------
 # GradScaler for fp16 training (bf16/fp32 don't need it — bf16 has the same exponent range as fp32)
@@ -497,24 +362,18 @@ if scaler is not None:
 
 # -----------------------------------------------------------------------------
 # Initialize the DataLoaders for train/val
-if train_view is None:
-    mixture = load_mixture(args.mixture)
-if resuming and meta_data.get("mixture") is not None and meta_data["mixture"] != dict(mixture):
-    raise ValueError("Resume requires the checkpoint's training mixture")
-if resuming and meta_data.get("user_config", {}).get("train_view_sha256") != getattr(args, "train_view_sha256", None):
-    raise ValueError("Resume requires the checkpoint's PT train view digest")
+mixture = load_mixture(args.mixture)
 print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
 dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_paths = train_view.pt_paths(ddp_world_size) if train_view is not None else None
-val_paths = train_view.validation_paths() if train_view is not None and args.eval_every > 0 else None
-build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
-    tokenizer, args.device_batch_size, args.max_seq_len, split="val", mixture=mixture, device=device, source_paths=val_paths,
-)
+train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device, resume_state_dict=dataloader_resume_state_dict)
+build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(tokenizer, args.device_batch_size, args.max_seq_len, split="val", mixture=mixture, device=device)
+x, y, dataloader_state_dict = next(train_loader) # kick off load of the very first batch of data
 
 # -----------------------------------------------------------------------------
 # Calculate the number of iterations we will train for and set up the various schedulers
 
 # num_iterations: the training length, always given (--num-iterations)
+assert args.num_iterations > 0, "--num-iterations must be positive"
 num_iterations = args.num_iterations
 print0(f"Number of iterations: {num_iterations:,} steps of {batch_size:,} sequences x {args.max_seq_len:,} tokens")
 total_tokens = total_batch_size * num_iterations # the actual number of tokens we will train for
@@ -524,19 +383,30 @@ print0(f"Total training FLOPs estimate: {num_flops_per_token * total_tokens:e}")
 print0(f"Compute budget: this run {100 * num_flops_per_token * total_tokens / TOTAL_BUDGET_FLOPS:.1f}% of B={TOTAL_BUDGET_FLOPS:.1e}, "
        f"parent checkpoint(s) {100 * parent_ledger['train_flops'] / TOTAL_BUDGET_FLOPS:.1f}%")
 
-warmdown_iters = round(args.warmdown_ratio * num_iterations)
-warmdown_start = num_iterations - warmdown_iters
-
 # Learning rate schedule (linear warmup, constant, linear warmdown)
 def get_lr_multiplier(it):
     warmup_iters = args.warmup_steps
+    warmdown_iters = round(args.warmdown_ratio * num_iterations)
     if it < warmup_iters:
         return (it + 1) / warmup_iters
-    elif it <= warmdown_start:
+    elif it <= num_iterations - warmdown_iters:
         return 1.0
     else:
         progress = (num_iterations - it) / warmdown_iters
         return progress * 1.0 + (1 - progress) * args.final_lr_frac
+
+# Momentum scheduler for Muon optimizer (warms up to 0.97, warms down to 0.90 during LR warmdown)
+def get_muon_momentum(it):
+    warmdown_iters = round(args.warmdown_ratio * num_iterations)
+    warmdown_start = num_iterations - warmdown_iters
+    if it < 400:
+        frac = it / 400
+        return (1 - frac) * 0.85 + frac * 0.97
+    elif it >= warmdown_start:
+        progress = (it - warmdown_start) / warmdown_iters
+        return 0.97 * (1 - progress) + 0.90 * progress
+    else:
+        return 0.97
 
 # Weight decay scheduler for Muon optimizer (cosine decay to zero over the course of training)
 def get_weight_decay(it):
@@ -570,41 +440,18 @@ print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_l
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
 
-telemetry = open_training_telemetry(
-    args, stage="base_train", start_index=step, optimizer=optimizer, model=orig_model, device=device,
-    rank=ddp_rank, world_size=ddp_world_size, dtype=COMPUTE_DTYPE, checkpoint_tag=output_dirname,
-    loss_contract="all_next_tokens" if type(orig_model) is GPT else None,
-    resumed_from_step=args.resume_from_step if resuming else None,
-)
-consumed = None
-if args.consumed_receipts is not None:
-    from scripts.diagnostics.exposure import open_consumed_writer
-
-    consumed = open_consumed_writer(args, stage="base", rank=ddp_rank, world_size=ddp_world_size,
-                                    accumulation=grad_accum_steps, start_step=step, resolved_mixture=mixture,
-                                    train_view=train_view)
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
-    tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device,
-    resume_state_dict=dataloader_resume_state_dict, source_paths=train_paths,
-    stage_batch=consumed.stage_batch if consumed is not None and train_view is not None else None,
-)
-x, y, dataloader_state_dict = next(train_loader)  # initial native prefetch
-
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
     flops_so_far = num_flops_per_token * total_batch_size * step
-    measured = telemetry is not None and telemetry.begin(step)
 
     # once in a while: evaluate the val bpb (all ranks participate)
     if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
-        if measured:
-            telemetry.phase_start("validation_bpb_host")
         model.eval()
         val_loader = build_val_loader()
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
         with disable_fp8(model):
-            val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes, masked_targets=False)
+            val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
@@ -615,14 +462,10 @@ while True:
             "val/bpb": val_bpb,
         })
         model.train()
-        if measured:
-            telemetry.phase_end("validation_bpb_host")
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
     if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
-        if measured:
-            telemetry.phase_start("sample_generation_host")
         model.eval()
         prompts = [
             "The capital of France is",
@@ -639,80 +482,50 @@ while True:
                 sample, _ = engine.generate_batch(tokens, num_samples=1, max_tokens=16, temperature=0)
             print0(tokenizer.decode(sample[0]))
         model.train()
-        if measured:
-            telemetry.phase_end("sample_generation_host")
 
     # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
     if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
-        if measured:
-            telemetry.phase_start("checkpoint_host")
-        coordinated_save = (consumed is not None and (last_step or not consumed_terminal_only)
-                            and consumed.covers(step))
-        checkpoint_save_error = None
-        try:
-            ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,
-                                      run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
-                                      mixture=dict(mixture), init_from=args.init_from,
-                                      data={"pretrain": fingerprints([name for name, _ in mixture], "pretrain")})
-            save_checkpoint(
-                checkpoint_dir,
-                step,
-                orig_model.state_dict(), # model parameters
-                optimizer.state_dict(), # optimizer state
-                { # metadata saved as json
-                    "step": step,
-                    "val_bpb": val_bpb, # loss at last step
-                    "model_config": model_config_kwargs,
-                    "user_config": user_config, # inputs to the training script
-                    "matrix_optimizer": args.matrix_optimizer,
-                    "matrix_weight_decay": args.matrix_weight_decay,
-                    "matrix_initial_lr": matrix_initial_lr,
-                    "device_batch_size": args.device_batch_size,
-                    "max_seq_len": args.max_seq_len,
-                    "batch_size": batch_size, # sequences per step
-                    "world_size": ddp_world_size,
-                    "total_batch_size": total_batch_size, # tokens per step
-                    "dataloader_state_dict": dataloader_state_dict,
-                    "mixture": dict(mixture),
-                    "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
-                    "parent_ledger": parent_ledger, # compute of the parent checkpoint (needed to resume)
-                    "loop_state": { # all loop state (other than step) so that we can resume training
-                        "min_val_bpb": min_val_bpb,
-                        "smooth_train_loss": smooth_train_loss,
-                        "total_training_time": total_training_time,
-                    },
+        ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,
+                                  run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
+                                  mixture=dict(mixture), init_from=args.init_from,
+                                  data={"pretrain": fingerprints([name for name, _ in mixture], "pretrain")})
+        save_checkpoint(
+            checkpoint_dir,
+            step,
+            orig_model.state_dict(), # model parameters
+            optimizer.state_dict(), # optimizer state
+            { # metadata saved as json
+                "step": step,
+                "val_bpb": val_bpb, # loss at last step
+                "model_config": model_config_kwargs,
+                "user_config": user_config, # inputs to the training script
+                "device_batch_size": args.device_batch_size,
+                "max_seq_len": args.max_seq_len,
+                "batch_size": batch_size, # sequences per step
+                "total_batch_size": total_batch_size, # tokens per step
+                "dataloader_state_dict": dataloader_state_dict,
+                "mixture": dict(mixture),
+                "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
+                "parent_ledger": parent_ledger, # compute of the parent checkpoint (needed to resume)
+                "loop_state": { # all loop state (other than step) so that we can resume training
+                    "min_val_bpb": min_val_bpb,
+                    "smooth_train_loss": smooth_train_loss,
+                    "total_training_time": total_training_time,
                 },
-                rank=ddp_rank,
-            )
-        except Exception as exc:
-            if not coordinated_save:
-                raise
-            checkpoint_save_error = exc
-        if measured:
-            telemetry.phase_end("checkpoint_host")
-        if coordinated_save:
-            consumed.seal(checkpoint_dir, step, checkpoint_save_error=checkpoint_save_error)
+            },
+            rank=ddp_rank,
+        )
 
     # termination conditions
     if last_step:
-        if measured:
-            telemetry.finish_terminal()
         break
 
     # -------------------------------------------------------------------------
     # single training step
     # evaluate the gradient
-    if measured:
-        telemetry.phase_start("pre_step_synchronize_host")
     synchronize()
-    if measured:
-        telemetry.phase_end("pre_step_synchronize_host")
-    t0 = time.perf_counter()
+    t0 = time.time()
     for micro_step in range(grad_accum_steps):
-        if consumed is not None:
-            consumed.observe(x, y)
-        if measured:
-            telemetry.phase_start("forward_backward_host", event=True)
         loss = model(x, y)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
@@ -720,24 +533,15 @@ while True:
             scaler.scale(loss).backward()
         else:
             loss.backward()
-        if measured:
-            telemetry.phase_end("forward_backward_host", event=True)
-            telemetry.loss(train_loss, y)
-            telemetry.phase_start("input_prefetch_host")
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
-        if measured:
-            telemetry.phase_end("input_prefetch_host")
     # step the optimizer
-    if measured:
-        telemetry.phase_start("optimizer_host", event=True)
     lrm = get_lr_multiplier(step)
-    if args.matrix_optimizer == "muon":
-        momentum = muon_momentum(step, args.muon_momentum_warmup_steps, warmdown_start, warmdown_iters)
-        muon_weight_decay = get_weight_decay(step)
+    muon_momentum = get_muon_momentum(step)
+    muon_weight_decay = get_weight_decay(step)
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm
         if group['kind'] == 'muon':
-            group["momentum"] = momentum
+            group["momentum"] = muon_momentum
             group["weight_decay"] = muon_weight_decay
     if scaler is not None:
         scaler.unscale_(optimizer)
@@ -747,26 +551,15 @@ while True:
         if is_ddp_initialized():
             for v in scaler._found_inf_per_device(optimizer).values():
                 dist.all_reduce(v, op=dist.ReduceOp.MAX)
-        if measured:
-            telemetry.before_update()
         scaler.step(optimizer)
         scaler.update()
     else:
-        if measured:
-            telemetry.before_update()
         optimizer.step()
-    if measured:
-        telemetry.phase_end("optimizer_host", event=True)
-        telemetry.phase_start("end_step_synchronize_host")
     model.zero_grad(set_to_none=True)
     train_loss_f = train_loss.item() # .item() is a CPU-GPU sync point
     synchronize()
-    t1 = time.perf_counter()
+    t1 = time.time()
     dt = t1 - t0
-    if measured:
-        telemetry.phase_end("end_step_synchronize_host")
-        telemetry.finish(step_seconds=dt, charged_positions=total_batch_size, accumulation=grad_accum_steps,
-                         scaler_enabled=scaler is not None, last_microbatch_loss=train_loss_f, lr_multiplier=lrm)
     # -------------------------------------------------------------------------
 
     # logging (CPU action only)
@@ -807,8 +600,6 @@ while True:
     # state update
     first_step_of_run = (step == 0) or (resuming and step == args.resume_from_step)
     step += 1
-    if consumed is not None:
-        consumed.complete(step)
 
     # The garbage collector is sadly a little bit overactive and for some poorly understood reason,
     # it spends ~500ms scanning for cycles quite frequently, just to end up cleaning up very few tiny objects each time.
@@ -819,9 +610,6 @@ while True:
         gc.disable() # nuclear intervention here: disable GC entirely except:
     elif step % 5000 == 0: # every 5000 steps...
         gc.collect() # manually collect, just to be safe for very, very long runs
-
-if telemetry is not None:
-    telemetry.close()
 
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")

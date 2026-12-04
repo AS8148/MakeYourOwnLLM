@@ -377,101 +377,6 @@ can see when you start repeating a small, high-quality source.
 
 You cannot use other data or create new data (§8).
 
-#### Audit cached data
-
-`scripts.data_audit` scans the raw and built files already in your cache.
-Build the pilot sources and train the fixed tokenizer (§5.2) before running these examples:
-
-```bash
-python -m scripts.data_audit pretrain --config configs/data/audit_pilot.json --sources audit_finemath
-python -m scripts.data_audit sft --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp
-mkdir -p results
-python -m scripts.data_audit built --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp --output results/audit-built.json
-```
-
-Use `--base-dir` to override `$NANOCHAT_BASE_DIR` (default: `~/.cache/nanochat`) and
-`--scratch-dir` for disk-backed indexes. The scan still covers the same rows if you lower
-`--sample-size`; it just shows fewer examples. Reports go to stdout unless you set `--output`.
-A hard failure exits with status 1. Read the coverage fields even when the command succeeds.
-
-- `pretrain` scans cached raw shards before filtering, caps and decontamination. It estimates
-  token counts from a sample.
-- `sft` scans approved cached rows and tries to trace built conversations back to their
-  sources by exact formatter match. It does this without executing reference code.
-- `built` checks manifests and output hashes and looks for exact overlap between built train
-  and validation records. It separately runs the official n-gram contamination check against
-  released questions on both splits; hidden items and paraphrases are outside that check.
-  For a short loader replay, give `--pretrain-mixture` inline or as a JSON file. The replay
-  defaults to equal weights and uses the cached official tokenizer for token metrics when available.
-
-`--scan-workers` defaults to at most four usable CPUs for `pretrain` and `sft`, and eight for `built`, honoring
-CPU affinity where supported. Use `--scan-workers 1` for a serial scan. The worker paths differ by stage:
-
-- `pretrain` caps its pool at the number of distinct selected physical shards. Four workers were 2.08× faster
-  than serial (11.15 s vs. 23.24 s) on a 178,914-row, eight-shard raw slice.
-- `sft` parallelizes raw conversation checks and tokenization, not the built scan. Four workers were 2.09×
-  faster than serial (10.585 s vs. 22.141 s) on 60,000 raw SmolTalk/TinyGSM rows plus 21,000 built rows.
-- `built` parallelizes only the released-suite contamination check. Workers load the index from one
-  temporary file; serial mode creates no index file. On a 65,536-row built FineWeb slice, the CLI ran
-  in 8.752 s with eight workers and 8.711 s with sixteen. Both reports matched the
-  earlier serial report byte for byte.
-
-All timings include startup. The fastest worker count can differ on other slices, especially smaller ones.
-
-#### Focused math and Python corpus
-
-[`configs/data/focused.json`](configs/data/focused.json) keeps four curriculum FineWeb shards
-and partitions 64 approved FineMath and 10 approved CodeParrot shards. The narrower partitions
-select worked equations or Python logic that fit the context. The two TinyGSM aliases partition
-eligible originals from the same approved shard; both exclude proven contradictions, but the
-complement can still contain unverified answers. The fixed tokenizer, released evaluation and
-fixed RL problems are unchanged.
-
-[`focused.lock.json`](configs/data/focused.lock.json) records V9 at commit `9750214`.
-Run the commands below at that commit with an empty `NANOCHAT_BASE_DIR`. The CodeParrot
-election uses CPython 3.10's AST and token encodings. Set up the environment with
-`uv sync --locked --python 3.10 --extra gpu` (or `--extra cpu`) and activate it.
-
-```bash
-set -e
-python -m scripts.prepare_data --config configs/data/focused.json --only fineweb
-python -m scripts.tok_train
-python -m catalog_pt_code_election --release-lock configs/data/focused.lock.json
-REST=$(python -c 'import json; c=json.load(open("configs/data/focused.json")); print(",".join([a for a in c["pretrain"] if a != "fineweb"] + list(c["sft"])))')
-python -m scripts.prepare_data --config configs/data/focused.json --only "$REST"
-python -m scripts.data_audit recipe --config configs/data/focused.json \
-  --release-lock configs/data/focused.lock.json \
-  --pretrain-mixture configs/mixtures/focused.json --verify-exposure
-python -m scripts.data_audit built --config configs/data/focused.json \
-  --release-lock configs/data/focused.lock.json --pretrain-mixture configs/mixtures/focused.json
-```
-
-Use `--mixture configs/mixtures/focused.json` for pretraining. The loader uses the weights
-to fetch tokens, then packs them into model inputs. The optional
-[`four-shard`](configs/mixtures/fineweb_long_horizon_four.json) and
-[`five-shard`](configs/mixtures/fineweb_long_horizon_five.json) mixtures differ only in the
-FineWeb alias; use one Web alias at a time with the fixed tokenizer.
-
-For historical V9 SFT, pass the locked expression as `--mixture "$SFT_MIXTURE"`:
-
-```bash
-SFT_MIXTURE=$(python -c 'import json; print(json.load(open("configs/data/focused.lock.json"))["sft_mixture"]["spec"])')
-```
-
-The measured TinyGSM complement weight fits a prefix of up to 755,660 rendered next-token
-positions at context 1,024, counted before padding and loss masking.
-
-The optional `focused_magicoder_python_complement_v4` alias is inactive by default. Some
-internal SFT validation records match the fixed RL training pool, so use a separate
-validation set after RL.
-
-The corrected config declares `5.919924e17` FLOPs as `C_data` for four DeepSeek V4.1 Flash
-1017 reviews. The estimate uses 36,206,073 prompt and 396,726 output tokens, including
-cache reads as fresh input, at two FLOPs per active parameter per token
-([8B input, 16B output](https://www.deepseek.com/en/news/deepseek-v4-1-flash/)).
-The training cap excludes `C_data`. Use the full corrected mixture to include all four
-review costs in the submission data card.
-
 ### 5.2 Tokenizer (fixed)
 
 Every team uses the same tokenizer: the baseline's BPE tokenizer with 32,768 tokens, trained on 2B characters of the
@@ -891,9 +796,6 @@ Checklist:
 ---
 
 ## 12. Ideas to get you started
-
-For planning, see the [architecture candidates](docs/architecture-candidates.md),
-[diagnostic toolbox](docs/diagnostic-toolbox.md), and [experiment plan](docs/experiment-plan.md).
 
 * **Where is the compute-optimal model for *this* objective?** Chinchilla-style iso-FLOP curves on validation
   *accuracy* rather than loss. Downstream accuracy may favor over-training a smaller model.

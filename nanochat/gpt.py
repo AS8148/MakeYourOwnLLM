@@ -12,11 +12,8 @@ Notable features:
 - Flash Attention 3 integration
 """
 
-from argparse import BooleanOptionalAction
 from functools import partial
 from dataclasses import dataclass
-import struct
-from sys import float_info
 
 import torch
 import torch.nn as nn
@@ -27,13 +24,6 @@ from nanochat.optim import MuonAdamW
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import flash_attn
-
-def _validate_qk_scale(value, dtype):
-    """Reject gains that underflow or overflow even for a unit Q/K activation."""
-    limits = torch.finfo(dtype)
-    if type(value) not in (int, float) or not limits.tiny <= value <= limits.max:
-        raise ValueError(f"qk_scale must fit the normal {dtype} range")
-
 
 @dataclass
 class GPTConfig:
@@ -47,177 +37,6 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (quarter context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
-    mlp_type: str = "relu2"
-    shared_depth: bool = False
-    mid_depth_read: bool = False
-    full_depth_cycle: bool = False
-    laplacian_heads: int = 0
-    rope_base: float | None = 100000.0
-    qk_norm: bool = True
-    qk_scale: float = 1.2
-    attn_output_init_std: float = 0.0
-    mlp_output_init_std: float = 0.0
-    logit_softcap: float | None = 15.0
-
-    def __post_init__(self):
-        if self.mlp_type not in ("relu2", "swiglu"):
-            raise ValueError(f"Unknown MLP type: {self.mlp_type}")
-        if self.mlp_type == "swiglu" and self.n_embd % 3:
-            raise ValueError("Matched-matrix SwiGLU requires model width divisible by 3")
-        if type(self.shared_depth) is not bool:
-            raise ValueError("shared_depth must be a boolean")
-        if self.shared_depth and self.n_layer != 12:
-            raise ValueError("Shared depth requires 12 logical slots (2 + 4 × 2 + 2)")
-        if type(self.full_depth_cycle) is not bool:
-            raise ValueError("full_depth_cycle must be a boolean")
-        if self.full_depth_cycle and self.shared_depth:
-            raise ValueError("Full depth cycle and shared middle depth are mutually exclusive")
-        if self.full_depth_cycle and self.n_layer != 12:
-            raise ValueError("Full depth cycle requires 12 logical slots (6 × 2)")
-        if type(self.mid_depth_read) is not bool:
-            raise ValueError("mid_depth_read must be a boolean")
-        if self.mid_depth_read and self.n_layer - 2 <= self.n_layer // 2:
-            raise ValueError("Mid-depth read needs its penultimate slot after the retained midpoint")
-        if type(self.laplacian_heads) is not int or not 0 <= self.laplacian_heads <= self.n_head:
-            raise ValueError("laplacian_heads must be an integer between 0 and the query head count")
-        if self.laplacian_heads and self.n_kv_head != self.n_head:
-            raise ValueError("Laplacian heads currently require multi-head attention (matching query and KV head counts)")
-        if type(self.qk_norm) is not bool:
-            raise ValueError("qk_norm must be a boolean")
-        for name, allow_none, allow_zero in (
-            ("rope_base", True, False),
-            ("qk_scale", False, False),
-            ("attn_output_init_std", False, True),
-            ("mlp_output_init_std", False, True),
-            ("logit_softcap", True, False),
-        ):
-            value = getattr(self, name)
-            if value is None and allow_none:
-                continue
-            if type(value) not in (int, float) or not 0 <= value <= float_info.max or (value == 0 and not allow_zero):
-                requirement = "nonnegative" if allow_zero else "positive"
-                suffix = " or None" if allow_none else ""
-                raise ValueError(f"{name} must be a {requirement} finite number{suffix}")
-            if name == "qk_scale":
-                _validate_qk_scale(value, torch.float32)
-            elif name != "rope_base" and value != 0:
-                limits = torch.finfo(torch.float32)
-                # Avoid subnormal flushing and, for the soft cap, overflow
-                # when a backend forms the reciprocal before multiplying.
-                if not limits.tiny <= value <= limits.max:
-                    raise ValueError(f"{name} must fit the normal FP32 range when nonzero")
-            setattr(self, name, float(value))
-
-
-MODEL_ARCHITECTURE_DEFAULTS = {
-    "depth": 12,
-    "aspect_ratio": 64,
-    "head_dim": 128,
-    "max_seq_len": 1024,
-    "window_pattern": "L",
-    "n_kv_head": None,
-    "mlp_type": "relu2",
-    "shared_depth": False,
-    "mid_depth_read": False,
-    "full_depth_cycle": False,
-    "laplacian_heads": 0,
-    "rope_base": GPTConfig.rope_base,
-    "qk_norm": GPTConfig.qk_norm,
-    "qk_scale": GPTConfig.qk_scale,
-    "attn_output_init_std": GPTConfig.attn_output_init_std,
-    "mlp_output_init_std": GPTConfig.mlp_output_init_std,
-    "logit_softcap": GPTConfig.logit_softcap,
-}
-
-
-def _float_or_none(value):
-    return None if value.lower() == "none" else float(value)
-
-
-def add_model_architecture_arguments(parser, **defaults):
-    """Register the same architecture options for training and measurement."""
-    defaults = _architecture_options(defaults)
-    parser.add_argument("--depth", type=int, default=defaults["depth"], help="logical Transformer depth")
-    parser.add_argument("--aspect-ratio", type=int, default=defaults["aspect_ratio"], help="model_dim = depth * aspect_ratio before head alignment")
-    parser.add_argument("--head-dim", type=int, default=defaults["head_dim"], help="attention head width")
-    parser.add_argument("--max-seq-len", type=int, default=defaults["max_seq_len"], help="maximum context length")
-    parser.add_argument("--window-pattern", default=defaults["window_pattern"], help="sliding-window pattern: L=full, S=quarter context (use S with Flash Attention 3)")
-    parser.add_argument("--n-kv-head", type=int, default=defaults["n_kv_head"], help="number of KV heads (default: one per query head)")
-    parser.add_argument("--mlp-type", choices=("relu2", "swiglu"), default=defaults["mlp_type"], help="ReLU² or matched-matrix SwiGLU")
-    recurrence = parser.add_mutually_exclusive_group()
-    recurrence.add_argument("--shared-depth", action="store_true", default=defaults["shared_depth"], help="repeat four middle projection sets at depth 12")
-    recurrence.add_argument("--full-depth-cycle", action="store_true", default=defaults["full_depth_cycle"], help="run six projection sets twice across all 12 logical slots")
-    parser.add_argument("--mid-depth-read", action="store_true", default=defaults["mid_depth_read"], help="add a two-source residual read in the penultimate slot")
-    parser.add_argument("--laplacian-heads", type=int, default=defaults["laplacian_heads"], help="number of heads in each MHA layer using local value minus context instead of context")
-    parser.add_argument("--rope-base", type=_float_or_none, default=defaults["rope_base"], help="rotary frequency base, or 'none' to disable rotation")
-    parser.add_argument("--qk-norm", action=BooleanOptionalAction, default=defaults["qk_norm"], help="RMS-normalize each query and key head")
-    parser.add_argument("--qk-scale", type=float, default=defaults["qk_scale"], help="scale applied separately to queries and keys")
-    parser.add_argument("--attn-output-init-std", type=float, default=defaults["attn_output_init_std"], help="scratch attention output init standard deviation (0 means zeros)")
-    parser.add_argument("--mlp-output-init-std", type=float, default=defaults["mlp_output_init_std"], help="scratch MLP output init standard deviation (0 means zeros)")
-    parser.add_argument("--logit-softcap", type=_float_or_none, default=defaults["logit_softcap"], help="final logit soft cap, or 'none' for raw FP32 logits")
-
-
-def _architecture_options(overrides):
-    unknown = overrides.keys() - MODEL_ARCHITECTURE_DEFAULTS.keys()
-    if unknown:
-        raise TypeError(f"Unknown architecture fields: {', '.join(sorted(unknown))}")
-    return {**MODEL_ARCHITECTURE_DEFAULTS, **overrides}
-
-
-def build_model_config(*, vocab_size=32768, **architecture):
-    """Resolve base-train-style options to the exact checkpoint model configuration."""
-    spec = _architecture_options(architecture)
-    depth, aspect_ratio, head_dim, seq_len = (spec[k] for k in ("depth", "aspect_ratio", "head_dim", "max_seq_len"))
-    if min(depth, aspect_ratio, head_dim, seq_len) <= 0 or head_dim % 2:
-        raise ValueError("Depth, aspect ratio and context must be positive, and head width must be positive and even")
-    n_head = -(-depth * aspect_ratio // head_dim)
-    n_kv_head = n_head if spec["n_kv_head"] is None else spec["n_kv_head"]
-    if n_kv_head <= 0 or n_head % n_kv_head:
-        raise ValueError(f"KV head count {n_kv_head} must be a positive divisor of {n_head} query heads")
-    return GPTConfig(
-        sequence_len=seq_len, vocab_size=vocab_size, n_layer=depth, n_embd=n_head * head_dim,
-        n_head=n_head, n_kv_head=n_kv_head, window_pattern=spec["window_pattern"],
-        mlp_type=spec["mlp_type"], shared_depth=spec["shared_depth"],
-        mid_depth_read=spec["mid_depth_read"], full_depth_cycle=spec["full_depth_cycle"],
-        laplacian_heads=spec["laplacian_heads"],
-        rope_base=spec["rope_base"], qk_norm=spec["qk_norm"], qk_scale=spec["qk_scale"],
-        attn_output_init_std=spec["attn_output_init_std"], mlp_output_init_std=spec["mlp_output_init_std"],
-        logit_softcap=spec["logit_softcap"],
-    )
-
-
-def model_architecture_argv(**architecture):
-    """Render base trainer flags without losing non-stock architecture settings."""
-    spec = _architecture_options(architecture)
-    argv = ["--depth", str(spec["depth"])]
-    for name, default in MODEL_ARCHITECTURE_DEFAULTS.items():
-        if name == "depth" or spec[name] == default:
-            continue
-        value = spec[name]
-        flag = name.replace("_", "-")
-        if type(default) is bool:
-            argv.append(f"--{flag}" if value else f"--no-{flag}")
-        else:
-            argv.extend((f"--{flag}", "none" if value is None else str(value)))
-    return argv
-
-
-def build_scaling_reference_config(config, *, aspect_ratio):
-    """Resolve the stock d12 scaling anchor at the run's shape settings."""
-    return build_model_config(
-        aspect_ratio=aspect_ratio, head_dim=config.n_embd // config.n_head,
-        max_seq_len=config.sequence_len, window_pattern=config.window_pattern, vocab_size=config.vocab_size,
-    )
-
-
-@dataclass
-class _LoopObservations:
-    visits: list[tuple[int, int, torch.Tensor, torch.Tensor]]
-    second_pass_delta_rms: torch.Tensor | None = None
-
-
-def _rms(x):
-    return torch.linalg.vector_norm(x) / x.numel()**0.5
 
 
 def norm(x):
@@ -229,12 +48,6 @@ class Linear(nn.Linear):
     but matmuls run in the activation dtype (typically bf16 from embeddings)."""
     def forward(self, x):
         return F.linear(x, self.weight.to(dtype=x.dtype))
-
-
-class _MidDepthReadGate(Linear):
-    def reset_parameters(self):
-        # Unlike the default Linear constructor, don't advance the stock RNG.
-        nn.init.zeros_(self.weight)
 
 
 def has_ve(layer_idx, n_layer):
@@ -252,35 +65,30 @@ def apply_rotary_emb(x, cos, sin):
     return torch.cat([y1, y2], 3)
 
 class CausalSelfAttention(nn.Module):
-    def __init__(self, config, layer_idx, *, owns_projections=True):
+    def __init__(self, config, layer_idx):
         super().__init__()
         self.layer_idx = layer_idx
         self.n_head = config.n_head
         self.n_kv_head = config.n_kv_head
         self.n_embd = config.n_embd
         self.head_dim = self.n_embd // self.n_head
-        self.laplacian_heads = config.laplacian_heads
-        self.qk_norm = config.qk_norm
-        self.qk_scale = config.qk_scale
         assert self.n_embd % self.n_head == 0
         assert self.n_kv_head <= self.n_head and self.n_head % self.n_kv_head == 0
-        if owns_projections:
-            self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
-            self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-            self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
-            self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
+        self.c_q = Linear(self.n_embd, self.n_head * self.head_dim, bias=False)
+        self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
+        self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None):
-        source = self if source is None else source
+    def forward(self, x, ve, cos_sin, window_size, kv_cache):
         B, T, C = x.size()
 
         # Project the input to get queries, keys, and values
         # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
-        q = source.c_q(x).view(B, T, self.n_head, self.head_dim)
-        k = source.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
-        v = source.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
+        q = self.c_q(x).view(B, T, self.n_head, self.head_dim)
+        k = self.c_k(x).view(B, T, self.n_kv_head, self.head_dim)
+        v = self.c_v(x).view(B, T, self.n_kv_head, self.head_dim)
 
         # Value residual (ResFormer): mix in value embedding with input-dependent gate per head
         if ve is not None:
@@ -288,17 +96,12 @@ class CausalSelfAttention(nn.Module):
             gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
             v = v + gate.unsqueeze(-1) * ve
 
-        # Rotary position encoding precedes the optional per-head normalization.
-        if cos_sin is not None:
-            cos, sin = cos_sin
-            q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
-        if self.qk_norm:
-            q, k = norm(q), norm(k)
-        if self.qk_scale != 1.0:
-            q = q * self.qk_scale  # split the dot-product gain between Q and K
-            k = k * self.qk_scale
-        if defaults_observer is not None:
-            defaults_observer.attention(self.layer_idx, q, k, window_size)
+        # Apply Rotary Embeddings to queries and keys to get relative positional encoding
+        cos, sin = cos_sin
+        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+        q, k = norm(q), norm(k) # QK norm
+        q = q * 1.2  # sharper attention (split scale between Q and K)
+        k = k * 1.2
 
         # Flash Attention (FA3 or SDPA fallback)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
@@ -316,60 +119,39 @@ class CausalSelfAttention(nn.Module):
                 window_size=window_size,
                 ragged=kv_cache.ragged,
             )
-
-        # Use the gated current-token value for the local term, including on
-        # cached decode. The attention output may be saved by its backward op.
-        if self.laplacian_heads:
-            if self.laplacian_heads == self.n_head:
-                y = v - y
-            else:
-                n = self.laplacian_heads
-                y = torch.cat((v[:, :, :n] - y[:, :, :n], y[:, :, n:]), dim=2)
+            # Advance position after last layer processes
+            if self.layer_idx == kv_cache.n_layers - 1:
+                kv_cache.advance(T)
 
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
-        y = source.c_proj(y)
+        y = self.c_proj(y)
         return y
 
 
 class MLP(nn.Module):
     def __init__(self, config):
         super().__init__()
-        d = config.n_embd
-        gated = config.mlp_type == "swiglu"
-        width = 8 * d // 3 if gated else 4 * d
-        self.c_fc = Linear(d, width, bias=False)
-        self.c_gate = Linear(d, width, bias=False) if gated else None
-        self.c_proj = Linear(width, d, bias=False)
+        self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False)
+        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
 
     def forward(self, x):
-        up = self.c_fc(x)
-        x = F.relu(up).square() if self.c_gate is None else F.silu(self.c_gate(x)) * up
-        return self.c_proj(x)
+        x = self.c_fc(x)
+        x = F.relu(x).square()
+        x = self.c_proj(x)
+        return x
 
 
 class Block(nn.Module):
-    def __init__(self, config, layer_idx, *, owns_projections=True):
+    def __init__(self, config, layer_idx):
         super().__init__()
-        self.attn = CausalSelfAttention(config, layer_idx, owns_projections=owns_projections)
-        self.mlp = MLP(config) if owns_projections else None
+        self.attn = CausalSelfAttention(config, layer_idx)
+        self.mlp = MLP(config)
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None):
-        # Shared projections deliberately keep a separate activation-dtype cast
-        # per visit so each gradient accumulates into the FP32 master separately.
-        if source is None:
-            source_attn, mlp = None, self.mlp
-        else:
-            source_attn, mlp = source.attn, source.mlp
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, source_attn, defaults_observer)
-        x = x + mlp(norm(x))
+    def forward(self, x, ve, cos_sin, window_size, kv_cache):
+        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache)
+        x = x + self.mlp(norm(x))
         return x
-
-    def projection_count(self):
-        """Count the large projection weights, excluding the logical-slot gate."""
-        return sum(layer.weight.numel() for layer in (self.attn.c_q, self.attn.c_k, self.attn.c_v, self.attn.c_proj)) + sum(
-            parameter.numel() for parameter in self.mlp.parameters()
-        )
 
 
 class GPT(nn.Module):
@@ -389,22 +171,9 @@ class GPT(nn.Module):
         padded_vocab_size = ((config.vocab_size + pad_vocab_size_to - 1) // pad_vocab_size_to) * pad_vocab_size_to
         if padded_vocab_size != config.vocab_size:
             print0(f"Padding vocab_size from {config.vocab_size} to {padded_vocab_size} for efficiency")
-        # Every slot owns its gates, scalars and KV. Repeated slots borrow only
-        # the large projections from the indicated first-pass owner.
-        if config.full_depth_cycle:
-            self.block_sources = tuple(range(6)) * 2
-            self._loop_slots = range(12)
-        elif config.shared_depth:
-            self.block_sources = (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11)
-            self._loop_slots = range(2, 10)
-        else:
-            self.block_sources = tuple(range(config.n_layer))
-            self._loop_slots = None
         self.transformer = nn.ModuleDict({
             "wte": nn.Embedding(padded_vocab_size, config.n_embd),
-            "h": nn.ModuleList([
-                Block(config, i, owns_projections=i == source) for i, source in enumerate(self.block_sources)
-            ]),
+            "h": nn.ModuleList([Block(config, layer_idx) for layer_idx in range(config.n_layer)]),
         })
         self.lm_head = Linear(config.n_embd, padded_vocab_size, bias=False)
         # Per-layer learnable scalars (inspired by modded-nanogpt)
@@ -422,23 +191,13 @@ class GPT(nn.Module):
         head_dim = config.n_embd // config.n_head
         kv_dim = config.n_kv_head * head_dim
         self.value_embeds = nn.ModuleDict({str(i): nn.Embedding(padded_vocab_size, kv_dim) for i in range(config.n_layer) if has_ve(i, config.n_layer)})
-        # Two-source residual retrieval reuses the activation retained for backout.
-        self.mid_depth_read_layer = config.n_layer - 2 if config.mid_depth_read else None
-        self.mid_depth_gate = _MidDepthReadGate(config.n_embd, 1, bias=False) if config.mid_depth_read else None
-        self.mid_depth_gate_scale = config.n_embd ** -0.5 if config.mid_depth_read else None
-        # The topology is fixed. FP8 swaps nn.Linear implementations, not weights
-        # or GEMM shapes, and executes the same forward and two backward matmuls.
-        self._stored_matmul_params = self._count_linear_weights()
-        self._repeated_matmul_params = sum(
-            self.transformer.h[source].projection_count()
-            for i, source in enumerate(self.block_sources) if i != source
-        )
         # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
         # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
         # In the future we can dynamically grow the cache, for now it's fine.
         self.rotary_seq_len = config.sequence_len * 10 # 10X over-compute is enough
-        cos, sin = (None, None) if config.rope_base is None else self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        head_dim = config.n_embd // config.n_head
+        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
         self.register_buffer("cos", cos, persistent=False) # persistent=False means it's not saved to the checkpoint
         self.register_buffer("sin", sin, persistent=False)
 
@@ -453,14 +212,10 @@ class GPT(nn.Module):
             attn.c_q:        uniform, std=1/sqrt(n_embd)
             attn.c_k:        uniform, std=1/sqrt(n_embd)
             attn.c_v:        uniform, std=1/sqrt(n_embd)
-            attn.c_proj:     zeros or normal with the configured std
+            attn.c_proj:     zeros
             mlp.c_fc:        uniform, std=1/sqrt(n_embd)
-            mlp.c_proj:      zeros or normal with the configured std
+            mlp.c_proj:      zeros
         """
-
-        # Plans may be priced in another precision. Check the executed dtype
-        # only when materializing weights, including native checkpoint loads.
-        _validate_qk_scale(self.config.qk_scale, COMPUTE_DTYPE)
 
         # Embedding and unembedding
         torch.nn.init.normal_(self.transformer.wte.weight, mean=0.0, std=0.8)
@@ -469,33 +224,13 @@ class GPT(nn.Module):
         # Transformer blocks: uniform init with bound = sqrt(3) * std (same standard deviation as normal)
         n_embd = self.config.n_embd
         s = 3**0.5 * n_embd**-0.5 # sqrt(3) multiplier makes sure Uniform achieves the same std as Normal
-        # Seed independent device-local streams from the run seed and a stable
-        # family name. Turning either family on leaves every stock draw intact.
-        attn_std = self.config.attn_output_init_std
-        mlp_std = self.config.mlp_output_init_std
-        attn_rng = None if not attn_std else torch.Generator(device=self.get_device()).manual_seed(
-            torch.initial_seed() ^ int.from_bytes(b"attn_out", "little")
-        )
-        mlp_rng = None if not mlp_std else torch.Generator(device=self.get_device()).manual_seed(
-            torch.initial_seed() ^ int.from_bytes(b"mlp_out", "little")
-        )
         for block in self.transformer.h:
-            if block.mlp is None:
-                continue
             torch.nn.init.uniform_(block.attn.c_q.weight, -s, s) # weights use Uniform to avoid outliers
             torch.nn.init.uniform_(block.attn.c_k.weight, -s, s)
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
-            if attn_rng is None:
-                torch.nn.init.zeros_(block.attn.c_proj.weight)
-            else:
-                torch.nn.init.normal_(block.attn.c_proj.weight, std=attn_std, generator=attn_rng)
+            torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
             torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
-            if block.mlp.c_gate is not None:
-                torch.nn.init.uniform_(block.mlp.c_gate.weight, -s * 0.4, s * 0.4)
-            if mlp_rng is None:
-                torch.nn.init.zeros_(block.mlp.c_proj.weight)
-            else:
-                torch.nn.init.normal_(block.mlp.c_proj.weight, std=mlp_std, generator=mlp_rng)
+            torch.nn.init.zeros_(block.mlp.c_proj.weight)
 
         # Per-layer scalars
         # Per-layer resid init: stronger residual at early layers, weaker at deep layers
@@ -520,13 +255,10 @@ class GPT(nn.Module):
             if block.attn.ve_gate is not None:
                 torch.nn.init.uniform_(block.attn.ve_gate.weight, 0.0, 0.02)
 
-        # Do this after the stock draws; the optional gate begins as the identity.
-        if self.mid_depth_gate is not None:
-            torch.nn.init.zeros_(self.mid_depth_gate.weight)
-
-        if self.config.rope_base is not None:
-            head_dim = self.config.n_embd // self.config.n_head
-            self.cos, self.sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        # Rotary embeddings
+        head_dim = self.config.n_embd // self.config.n_head
+        cos, sin = self._precompute_rotary_embeddings(self.rotary_seq_len, head_dim)
+        self.cos, self.sin = cos, sin
 
         # Cast embeddings to COMPUTE_DTYPE: optimizer can tolerate reduced-precision
         # embeddings and it saves memory. Exception: fp16 requires fp32 embeddings
@@ -536,35 +268,15 @@ class GPT(nn.Module):
             for ve in self.value_embeds.values():
                 ve.to(dtype=COMPUTE_DTYPE)
 
-    def _precompute_rotary_embeddings(self, seq_len, head_dim, device=None):
+    def _precompute_rotary_embeddings(self, seq_len, head_dim, base=100000, device=None):
         # autodetect the device from model embeddings
         if device is None:
             device = self.transformer.wte.weight.device
-        dtype = torch.float32
-        base = self.config.rope_base
-        fp32_max = torch.finfo(dtype).max
-        if 1.0 <= base <= fp32_max:
-            # Preserve the stock arithmetic for conventional bases.
-            channel_range = torch.arange(0, head_dim, 2, dtype=dtype, device=device)
-            inv_freq = 1.0 / (base ** (channel_range / head_dim))
-        else:
-            channels = range(0, head_dim, 2)
-            if base < 1.0:
-                # The highest channel has the largest inverse frequency. Bound
-                # the rounded frequency and the phase at the last cached position.
-                error = "rope_base produces a frequency or phase outside the finite FP32 range for this rotary cache"
-                try:
-                    fastest = base ** (-channels[-1] / head_dim)
-                    last, fastest = struct.unpack("=ff", struct.pack("=ff", seq_len - 1, fastest))
-                except (OverflowError, struct.error) as exc:
-                    raise ValueError(error) from exc
-                if fastest > fp32_max or last * fastest > fp32_max:
-                    raise ValueError(error)
-            # Compute each frequency before rounding it, so casting the base
-            # itself to FP32 cannot turn it into zero or infinity.
-            inv_freq = torch.tensor([base ** (-i / head_dim) for i in channels], dtype=dtype, device=device)
+        # stride the channels
+        channel_range = torch.arange(0, head_dim, 2, dtype=torch.float32, device=device)
+        inv_freq = 1.0 / (base ** (channel_range / head_dim))
         # stride the time steps
-        t = torch.arange(seq_len, dtype=dtype, device=device)
+        t = torch.arange(seq_len, dtype=torch.float32, device=device)
         # calculate the rotation frequencies at each (time, channel) pair
         freqs = torch.outer(t, inv_freq)
         cos, sin = freqs.cos(), freqs.sin()
@@ -587,7 +299,7 @@ class GPT(nn.Module):
         assert all(c in "SL" for c in pattern), f"Invalid window_pattern: {pattern}. Use only S and L."
         # Map characters to window sizes
         long_window = config.sequence_len
-        short_window = -(-long_window // 4 // 128) * 128  # round quarter context up to a multiple of 128
+        short_window = -(-long_window // 4 // 128) * 128  # ceil to FA3 tile size (2048 -> 768)
         char_to_window = {
             "L": (long_window, 0),
             "S": (short_window, 0),
@@ -604,21 +316,13 @@ class GPT(nn.Module):
     def get_device(self):
         return self.transformer.wte.weight.device
 
-    def _ledger_attention_width(self, left, tokens):
-        if left < 0:
-            return tokens
-        # A local left radius excludes the current key. Keep the long-window
-        # ledger capped at the configured context as in the course baseline.
-        return min(tokens, left + (left < self.config.sequence_len))
-
     def estimate_flops(self):
         """
         Return the estimated FLOPs per token for the model (forward + backward).
         Each matmul weight parameter contributes 2 FLOPs (multiply *, accumulate +) in forward, and 2X that in backward => 2+4=6.
         Cleanest explanation of this: https://medium.com/@dzmitrybahdanau/the-flops-calculus-of-language-model-training-3b19c1f025e4
-        The course convention charges 12 * h * q * effective_seq_len for QK and AV
-        across forward and backward. Use the maximum key count, including the current
-        token, rather than a causal average or a count of physical kernel operations.
+        On top of that, 12 * h * q * effective_seq_len accounts for key @ query matmul flops inside attention.
+        With sliding windows, effective_seq_len varies per layer (capped by window size).
         Ref: https://arxiv.org/abs/2204.02311 (PaLM paper).
         This is ~1% off from the exact formulas of Chinchilla paper, the difference is:
         - Chinchilla counts the embedding layer as flops (? weird, it's just a lookup => we ignore)
@@ -626,42 +330,42 @@ class GPT(nn.Module):
         """
         h, q, t = self.config.n_head, self.config.n_embd // self.config.n_head, self.config.sequence_len
         # Sum attention FLOPs per layer, accounting for sliding window
-        attn_flops = 12 * h * q * sum(self._ledger_attention_width(left, t) for left, _ in self.window_sizes)
+        attn_flops = 0
+        for window_size in self.window_sizes:
+            window = window_size[0]  # (left, right) tuple, we use left
+            effective_seq = t if window < 0 else min(window, t)
+            attn_flops += 12 * h * q * effective_seq
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
         return num_flops_per_token
 
     def num_matmul_params(self):
-        """Matrix weight uses per token, including repeated shared projections."""
-        return self.num_stored_matmul_params() + self._repeated_matmul_params
-
-    def num_stored_matmul_params(self):
-        """Distinct matrix weights, excluding embedding lookups and scalars."""
-        # A graph subclass may register additional projections after GPT.__init__.
-        if type(self) is not GPT:
-            return self._count_linear_weights()
-        return self._stored_matmul_params
-
-    def _count_linear_weights(self):
-        return sum(m.weight.numel() for m in self.modules() if isinstance(m, nn.Linear))
+        """
+        The number of parameters that participate in matmuls with the token stream,
+        i.e. contribute 2 FLOPs/param to the forward pass. Counted structurally: every
+        matmul in this model goes through the Linear class, while non-matmul params
+        (embeddings = lookups, per-layer scalars) are nn.Embedding or raw Parameters.
+        """
+        matmul_params = sum(m.weight.numel() for m in self.modules() if isinstance(m, Linear))
+        return matmul_params
 
     def estimate_decode_flops(self, context_len):
         """
         Forward FLOPs to decode one token at a given context length during inference:
-        2 FLOPs per matmul param, plus attention over retained keys (including the current token).
+        2 FLOPs per matmul param, plus attention over min(context, window) per layer.
         """
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
-        attn_flops = 4 * h * q * sum(self._ledger_attention_width(left, context_len) for left, _ in self.window_sizes)
+        attn_flops = sum(4 * h * q * min(context_len, window) for window, _ in self.window_sizes)
         decode_flops = 2 * self.num_matmul_params() + attn_flops
         return decode_flops
 
     def estimate_prefill_flops(self, num_tokens):
-        """Forward FLOPs to prefill a prompt, counting the causal pairs in each window."""
+        """Forward FLOPs to prefill a prompt: causal, so token t attends to min(t, window)."""
         h = self.config.n_head
         q = self.config.n_embd // self.config.n_head
         attn_flops = 0
-        for left, _ in self.window_sizes:
-            w = self._ledger_attention_width(left, num_tokens)
+        for window, _ in self.window_sizes:
+            w = min(window, num_tokens)
             attended_tokens = w * (w + 1) // 2 + (num_tokens - w) * w # ramp up to w, then flat
             attn_flops += 4 * h * q * attended_tokens
         prefill_flops = 2 * self.num_matmul_params() * num_tokens + attn_flops
@@ -674,12 +378,13 @@ class GPT(nn.Module):
         return self.config.n_layer * 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes
 
     def kv_read_bytes(self, context_len):
-        """Logical bytes of retained KV per decode step and row, not physical memory traffic."""
+        """Bytes of KV cache *read* by one decode step at a given context length, per row.
+        Sliding window layers only attend to (and read) the last `window` tokens."""
         head_dim = self.config.n_embd // self.config.n_head
         kv_dtype_bytes = COMPUTE_DTYPE.itemsize
         total = 0
-        for left, _ in self.window_sizes:
-            total += 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes * self._ledger_attention_width(left, context_len)
+        for window, _ in self.window_sizes:
+            total += 2 * self.config.n_kv_head * head_dim * kv_dtype_bytes * min(context_len, window)
         return total
 
     def num_scaling_params(self):
@@ -700,8 +405,6 @@ class GPT(nn.Module):
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
         transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
         scalars = self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel() + self.smear_lambda.numel() + self.backout_lambda.numel()
-        if self.mid_depth_gate is not None:
-            scalars += self.mid_depth_gate.weight.numel()
         total = wte + value_embeds + lm_head + transformer_matrices + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
         return {
@@ -713,8 +416,7 @@ class GPT(nn.Module):
             'total': total,
         }
 
-    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
-                        weight_decay=0.0, scalar_lr=0.5, *, matrix_optimizer="muon"):
+    def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02, weight_decay=0.0, scalar_lr=0.5):
         # Your optimizer, for pretraining and SFT (README §5.3): every group is Muon ('muon', matrices only) or AdamW
         # ('adamw'); change the groups and their hyperparameters here. RL does not use this (nanochat/rl.py).
         model_dim = self.config.n_embd
@@ -726,14 +428,12 @@ class GPT(nn.Module):
         lm_head_params = list(self.lm_head.parameters())
         resid_params = [self.resid_lambdas]
         x0_params = [self.x0_lambdas]
-        small_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
-        if self.mid_depth_gate is not None:
-            small_params.append(self.mid_depth_gate.weight)
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(small_params)
+        smear_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
+        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(smear_params)
 
-        # Scale the stock embedding and unembedding rates by ∝1/√dmodel.
+        # Scale the LR for the AdamW parameters by ∝1/√dmodel (tuned for 768 dim model)
         dmodel_lr_scale = (model_dim / 768) ** -0.5
-        print0(f"Scaling the embedding and unembedding LRs ∝1/√({model_dim}/768) = {dmodel_lr_scale:.6f}")
+        print0(f"Scaling the LR for the AdamW parameters ∝1/√({model_dim}/768) = {dmodel_lr_scale:.6f}")
 
         # Build param_groups with all required fields explicit
         param_groups = [
@@ -743,23 +443,15 @@ class GPT(nn.Module):
             dict(kind='adamw', params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale * 0.5, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.01),
             dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
-            dict(kind='adamw', params=small_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
+            dict(kind='adamw', params=smear_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         ]
-        if matrix_optimizer == "adamw":
+        # Muon groups (matrix params, grouped by shape for stacking)
+        for shape in sorted({p.shape for p in matrix_params}):
+            group_params = [p for p in matrix_params if p.shape == shape]
             param_groups.append(dict(
-                kind='adamw', params=matrix_params, lr=matrix_lr,
-                betas=(0.9, 0.95), eps=1e-10, weight_decay=weight_decay,
+                kind='muon', params=group_params, lr=matrix_lr,
+                momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
             ))
-        elif matrix_optimizer == "muon":
-            # Muon batches weights of the same shape for stacking.
-            for shape in sorted({p.shape for p in matrix_params}):
-                group_params = [p for p in matrix_params if p.shape == shape]
-                param_groups.append(dict(
-                    kind='muon', params=group_params, lr=matrix_lr,
-                    momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
-                ))
-        else:
-            raise ValueError(f"Unknown matrix optimizer: {matrix_optimizer}")
 
         optimizer = MuonAdamW(param_groups)
         for group in optimizer.param_groups:
@@ -767,60 +459,20 @@ class GPT(nn.Module):
         return optimizer
 
     def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
-        logits = self._forward_logits(idx, kv_cache)
-        if targets is not None:
-            return F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1),
-                                   ignore_index=-1, reduction=loss_reduction)
-        return logits
-
-    @property
-    def diagnostic_loop_logits(self):
-        # A stock graph is not recurrent; the diagnostic tool detects no hook.
-        return self._diagnostic_loop_logits if self._loop_slots is not None else None
-
-    @torch.inference_mode()
-    def _diagnostic_loop_logits(self, tokens, *, passes, return_metrics=False):
-        """Teacher-forced loop ablation; metrics are opt-in and do not affect logits."""
-        if type(passes) is not int or passes not in (1, 2):
-            raise ValueError("Loop diagnostics require one or two passes")
-        observations = _LoopObservations([]) if return_metrics else None
-        logits = self._forward_logits(tokens, None, skip_second_pass=passes == 1, loop_observations=observations)
-        if observations is None:
-            return logits
-        scalars = [scalar for _, _, output, change in observations.visits for scalar in (output, change)]
-        if observations.second_pass_delta_rms is not None:
-            scalars.append(observations.second_pass_delta_rms)
-        numbers = torch.stack(scalars).tolist()  # one batched host transfer for the arm
-        visits = tuple(
-            {"slot": slot, "matrix_owner": owner, "output_rms": numbers[2 * i], "residual_change_rms": numbers[2 * i + 1]}
-            for i, (slot, owner, _, _) in enumerate(observations.visits)
-        )
-        return {
-            "logits": logits,
-            "logical_visits": visits,
-            "visit_activation_rms": tuple(visit["output_rms"] for visit in visits if visit["slot"] in self._loop_slots),
-            "second_pass_delta_rms": numbers[-1] if passes == 2 else None,
-        }
-
-    def _forward_logits(self, idx, kv_cache, *, skip_second_pass=False, loop_observations=None, defaults_observer=None):
-        """Optionally expose actual uncached Q/K operands and readout as read-only tensors."""
-        if defaults_observer is not None and kv_cache is not None:
-            raise ValueError("Defaults observations require an uncached forward")
         B, T = idx.size()
 
-        cos_sin = None
-        if self.cos is not None:
-            # Rotary embeddings have shape (1, seq_len, 1, head_dim/2).
-            assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
-            assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
-            assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
-            if kv_cache is not None and kv_cache.ragged:
-                # Every row is at its own position in batched generation.
-                pos = kv_cache.cache_seqlens.long().unsqueeze(1) + torch.arange(T, device=idx.device).unsqueeze(0) # (B, T)
-                cos_sin = self.cos[0, pos], self.sin[0, pos] # (B, T, 1, head_dim/2)
-            else:
-                T0 = 0 if kv_cache is None else kv_cache.get_pos()
-                cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T]
+        # Grab the rotary embeddings for the current sequence length (they are of shape (1, seq_len, 1, head_dim/2))
+        assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
+        assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
+        assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
+        # if kv cache exists, we need to offset the rotary embeddings to the current position in the cache
+        if kv_cache is not None and kv_cache.ragged:
+            # batched generation over several prompts: every row is at its own position
+            pos = kv_cache.cache_seqlens.long().unsqueeze(1) + torch.arange(T, device=idx.device).unsqueeze(0) # (B, T)
+            cos_sin = self.cos[0, pos], self.sin[0, pos] # (B, T, 1, head_dim/2)
+        else:
+            T0 = 0 if kv_cache is None else kv_cache.get_pos()
+            cos_sin = self.cos[:, T0:T0+T], self.sin[:, T0:T0+T] # truncate cache to current sequence length
 
         # Embed the tokens
         x = self.transformer.wte(idx) # embed current token
@@ -828,72 +480,54 @@ class GPT(nn.Module):
         x = norm(x)
 
         # Smear: mix previous token's embedding into current position (cheap bigram info)
-        first = x[:, :1]
         if kv_cache is None:
+            # Training / naive generate: full sequence available, use fast slice
             assert T > 1, "Training forward pass should have T > 1"
-        else:
-            # Capture the pre-smear embedding for the next decode or chunk.
-            prev_embedding = kv_cache.prev_embedding
-            kv_cache.prev_embedding = x[:, -1:, :]
-            if prev_embedding is not None:
-                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(first[..., :24]))
-                first = first + gate * prev_embedding
-        if T > 1:
             gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
-            x = torch.cat([first, x[:, 1:] + gate * x[:, :-1]], dim=1)
+            x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
-            x = first
+            # KV cache inference: read prev embedding from cache, store current for next step
+            x_pre_smear = kv_cache.prev_embedding
+            kv_cache.prev_embedding = x[:, -1:, :]
+            if T > 1:
+                # Prefill: apply smear to positions 1+, same as training
+                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
+                x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
+            elif x_pre_smear is not None:
+                # Decode: single token, use cached prev embedding
+                gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, :, :24]))
+                x = x + gate * x_pre_smear
 
         # Forward the trunk of the Transformer
         x0 = x  # save initial normalized embedding for x0 residual
         n_layer = self.config.n_layer
         backout_layer = n_layer // 2  # cache at halfway point
-        x_backout = x
-        blocks = self.transformer.h
-        block_sources = self.block_sources
-        value_embeds = self.value_embeds
-        read_layer = self.mid_depth_read_layer
-        if loop_observations is not None:
-            cycle_start = (self._loop_slots.start + self._loop_slots.stop) // 2
-            cycle_end = self._loop_slots.stop - 1
-        for i, block in enumerate(blocks):
-            source = block_sources[i]
-            if skip_second_pass and i != source:
-                if i == backout_layer:
-                    x_backout = x  # use the residual entering the bypassed backout slot
-                continue
-            if loop_observations is not None:
-                visit_input = x.float()  # residual before this slot's scale and x0 blend
-                if i == cycle_start:
-                    cycle_input = visit_input
+        x_backout = None
+        for i, block in enumerate(self.transformer.h):
             x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            if i == read_layer:
-                score = self.mid_depth_gate(x_backout - x) * self.mid_depth_gate_scale
-                x = x + (0.2 * torch.tanh(score)) * x_backout
-            key = str(i)
-            ve = value_embeds[key](idx).to(x.dtype) if key in value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source], defaults_observer)
-            if loop_observations is not None:
-                visit_output = x.float()
-                loop_observations.visits.append((i, source, _rms(visit_output), _rms(visit_output - visit_input)))
-                if i == cycle_end:
-                    loop_observations.second_pass_delta_rms = _rms(visit_output - cycle_input)
+            ve = self.value_embeds[str(i)](idx).to(x.dtype) if str(i) in self.value_embeds else None
+            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache)
             if i == backout_layer:
                 x_backout = x
-        if kv_cache is not None:
-            kv_cache.advance(T)
         # Subtract mid-layer residual to remove low-level features before logit projection
-        x = x - self.backout_lambda.to(x.dtype) * x_backout
+        if x_backout is not None:
+            x = x - self.backout_lambda.to(x.dtype) * x_backout
         x = norm(x)
 
-        # Crop and cast the readout without retaining the padded projection
-        # through the soft cap when the projection is in a lower precision.
-        raw = self.lm_head(x)[..., :self.config.vocab_size].float()
-        softcap = self.config.logit_softcap
-        effective = raw if softcap is None else softcap * torch.tanh(raw / softcap)
-        if defaults_observer is not None:
-            defaults_observer.logits(raw, effective)
-        return effective
+        # Forward the lm_head (compute logits)
+        softcap = 15 # smoothly cap the logits to the range [-softcap, softcap]
+        logits = self.lm_head(x) # (B, T, padded_vocab_size) <- very big tensor, large amount of memory
+        logits = logits[..., :self.config.vocab_size] # slice to remove padding
+        logits = logits.float() # switch to fp32 for logit softcap and loss computation
+        logits = softcap * torch.tanh(logits / softcap) # squash the logits
+
+        if targets is not None:
+            # training: given the targets, compute and return the loss
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1), ignore_index=-1, reduction=loss_reduction)
+            return loss
+        else:
+            # inference: just return the logits directly
+            return logits
 
     @torch.inference_mode()
     def generate(self, tokens, max_tokens, temperature=1.0, top_k=None, seed=42):

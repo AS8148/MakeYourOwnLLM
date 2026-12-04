@@ -1,5 +1,0 @@
-{
-  "pretrain": {
-    "fineweb_long_horizon_five": {"registry": "fineweb", "num_shards": 5}
-  }
-}

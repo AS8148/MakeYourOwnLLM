@@ -1,4 +1,0 @@
-# Dataset and course checks pin these text files byte for byte.
-*.py text eol=lf
-*.json text eol=lf
-*.jsonl text eol=lf
