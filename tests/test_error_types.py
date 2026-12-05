@@ -79,8 +79,9 @@ def answer(problem_id, correct, extracted, over_allowance):
     }
 
 
-def write_run(directory, answers, recipe=None, seed=None):
-    """An outputs file, with a run record next to it when a recipe is given."""
+def write_run(directory, answers, recipe=None, seed=None, texts=None):
+    """An outputs file, with a run record next to it when a recipe is given, and a texts file
+    ({id: text}) when texts are given."""
     directory.mkdir(parents=True)
     with open(directory / "run_outputs.jsonl", "w", encoding="utf-8") as f:
         for line in answers:
@@ -88,6 +89,10 @@ def write_run(directory, answers, recipe=None, seed=None):
     if recipe is not None:
         record = {"recipe": recipe, "seeds": {"pretrain": seed, "sft": seed}}
         (directory / "run_run_record.json").write_text(json.dumps(record))
+    if texts is not None:
+        with open(directory / "run_texts.jsonl", "w", encoding="utf-8") as f:
+            for problem_id, text in texts.items():
+                f.write(json.dumps({"id": problem_id, "text": text}) + "\n")
 
 
 @pytest.fixture
@@ -150,12 +155,8 @@ def test_runs_of_a_recipe_are_averaged_and_recipes_kept_apart(tmp_path, suite, c
     write_run(tmp_path / "runs" / "other-s1", [right], recipe="other", seed=1)
     output = tmp_path / "table.json"
     count_error_types.main([str(tmp_path / "runs"), "--suite", str(suite), "--output", str(output)])
-    groups = group_by_recipe(
-        count_error_types.load_runs(
-            find_files([str(tmp_path / "runs")], count_error_types.OUTPUTS_SUFFIX),
-            items_by_id(suite),
-        )
-    )
+    paths = find_files([str(tmp_path / "runs")], count_error_types.OUTPUTS_SUFFIX)
+    groups = group_by_recipe([count_error_types.load_run(p, items_by_id(suite)) for p in paths])
     assert list(groups) == ["mix", "other"]
     mix = shares_by_category(groups["mix"], "math/arithmetic")
     mean, std, mean_count = mix["correct"]
@@ -192,7 +193,10 @@ def test_a_file_without_run_record_is_named_after_its_path(tmp_path, suite, caps
 
 
 def test_no_problem_or_answer_text_is_printed_or_saved(tmp_path, suite, capsys):
-    write_run(tmp_path / "run", [answer(*case[:4]) for case in CASES], recipe="mix", seed=1)
+    answers = [answer(*case[:4]) for case in CASES]
+    texts = {line["id"]: f"{TEXT_MARKER} {line['output']}" for line in answers}
+    texts["arithmetic/2"] = f"{TEXT_MARKER} no number"
+    write_run(tmp_path / "run", answers, recipe="mix", seed=1, texts=texts)
     for output in (tmp_path / "table.csv", tmp_path / "table.json"):
         count_error_types.main(
             [str(tmp_path / "run"), "--suite", str(suite), "--output", str(output)]
@@ -201,3 +205,64 @@ def test_no_problem_or_answer_text_is_printed_or_saved(tmp_path, suite, capsys):
     printed = capsys.readouterr().out
     assert "code/mbpp_easy" in printed
     assert TEXT_MARKER not in printed
+
+
+# -----------------------------------------------------------------------------
+# Math categories read from the model's texts (scripts/save_answer_texts.py)
+
+CALL, END = "<|python_start|>", "<|python_end|>"  # around a calculator call's expression
+OUT, OUT_END = "<|output_start|>", "<|output_end|>"  # around the result the engine writes
+
+# (text, extracted answer as scored, expected category); the reference answer is 12
+TEXT_CASES = [
+    ("3 times 4 is 9.\n#### 9", "7", "text_differs"),
+    ("I cannot tell.", None, "no_number"),
+    ("```python\nprint(3 + 4)\n```\n#### 7", "7", "code_block"),
+    ("3 times 4 is 12, plus 1.\n#### 13", "13", "number_not_final"),
+    ("3 times 4 is 13.\n#### 13", "13", "no_calculator_call"),
+    (f"{CALL}3x4{END} so it is 13.\n#### 13", "13", "invalid_expression"),
+    (f"{CALL}3*5{END}{OUT}15{OUT_END} and 15 - 2 = 13.\n#### 13", "13", "wrong_computation"),
+    # 12 only as an operand of a call: not an answer written in the text
+    (f"{CALL}12+1{END}{OUT}13{OUT_END}\n#### 13", "13", "wrong_computation"),
+]
+
+
+@pytest.mark.parametrize("text, scored, expected", TEXT_CASES)
+def test_each_math_text_lands_in_its_category(suite, text, scored, expected):
+    item = items_by_id(suite)["arithmetic/3"]
+    wrong = answer("arithmetic/3", False, scored, False)
+    assert count_error_types.error_type(wrong, item, text) == expected
+
+
+def test_calculator_calls_are_read_as_the_engine_reads_them():
+    text = f"a {CALL}2+2{END}{OUT}4{OUT_END} b {CALL}x{CALL}3*4{END}{OUT}12{OUT_END} c {CALL}5*5"
+    # a new start resets the expression; a call never closed is never evaluated
+    assert count_error_types.calculator_calls(text) == ["2+2", "3*4"]
+
+
+def test_calculator_use_over_two_answers(tmp_path, suite, capsys):
+    answers = [answer("arithmetic/0", True, "12", False), answer("arithmetic/3", False, "9", False)]
+    texts = {
+        "arithmetic/0": f"{CALL}3*2{END}{OUT}6{OUT_END} {CALL}6*2{END}{OUT}12{OUT_END}\n#### 12",
+        "arithmetic/3": "3 times 3 is 9.\n#### 9",
+    }
+    write_run(tmp_path / "run", answers, recipe="mix", seed=1, texts=texts)
+    output = tmp_path / "table.json"
+    count_error_types.main([str(tmp_path / "run"), "--suite", str(suite), "--output", str(output)])
+    assert "50.00% of the answers make a call, 1.00 calls per answer" in capsys.readouterr().out
+    rows = [r for r in json.loads(output.read_text()) if r["kind"] == "calculator_use"]
+    assert [(r["category"], r["count"], r["size"]) for r in rows] == [
+        ("answers_with_call", 1, 2),
+        ("calculator_calls", 2, 2),
+    ]
+    counts = {(r["category"], r["count"]) for r in json.loads(output.read_text())}
+    assert ("correct", 1) in counts and ("no_calculator_call", 1) in counts
+
+
+def test_without_texts_the_math_categories_are_the_two_of_the_answers(tmp_path, suite, capsys):
+    write_run(tmp_path / "run", [answer(*case[:4]) for case in CASES[:4]], recipe="mix", seed=1)
+    count_error_types.main([str(tmp_path / "run"), "--suite", str(suite)])
+    printed = capsys.readouterr().out
+    assert "math without texts" in printed
+    assert "wrong_number" in printed and "no_calculator_call" not in printed
+    assert "calculator:" not in printed
