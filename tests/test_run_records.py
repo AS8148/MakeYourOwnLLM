@@ -45,7 +45,9 @@ def test_mean_and_sample_std_over_three_runs(tmp_path):
         tmp_path,
         [run_record("mix", seed, final) for seed, final in [(1, 0.10), (2, 0.12), (3, 0.17)]],
     )
-    records = summarize_runs.load_records(summarize_runs.find_records([str(tmp_path)]))
+    records = summarize_runs.load_records(
+        summarize_runs.find_files([str(tmp_path)], summarize_runs.RECORD_SUFFIX)
+    )
     stats = summarize_runs.summarize_recipe(records)
     mean, std, n = stats["final_score"]
     assert n == 3
@@ -60,7 +62,9 @@ def test_recipes_are_kept_apart(tmp_path):
         tmp_path / "a", [run_record("baseline", 1, 0.08), run_record("baseline", 2, 0.10)]
     )
     write_records(tmp_path / "b", [run_record("math_code", 1, 0.20)])
-    records = summarize_runs.load_records(summarize_runs.find_records([str(tmp_path)]))
+    records = summarize_runs.load_records(
+        summarize_runs.find_files([str(tmp_path)], summarize_runs.RECORD_SUFFIX)
+    )
     groups = summarize_runs.group_by_recipe(records)
     assert list(groups) == ["baseline", "math_code"]
     assert summarize_runs.summarize_recipe(groups["baseline"])["final_score"][0] == pytest.approx(
@@ -85,7 +89,9 @@ def test_subsets_come_from_the_records(tmp_path):
     record["summary"]["subsets"]["code/new_subset"] = {"n": 5, "accuracy": 0.4}
     write_records(tmp_path, [record])
     stats = summarize_runs.summarize_recipe(
-        summarize_runs.load_records(summarize_runs.find_records([str(tmp_path)]))
+        summarize_runs.load_records(
+            summarize_runs.find_files([str(tmp_path)], summarize_runs.RECORD_SUFFIX)
+        )
     )
     assert stats["subset/code/new_subset"][0] == pytest.approx(40.0)
 

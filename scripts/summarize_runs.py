@@ -23,15 +23,15 @@ import statistics
 RECORD_SUFFIX = "run_record.json"  # file names written by runs/experiment.sh and our cluster jobs
 
 
-def find_records(paths):
-    """Paths of the run records among files and directories (searched recursively), sorted."""
+def find_files(paths, suffix):
+    """Sorted paths of the given files and of the files `*suffix` below the given directories."""
     found = set()
     for path in paths:
         if os.path.isdir(path):
-            pattern = os.path.join(path, "**", f"*{RECORD_SUFFIX}")
+            pattern = os.path.join(path, "**", f"*{suffix}")
             found.update(glob.glob(pattern, recursive=True))
         else:
-            assert os.path.isfile(path), f"No run record at {path}"
+            assert os.path.isfile(path), f"No file at {path}"
             found.add(path)
     return sorted(found)
 
@@ -138,7 +138,7 @@ def main(argv=None):
     parser.add_argument("--output", default=None, help="save the table here (.csv or .json)")
     args = parser.parse_args(argv)
 
-    paths = find_records(args.paths)
+    paths = find_files(args.paths, RECORD_SUFFIX)
     assert paths, f"No run record (*{RECORD_SUFFIX}) found in {args.paths}"
     groups = group_by_recipe(load_records(paths))
     print(format_table(groups))

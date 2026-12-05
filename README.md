@@ -624,6 +624,37 @@ python -m scripts.summarize_runs results/ --output results/table.csv   # every *
 The saved table (csv or json) has one row per recipe and one per run. Outside a git checkout, give
 the commit with `record_run --commit <sha>`. `runs/experiment.sh` writes both files (§9).
 
+#### Our error types per subset
+
+[`scripts/count_error_types.py`](scripts/count_error_types.py) reads the files of `scripts.evaluate
+--save-outputs` (names ending in `outputs.jsonl`) with the suite they were scored on, puts every
+answer in exactly one category, and prints per recipe and subset the mean share of each category
+over the runs (± the sample standard deviation). A run record in the same directory gives the
+recipe; without one, a file is its own recipe. It prints and saves counts only, never an answer:
+
+```bash
+python -m scripts.evaluate --model sft:d12_math_code --output results/d12/d12_evaluation.json \
+    --save-outputs results/d12/d12_outputs.jsonl
+python -m scripts.count_error_types results/ --output results/error_types.csv
+```
+
+The categories, checked in this order (an answer takes the first that applies):
+
+| Category | Subsets | Definition |
+|---|---|---|
+| `over_allowance` | all | the problem used more inference tokens than its allowance: scored wrong |
+| `correct` | all | scored correct |
+| `no_number` | math | no number in the model's text |
+| `wrong_number` | math | a number was extracted and differs from the reference |
+| `no_code` | code | the extracted program is empty |
+| `syntax_error` | code | the program does not parse; an answer in prose usually lands here |
+| `missing_function` | code | no top-level `def` of the `entry_point`, the function the tests call |
+| `fails_tests` | code | parses, defines it, fails the hidden tests: wrong result, error, timeout |
+
+The saved files hold the official solver's answer, not the model's text: for math, `#### <number>`
+as soon as the text holds a number (`solvers/default.py`). Whether a math answer used the
+calculator, or was written as a code block, cannot be read from them.
+
 ---
 
 ## 6. Compute accounting
@@ -925,6 +956,7 @@ for SFT and RL arms.
 │   ├── make_submission.py               # package a submission
 │   ├── record_run.py                    # the run record of an evaluated model: commit, ledger, scores (§5.7)
 │   ├── summarize_runs.py                # mean ± std of run records per recipe, family and subset (§5.7)
+│   ├── count_error_types.py             # how the answers fail, per recipe and subset (§5.7)
 │   ├── build_dev_suite.py               # our dev suite from gsm8k_dev and tinygsm_dev (§5.1)
 │   ├── delivered_token_shares.py        # fetched vs delivered token shares of a mixture, crop vs split (§5.3)
 │   ├── check_flops.py                   # verify FLOP estimates of your architecture
@@ -938,7 +970,7 @@ for SFT and RL arms.
 │   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
 │   └── customjson.py, common.py
 └── tests/                               # behavioural tests: filters, data config, scripts, seeds, loader,
-                                         #   runner, run records (pytest)
+                                         #   runner, run records, error types (pytest)
 ```
 
 ---
