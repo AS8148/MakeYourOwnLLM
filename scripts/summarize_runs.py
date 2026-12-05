@@ -36,14 +36,19 @@ def find_files(paths, suffix):
     return sorted(found)
 
 
-def run_metrics(record):
-    """{metric: value} of one run: scores in percent, as scripts/evaluate.py prints them."""
-    summary = record["summary"]
+def summary_metrics(summary):
+    """{metric: value} of a score summary (tasks/eval_suite.aggregate_scores), in percent."""
     metrics = {"final_score": 100 * summary["final_score"]}
     for family, accuracy in summary["families"].items():
         metrics[f"family/{family}"] = 100 * accuracy
     for subset, scores in summary["subsets"].items():
         metrics[f"subset/{subset}"] = 100 * scores["accuracy"]
+    return metrics
+
+
+def run_metrics(record):
+    """{metric: value} of one run: its scores and C_total as a share of the budget, in percent."""
+    metrics = summary_metrics(record["summary"])
     metrics["c_total_share"] = 100 * record["budget"]["fraction_of_budget"]
     return metrics
 
@@ -55,16 +60,21 @@ def seed_label(record):
     return "/".join(dict.fromkeys(known)) or "?"
 
 
-def summarize_recipe(records):
-    """{metric: (mean, std or None, n)} over the runs of one recipe."""
+def mean_and_std(metrics_of_runs):
+    """{metric: (mean, std or None, n)} over the {metric: value} of several runs."""
     values = {}
-    for record in records:
-        for metric, value in run_metrics(record).items():
+    for metrics in metrics_of_runs:
+        for metric, value in metrics.items():
             values.setdefault(metric, []).append(value)
     return {
         metric: (statistics.mean(v), statistics.stdev(v) if len(v) > 1 else None, len(v))
         for metric, v in values.items()
     }
+
+
+def summarize_recipe(records):
+    """{metric: (mean, std or None, n)} over the runs of one recipe."""
+    return mean_and_std(run_metrics(record) for record in records)
 
 
 def group_by_recipe(records):
@@ -75,15 +85,22 @@ def group_by_recipe(records):
     return dict(sorted(groups.items()))
 
 
+def format_metrics(stats):
+    """The lines of a recipe's metrics, one per metric: mean ± std (n)."""
+    lines = []
+    for metric, (mean, std, n) in stats.items():
+        spread = f" ± {std:5.2f}" if std is not None else ""
+        lines.append(f"  {metric:<32s} {mean:6.2f}{spread}  (n={n})")
+    return lines
+
+
 def format_table(groups):
     """The text table printed by main: one block per recipe."""
     lines = []
     for recipe, records in groups.items():
         seeds = ", ".join(sorted({seed_label(r) for r in records}))
         lines.append(f"recipe {recipe}: {len(records)} run(s), seeds {seeds}")
-        for metric, (mean, std, n) in summarize_recipe(records).items():
-            spread = f" ± {std:5.2f}" if std is not None else ""
-            lines.append(f"  {metric:<32s} {mean:6.2f}{spread}  (n={n})")
+        lines.extend(format_metrics(summarize_recipe(records)))
     return "\n".join(lines)
 
 

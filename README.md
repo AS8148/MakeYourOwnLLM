@@ -396,6 +396,7 @@ python -m pytest tests/            # one kept and one dropped hand-written examp
 | pretrain | `codeparrot_parsable` | `filters.codeparrot:keep_parsable_python` | files that `ast.parse` accepts under Python 3.10 |
 | sft | `gsm8k_train`, `gsm8k_dev` | `filters.gsm8k:keep_train`, `keep_dev` | 95% and 5% of the problems |
 | sft | `gsm8k_short` | `filters.gsm8k:keep_short` | `gsm8k_train` problems with at most 2 calculator calls |
+| sft | `gsm8k_one_call` | `filters.gsm8k:keep_one_call` | `gsm8k_train` problems with at most 1 calculator call |
 | sft | `tinygsm_train`, `tinygsm_dev` | `filters.tinygsm:keep_train`, `keep_dev` | 99.8% and 0.2% of the problems whose program parses |
 | sft | `tinygsm_linear` | `filters.tinygsm:keep_linear` | `tinygsm_train` problems whose program is linear |
 | sft | `tinygsm_short_linear` | `filters.tinygsm:keep_short_linear` | linear programs with at most 2 binary operations |
@@ -414,7 +415,8 @@ so `0.1 + 0.2 - 0.3` is 0) raises no error. An augmented assignment counts as on
 **Why.** Half of the score is math answered in text (`arithmetic`, `gsm8k_easy`) and half is code
 (`python_math`, a `solution()` program for a word problem, and `mbpp_easy`). The filters select catalog data in
 those formats and at that difficulty: GSM8K solutions with at most 2 calculator calls match `gsm8k_easy` (at most
-2 calculation steps), and TinyGSM is already in the `solution()` format of `python_math`; its linear programs
+2 calculation steps), GSM8K solutions with at most 1 call stop at the first result, as the one-operation
+`arithmetic` problems ask, and TinyGSM is already in the `solution()` format of `python_math`; its linear programs
 keep the arithmetic and drop the rest (loops, calls, `//`), and the short ones stop at 2 steps as well. They only
 select, never rewrite (§8). The dev sets (`gsm8k_dev`, `tinygsm_dev`) are chosen from the pipeline's
 document key (`nanochat.datapipe.doc_key`) alone, so every alias of a dataset holds out the same problems and no
@@ -669,6 +671,26 @@ The categories, checked in this order (an answer takes the first that applies):
 With texts, each math subset also gets the share of answers that make at least one calculator call
 and the mean number of calls per answer, correct answers included. Without texts, the math
 categories are `no_number` and `wrong_number` only, and the table says so.
+
+#### Our two halves of the validation suite
+
+Every choice of recipe (mixture, SFT arm, size) reads only the **selection** half of the validation
+suite; the **held-out** half is read once, at the end, for the reported number, so that number is not
+inflated by the many choices made on the same problems. The split depends only on the suite: inside
+each subset, the problem ids are sorted by the SHA-1 hex digest of the id, and the first ceil(n/2)
+form the selection half (100/100, 74/73, 100/100 and 46/45 problems for `arithmetic`, `gsm8k_easy`,
+`python_math` and `mbpp_easy` in `data/val`).
+[`scripts/score_validation_halves.py`](scripts/score_validation_halves.py) reads the same outputs
+files and run records as `count_error_types` and prints per recipe the mean ± sample standard
+deviation over runs of the final score, of each family and of each subset on one half, with the
+suite's own formula (`tasks/eval_suite.aggregate_scores`); `--half all` gives the official score.
+It prints and saves scores only, never an answer:
+
+```bash
+python -m scripts.score_validation_halves results/                    # selection half: for choices
+python -m scripts.score_validation_halves results/ --half held_out    # the reported number, once
+python -m scripts.score_validation_halves results/ --half all --output results/halves.csv
+```
 
 ---
 
@@ -942,7 +964,7 @@ for SFT and RL arms.
 ├── filters/                             # our selection filters, one module per dataset (§5.1)
 │   ├── common.py                        # Python parsing, dev split, course exclusion list
 │   ├── codeparrot.py                    # keep_parsable_python
-│   ├── gsm8k.py                         # keep_train, keep_short, keep_dev
+│   ├── gsm8k.py                         # keep_train, keep_short, keep_one_call, keep_dev
 │   ├── tinygsm.py                       # keep_train, keep_linear, keep_short_linear, keep_dev
 │   └── mbpp.py                          # keep_train
 ├── nanochat/
@@ -973,6 +995,7 @@ for SFT and RL arms.
 │   ├── summarize_runs.py                # mean ± std of run records per recipe, family and subset (§5.7)
 │   ├── count_error_types.py             # how the answers fail, per recipe and subset (§5.7)
 │   ├── save_answer_texts.py             # the model's text of every answer (§5.7)
+│   ├── score_validation_halves.py       # scores per recipe on the selection or held-out half (§5.7)
 │   ├── build_dev_suite.py               # our dev suite from gsm8k_dev and tinygsm_dev (§5.1)
 │   ├── delivered_token_shares.py        # fetched vs delivered token shares of a mixture, crop vs split (§5.3)
 │   ├── check_flops.py                   # verify FLOP estimates of your architecture
@@ -986,7 +1009,8 @@ for SFT and RL arms.
 │   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
 │   └── customjson.py, common.py
 └── tests/                               # behavioural tests: filters, data config, scripts, seeds, loader,
-                                         #   runner, run records, error types, answer texts (pytest)
+                                         #   runner, run records, error types, answer texts,
+                                         #   validation halves (pytest)
 ```
 
 ---

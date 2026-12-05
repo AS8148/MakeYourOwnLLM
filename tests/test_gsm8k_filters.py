@@ -56,6 +56,17 @@ def test_gsm8k_short_drops_three_calculator_calls():
     assert not gsm8k.keep_short(conversation, None)
 
 
+def test_gsm8k_one_call_keeps_zero_and_one_calculator_call():
+    assert gsm8k.keep_one_call(training_problem([]), None)
+    assert gsm8k.keep_one_call(training_problem([("2*5", "10")]), None)
+
+
+def test_gsm8k_one_call_drops_two_calculator_calls():
+    conversation = training_problem([("2*5", "10"), ("10+0", "10")])
+    assert gsm8k.keep_train(conversation, None)
+    assert not gsm8k.keep_one_call(conversation, None)
+
+
 def test_gsm8k_train_and_dev_split_every_problem_exactly_once():
     for conversation in apple_problems(2000):
         assert gsm8k.keep_train(conversation, None) != gsm8k.keep_dev(conversation, None)
@@ -72,6 +83,7 @@ def test_gsm8k_aliases_hold_out_the_same_dev_problems():
         in_dev = gsm8k.keep_dev(conversation, None)
         assert gsm8k.keep_train(conversation, None) == (not in_dev)
         assert gsm8k.keep_short(conversation, None) == (not in_dev)
+        assert gsm8k.keep_one_call(conversation, None) == (not in_dev)
 
 
 def test_gsm8k_filters_drop_problem_on_course_exclusion_list(monkeypatch):
@@ -81,4 +93,5 @@ def test_gsm8k_filters_drop_problem_on_course_exclusion_list(monkeypatch):
     monkeypatch.setattr(filters.common, "doc_key", lambda document: excluded_key)
     assert not gsm8k.keep_train(conversation, None)
     assert not gsm8k.keep_short(conversation, None)
+    assert not gsm8k.keep_one_call(conversation, None)
     assert not gsm8k.keep_dev(conversation, None)

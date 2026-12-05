@@ -8,6 +8,7 @@
   "sft": {
     "gsm8k_train": {"registry": "gsm8k", "filter": "filters.gsm8k:keep_train"},
     "gsm8k_short": {"registry": "gsm8k", "filter": "filters.gsm8k:keep_short"},
+    "gsm8k_one_call": {"registry": "gsm8k", "filter": "filters.gsm8k:keep_one_call"},
     "gsm8k_dev": {"registry": "gsm8k", "filter": "filters.gsm8k:keep_dev"},
     "tinygsm_train": {"registry": "tinygsm", "filter": "filters.tinygsm:keep_train"},
     "tinygsm_linear": {"registry": "tinygsm", "filter": "filters.tinygsm:keep_linear"},
