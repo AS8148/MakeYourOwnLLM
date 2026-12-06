@@ -692,6 +692,35 @@ python -m scripts.score_validation_halves results/ --half held_out    # the repo
 python -m scripts.score_validation_halves results/ --half all --output results/halves.csv
 ```
 
+#### Our dev loss and the mixture regression
+
+The pretraining mixture is chosen on the **dev loss**, never on the validation suite: the masked
+loss in bits per byte on the assistant tokens (what `chat_sft` prints as validation bpb) of every
+conversation of `gsm8k_dev` and `tinygsm_dev` (both files: a dev alias is never trained on) and of
+the validation split of `mbpp_train`, combined as ½ `gsm8k_dev` + ½ (½ `tinygsm_dev` + ½
+`mbpp_train` val). Half of the score is math and half code, and `arithmetic` and `mbpp_easy` have no
+dev set in the catalog, so MBPP's validation split stands for MBPP-like code. A loss is used rather
+than the validation score because one SFT run more or less moves the score by about 2 points, while
+the loss averages over every assistant token.
+[`scripts/evaluate_dev_loss.py`](scripts/evaluate_dev_loss.py) writes it for one checkpoint, scoring
+every conversation once with the packing of `chat_sft`
+([`nanochat/sft_dataloader.py`](nanochat/sft_dataloader.py)) in one pass;
+[`scripts/fit_mixture_regression.py`](scripts/fit_mixture_regression.py) reads the run records and
+the dev-loss files next to them, averages the seeds of each pretraining mixture, fits the quadratic
+mixture model (6 coefficients for 3 sources, least squares on the means), reports its
+leave-one-mixture-out error next to the seed standard deviation, and searches the best predicted
+mixture on a 0.05 grid with `fineweb` ≥ 0.2. With `--metric final_score` (or a family or subset) the
+fit reads a score instead, on the `selection` half of the validation suite by default, computed from
+each run's outputs file as `score_validation_halves` does (`--half held_out`; `--half all` takes the
+run record's score of the whole suite); `--half` never applies to the dev loss:
+
+```bash
+python -m scripts.evaluate_dev_loss --model sft:d12_math_code --output results/d12/d12_dev_loss.json
+python -m scripts.fit_mixture_regression results/regmix/ --output results/regmix/fit.csv \
+    --figure results/regmix/fit.png
+python -m scripts.fit_mixture_regression results/regmix/ --metric final_score   # selection half
+```
+
 ---
 
 ## 6. Compute accounting
@@ -975,6 +1004,7 @@ for SFT and RL arms.
 │   ├── gpt.py                           # the Transformer (+ FLOP estimates)
 │   ├── optim.py                         # Muon + AdamW, the optimizers you may use            [do not modify]
 │   ├── dataset.py, dataloader.py        # data sources, mixtures and their schedule, packing
+│   ├── sft_dataloader.py                # SFT packing and masked targets (chat_sft, dev loss)
 │   ├── tokenizer.py                     # BPE tokenizer + chat template (fixed)               [do not modify]
 │   ├── engine.py                        # KV-cache inference with calculator tool            [do not modify]
 │   ├── rl.py, rl_exclude.json           # the fixed RL stage: problems, rewards, algorithm    [do not modify]
@@ -996,6 +1026,8 @@ for SFT and RL arms.
 │   ├── count_error_types.py             # how the answers fail, per recipe and subset (§5.7)
 │   ├── save_answer_texts.py             # the model's text of every answer (§5.7)
 │   ├── score_validation_halves.py       # scores per recipe on the selection or held-out half (§5.7)
+│   ├── evaluate_dev_loss.py             # masked bpb on the dev sets: the mixture metric (§5.7)
+│   ├── fit_mixture_regression.py        # quadratic model of the metric over mixtures (§5.7)
 │   ├── build_dev_suite.py               # our dev suite from gsm8k_dev and tinygsm_dev (§5.1)
 │   ├── delivered_token_shares.py        # fetched vs delivered token shares of a mixture, crop vs split (§5.3)
 │   ├── check_flops.py                   # verify FLOP estimates of your architecture
@@ -1010,7 +1042,8 @@ for SFT and RL arms.
 │   └── customjson.py, common.py
 └── tests/                               # behavioural tests: filters, data config, scripts, seeds, loader,
                                          #   runner, run records, error types, answer texts,
-                                         #   validation halves (pytest)
+                                         #   validation halves, dev loss, mixture regression
+                                         #   (pytest)
 ```
 
 ---
