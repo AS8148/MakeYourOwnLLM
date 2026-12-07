@@ -1,0 +1,9 @@
+{
+  "comment": "Opt-in reviewed pretraining pools. The tokenizer still uses the separate unchanged four-shard fineweb source. Use only the catalog originals.",
+  "pretrain": {
+    "fineweb_pt15": {"registry": "fineweb", "num_shards": 15},
+    "reviewed_finemath_complement": {"registry": "finemath", "num_shards": 64, "filter": "scripts.data_audit.reviewed_pretrain:keep_finemath_complement"},
+    "reviewed_finemath_checked": {"registry": "finemath", "num_shards": 64, "filter": "scripts.data_audit.reviewed_pretrain:keep_finemath_checked_arithmetic"},
+    "reviewed_codeparrot_whole": {"registry": "codeparrot", "num_shards": 10, "filter": "scripts.data_audit.reviewed_pretrain:keep_codeparrot_whole_python"}
+  }
+}

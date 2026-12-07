@@ -6,13 +6,20 @@ An SFT mixture is a comma-separated list of "<source>:<epochs>", e.g.
 where every <source> is declared in the "sft" section of your data config (a dataset of the catalog, see
 scripts/prepare_data.py) and built into $NANOCHAT_BASE_DIR/data/sft/<source>/{train,val}.jsonl (+ manifest.json).
 Epochs can be fractional: 0.1 means the first 10% of the (shuffled) source. Integer parts repeat the source.
+Use "<source>:@<count>" to select an exact number of distinct source rows without replacement.
 """
 
+import math
 import os
+import random
+
+import numpy as np
 
 from tasks.common import Task, TaskMixture
 from tasks.customjson import CustomJSON
 from nanochat.datapipe import source_root, fingerprints
+
+DEFAULT_SFT_DATA_SEED = 42
 
 
 class TaskView(Task):
@@ -32,6 +39,43 @@ class TaskView(Task):
     def get_example(self, index):
         return self.task[index]
 
+    def source_index(self, index):
+        return self.start + index * self.step
+
+
+class _IndexedTaskView(TaskView):
+    """A subset selected by canonical row ordinal."""
+
+    def __init__(self, task, indices):
+        super().__init__(task, stop=len(indices))
+        self.indices = indices
+
+    def get_example(self, index):
+        return self.task[int(self.indices[index])]
+
+    def source_index(self, index):
+        return int(self.indices[super().source_index(index)])
+
+
+def _choose_rows(task, count, *, seed, name):
+    size = len(task)
+    if count > size:
+        raise ValueError(f"SFT lane {name!r} requests {count:,} distinct rows, but only {size:,} are available")
+    if count == size:
+        return task
+    # Partial Fisher-Yates: every requested count is a prefix of the same
+    # lane-specific permutation, without allocating for the unselected tail.
+    rng = random.Random(f"{seed}:{name}")
+    swaps = {}
+    indices = np.empty(count, dtype=np.int64)
+    for i in range(count):
+        j = rng.randrange(i, size)
+        indices[i] = swaps.get(j, j)
+        if j != i:
+            swaps[j] = swaps.get(i, i)
+        swaps.pop(i, None)
+    return _IndexedTaskView(task, indices)
+
 
 def build_task(name, kind="sft"):
     """Returns (train_task, val_task or None) for a built SFT source (or, with kind="rl", the RL problems)."""
@@ -41,38 +85,65 @@ def build_task(name, kind="sft"):
     return CustomJSON(os.path.join(root, "train.jsonl")), (CustomJSON(val_path) if os.path.exists(val_path) else None)
 
 
-def mixture_sources(spec):
-    """Source names of an SFT mixture spec."""
-    names = []
-    for part in spec.split(","):
-        name, _, epochs = part.strip().rpartition(":")
-        try:
-            float(epochs)
-        except ValueError:
-            name = part.strip()
-        names.append(name or part.strip())
-    return names
-
-
-def build_sft_mixture(spec):
-    """Parse an SFT mixture spec. Returns (train TaskMixture, val TaskMixture, description)."""
-    train_tasks, val_tasks, desc = [], [], []
+def parse_sft_mixture(spec):
+    """Return (alias, weight) pairs: integer row counts or floating-point epochs."""
+    parts = []
+    seen, exact = set(), set()
     for part in spec.split(","):
         part = part.strip()
-        name, _, epochs = part.rpartition(":")
-        try:
-            epochs = float(epochs)
-        except ValueError: # no epochs given
-            name, epochs = part, 1.0
-        name = name or part
+        name, _, suffix = part.rpartition(":")
+        suffix = suffix.strip()
+        if suffix.startswith("@") and ":" in part:
+            count = suffix[1:]
+            if not name or not (count.isascii() and count.isdecimal()):
+                raise ValueError(f"Invalid exact SFT lane {part!r}: expected alias:@COUNT (nonnegative integer)")
+            weight = int(count)
+            exact.add(name)
+        else:
+            try:
+                weight = float(suffix)
+            except ValueError:
+                name, weight = part, 1.0
+            name = name or part
+            if not math.isfinite(weight) or weight < 0:
+                raise ValueError(f"SFT lane {name!r} epochs must be finite and nonnegative")
+        if name in seen and name in exact:
+            raise ValueError(f"Exact-count SFT lane {name!r} must appear only once in the mixture")
+        seen.add(name)
+        parts.append((name, weight))
+    return parts
+
+
+def mixture_sources(spec):
+    """Source names of an SFT mixture spec."""
+    return [name for name, _ in parse_sft_mixture(spec)]
+
+
+def build_sft_mixture(spec, *, data_seed=None):
+    """Return (train TaskMixture, val TaskMixture, description) for the requested roster."""
+    seed = DEFAULT_SFT_DATA_SEED if data_seed is None else data_seed
+    train_tasks, val_tasks, desc = [], [], []
+    for name, weight in parse_sft_mixture(spec):
         train, val = build_task(name)
-        full, frac = int(epochs), epochs - int(epochs)
-        train_tasks.extend([train] * full)
-        if frac > 0:
-            train_tasks.append(TaskView(train, 0, max(1, int(frac * len(train)))))
+        if isinstance(weight, int):
+            if weight:
+                train_tasks.append(_choose_rows(train, weight, seed=seed, name=name))
+            desc.append(f"{name} @{weight:,} ({len(train):,} available)")
+        else:
+            full = int(weight)
+            frac = weight - full
+            train_tasks.extend([train] * full)
+            if frac > 0:
+                train_tasks.append(TaskView(train, 0, max(1, int(frac * len(train)))))
+            desc.append(f"{name} x{weight:g} ({len(train):,} rows)")
         if val is not None:
             val_tasks.append(val)
-        desc.append(f"{name} x{epochs:g} ({len(train):,} rows)")
-    train_mixture = TaskMixture(train_tasks)
-    val_mixture = TaskMixture(val_tasks) if val_tasks else TaskMixture([TaskView(train_tasks[0], 0, min(500, len(train_tasks[0])))])
+    train_mixture = TaskMixture(train_tasks, seed=seed)
+    if not len(train_mixture):
+        raise ValueError("SFT mixture has no training rows")
+    if val_tasks:
+        val_mixture = TaskMixture(val_tasks)
+    else:
+        first = next(task for task in train_tasks if len(task))
+        val_mixture = TaskMixture([TaskView(first, 0, min(500, len(first)))])
     return train_mixture, val_mixture, ", ".join(desc)

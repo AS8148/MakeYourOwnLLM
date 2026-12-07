@@ -44,11 +44,18 @@ from nanochat.gpt import (
     build_model_config,
     build_scaling_reference_config,
 )
-from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
-from nanochat.dataset import load_mixture, format_mixture
+from nanochat.dataloader import (
+    ordered_data_identity,
+    summarize_lossless_packing,
+    tokenizing_distributed_data_loader_bos_bestfit,
+    tokenizing_distributed_data_loader_with_state_bos_bestfit,
+    tokenizing_distributed_data_loader_with_state_lossless,
+)
+from nanochat.dataset import load_mixture, format_mixture, list_parquet_files
 from nanochat.compute import new_ledger, ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
-from nanochat.datapipe import fingerprints
+from nanochat.datapipe import fingerprints, read_manifest
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
+from nanochat.pt_order import SOURCE as PT_ORDER_SOURCE, load_pt_order_manifest, validate_pt_order_resume
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import (
     _patch_missing_config_keys, _patch_missing_keys, find_last_step, load_checkpoint, save_checkpoint,
@@ -73,6 +80,12 @@ parser.add_argument("--fp8", action="store_true", help="enable FP8 training (req
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
 # Data
 parser.add_argument("--mixture", type=str, default="configs/mixtures/baseline.json", help="data mixture: json file, inline json, or 'source:weight,...'")
+parser.add_argument("--lossless-packing", action="store_true", default=argparse.SUPPRESS,
+                    help="preserve document tails and balance actual targets in training only")
+parser.add_argument("--data-seed", type=int, default=argparse.SUPPRESS,
+                    help="shuffle training files and row groups before rank sharding (default: existing order)")
+parser.add_argument("--pt-order-manifest", default=argparse.SUPPRESS, help="apply an independently reviewed FineWeb order")
+parser.add_argument("--pt-order-manifest-sha256", default=argparse.SUPPRESS, help="independently supplied SHA256 of the PT order manifest")
 add_view_arguments(parser)
 # Model architecture
 add_model_architecture_arguments(parser)
@@ -116,6 +129,26 @@ if args.resume_from_step == -1 and args.device_batch_size is None:
     args.device_batch_size = 32
 user_config = vars(args).copy()  # for logging
 consumed_terminal_only = getattr(args, "consumed_terminal_only", False)
+lossless_packing = getattr(args, "lossless_packing", False)
+data_seed = getattr(args, "data_seed", None)
+pt_order_manifest = getattr(args, "pt_order_manifest", None)
+pt_order_sha256 = getattr(args, "pt_order_manifest_sha256", None)
+if (pt_order_manifest is None) != (pt_order_sha256 is None):
+    parser.error("--pt-order-manifest and --pt-order-manifest-sha256 must be supplied together")
+if pt_order_manifest is not None:
+    if args.init_from is not None:
+        parser.error("--pt-order-manifest does not support --init-from")
+    # Record content identity, not the original location of the sidecar.
+    del user_config["pt_order_manifest"], user_config["pt_order_manifest_sha256"]
+
+def check_data_options():
+    if (lossless_packing or data_seed is not None) and (
+        hasattr(args, "train_view") or hasattr(args, "train_view_sha256")
+        or args.consumed_receipts is not None or consumed_terminal_only
+    ):
+        parser.error("--lossless-packing and --data-seed do not support PT train views or consumed receipts")
+
+check_data_options()
 train_view = None
 if hasattr(args, "train_view") or hasattr(args, "train_view_sha256"):
     mixture = load_mixture(args.mixture)
@@ -150,16 +183,6 @@ else:
     print0("WARNING: Training will be less efficient without FA3")
     print0("!" * 80)
 
-# -----------------------------------------------------------------------------
-# Tokenizer will be useful for evaluation and also we need the vocab size to init the model
-tokenizer = get_tokenizer()
-token_bytes = get_token_bytes(device=device)
-vocab_size = tokenizer.get_vocab_size()
-print0(f"Vocab size: {vocab_size:,}")
-
-# -----------------------------------------------------------------------------
-# Initialize the Model
-
 # Build the saved graph before applying its checkpoint weights. Architecture
 # flags apply to fresh models; on resume the CLI model tag selects the checkpoint.
 base_dir = get_base_dir()
@@ -179,6 +202,19 @@ if resuming:
     )
     if meta_data.get("step") != args.resume_from_step or meta_data.get("world_size", ddp_world_size) != ddp_world_size:
         raise ValueError("Resume step or world size does not match checkpoint metadata")
+    saved_data_options = meta_data.get("user_config", {})
+    validate_pt_order_resume(pt_order_sha256, checkpoint=meta_data)
+    if lossless_packing and not saved_data_options.get("lossless_packing", False):
+        raise ValueError("Resume cannot switch from best-fit to lossless packing")
+    if data_seed is not None and data_seed != saved_data_options.get("data_seed"):
+        raise ValueError("Resume requires the checkpoint's --data-seed")
+    lossless_packing = saved_data_options.get("lossless_packing", False)
+    data_seed = saved_data_options.get("data_seed")
+    check_data_options()
+    if lossless_packing:
+        user_config["lossless_packing"] = lossless_packing
+    if data_seed is not None:
+        user_config["data_seed"] = data_seed
     saved_device_batch, saved_batch = meta_data["device_batch_size"], meta_data["batch_size"]
     if args.device_batch_size not in (None, saved_device_batch) or args.batch_size not in (-1, saved_batch):
         raise ValueError("Resume requires the checkpoint's batch and device-batch sizes")
@@ -189,6 +225,67 @@ elif args.init_from is not None:
     init_step = int(init_step) if init_step else find_last_step(init_dir)
     print0(f"Initializing from base checkpoint {init_dir} at step {init_step}")
     model_data, _, init_meta = load_checkpoint(init_dir, init_step, device, load_optimizer=False)
+
+# Verify checkpoint data inputs before loading the tokenizer or constructing the model.
+if train_view is None:
+    mixture = load_mixture(args.mixture)
+if pt_order_manifest is not None and (
+    not lossless_packing or data_seed is None or all(name != PT_ORDER_SOURCE for name, _ in mixture)
+):
+    parser.error("--pt-order-manifest requires seeded lossless packing with the reviewed FineWeb source")
+if resuming and meta_data.get("mixture") is not None and meta_data["mixture"] != dict(mixture):
+    raise ValueError("Resume requires the checkpoint's training mixture")
+if resuming and meta_data.get("user_config", {}).get("train_view_sha256") != getattr(args, "train_view_sha256", None):
+    raise ValueError("Resume requires the checkpoint's PT train view digest")
+ordered_training = lossless_packing or data_seed is not None
+pretrain_fingerprints = data_identity = None
+order_plan = None
+order_metadata = {}
+dataloader_resume_state_dict = meta_data["dataloader_state_dict"] if resuming else None
+if ordered_training:
+    if ddp_world_size > 1 and not is_ddp_initialized():
+        raise ValueError("Distributed lossless or seeded training requires an initialized process group")
+    pretrain_fingerprints = fingerprints([name for name, _ in mixture], "pretrain")
+    if resuming and (
+        list(meta_data["mixture"].items()) != list(mixture)
+        or meta_data["compute_ledger"]["stages"][-1]["data"]["pretrain"] != pretrain_fingerprints
+    ):
+        raise ValueError("Resume requires the checkpoint's exact training source order and fingerprints")
+    train_paths = {name: list_parquet_files(name, "train") for name, _ in mixture}
+    file_rows = {PT_ORDER_SOURCE: []} if pt_order_manifest is not None else None
+    data_identity = ordered_data_identity(
+        train_paths, Path(base_dir) / "tokenizer" / "tokenizer.pkl", resume_state_dict=dataloader_resume_state_dict,
+        file_rows=file_rows,
+    )
+    if pt_order_manifest is not None:
+        order_plan = load_pt_order_manifest(
+            pt_order_manifest, pt_order_sha256, mixture=mixture, data_seed=data_seed, world_size=ddp_world_size,
+            context=meta_data["max_seq_len"] if resuming else args.max_seq_len,
+            device_batch_size=args.device_batch_size, num_iterations=args.num_iterations, source_paths=train_paths,
+            file_rows=file_rows[PT_ORDER_SOURCE], ordered_identity=data_identity, fingerprints=pretrain_fingerprints,
+            fineweb_data_flops=read_manifest(PT_ORDER_SOURCE, "pretrain").get("data_flops"),
+        )
+        if ddp_world_size > 1:
+            digests = [None] * ddp_world_size
+            dist.all_gather_object(digests, order_plan.manifest_sha256)
+            if any(digest != order_plan.manifest_sha256 for digest in digests):
+                raise ValueError("All ranks must use the same independently pinned PT order manifest")
+        order_metadata = order_plan.checkpoint_fields()
+        user_config.update(order_metadata)
+    if resuming:
+        rank_states = dataloader_resume_state_dict["by_rank"]
+        if len(rank_states) != ddp_world_size:
+            raise ValueError("Resume requires one loader state per rank")
+        dataloader_resume_state_dict = rank_states[ddp_rank]
+else:
+    train_paths = train_view.pt_paths(ddp_world_size) if train_view is not None else None
+print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
+
+# The vocabulary size is also needed to initialize the model.
+tokenizer = get_tokenizer()
+token_bytes = get_token_bytes(device=device)
+vocab_size = tokenizer.get_vocab_size()
+print0(f"Vocab size: {vocab_size:,}")
 
 source_meta = meta_data if resuming else init_meta
 if source_meta is None:
@@ -427,6 +524,8 @@ if batch_size == -1:
     predicted_batch_size = B_REF * batch_size_ratio ** 0.383
     batch_size = max(1, 2 ** round(math.log2(predicted_batch_size)) // args.max_seq_len) # nearest power of 2 (tokens), in sequences
     print0(f"Auto-computed optimal batch size: {batch_size:,} sequences of {args.max_seq_len:,} tokens")
+if order_plan is not None:
+    order_plan.validate_batch_size(batch_size)
 total_batch_size = batch_size * args.max_seq_len # tokens per optimization step
 if resuming:
     if (batch_size <= 0 or args.device_batch_size <= 0 or batch_size % (args.device_batch_size * ddp_world_size)
@@ -496,16 +595,7 @@ if scaler is not None:
     print0("GradScaler enabled for fp16 training")
 
 # -----------------------------------------------------------------------------
-# Initialize the DataLoaders for train/val
-if train_view is None:
-    mixture = load_mixture(args.mixture)
-if resuming and meta_data.get("mixture") is not None and meta_data["mixture"] != dict(mixture):
-    raise ValueError("Resume requires the checkpoint's training mixture")
-if resuming and meta_data.get("user_config", {}).get("train_view_sha256") != getattr(args, "train_view_sha256", None):
-    raise ValueError("Resume requires the checkpoint's PT train view digest")
-print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
-dataloader_resume_state_dict = None if not resuming else meta_data["dataloader_state_dict"]
-train_paths = train_view.pt_paths(ddp_world_size) if train_view is not None else None
+# Validation keeps the legacy, unseeded best-fit loader.
 val_paths = train_view.validation_paths() if train_view is not None and args.eval_every > 0 else None
 build_val_loader = lambda: tokenizing_distributed_data_loader_bos_bestfit(
     tokenizer, args.device_batch_size, args.max_seq_len, split="val", mixture=mixture, device=device, source_paths=val_paths,
@@ -583,11 +673,21 @@ if args.consumed_receipts is not None:
     consumed = open_consumed_writer(args, stage="base", rank=ddp_rank, world_size=ddp_world_size,
                                     accumulation=grad_accum_steps, start_step=step, resolved_mixture=mixture,
                                     train_view=train_view)
-train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
-    tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device,
-    resume_state_dict=dataloader_resume_state_dict, source_paths=train_paths,
-    stage_batch=consumed.stage_batch if consumed is not None and train_view is not None else None,
-)
+if lossless_packing:
+    train_loader = tokenizing_distributed_data_loader_with_state_lossless(
+        tokenizer, args.device_batch_size, args.max_seq_len, mixture, device=device,
+        resume_state_dict=dataloader_resume_state_dict, data_seed=data_seed, source_paths=train_paths,
+        order_plan=order_plan,
+    )
+else:
+    train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
+        tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device,
+        resume_state_dict=dataloader_resume_state_dict, source_paths=train_paths, data_seed=data_seed,
+        stage_batch=consumed.stage_batch if consumed is not None and train_view is not None else None,
+    )
+# The pending batch is already prefetched at an optimizer-step boundary. Save
+# the cursor after the last trained batch so resume regenerates, not skips, it.
+completed_data_state = dataloader_resume_state_dict
 x, y, dataloader_state_dict = next(train_loader)  # initial native prefetch
 
 # Go!
@@ -648,12 +748,26 @@ while True:
             telemetry.phase_start("checkpoint_host")
         coordinated_save = (consumed is not None and (last_step or not consumed_terminal_only)
                             and consumed.covers(step))
+        checkpoint_data_state = dataloader_state_dict  # preserve the legacy receipt/replay contract
+        packing_meta = {}
+        if ordered_training:
+            rank_states = [None] * ddp_world_size if master_process else None
+            if ddp_world_size > 1:
+                dist.gather_object(completed_data_state, rank_states, dst=0)
+            else:
+                rank_states[0] = completed_data_state
+            checkpoint_data_state = {"by_rank": rank_states, "identity": data_identity, **order_metadata}
+            if lossless_packing and master_process:
+                summary = summarize_lossless_packing(rank_states)
+                packing_meta["lossless_packing"] = summary
+                print0(f"Step {step:05d} | Lossless packing: {json.dumps(summary)}")
         checkpoint_save_error = None
         try:
             ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,
                                       run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
                                       mixture=dict(mixture), init_from=args.init_from,
-                                      data={"pretrain": fingerprints([name for name, _ in mixture], "pretrain")})
+                                      data={"pretrain": pretrain_fingerprints if ordered_training else
+                                            fingerprints([name for name, _ in mixture], "pretrain")}, **order_metadata)
             save_checkpoint(
                 checkpoint_dir,
                 step,
@@ -672,7 +786,8 @@ while True:
                     "batch_size": batch_size, # sequences per step
                     "world_size": ddp_world_size,
                     "total_batch_size": total_batch_size, # tokens per step
-                    "dataloader_state_dict": dataloader_state_dict,
+                    "dataloader_state_dict": checkpoint_data_state,
+                    **packing_meta,
                     "mixture": dict(mixture),
                     "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
                     "parent_ledger": parent_ledger, # compute of the parent checkpoint (needed to resume)
@@ -724,6 +839,8 @@ while True:
             telemetry.phase_end("forward_backward_host", event=True)
             telemetry.loss(train_loss, y)
             telemetry.phase_start("input_prefetch_host")
+        if ordered_training:
+            completed_data_state = dataloader_state_dict
         x, y, dataloader_state_dict = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
         if measured:
             telemetry.phase_end("input_prefetch_host")
@@ -788,7 +905,11 @@ while True:
         eta_str = f" | eta: {eta_seconds/60:.1f}m"
     else:
         eta_str = ""
-    epoch = " ".join(f"{name}={s['epoch']}" for name, s in dataloader_state_dict["sources"].items())
+    if lossless_packing:
+        epochs = {name: wraps + 1 for name, wraps in completed_data_state["wraps"].items()}
+    else:
+        epochs = {name: state["epoch"] for name, state in dataloader_state_dict["sources"].items()}
+    epoch = " ".join(f"{name}={count}" for name, count in epochs.items())
     print0(f"step {step:05d}/{num_iterations:05d} ({pct_done:.2f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt * 1000:.2f}ms | tok/sec: {tok_per_sec:,} | bf16_mfu: {mfu:.2f} | epoch: {epoch} | total time: {total_training_time/60:.2f}m{eta_str}")
     if step % 100 == 0:
         log_data = {
@@ -800,7 +921,7 @@ while True:
             "train/dt": dt,
             "train/tok_per_sec": tok_per_sec,
             "train/mfu": mfu,
-            **{f"train/epoch/{name}": s["epoch"] for name, s in dataloader_state_dict["sources"].items()},
+            **{f"train/epoch/{name}": count for name, count in epochs.items()},
         }
         wandb_run.log(log_data)
 

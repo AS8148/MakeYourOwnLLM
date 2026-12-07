@@ -14,14 +14,27 @@ BOS-aligned bestfit packing (unchanged from nanochat):
    - Documents packed using best-fit algorithm to minimize cropping
    - When no document fits remaining space, crops a document to fill exactly
    - 100% utilization (no padding)
+
+The opt-in lossless training loader instead streams all next-token pairs, one
+source per row, and balances sources using the targets it actually produces.
 """
 
+from hashlib import sha256
+import json
+from os.path import basename
+from random import Random
+from typing import TYPE_CHECKING
+
 import torch
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nanochat._packing import LengthBuckets
 from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files
+
+if TYPE_CHECKING:
+    from nanochat.pt_order import PTOrderPlan
 
 def _source_batches(name, split, resume_state, tokenizer_batch_size, *, parquet_paths=None):
     """
@@ -64,11 +77,253 @@ def _source_batches(name, split, resume_state, tokenizer_batch_size, *, parquet_
         epoch += 1
 
 
+def ordered_data_identity(source_paths, tokenizer_path, *, resume_state_dict=None, file_rows=None):
+    """Bind a training cursor to tokenizer bytes and the ordered Parquet layout.
+
+    Hash footers' row counts, not document payloads. The caller independently
+    pins the source manifests' ordered document fingerprints.
+    If supplied, file_rows captures row counts for its requested source keys.
+    """
+    from nanochat.datapipe import sha256_file
+
+    saved = resume_state_dict.get("identity") if resume_state_dict is not None else None
+    if resume_state_dict is not None and saved is None:
+        raise ValueError("Ordered PT resume requires a saved tokenizer and Parquet layout identity")
+
+    tokenizer_sha256 = sha256_file(tokenizer_path)
+    if saved is not None and saved["tokenizer_sha256"] != tokenizer_sha256:
+        raise ValueError("Ordered PT resume requires the checkpoint's tokenizer.pkl bytes")
+
+    layout = sha256()
+    for name, paths in source_paths.items():
+        for path in paths:
+            metadata = pq.read_metadata(path)
+            rows = [metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)]
+            if file_rows is not None and name in file_rows:
+                file_rows[name].append(rows)
+            layout.update(json.dumps((name, basename(path), rows), separators=(",", ":")).encode())
+            layout.update(b"\n")
+    parquet_layout_sha256 = layout.hexdigest()
+    if saved is not None and saved["parquet_layout_sha256"] != parquet_layout_sha256:
+        raise ValueError("Ordered PT resume requires the checkpoint's exact training Parquet layout")
+    return {"tokenizer_sha256": tokenizer_sha256, "parquet_layout_sha256": parquet_layout_sha256}
+
+
+def _ordered_indices(size, data_seed, *key):
+    if data_seed is None:
+        return range(size)
+    order = list(range(size))
+    Random(repr((data_seed, *key))).shuffle(order)
+    return order
+
+
+def _ordered_text_batches(name, paths, rank, world_size, data_seed, batch_size, resume, *, order_plan=None):
+    """Yield text batches and their starting cursors in the rank's document stream."""
+    if not paths:
+        raise ValueError(f"No train parquet files found for data source '{name}'")
+    epoch = resume["epoch"] if resume else 1
+    while True:
+        epoch_order = order_plan if epoch == 1 else None
+        file_start = resume["pq_idx"] if resume else 0
+        group_phase = resume["group_phase"] if resume else 0
+        row_phase = resume["row_phase"] if resume else 0
+        yielded = False
+        files = _ordered_indices(len(paths), data_seed, name, epoch, "files")
+        for pq_idx in range(file_start, len(files)):
+            file_idx = files[pq_idx]
+            with pq.ParquetFile(paths[file_idx]) as pf:
+                groups = _ordered_indices(pf.num_row_groups, data_seed, name, epoch, "groups", file_idx)
+                shard_rows = len(groups) < world_size
+                file_resume = resume if pq_idx == file_start else None
+                group_start = file_resume["rg_idx"] if file_resume else 0
+                for rg_idx in range(group_start, len(groups)):
+                    if not shard_rows and (group_phase + rg_idx) % world_size != rank:
+                        continue
+                    group = groups[rg_idx]
+                    size = pf.metadata.row_group(group).num_rows
+                    phase = row_phase
+                    first, stride = 0, 1
+                    if shard_rows:
+                        # Carry the phase across small groups/files, so even a
+                        # roster of single-row files is split among all ranks.
+                        first, stride = (rank - phase) % world_size, world_size
+                        row_phase = (phase + size) % world_size
+                    row_start = file_resume["row"] if rg_idx == group_start and file_resume else 0
+                    start = first + row_start * stride
+                    if start >= size:
+                        continue
+                    column = pf.read_row_group(group, columns=["text"]).column("text")
+                    order = epoch_order.for_group(rank, file_idx, group) if epoch_order is not None else None
+                    if order is not None:
+                        geometry = pq_idx, rg_idx, group_phase, phase, first, stride, size
+                        column = order.apply(column, row_start=row_start, geometry=geometry)
+                    elif stride != 1:
+                        column = column.take(pa.array(range(start, size, stride), type=pa.int64()))
+                    elif start:
+                        column = column.slice(start)
+                    for idx in range(0, len(column), batch_size):
+                        yielded = True
+                        yield column.slice(idx, batch_size).to_pylist(), {
+                            "pq_idx": pq_idx, "rg_idx": rg_idx, "epoch": epoch,
+                            "group_phase": group_phase, "row_phase": phase, "row": row_start + idx,
+                        }
+                if not shard_rows:
+                    # A short final stride in this file changes the starting
+                    # rank of the next group-sharded file, even on resume.
+                    group_phase = (group_phase + len(groups)) % world_size
+        if not yielded and resume is None:
+            raise ValueError(f"Train source '{name}' has no documents on rank {rank}/{world_size}")
+        resume = None
+        epoch += 1
+
+
+def _seeded_bestfit_batches(name, paths, rank, world_size, seed, batch_size, resume):
+    for texts, cursor in _ordered_text_batches(name, paths, rank, world_size, seed, batch_size, resume):
+        yield texts, dict(cursor, row=cursor["row"] + len(texts))
+
+
+def _device_batches(B, T, device, pack_rows, stage_batch=None):
+    # Pre-allocate contiguous input/target views for a single HtoD transfer.
+    device = torch.device(device)
+    use_cuda = device.type == "cuda"
+    row_buffer = torch.empty((B, T + 1), dtype=torch.long)
+    cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda)
+    gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device=device)
+    copy_finished = torch.cuda.Event() if use_cuda else None
+    cpu_inputs = cpu_buffer[:B * T].view(B, T)
+    cpu_targets = cpu_buffer[B * T:].view(B, T)
+    inputs = gpu_buffer[:B * T].view(B, T)
+    targets = gpu_buffer[B * T:].view(B, T)
+
+    while True:
+        state = pack_rows(row_buffer)
+        # Packing can overlap the previous copy, but staging cannot overwrite
+        # the persistent pinned buffer until the device has read it.
+        if copy_finished is not None:
+            copy_finished.synchronize()
+        cpu_inputs.copy_(row_buffer[:, :-1])
+        cpu_targets.copy_(row_buffer[:, 1:])
+        if stage_batch is not None:
+            stage_batch(cpu_inputs, cpu_targets)
+        gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
+        if copy_finished is not None:
+            copy_finished.record(torch.cuda.current_stream(device))
+        yield inputs, targets, state
+
+
+class _SourceTokenStream:
+    """Stream BOS-delimited docs. Only the first BOS per rank/source is input-only.
+
+    Later document/epoch BOS tokens are targets like any other token. A row
+    continuation reuses only the previous target as context, never as a target.
+    """
+
+    def __init__(self, tokenizer, threads, batches, resume):
+        self.tokenizer = tokenizer
+        self.threads = threads
+        self.bos = tokenizer.get_bos_token_id()
+        self.batches = batches
+        self.cursor = resume["cursor"] if resume else None
+        self.offset = resume["offset"] if resume else 0
+        self.previous = resume["previous"] if resume else None
+        self.docs = ()
+        self.doc = 0
+
+    def fill(self, row):
+        pos = 0
+        if self.previous is not None:
+            row[0] = self.previous
+            pos = 1
+        while pos < len(row):
+            if self.doc == len(self.docs):
+                texts, self.cursor = next(self.batches)
+                self.docs = self.tokenizer.encode(texts, prepend=self.bos, num_threads=self.threads)
+                self.doc = 0
+            tokens = self.docs[self.doc]
+            size = min(len(tokens) - self.offset, len(row) - pos)
+            end = self.offset + size
+            piece = tokens if size == len(tokens) else tokens[self.offset:end]
+            row[pos:pos + size] = torch.tensor(piece, dtype=torch.long)
+            pos += size
+            if end == len(tokens):
+                self.doc += 1
+                self.offset = 0
+            else:
+                self.offset = end
+        self.previous = int(row[-1])
+
+    def state(self):
+        cursor = self.cursor
+        if cursor is not None and self.doc:
+            cursor = dict(cursor, row=cursor["row"] + self.doc)
+        return {"cursor": cursor, "offset": self.offset, "previous": self.previous}
+
+
+def tokenizing_distributed_data_loader_with_state_lossless(
+    tokenizer, B, T, mixture, tokenizer_threads=4, tokenizer_batch_size=128,
+    device="cuda", resume_state_dict=None, *, data_seed=None, source_paths=None,
+    order_plan: "PTOrderPlan | None" = None,
+):
+    """Yield training (inputs, targets, state after this batch), without cropping.
+
+    Choose each row's source by its largest deficit in delivered targets. Count
+    all T targets, including real document BOS targets; no padding or row BOS
+    is inserted. A partial document resumes by row/token offset, not saved text
+    or token buffers. Resume requires unchanged parquet layout and tokenizer.
+    An active PT order changes epoch-one FineWeb row order, not cursor units.
+    """
+    _, rank, _, world_size = get_dist_info()
+    if order_plan is not None:
+        from nanochat.pt_order import SOURCE
+
+        order_plan.validate_loader(mixture=mixture, source_paths=source_paths, data_seed=data_seed,
+                                   world_size=world_size, rank=rank, context=T, device_batch_size=B)
+    resume_sources = resume_state_dict["sources"] if resume_state_dict is not None else {}
+    target_tokens = resume_state_dict["target_tokens"].copy() if resume_state_dict is not None else {
+        name: 0 for name, _ in mixture
+    }
+    streams = {}
+    for name, _ in mixture:
+        paths = list_parquet_files(name, "train") if source_paths is None else source_paths[name]
+        resume = resume_sources.get(name)
+        batches = _ordered_text_batches(
+            name, paths, rank, world_size, data_seed, tokenizer_batch_size, resume["cursor"] if resume else None,
+            order_plan=order_plan if order_plan is not None and name == SOURCE else None,
+        )
+        streams[name] = _SourceTokenStream(tokenizer, tokenizer_threads, batches, resume)
+    total = sum(target_tokens.values())
+
+    def pack_rows(rows):
+        nonlocal total
+        for row in rows:
+            total += T
+            name, _ = max(mixture, key=lambda nw: nw[1] * total - target_tokens[nw[0]])
+            streams[name].fill(row)
+            target_tokens[name] += T
+        sources = {name: stream.state() for name, stream in streams.items()}
+        wraps = {name: s["cursor"]["epoch"] - 1 if s["cursor"] is not None else 0 for name, s in sources.items()}
+        return {"sources": sources, "target_tokens": target_tokens.copy(), "wraps": wraps}
+
+    try:
+        yield from _device_batches(B, T, device, pack_rows)
+    finally:
+        for stream in streams.values():
+            stream.batches.close()
+
+
+def summarize_lossless_packing(rank_states):
+    """Sum targets and source wraps at the last consumed batch on each rank."""
+    return {
+        key: {name: sum(state[key][name] for state in rank_states) for name in rank_states[0][key]}
+        for key in ("target_tokens", "wraps")
+    }
+
+
 def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer, B, T, split, mixture,
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
-    buffer_size=1000, *, source_paths=None, stage_batch=None,
+    buffer_size=1000, *, source_paths=None, stage_batch=None, data_seed=None,
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping over a mixture of sources.
@@ -77,6 +332,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     For the "val" split, sources without validation files are skipped (and weights renormalized).
     source_paths can pin the exact parquet roster of a prepared split.
     stage_batch optionally observes the pending CPU tensors before their device copy.
+    data_seed optionally shuffles train files and groups before DDP sharding.
+    Best-fit resume is approximate (the unconsumed document buffer is not saved).
 
     Algorithm for each row:
     1. From buffered docs, pick the LARGEST doc that fits entirely
@@ -86,6 +343,8 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     Yields (inputs, targets, state_dict); state_dict can be passed back as resume_state_dict.
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
+    if data_seed is not None and split != "train":
+        raise ValueError("data_seed is supported only for training")
     if split == "val":
         mixture = [(name, w) for name, w in mixture if
                    (list_parquet_files(name, "val") if source_paths is None else source_paths[name])]
@@ -95,13 +354,25 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
 
     row_capacity = T + 1
     resume_sources = resume_state_dict["sources"] if resume_state_dict is not None else {}
-    if source_paths is None:
+    if data_seed is not None:
+        _, rank, _, world_size = get_dist_info()
+        iterators = {
+            name: _seeded_bestfit_batches(
+                name, list_parquet_files(name, split) if source_paths is None else source_paths[name],
+                rank, world_size, data_seed, tokenizer_batch_size, resume_sources.get(name),
+            )
+            for name, _ in mixture
+        }
+    elif source_paths is None:
         iterators = {name: _source_batches(name, split, resume_sources.get(name), tokenizer_batch_size)
                      for name, _ in mixture}
     else:
         iterators = {name: _source_batches(name, split, resume_sources.get(name), tokenizer_batch_size,
                                           parquet_paths=source_paths[name]) for name, _ in mixture}
-    source_states = {name: dict(resume_sources.get(name, {"pq_idx": 0, "rg_idx": 0, "epoch": 1})) for name, _ in mixture}
+    begin = {"pq_idx": 0, "rg_idx": 0, "epoch": 1}
+    if data_seed is not None:
+        begin.update(group_phase=0, row_phase=0, row=0)
+    source_states = {name: dict(resume_sources.get(name, begin)) for name, _ in mixture}
     source_tokens = {name: 0 for name, _ in mixture}
     if resume_state_dict is not None:
         source_tokens.update({k: v for k, v in resume_state_dict["tokens"].items() if k in source_tokens})
@@ -119,20 +390,7 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             doc_buffer.append(length, tokens)
             source_tokens[name] += length
 
-    # Pre-allocate buffers once: layout is [inputs (B*T) | targets (B*T)]
-    # This gives us contiguous views and a single HtoD transfer
-    device = torch.device(device)
-    use_cuda = device.type == "cuda"
-    row_buffer = torch.empty((B, row_capacity), dtype=torch.long) # for building rows without creating Python lists
-    cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=use_cuda) # staging area (CPU)
-    gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device=device) # on-device buffer
-    copy_finished = torch.cuda.Event() if use_cuda else None
-    cpu_inputs = cpu_buffer[:B * T].view(B, T) # a few views into these buffers just for convenience
-    cpu_targets = cpu_buffer[B * T:].view(B, T)
-    inputs = gpu_buffer[:B * T].view(B, T)
-    targets = gpu_buffer[B * T:].view(B, T)
-
-    while True:
+    def pack_rows(row_buffer):
         for row_idx in range(B):
             pos = 0
             while pos < row_capacity:
@@ -153,25 +411,12 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
 
-        # Pack the next rows while the previous HtoD copy runs, but do not
-        # overwrite the persistent pinned staging buffer until that copy has read it.
-        if copy_finished is not None:
-            copy_finished.synchronize()
-        cpu_inputs.copy_(row_buffer[:, :-1])
-        cpu_targets.copy_(row_buffer[:, 1:])
-        if stage_batch is not None:
-            stage_batch(cpu_inputs, cpu_targets)
-
-        state_dict = {
+        return {
             "sources": {name: dict(s) for name, s in source_states.items()},
             "tokens": dict(source_tokens),
         }
 
-        # Single HtoD copy into persistent GPU buffer and yield
-        gpu_buffer.copy_(cpu_buffer, non_blocking=use_cuda)
-        if copy_finished is not None:
-            copy_finished.record(torch.cuda.current_stream(device))
-        yield inputs, targets, state_dict
+    yield from _device_batches(B, T, device, pack_rows, stage_batch)
 
 def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
     """Helper that omits state_dict from yields."""

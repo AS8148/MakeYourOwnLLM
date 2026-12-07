@@ -1060,8 +1060,14 @@ def _run_exposure(args):
 
     stage = args.stage
     layout = Layout(args.seq_len, args.microbatch, args.world_size, args.accumulation)
-    tokenizer = get_tokenizer()
     origin, resume, checkpoint = 0, None, None
+    if stage == "base" and args.resume_meta:
+        meta, checkpoint = _checkpoint(args.resume_meta)
+        origin = checkpoint["step"]
+        resume = meta["dataloader_state_dict"]
+        if "by_rank" in resume:
+            raise ValueError("--resume-meta supports only legacy best-fit checkpoints, not seeded or lossless PT")
+    tokenizer = get_tokenizer()
     roster = None
     if stage == "base":
         from nanochat.dataset import load_mixture
@@ -1072,10 +1078,7 @@ def _run_exposure(args):
         train_view = view_for_args(args, kind="pt", mixture=mixture)
         source_paths = train_view.pt_paths(layout.world_size) if train_view is not None else None
         inputs = _read_inputs(stage, [name for name, _ in mixture], mixture, view=train_view)
-        if args.resume_meta:
-            meta, checkpoint = _checkpoint(args.resume_meta)
-            origin = checkpoint["step"]
-            resume = meta["dataloader_state_dict"]
+        if checkpoint is not None:
             layout_checks = _layout_check(meta, {"layout": asdict(layout), "stage": stage, "inputs": inputs})
             if any(check["matches"] is False for check in layout_checks.values()):
                 raise ValueError("resume metadata disagrees with requested layout, stage, or mixture")
@@ -1397,7 +1400,7 @@ def register(subparsers):
         parser.add_argument("--max-batches", type=int, default=8, help="Maximum actual microbatches per rank (default: 8)")
         parser.add_argument("--start-batch", type=int, default=1, help="Discard earlier per-batch digests, not earlier loader work")
         if stage == "base":
-            parser.add_argument("--resume-meta", help="Start from the checkpoint's stock approximate fetch cursor")
+            parser.add_argument("--resume-meta", help="Start from a legacy best-fit checkpoint's approximate fetch cursor")
         else:
             parser.add_argument("--num-iterations", type=int, default=-1,
                                 help="Actual SFT trainer stop cap, distinct from the observation horizon (-1 = one pass)")

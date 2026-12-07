@@ -1,0 +1,11 @@
+{
+  "comment": "d12 compute plan within B=3.0e18 FLOPs: 98.64% PT (7,294 steps x 512 x 1024 = 3.824B tokens), 0.65% SFT (192 steps x 128 x 1024 = 25.17M tokens, balanced Math/Code, max GSM8K parent exposure 10x), and 0.70% fixed RL headroom (10M math + 10M code tokens). C_data is metered from 5-lane Qwen4-35B-A3B selection receipts and declared separately in PT/SFT manifests.",
+  "models": {
+    "policy": {"depth": 12, "aspect_ratio": 64, "head_dim": 128, "max_seq_len": 1024}
+  },
+  "train": [
+    {"model": "policy", "stage": "pretraining", "steps": 7294, "batch_size": 512},
+    {"model": "policy", "stage": "sft", "steps": 192, "batch_size": 128},
+    {"model": "policy", "stage": "rl", "math_tokens": 10000000, "code_tokens": 10000000}
+  ]
+}

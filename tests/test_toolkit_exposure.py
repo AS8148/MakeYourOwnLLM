@@ -126,6 +126,33 @@ class ExposureTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "differs from stock tensors"):
                     trace_batches(stage="base", layout=layout, horizon=1, max_batches=1, rank_factory=make)
 
+    def test_pt_resume_exposure_rejects_rank_cursors_and_replays_legacy_cursor(self):
+        with TemporaryDirectory() as tmp, patch.dict(os.environ, {"NANOCHAT_BASE_DIR": tmp}):
+            root = Path(tmp) / "data/example"
+            train = root / "train"
+            train.mkdir(parents=True)
+            write_parquet_docs(["1 2 3 4 5"] * 1024 + ["6 7 8 9 10"] * 1024,
+                               str(train / "00000.parquet"), row_group_size=1024)
+            (root / "manifest.json").write_text(json.dumps({"fingerprint": sha256(b"fixture").hexdigest()}))
+            tok = Path(tmp) / "tokenizer"
+            tok.mkdir()
+            (tok / "tokenizer.pkl").write_bytes(b"fixture")
+            (tok / "token_bytes.pt").write_bytes(b"fixture")
+            meta = Path(tmp) / "meta_000001.json"
+            args = SimpleNamespace(stage="base", seq_len=4, microbatch=1, world_size=1, accumulation=1,
+                                   resume_meta=meta, mixture="example:1", horizon=1, max_batches=1, milestone=[],
+                                   start_batch=1, command="exposure-pt", run_id="test-stock-resume")
+            state = {"sources": {"example": {"pq_idx": 0, "rg_idx": 0, "epoch": 1}}, "tokens": {"example": 0}}
+            with patch("nanochat.tokenizer.get_tokenizer", return_value=PTTokens()):
+                meta.write_text(json.dumps({"step": 1, "dataloader_state_dict": {"by_rank": [state]}}))
+                with self.assertRaisesRegex(ValueError, "--resume-meta supports only legacy best-fit checkpoints"):
+                    exposure._run_exposure(args)
+                meta.write_text(json.dumps({"step": 1, "dataloader_state_dict": state}))
+                result = exposure._run_exposure(args)
+            expected = batch_digest(torch.tensor([[0, 6, 7, 8]]), torch.tensor([[6, 7, 8, 9]]),
+                                    stage="base", layout=Layout(4, 1, 1, 1))
+            self.assertEqual(result["stream"]["per_rank"]["0"]["batch_digests"], {"2": expected})
+
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
     def test_pt_staging_pins_cuda_device_forms_and_preserves_stream(self):
         def source(*_):
