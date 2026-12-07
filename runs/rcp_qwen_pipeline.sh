@@ -76,6 +76,7 @@ TINYGSM_BENCHMARK="${TINYGSM_BENCHMARK:-}"
 TINYGSM_CANDIDATES_JSONL="${TINYGSM_CANDIDATES_JSONL:-}"
 PYTHON_SYNTH_BENCHMARK="${PYTHON_SYNTH_BENCHMARK:-}"
 PYTHON_SYNTH_CANDIDATES_JSONL="${PYTHON_SYNTH_CANDIDATES_JSONL:-}"
+INCLUDE_SFT_LANES_1_2="${INCLUDE_SFT_LANES_1_2:-1}"
 
 usage() {
     cat <<'EOF'
@@ -113,6 +114,7 @@ Options:
   --tinygsm-candidates-jsonl PATH Optional pre-extracted Lane 1 TinyGSM candidates JSONL
   --python-synth-benchmark PATH  Optional prebuilt Lane 2 Python-Synth benchmark JSON
   --python-synth-candidates-jsonl PATH Optional pre-extracted Lane 2 Python-Synth candidates JSONL
+  --skip-sft-lanes-1-2           Skip auto-emitting Lanes 1 & 2 when prebuilt paths are not supplied
   --sft-thinking-budget N        SFT think_true reasoning budget K (0 = uncapped, default: 512)
   --pt-thinking-budget N         PT capped-thinking A/B budget K (0 = skip PT capped arm, default: 128)
   --prefer-pt-capped-thinking    Promote PT capped thinking whenever it passes <=22h without regression
@@ -165,6 +167,7 @@ while [[ $# -gt 0 ]]; do
         --tinygsm-candidates-jsonl) TINYGSM_CANDIDATES_JSONL="${2:?missing value for --tinygsm-candidates-jsonl}"; shift 2 ;;
         --python-synth-benchmark) PYTHON_SYNTH_BENCHMARK="${2:?missing value for --python-synth-benchmark}"; shift 2 ;;
         --python-synth-candidates-jsonl) PYTHON_SYNTH_CANDIDATES_JSONL="${2:?missing value for --python-synth-candidates-jsonl}"; shift 2 ;;
+        --skip-sft-lanes-1-2) INCLUDE_SFT_LANES_1_2=0; shift ;;
         --sft-thinking-budget) SFT_THINKING_BUDGET="${2:?missing value for --sft-thinking-budget}"; shift 2 ;;
         --pt-thinking-budget) PT_THINKING_BUDGET="${2:?missing value for --pt-thinking-budget}"; shift 2 ;;
         --prefer-pt-capped-thinking) PREFER_PT_CAPPED_THINKING=1; shift ;;
@@ -192,6 +195,10 @@ fi
 case "$PREFER_PT_CAPPED_THINKING" in
     0|1) ;;
     *) echo "ERROR: PREFER_PT_CAPPED_THINKING must be 0 or 1 (got '${PREFER_PT_CAPPED_THINKING}')." >&2; exit 2 ;;
+esac
+case "$INCLUDE_SFT_LANES_1_2" in
+    0|1) ;;
+    *) echo "ERROR: INCLUDE_SFT_LANES_1_2 must be 0 or 1 (got '${INCLUDE_SFT_LANES_1_2}')." >&2; exit 2 ;;
 esac
 case "$THINKING_BUDGET_MODE" in
     auto|native|vllm-xargs|sglang-custom|off) ;;
@@ -370,6 +377,11 @@ PY
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
             --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
             --tinygsm-benchmark "${WORK_DIR}/checks/tinygsm_check.json"
+    elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
+        log "Auto-emitting canonical Lane 1 TinyGSM check suite (--workers ${WORKERS})..."
+        "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
+            --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
+            --workers "$WORKERS"
     fi
     if [[ -n "$PYTHON_SYNTH_BENCHMARK" ]]; then
         if [[ ! "$PYTHON_SYNTH_BENCHMARK" -ef "${WORK_DIR}/checks/python_synth_check.json" ]]; then
@@ -378,6 +390,16 @@ PY
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
             --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
             --python-synth-benchmark "${WORK_DIR}/checks/python_synth_check.json"
+    elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
+        log "Auto-emitting canonical Lane 2 Python-Synth check suite + candidates (--workers ${WORKERS})..."
+        local py_chk_extra=()
+        if [[ -z "$PYTHON_SYNTH_CANDIDATES_JSONL" ]]; then
+            py_chk_extra=(--out-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl")
+        fi
+        "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
+            --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
+            --workers "$WORKERS" \
+            "${py_chk_extra[@]+"${py_chk_extra[@]}"}"
     fi
 
     # 4. Emit all production queues into strictly isolated per-arm directories
@@ -414,7 +436,7 @@ PY
         --max-candidates 20000 --enable-thinking true
 
     if [[ -n "$TINYGSM_CANDIDATES_JSONL" ]]; then
-        log "Emitting optional Lane 1 TinyGSM queues into tinygsm_think_{false,true}/..."
+        log "Emitting Lane 1 TinyGSM queues into tinygsm_think_{false,true}/..."
         if [[ ! "$TINYGSM_CANDIDATES_JSONL" -ef "${WORK_DIR}/queues/tinygsm_metadata.jsonl" ]]; then
             cp -f "$TINYGSM_CANDIDATES_JSONL" "${WORK_DIR}/queues/tinygsm_metadata.jsonl"
         fi
@@ -428,10 +450,23 @@ PY
             --out-dir "${WORK_DIR}/queues/tinygsm_think_true" \
             --tinygsm-candidates-jsonl "${WORK_DIR}/queues/tinygsm_metadata.jsonl" \
             --enable-thinking true
+    elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
+        log "Auto-extracting Lane 1 TinyGSM candidates & emitting tinygsm_think_{false,true}/ (--workers ${WORKERS})..."
+        "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-queues \
+            --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" \
+            --out-dir "${WORK_DIR}/queues/tinygsm_think_false" \
+            --out-candidates-jsonl "${WORK_DIR}/queues/tinygsm_metadata.jsonl" \
+            --workers "$WORKERS" \
+            --enable-thinking false
+        "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-queues \
+            --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" \
+            --out-dir "${WORK_DIR}/queues/tinygsm_think_true" \
+            --tinygsm-candidates-jsonl "${WORK_DIR}/queues/tinygsm_metadata.jsonl" \
+            --enable-thinking true
     fi
 
     if [[ -n "$PYTHON_SYNTH_CANDIDATES_JSONL" ]]; then
-        log "Emitting optional Lane 2 Python-Synth queues into python_synth_think_{false,true}/..."
+        log "Emitting Lane 2 Python-Synth queues into python_synth_think_{false,true}/..."
         if [[ ! "$PYTHON_SYNTH_CANDIDATES_JSONL" -ef "${WORK_DIR}/queues/python_synth_metadata.jsonl" ]]; then
             cp -f "$PYTHON_SYNTH_CANDIDATES_JSONL" "${WORK_DIR}/queues/python_synth_metadata.jsonl"
         fi
@@ -440,6 +475,28 @@ PY
             --out-dir "${WORK_DIR}/queues/python_synth_think_false" \
             --python-synth-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl" \
             --enable-thinking false
+        "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-queues \
+            --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" \
+            --out-dir "${WORK_DIR}/queues/python_synth_think_true" \
+            --python-synth-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl" \
+            --enable-thinking true
+    elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
+        if [[ ! -f "${WORK_DIR}/queues/python_synth_metadata.jsonl" ]]; then
+            log "Auto-extracting Lane 2 Python-Synth candidates & emitting python_synth_think_false/ (--workers ${WORKERS})..."
+            "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-queues \
+                --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" \
+                --out-dir "${WORK_DIR}/queues/python_synth_think_false" \
+                --out-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl" \
+                --workers "$WORKERS" \
+                --enable-thinking false
+        else
+            log "Emitting Lane 2 Python-Synth think_false queue from ${WORK_DIR}/queues/python_synth_metadata.jsonl..."
+            "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-queues \
+                --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" \
+                --out-dir "${WORK_DIR}/queues/python_synth_think_false" \
+                --python-synth-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl" \
+                --enable-thinking false
+        fi
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-queues \
             --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" \
             --out-dir "${WORK_DIR}/queues/python_synth_think_true" \

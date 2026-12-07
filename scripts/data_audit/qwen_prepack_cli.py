@@ -314,6 +314,530 @@ def build_canonical_metamath_check_benchmark(
     )
 
 
+def _write_jsonl_rows(path: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    h = sha256()
+    n_bytes = 0
+    with path.open("wb") as fh:
+        for row in rows:
+            line = (_json_canonical(row) + "\n").encode("utf-8")
+            fh.write(line)
+            h.update(line)
+            n_bytes += len(line)
+    return {"path": str(path), "count": len(rows), "sha256": h.hexdigest(), "bytes": n_bytes}
+
+
+def build_canonical_tinygsm_check_benchmark(
+    base_dir: Path,
+    *,
+    seed: int = 42,
+    workers: int = 8,
+) -> dict[str, Any]:
+    """Build the canonical frozen Lane 1 `tinygsm` check suite matching the receipt SHA-256."""
+    from scripts.data_audit import reviewed_pretrain
+    from scripts.data_audit.qwen_tinygsm_check import build_tinygsm_check_benchmark
+    from scripts.data_audit.reviewed_sft import keep_gsm8k
+    from scripts.data_audit.verify_prepack_design import _prescan_raw_tinygsm_chunk
+    from tasks.gsm8k import GSM8K
+    from tasks.tinygsm import TinyGSM
+
+    base_str = str(Path(base_dir))
+    prev_env = os.environ.get("NANOCHAT_BASE_DIR")
+    changed_env = prev_env != base_str
+    if changed_env:
+        os.environ["NANOCHAT_BASE_DIR"] = base_str
+        reviewed_pretrain._CACHED_BPE_TOKENIZER = None
+    try:
+        gsm_raw = GSM8K(subset="main", split="train")
+        gsm_clean_all = [gsm_raw[i] for i in range(len(gsm_raw)) if keep_gsm8k(gsm_raw[i])]
+        gsm_docs = gsm_clean_all[:-1]
+
+        raw_tg = TinyGSM()
+        raw_n = len(raw_tg)
+        raw_chunks = [[raw_tg[j] for j in range(i, min(i + 25_000, raw_n))] for i in range(0, raw_n, 25_000)]
+        prescanned_tg: list[dict[str, Any]] = []
+        n_procs = max(1, min(int(workers), os.cpu_count() or 1))
+        if n_procs == 1:
+            for chunk in raw_chunks:
+                prescanned_tg.extend(_prescan_raw_tinygsm_chunk(chunk))
+        else:
+            with mp.Pool(n_procs) as pool:
+                for part in pool.map(_prescan_raw_tinygsm_chunk, raw_chunks):
+                    prescanned_tg.extend(part)
+
+        return build_tinygsm_check_benchmark(
+            prescanned_tg,
+            gsm_docs,
+            per_mutation_class=20,
+            max_natural_correct=100,
+            max_natural_wrong_semantic=100,
+            max_natural_wrong_domain=60,
+            gsm8k_easy_count=100,
+            gsm8k_hard_count=100,
+            unit_scale_probes=30,
+            arithmetic_scale_traps=20,
+            max_convention_controls=15,
+            require_proved_planted_parents=True,
+            seed=seed,
+        )
+    finally:
+        if changed_env:
+            if prev_env is None:
+                os.environ.pop("NANOCHAT_BASE_DIR", None)
+            else:
+                os.environ["NANOCHAT_BASE_DIR"] = prev_env
+            reviewed_pretrain._CACHED_BPE_TOKENIZER = None
+
+
+def emit_tinygsm_candidates_jsonl(
+    base_dir: Path,
+    out_meta_path: Path,
+    *,
+    max_candidates: int = 60_000,
+    scan_limit: int = 76_000,
+    seed: int = 42,
+    workers: int = 8,
+) -> dict[str, Any]:
+    """Extract canonical sandbox-verified Lane 1 TinyGSM production candidates to metadata JSONL."""
+    import random
+    from fractions import Fraction
+
+    from scripts.data_audit import reviewed_pretrain
+    from scripts.data_audit.qwen_tinygsm_check import (
+        _is_natural_proved_correct,
+        extract_dual_static_return,
+    )
+    from scripts.data_audit.qwen_tinygsm_prepack import extract_tinygsm_candidate
+    from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
+    from scripts.data_audit.reviewed_sft_clean import MAX_SFT_BPE_TOKENS
+    from scripts.data_audit.verify_prepack_design import _exec_tinygsm_worker
+    from scripts.data_v1_filters import sft_partition
+    from tasks.tinygsm import TinyGSM
+
+    base_str = str(Path(base_dir))
+    prev_env = os.environ.get("NANOCHAT_BASE_DIR")
+    changed_env = prev_env != base_str
+    if changed_env:
+        os.environ["NANOCHAT_BASE_DIR"] = base_str
+        reviewed_pretrain._CACHED_BPE_TOKENIZER = None
+    try:
+        tokenizer = _resolve_tokenizer(Path(base_str))
+        raw_tg = TinyGSM()
+        raw_n = len(raw_tg)
+        pool_indices = list(range(raw_n))
+        random.Random(seed).shuffle(pool_indices)
+        scan_slice = pool_indices[: min(int(scan_limit), raw_n)]
+
+        from nanochat.datapipe import doc_key as _datapipe_doc_key
+
+        nonstatic_exec_jobs: list[tuple[str, str]] = []
+        scan_docs: list[tuple[int, dict[str, Any]]] = []
+        seen_tg_keys: set[str] = set()
+        for idx in scan_slice:
+            d = raw_tg[idx]
+            if sft_partition(d) != "train":
+                continue
+            dk = _datapipe_doc_key(d)
+            if dk in seen_tg_keys:
+                continue
+            seen_tg_keys.add(dk)
+            scan_docs.append((idx, d))
+            resp = d["messages"][1]["content"]
+            if tinygsm_reason(d, include_parity=True) is None and extract_dual_static_return(resp) is None:
+                nonstatic_exec_jobs.append((dk, resp))
+
+        exec_return_map: dict[str, Fraction] = {}
+        n_procs = max(1, min(int(workers), os.cpu_count() or 1))
+        if n_procs == 1:
+            for item in nonstatic_exec_jobs:
+                dk, val_str = _exec_tinygsm_worker(item)
+                if val_str is not None:
+                    exec_return_map[dk] = Fraction(val_str)
+        else:
+            with mp.Pool(n_procs) as pool:
+                for dk, val_str in pool.map(_exec_tinygsm_worker, nonstatic_exec_jobs):
+                    if val_str is not None:
+                        exec_return_map[dk] = Fraction(val_str)
+
+        rows: list[dict[str, Any]] = []
+        for idx, d in scan_docs:
+            if len(rows) >= int(max_candidates):
+                break
+            prompt = d["messages"][0]["content"]
+            question = (prompt[len(_TINY_PREFIX) :] if prompt.startswith(_TINY_PREFIX) else prompt).strip()
+            resp = d["messages"][1]["content"]
+            rid = f"rtg_{idx}"
+            proved_ok = _is_natural_proved_correct(question, resp) is not None
+            cand = extract_tinygsm_candidate(
+                rid,
+                d,
+                is_known_good=proved_ok,
+                exec_return_map=exec_return_map,
+                allow_live_exec=False,
+                tokenizer=tokenizer,
+                max_bpe_tokens=MAX_SFT_BPE_TOKENS,
+            )
+            if cand is None:
+                continue
+            r_code_str: str | None = None
+            if cand.r_code is not None:
+                r_code_str = (
+                    str(cand.r_code.numerator)
+                    if cand.r_code.denominator == 1
+                    else f"{cand.r_code.numerator}/{cand.r_code.denominator}"
+                )
+            rows.append({
+                "row_id": cand.row_id,
+                "doc_key": cand.doc_key,
+                "question": cand.question,
+                "family": cand.family,
+                "stratum": list(cand.stratum),
+                "r_code": r_code_str,
+                "unbound_convention": bool(cand.unbound_convention),
+                "is_known_good": bool(cand.is_known_good),
+                "return_source": str(cand.return_source),
+                "has_cryptic_single_letter_vars": bool(cand.has_cryptic_single_letter_vars),
+            })
+
+        return _write_jsonl_rows(out_meta_path, rows)
+    finally:
+        if changed_env:
+            if prev_env is None:
+                os.environ.pop("NANOCHAT_BASE_DIR", None)
+            else:
+                os.environ["NANOCHAT_BASE_DIR"] = prev_env
+            reviewed_pretrain._CACHED_BPE_TOKENIZER = None
+
+
+def build_canonical_python_synth_benchmark_and_candidates(
+    base_dir: Path,
+    *,
+    seed: int = 42,
+    workers: int = 8,
+    max_smoltalk: int = 28_500,
+    max_magicoder: int = 9_000,
+    build_candidates: bool = True,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Build canonical frozen Lane 2 `python_synth` check suite (matching receipt SHA-256) and candidate rows."""
+    import random
+
+    from scripts.data_audit import reviewed_pretrain
+    from scripts.data_audit.qwen_python_synth_check import build_python_synth_check_benchmark
+    from scripts.data_audit.qwen_python_synth_prepack import extract_python_synth_candidate
+    from scripts.data_audit.reviewed_sft import mbpp_reason
+    from scripts.data_audit.reviewed_sft_clean import (
+        MAX_SFT_BPE_TOKENS,
+        analyze_python_synth_code,
+        assistant_python_conciseness_ok,
+        extract_prompt_example_harness,
+        extract_python_unit_test_harness,
+        has_comment_annotated_placeholder_stub,
+        has_diverse_test_harness,
+        is_docstring_only_prompt,
+        is_trivial_constant_return_stub,
+        is_unit_test_writing_prompt,
+    )
+    from scripts.data_audit.verify_prepack_design import (
+        V5_AUDITED_MAGICODER_CLEAN_POS_INDICES,
+        V5_AUDITED_SMOLTALK_CLEAN_POS_INDICES,
+        _detect_bug_worker,
+        _exec_prompt_harness_worker,
+        _exec_snippet_worker,
+        _has_pass_stub_def,
+        _is_clean_in_fn_bug,
+    )
+    from scripts.data_v1_filters import sft_partition
+    from scripts.decontaminate import build_index, doc_hits
+    from tasks.common import load_hub_dataset
+    from tasks.eval_suite import extract_program, load_suite
+    from tasks.magicoder import Magicoder
+    from tasks.mbpp import MBPP
+
+    base_str = str(Path(base_dir))
+    prev_env = os.environ.get("NANOCHAT_BASE_DIR")
+    changed_env = prev_env != base_str
+    if changed_env:
+        os.environ["NANOCHAT_BASE_DIR"] = base_str
+        reviewed_pretrain._CACHED_BPE_TOKENIZER = None
+    try:
+        tokenizer = _resolve_tokenizer(Path(base_str))
+        n_procs = max(1, min(int(workers), os.cpu_count() or 1))
+        val_code_items = load_suite("data/val", families=("code",))
+        val_code_idx = build_index(val_code_items, 13, 8)
+
+        mbpp_raw = MBPP(splits=("train", "prompt", "validation"))
+        verified_py_parents: list[dict[str, Any]] = []
+        natural_static_proof_negs: list[dict[str, Any]] = []
+        natural_unit_test_fail_negs: list[dict[str, Any]] = []
+        for i in range(len(mbpp_raw)):
+            doc = mbpp_raw[i]
+            row = mbpp_raw.rows[i]
+            code = extract_program(doc["messages"][1]["content"])
+            if analyze_python_synth_code(code) is None:
+                continue
+            reason = mbpp_reason(doc)
+            if reason is not None:
+                natural_static_proof_negs.append({
+                    "id": f"mbpp_bad_{i}",
+                    "source": "mbpp",
+                    "problem": row["text"],
+                    "code": code,
+                    "subtype": "mbpp_static_proof_defect",
+                    "channel": "natural_static_proof_defect",
+                    "verified_fails_tests": False,
+                })
+            elif sft_partition(doc) == "train":
+                tests = "\n".join(row["test_list"])
+                setup = row.get("test_setup_code") or ""
+                harness = (setup + "\n" + tests).strip()
+                verified_py_parents.append({
+                    "id": f"mbpp_ok_{i}",
+                    "source": "mbpp",
+                    "problem": row["text"],
+                    "code": code,
+                    "test_harness": harness,
+                })
+
+        smol_ds = load_hub_dataset("HuggingFaceTB/smol-smoltalk", split="train")
+        smol_all_clean: list[tuple[str, dict[str, Any]]] = []
+        smol_exec_ut_jobs: list[tuple[str, str, str, str, str]] = []
+        smol_top_call_jobs: list[tuple[str, str, str]] = []
+        smol_prompt_assert_jobs: list[tuple[str, str, str, str]] = []
+        for i in range(len(smol_ds)):
+            row = smol_ds[i]
+            msgs = row["messages"]
+            if len(msgs) != 2 or msgs[0]["role"] != "user" or msgs[1]["role"] != "assistant":
+                continue
+            user_txt, asst = msgs[0]["content"], msgs[1]["content"]
+            if "```python" not in asst:
+                continue
+            doc = {"messages": msgs}
+            if sft_partition(doc) != "train":
+                continue
+            if is_unit_test_writing_prompt(user_txt) or is_docstring_only_prompt(user_txt):
+                continue
+            code = extract_program(asst)
+            if is_trivial_constant_return_stub(code) or has_comment_annotated_placeholder_stub(code):
+                continue
+            info = analyze_python_synth_code(code)
+            if info is None:
+                continue
+            start_f = asst.find("```python")
+            end_f = asst.find("```", start_f + 9)
+            if start_f < 0 or end_f < 0:
+                continue
+            fb_bpe = len(tokenizer.encode(asst[: end_f + 3]))
+            if fb_bpe > 512:
+                continue
+            ids, _ = tokenizer.render_conversation(doc, max_tokens=None)
+            if len(ids) > MAX_SFT_BPE_TOKENS:
+                continue
+            pre_bpe = len(tokenizer.encode(asst[:start_f])) if start_f > 0 else 0
+            if pre_bpe > 100:
+                continue
+            if doc_hits(user_txt + "\n" + asst, val_code_idx, 13, 8):
+                continue
+            rid = f"smol_{i}"
+            smol_all_clean.append((rid, doc))
+            if info["has_executable_assert"]:
+                ext = extract_python_unit_test_harness(code)
+                if ext is not None:
+                    smol_exec_ut_jobs.append((rid, user_txt, code, ext[0], ext[1]))
+                else:
+                    smol_top_call_jobs.append((rid, user_txt, code))
+            elif info["has_top_level_call"]:
+                smol_top_call_jobs.append((rid, user_txt, code))
+            elif i in V5_AUDITED_SMOLTALK_CLEAN_POS_INDICES and not _has_pass_stub_def(code):
+                p_ext = extract_prompt_example_harness(user_txt, code)
+                if p_ext is not None and p_ext[1] >= 2 and has_diverse_test_harness(p_ext[0]):
+                    smol_prompt_assert_jobs.append((rid, user_txt, code, p_ext[0]))
+
+        def _run_pool(fn: Any, items: list[Any]) -> dict[str, Any]:
+            if not items:
+                return {}
+            if n_procs == 1:
+                return dict(fn(it) for it in items)
+            with mp.Pool(n_procs) as pool:
+                return dict(pool.map(fn, items))
+
+        smol_ut_res = _run_pool(_exec_snippet_worker, [(r, raw_c) for r, _, raw_c, _, _ in smol_exec_ut_jobs])
+        smol_tc_res = _run_pool(_exec_snippet_worker, [(r, c) for r, _, c in smol_top_call_jobs])
+        smol_tc_fail_jobs = [(r, c) for r, _, c in smol_top_call_jobs if not smol_tc_res.get(r)]
+        smol_tc_bugs = _run_pool(_detect_bug_worker, smol_tc_fail_jobs)
+        smol_pa_res = _run_pool(_exec_prompt_harness_worker, [(r, c, h) for r, _, c, h in smol_prompt_assert_jobs])
+
+        smol_ut_pass_ids = {rid for rid, ok in smol_ut_res.items() if ok}
+        smol_ut_fail_ids = {rid for rid, ok in smol_ut_res.items() if not ok}
+        smol_tc_fail_ids = {rid for rid, ok in smol_tc_res.items() if not ok}
+
+        extra_clean_positives: list[dict[str, Any]] = []
+        for rid, prob, code, _harness in smol_prompt_assert_jobs:
+            if smol_pa_res.get(rid):
+                extra_clean_positives.append({
+                    "id": rid,
+                    "source": "smoltalk",
+                    "problem": prob,
+                    "code": code,
+                    "subtype": "smoltalk_prompt_assert_verified",
+                })
+        for rid, prob, raw_code in smol_top_call_jobs:
+            if rid in smol_tc_fail_ids and _is_clean_in_fn_bug(raw_code, prob, smol_tc_bugs.get(rid)):
+                natural_unit_test_fail_negs.append({
+                    "id": rid,
+                    "source": "smoltalk",
+                    "problem": prob,
+                    "code": raw_code,
+                    "subtype": "smoltalk_in_fn_runtime_bug",
+                    "channel": "natural_unit_test_fail",
+                    "verified_fails_tests": True,
+                })
+
+        mag_ds = Magicoder()
+        mag_all_clean: list[tuple[str, dict[str, Any]]] = []
+        mag_exec_ut_jobs: list[tuple[str, str, str, str, str]] = []
+        mag_top_call_jobs: list[tuple[str, str, str]] = []
+        mag_prompt_assert_jobs: list[tuple[str, str, str, str]] = []
+        for i in range(len(mag_ds)):
+            doc = mag_ds[i]
+            if sft_partition(doc) != "train":
+                continue
+            user_txt, asst = doc["messages"][0]["content"], doc["messages"][1]["content"]
+            if "```python" not in asst:
+                continue
+            if is_unit_test_writing_prompt(user_txt) or is_docstring_only_prompt(user_txt):
+                continue
+            code = extract_program(asst)
+            if is_trivial_constant_return_stub(code) or has_comment_annotated_placeholder_stub(code):
+                continue
+            info = analyze_python_synth_code(code)
+            if info is None:
+                continue
+            if not assistant_python_conciseness_ok(asst, tokenizer=tokenizer):
+                continue
+            ids, _ = tokenizer.render_conversation(doc, max_tokens=None)
+            if len(ids) > MAX_SFT_BPE_TOKENS:
+                continue
+            if doc_hits(user_txt + "\n" + asst, val_code_idx, 13, 8):
+                continue
+            rid = f"mag_{i}"
+            mag_all_clean.append((rid, doc))
+            if info["has_executable_assert"]:
+                ext = extract_python_unit_test_harness(code)
+                if ext is not None:
+                    mag_exec_ut_jobs.append((rid, user_txt, code, ext[0], ext[1]))
+                else:
+                    mag_top_call_jobs.append((rid, user_txt, code))
+            elif info["has_top_level_call"]:
+                mag_top_call_jobs.append((rid, user_txt, code))
+            if (
+                i in V5_AUDITED_MAGICODER_CLEAN_POS_INDICES
+                and not info["has_top_level_call"]
+                and not _has_pass_stub_def(code)
+            ):
+                p_ext = extract_prompt_example_harness(user_txt, code)
+                if p_ext is not None and p_ext[1] >= 2 and has_diverse_test_harness(p_ext[0]):
+                    mag_prompt_assert_jobs.append((rid, user_txt, code, p_ext[0]))
+
+        mag_ut_res = _run_pool(_exec_snippet_worker, [(r, raw_c) for r, _, raw_c, _, _ in mag_exec_ut_jobs])
+        mag_tc_res = _run_pool(_exec_snippet_worker, [(r, c) for r, _, c in mag_top_call_jobs])
+        mag_tc_fail_jobs = [(r, c) for r, _, c in mag_top_call_jobs if not mag_tc_res.get(r)]
+        mag_tc_bugs = _run_pool(_detect_bug_worker, mag_tc_fail_jobs)
+        mag_pa_res = _run_pool(_exec_prompt_harness_worker, [(r, c, h) for r, _, c, h in mag_prompt_assert_jobs])
+
+        mag_ut_pass_ids = {rid for rid, ok in mag_ut_res.items() if ok}
+        mag_ut_fail_ids = {rid for rid, ok in mag_ut_res.items() if not ok}
+        mag_tc_fail_ids = {rid for rid, ok in mag_tc_res.items() if not ok}
+
+        for rid, prob, code, _harness in mag_prompt_assert_jobs:
+            if rid not in mag_ut_fail_ids and mag_pa_res.get(rid):
+                extra_clean_positives.append({
+                    "id": rid,
+                    "source": "magicoder",
+                    "problem": prob,
+                    "code": code,
+                    "subtype": "magicoder_prompt_assert_verified",
+                })
+        for rid, prob, raw_code in mag_top_call_jobs:
+            if rid in mag_tc_fail_ids and _is_clean_in_fn_bug(raw_code, prob, mag_tc_bugs.get(rid)):
+                natural_unit_test_fail_negs.append({
+                    "id": rid,
+                    "source": "magicoder",
+                    "problem": prob,
+                    "code": raw_code,
+                    "subtype": "magicoder_in_fn_runtime_bug",
+                    "channel": "natural_unit_test_fail",
+                    "verified_fails_tests": True,
+                })
+
+        all_natural_negs = natural_unit_test_fail_negs + natural_static_proof_negs[:60]
+        py_bench = build_python_synth_check_benchmark(
+            verified_py_parents,
+            natural_negatives=all_natural_negs,
+            extra_clean_positives=extra_clean_positives,
+            per_planted_class=25,
+            max_planted_per_source={"mbpp": 100, "smoltalk": 0, "magicoder": 0},
+            max_clean_mbpp=100,
+            max_clean_smoltalk=50,
+            max_clean_magicoder=50,
+            seed=seed,
+        )
+
+        cand_rows: list[dict[str, Any]] = []
+        if build_candidates:
+            smol_eligible = [
+                (rid, doc)
+                for rid, doc in smol_all_clean
+                if rid not in smol_ut_fail_ids and rid not in smol_tc_fail_ids
+            ]
+            random.Random(seed).shuffle(smol_eligible)
+            for rid, doc in smol_eligible[: min(int(max_smoltalk), len(smol_eligible))]:
+                cand = extract_python_synth_candidate(rid, "smoltalk", doc, is_assert_verified=(rid in smol_ut_pass_ids))
+                if cand is not None:
+                    cand_rows.append({
+                        "row_id": cand.row_id,
+                        "doc_key": cand.doc_key,
+                        "source": cand.source,
+                        "problem": cand.problem,
+                        "code": cand.code,
+                        "family": cand.family,
+                        "stratum": list(cand.stratum),
+                        "is_assert_verified": bool(cand.is_assert_verified),
+                        "has_top_level_trailing_print": bool(cand.has_top_level_trailing_print),
+                        "is_multi_block": bool(cand.is_multi_block),
+                    })
+
+            mag_eligible = [
+                (rid, doc)
+                for rid, doc in mag_all_clean
+                if rid not in mag_ut_fail_ids and rid not in mag_tc_fail_ids
+            ]
+            random.Random(seed).shuffle(mag_eligible)
+            for rid, doc in mag_eligible[: min(int(max_magicoder), len(mag_eligible))]:
+                cand = extract_python_synth_candidate(rid, "magicoder", doc, is_assert_verified=(rid in mag_ut_pass_ids))
+                if cand is not None:
+                    cand_rows.append({
+                        "row_id": cand.row_id,
+                        "doc_key": cand.doc_key,
+                        "source": cand.source,
+                        "problem": cand.problem,
+                        "code": cand.code,
+                        "family": cand.family,
+                        "stratum": list(cand.stratum),
+                        "is_assert_verified": bool(cand.is_assert_verified),
+                        "has_top_level_trailing_print": bool(cand.has_top_level_trailing_print),
+                        "is_multi_block": bool(cand.is_multi_block),
+                    })
+
+        return py_bench, cand_rows
+    finally:
+        if changed_env:
+            if prev_env is None:
+                os.environ.pop("NANOCHAT_BASE_DIR", None)
+            else:
+                os.environ["NANOCHAT_BASE_DIR"] = prev_env
+            reviewed_pretrain._CACHED_BPE_TOKENIZER = None
+
+
 def _parse_bool(value: str) -> bool:
     low = value.strip().lower()
     if low in ("1", "true", "yes", "on"):
@@ -1352,18 +1876,30 @@ def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
                 "queue_think_true": q_true_info,
             }
         elif lane in ("tinygsm", "python_synth"):
-            # Lightweight benchmark-to-queue conversion when prebuilt benchmark JSON is supplied
             lane_bench = (
                 getattr(args, "tinygsm_benchmark", None)
                 if lane == "tinygsm"
                 else getattr(args, "python_synth_benchmark", None)
             ) or args.benchmark
-            if not lane_bench:
-                raise ValueError(
-                    f"emit-check --lane {lane} requires --{lane.replace('_', '-')}-benchmark or --benchmark <frozen_check.json> "
-                    "(or run verify_prepack_design.py to construct full sandbox-verified TinyGSM/Python-Synth suites)"
+            out_cands = getattr(args, "out_candidates_jsonl", None)
+            chk_workers = getattr(args, "workers", 8)
+            b_info: dict[str, Any] | None = None
+            cand_meta_info: dict[str, Any] | None = None
+            if lane_bench:
+                bench = json.loads(Path(lane_bench).read_text(encoding="utf-8"))
+            elif lane == "tinygsm":
+                bench = build_canonical_tinygsm_check_benchmark(base_dir, seed=args.seed, workers=chk_workers)
+                b_info = _write_json(out_dir / "tinygsm_check.json", bench)
+            else:
+                bench, cand_rows = build_canonical_python_synth_benchmark_and_candidates(
+                    base_dir,
+                    seed=args.seed,
+                    workers=chk_workers,
+                    build_candidates=bool(out_cands),
                 )
-            bench = json.loads(Path(lane_bench).read_text(encoding="utf-8"))
+                b_info = _write_json(out_dir / "python_synth_check.json", bench)
+                if out_cands:
+                    cand_meta_info = _write_jsonl_rows(Path(out_cands), cand_rows)
             if lane == "tinygsm":
                 from scripts.data_audit.qwen_tinygsm_check import (
                     write_tinygsm_worker_queue,
@@ -1381,19 +1917,27 @@ def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
                     write_python_synth_worker_queue,
                 )
 
-                items = [(c["case_id"], c["problem"], c["code"]) for c in bench["cases"]]
+                items = [
+                    (c["case_id"], c["problem"], c["python_code"] if "python_code" in c else c["code"])
+                    for c in bench["cases"]
+                ]
                 q_false = write_python_synth_worker_queue(
                     items, out_dir / "python_synth_check_think_false.jsonl", enable_thinking=False, max_completion_tokens=96
                 )
                 q_true = write_python_synth_worker_queue(
                     items, out_dir / "python_synth_check_think_true.jsonl", enable_thinking=True, max_completion_tokens=1536
                 )
-            emitted[lane] = {
+            lane_rec: dict[str, Any] = {
                 "benchmark_sha256": bench.get("benchmark_sha256"),
                 "case_count": len(bench["cases"]),
                 "queue_think_false": q_false,
                 "queue_think_true": q_true,
             }
+            if b_info is not None:
+                lane_rec["benchmark"] = b_info
+            if cand_meta_info is not None:
+                lane_rec["candidates_metadata"] = cand_meta_info
+            emitted[lane] = lane_rec
 
     summary = {"schema": CLI_SCHEMA, "command": "emit-check", "lanes": emitted}
     _write_json(out_dir / "emit_check_manifest.json", summary)
@@ -1457,11 +2001,25 @@ def cmd_emit_queues(args: argparse.Namespace) -> dict[str, Any]:
                 if lane == "tinygsm"
                 else getattr(args, "python_synth_candidates_jsonl", None)
             ) or args.candidates_jsonl
+            out_cands = getattr(args, "out_candidates_jsonl", None)
             if not lane_cands:
-                raise ValueError(
-                    f"emit-queues --lane {lane} requires --{lane.replace('_', '-')}-candidates-jsonl or --candidates-jsonl <metadata.jsonl> "
-                    "(pre-extracted candidate records)"
-                )
+                auto_meta = Path(out_cands) if out_cands else (out_dir / f"{lane}_metadata.jsonl")
+                if lane == "tinygsm":
+                    emit_tinygsm_candidates_jsonl(
+                        base_dir,
+                        auto_meta,
+                        seed=args.seed,
+                        workers=args.workers,
+                    )
+                else:
+                    _, cand_rows = build_canonical_python_synth_benchmark_and_candidates(
+                        base_dir,
+                        seed=args.seed,
+                        workers=args.workers,
+                        build_candidates=True,
+                    )
+                    _write_jsonl_rows(auto_meta, cand_rows)
+                lane_cands = auto_meta
             rows = [
                 json.loads(ln)
                 for ln in Path(lane_cands).read_text(encoding="utf-8").splitlines()
@@ -1484,7 +2042,10 @@ def cmd_emit_queues(args: argparse.Namespace) -> dict[str, Any]:
                     write_python_synth_worker_queue,
                 )
 
-                items = [(r["row_id"], r["problem"], r["code"]) for r in rows]
+                items = [
+                    (r["row_id"], r["problem"], r["code"] if "code" in r else r["python_code"])
+                    for r in rows
+                ]
                 q = write_python_synth_worker_queue(
                     items,
                     out_dir / "python_synth_prod.jsonl",
@@ -2387,6 +2948,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--benchmark", type=Path, help="Optional prebuilt benchmark JSON (for tinygsm/python_synth)")
     p_chk.add_argument("--tinygsm-benchmark", type=Path, help="Prebuilt TinyGSM benchmark JSON (for --lane all/tinygsm)")
     p_chk.add_argument("--python-synth-benchmark", type=Path, help="Prebuilt Python-Synth benchmark JSON (for --lane all/python_synth)")
+    p_chk.add_argument("--out-candidates-jsonl", type=Path, help="Optional path to also write extracted candidate metadata JSONL (python_synth)")
+    p_chk.add_argument("--workers", type=_positive_int_arg, default=8, help="Parallel CPU workers for sandbox-verified check emission (default: 8)")
     p_chk.add_argument("--seed", type=int, default=42)
 
     # 2. emit-queues
@@ -2403,6 +2966,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--candidates-jsonl", type=Path, help="Pre-extracted candidates JSONL (for tinygsm/python_synth)")
     p_q.add_argument("--tinygsm-candidates-jsonl", type=Path, help="Pre-extracted TinyGSM candidates JSONL (for --lane all/tinygsm)")
     p_q.add_argument("--python-synth-candidates-jsonl", type=Path, help="Pre-extracted Python-Synth candidates JSONL (for --lane all/python_synth)")
+    p_q.add_argument("--out-candidates-jsonl", type=Path, help="Optional path to save auto-extracted candidate metadata JSONL (tinygsm/python_synth)")
     bpe_grp = p_q.add_mutually_exclusive_group()
     bpe_grp.add_argument(
         "--exact-bpe",

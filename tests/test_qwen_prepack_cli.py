@@ -1368,6 +1368,83 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                     finemath_complement_target_tokens=15_000,
                 )
 
+    def test_emit_check_and_queues_lanes_1_2_python_code_schema_and_rcp_flags(self):
+        """Verify emit-check handles canonical PythonSynthCheckCase['python_code'], emit-queues handles both schemas, and RCP Phase A flags work."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            py_bench = root / "py_bench.json"
+            py_bench.write_text(
+                json.dumps({
+                    "benchmark_sha256": "deadbeef",
+                    "cases": [
+                        {
+                            "case_id": "py_case_0",
+                            "problem": "Write add(a, b) returning sum.",
+                            "python_code": "def add(a, b):\n    return a + b\n",
+                        }
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            tg_bench = root / "tg_bench.json"
+            tg_bench.write_text(
+                json.dumps({
+                    "benchmark_sha256": "cafebabe",
+                    "cases": [{"case_id": "tg_case_0", "question": "What is 2 + 2?"}],
+                }),
+                encoding="utf-8",
+            )
+            chk_out = root / "checks"
+            rc_py = cli.main([
+                "emit-check", "--lane", "python_synth",
+                "--out-dir", str(chk_out),
+                "--python-synth-benchmark", str(py_bench),
+            ])
+            self.assertEqual(rc_py, 0)
+            self.assertTrue((chk_out / "python_synth_check_think_false.jsonl").is_file())
+            self.assertTrue((chk_out / "python_synth_check_think_true.jsonl").is_file())
+
+            rc_tg = cli.main([
+                "emit-check", "--lane", "tinygsm",
+                "--out-dir", str(chk_out),
+                "--tinygsm-benchmark", str(tg_bench),
+            ])
+            self.assertEqual(rc_tg, 0)
+            self.assertTrue((chk_out / "tinygsm_check_think_false.jsonl").is_file())
+            self.assertTrue((chk_out / "tinygsm_check_think_true.jsonl").is_file())
+
+            py_meta = root / "py_meta.jsonl"
+            py_meta.write_text(
+                json.dumps({"row_id": "smol_0", "problem": "Write sq(x)", "code": "def sq(x):\n    return x * x\n"})
+                + "\n"
+                + json.dumps({"row_id": "mag_1", "problem": "Write dbl(x)", "python_code": "def dbl(x):\n    return 2 * x\n"})
+                + "\n",
+                encoding="utf-8",
+            )
+            q_out = root / "py_q"
+            rc_q = cli.main([
+                "emit-queues", "--lane", "python_synth",
+                "--out-dir", str(q_out),
+                "--python-synth-candidates-jsonl", str(py_meta),
+                "--enable-thinking", "true",
+            ])
+            self.assertEqual(rc_q, 0)
+            q_rows = [json.loads(ln) for ln in (q_out / "python_synth_prod.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual([r["id"] for r in q_rows], ["smol_0", "mag_1"])
+
+        import os as _os
+        import subprocess as _subprocess
+
+        rcp_script = Path(__file__).resolve().parents[1] / "runs" / "rcp_qwen_pipeline.sh"
+        help_res = _subprocess.run(["bash", str(rcp_script), "--help"], capture_output=True, text=True, check=False)
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--skip-sft-lanes-1-2", help_res.stdout)
+
+        bad_env = dict(_os.environ, INCLUDE_SFT_LANES_1_2="2")
+        bad_res = _subprocess.run(["bash", str(rcp_script), "phase-a"], env=bad_env, capture_output=True, text=True, check=False)
+        self.assertEqual(bad_res.returncode, 2)
+        self.assertIn("INCLUDE_SFT_LANES_1_2", bad_res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

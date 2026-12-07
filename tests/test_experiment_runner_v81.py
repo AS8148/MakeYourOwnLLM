@@ -537,6 +537,223 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         from nanochat.checkpoint_manager import find_last_step
         self.assertEqual(find_last_step(str(rl_dir)), 80)
 
+    def test_staged_resumable_dry_run_emits_source_by_source_and_persists_raw(self) -> None:
+        env = self._base_env()
+        stage_dir = self.root / "local_stage"
+        env.update({
+            "LOCAL_STAGE_DIR": str(stage_dir),
+            "DATA_ONLY": "1",
+            "PREPARE_DATA_WORKERS": "4",
+        })
+        res = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        out = res.stdout
+        self.assertIn("persistent raw shard cache", out)
+        for pt_src in ("fineweb_pt15", "final_finemath_complement", "final_finemath_checked", "final_codeparrot_clean"):
+            self.assertIn(f"scripts.prepare_data --config configs/data/final_pt.json --only {pt_src} --num-workers 4", out)
+        for sft_src in (
+            "final_gsm8k",
+            "final_mbpp",
+            "final_tinygsm_clean",
+            "final_smoltalk_py_clean",
+            "final_magicoder_py_clean",
+            "final_metamath_arith",
+        ):
+            self.assertIn(f"scripts.prepare_data --config configs/data/final_sft.json --only {sft_src} --num-workers 4", out)
+        self.assertIn("scripts.prepare_data --rl --only ", out)
+        self.assertNotIn("=== Stage 3: Pretraining", out)
+
+    def test_live_staged_helpers_atomic_sync_skip_and_persistent_caches(self) -> None:
+        from nanochat.datapipe import PIPELINE_VERSION, suite_signature
+
+        # 1. stage_readonly_tree heals dangling symlinks and no-ops when src == dst
+        shared_raw = self.root / "shared_raw"
+        (shared_raw / "ds_x").mkdir(parents=True)
+        (shared_raw / "ds_x" / "00000.parquet").write_bytes(b"real-shard-0")
+        real_base = self.root / "real_base"
+        (real_base / "raw" / "ds_x").mkdir(parents=True)
+        os.symlink(self.root / "nonexistent_target", real_base / "raw" / "ds_x" / "00000.parquet")
+        (real_base / "raw" / "ds_x" / "00004.parquet").write_bytes(b"persisted-new-shard-4")
+
+        # 2. Build a valid source manifest + output file in staged_dir and test sync_source_atomic + source_is_up_to_date
+        cfg_path = self.root / "mini_pt.json"
+        pt_spec = {"registry": "fineweb", "num_shards": 15}
+        cfg_path.write_text(json.dumps({"pretrain": {"fineweb_pt15": pt_spec}}), encoding="utf-8")
+
+        staged_src = self.root / "staged_src"
+        (staged_src / "train").mkdir(parents=True)
+        payload = b"fake-parquet-payload-12345"
+        (staged_src / "train" / "part_00000.parquet").write_bytes(payload)
+        valid_manifest = {
+            "name": "fineweb_pt15",
+            "kind": "pretrain",
+            "pipeline_version": PIPELINE_VERSION,
+            "spec": pt_spec,
+            "decontamination": {"suites": suite_signature(["data/val"])},
+            "outputs": [{"file": "train/part_00000.parquet", "bytes": len(payload), "content_sha256": "deadbeef"}],
+            "fingerprint": "abcdef0123456789",
+        }
+        (staged_src / "manifest.json").write_text(json.dumps(valid_manifest), encoding="utf-8")
+
+        incomplete_src = self.root / "incomplete_src"
+        incomplete_src.mkdir()
+        (incomplete_src / "part_00000.parquet").write_bytes(b"no-manifest")
+
+        # 3. sync_new_real_files skips symlinks, .lock, .tmp, copies real files with manifest.json last, and replaces with symlink
+        shared_td = self.root / "shared_td"
+        (shared_td / "task_a").mkdir(parents=True)
+        (shared_td / "task_a" / "00000.parquet").write_bytes(b"shared-task-a")
+
+        stage_td = self.root / "stage_td"
+        (stage_td / "task_a").mkdir(parents=True)
+        os.symlink(shared_td / "task_a" / "00000.parquet", stage_td / "task_a" / "00000.parquet")
+        (stage_td / "task_b").mkdir(parents=True)
+        (stage_td / "task_b" / "00000.parquet").write_bytes(b"new-task-b-data")
+        (stage_td / "task_b" / "manifest.json").write_text('["00000.parquet"]', encoding="utf-8")
+        (stage_td / "task_b" / "manifest.json.lock").write_text("", encoding="utf-8")
+        (stage_td / "task_b" / "00001.parquet.tmp").write_bytes(b"partial")
+
+        real_td = real_base / "task_data"
+
+        # 4. Simulate cleanup_stage with symlinked raw -> real_base/raw
+        stage_dir = self.root / "ephemeral_stage"
+        stage_dir.mkdir()
+        os.symlink((real_base / "raw").resolve(), stage_dir / "raw")
+
+        helper_src = self._extract_shell_functions()
+        harness = self.root / "staged_helpers_harness.sh"
+        harness.write_text(
+            helper_src
+            + "\n"
+            + "DRY_RUN=0\n"
+            + f'stage_readonly_tree "{shared_raw}" "{real_base}/raw"\n'
+            + f'stage_readonly_tree "{real_base}/raw" "{real_base}/raw"\n'
+            + f'if sync_source_atomic "{incomplete_src}" "{real_base}/data/bad_src" 2>/dev/null; then echo "INCOMPLETE=UNEXPECTED_OK"; else echo "INCOMPLETE=REJECTED"; fi\n'
+            + f'sync_source_atomic "{staged_src}" "{real_base}/data/fineweb_pt15"\n'
+            + f'if source_is_up_to_date "{real_base}" "pretrain" "fineweb_pt15" "{cfg_path}"; then echo "UPTODATE1=YES"; else echo "UPTODATE1=NO"; fi\n'
+            + f'sync_new_real_files "{stage_td}" "{real_td}"\n'
+            + f'if [[ -L "{stage_dir}/raw" ]]; then rm -f "{stage_dir}/raw"; fi; rm -rf "{stage_dir}"\n',
+            encoding="utf-8",
+        )
+        env = self._base_env()
+        env["DRY_RUN"] = "0"
+        res = subprocess.run(["bash", str(harness)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+        # Dangling symlink healed; persisted shard preserved even after stage_dir cleanup!
+        self.assertTrue((real_base / "raw" / "ds_x" / "00000.parquet").is_symlink())
+        self.assertEqual((real_base / "raw" / "ds_x" / "00000.parquet").read_bytes(), b"real-shard-0")
+        self.assertEqual((real_base / "raw" / "ds_x" / "00004.parquet").read_bytes(), b"persisted-new-shard-4")
+        self.assertFalse(stage_dir.exists())
+
+        # Atomic sync rejected missing manifest and succeeded on valid source with zero leftover .syncing/.stale dirs
+        self.assertIn("INCOMPLETE=REJECTED", res.stdout)
+        self.assertIn("UPTODATE1=YES", res.stdout)
+        self.assertEqual(
+            (real_base / "data" / "fineweb_pt15" / "train" / "part_00000.parquet").read_bytes(),
+            payload,
+        )
+        leftovers = [p.name for p in (real_base / "data").iterdir() if ".syncing." in p.name or ".stale." in p.name]
+        self.assertEqual(leftovers, [])
+
+        # Corrupt/truncate synced output -> source_is_up_to_date MUST return non-zero (forces rebuild!)
+        (real_base / "data" / "fineweb_pt15" / "train" / "part_00000.parquet").write_bytes(b"trunc")
+        harness2 = self.root / "staged_helpers_harness2.sh"
+        harness2.write_text(
+            helper_src
+            + f'\nif source_is_up_to_date "{real_base}" "pretrain" "fineweb_pt15" "{cfg_path}"; then echo "UPTODATE2=YES"; else echo "UPTODATE2=NO"; fi\n',
+            encoding="utf-8",
+        )
+        res2 = subprocess.run(["bash", str(harness2)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("UPTODATE2=NO", res2.stdout)
+
+        # sync_new_real_files persisted task_b real files (excluding .lock/.tmp), did not duplicate shared symlink task_a,
+        # and replaced staged real files with symlinks to persistent copy!
+        self.assertFalse((real_td / "task_a" / "00000.parquet").exists())
+        self.assertEqual((real_td / "task_b" / "00000.parquet").read_bytes(), b"new-task-b-data")
+        self.assertEqual((real_td / "task_b" / "manifest.json").read_text(encoding="utf-8"), '["00000.parquet"]')
+        self.assertFalse((real_td / "task_b" / "manifest.json.lock").exists())
+        self.assertFalse((real_td / "task_b" / "00001.parquet.tmp").exists())
+        self.assertTrue((stage_td / "task_b" / "00000.parquet").is_symlink())
+        self.assertEqual((stage_td / "task_b" / "00000.parquet").resolve(), (real_td / "task_b" / "00000.parquet").resolve())
+
+    def test_live_end_to_end_staged_data_only_build_and_resume_skip(self) -> None:
+        # Real end-to-end DATA_ONLY=1 test against cached MBPP (when local task_data exists) proving:
+        # 1) source builds on local stage, syncs atomically to REAL_BASE_DIR, and cleans up stage dir;
+        # 2) second run skips already-built source immediately without rebuilding.
+        local_td = Path.home() / ".cache" / "nanochat" / "task_data"
+        if not (local_td / "google-research-datasets--mbpp" / "full").is_dir():
+            self.skipTest("Local MBPP task_data cache not present")
+
+        real_base = self.root / "e2e_base"
+        (real_base / "tokenizer").mkdir(parents=True)
+        (real_base / "tokenizer" / "tokenizer.pkl").write_bytes(b"fake-tok")
+
+        compiled = self.root / "e2e_compiled"
+        compiled.mkdir()
+        (compiled / "final_pt.json").write_text(json.dumps({"pretrain": {}}), encoding="utf-8")
+        (compiled / "final_sft.json").write_text(
+            json.dumps({
+                "sft": {
+                    "final_mbpp": {
+                        "registry": "mbpp",
+                        "filter": "scripts.data_audit.reviewed_sft:keep_mbpp",
+                        "val_fraction": 0.0,
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+
+        stage1 = self.root / "e2e_stage_1"
+        env = self._base_env(real_base)
+        env.update({
+            "DRY_RUN": "0",
+            "DATA_ONLY": "1",
+            "SKIP_RL": "1",
+            "COMPILED_DIR": str(compiled),
+            "LOCAL_STAGE_DIR": str(stage1),
+            "SHARED_TASK_DATA_DIR": str(local_td),
+            "PREPARE_DATA_WORKERS": "2",
+        })
+        res1 = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res1.returncode, 0, f"STDOUT:\n{res1.stdout}\nSTDERR:\n{res1.stderr}")
+        self.assertIn("[sft:final_mbpp] synced atomically", res1.stdout)
+        self.assertTrue((real_base / "data" / "sft" / "final_mbpp" / "manifest.json").is_file())
+        self.assertTrue((real_base / "data" / "sft" / "final_mbpp" / "train.jsonl").is_file())
+        self.assertFalse(stage1.exists())
+
+        # Second run with fresh stage dir MUST skip final_mbpp cleanly!
+        stage2 = self.root / "e2e_stage_2"
+        env["LOCAL_STAGE_DIR"] = str(stage2)
+        res2 = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res2.returncode, 0, f"STDOUT:\n{res2.stdout}\nSTDERR:\n{res2.stderr}")
+        self.assertIn("[sft:final_mbpp] already built and verified", res2.stdout)
+        self.assertNotIn("scripts.prepare_data --config", res2.stdout.split("final_mbpp", 1)[1])
+        self.assertFalse(stage2.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

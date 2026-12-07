@@ -53,6 +53,9 @@ COMPILED_DIR="${COMPILED_DIR:-}"
 SHARED_RAW_DIR="${SHARED_RAW_DIR:-}"
 SHARED_TASK_DATA_DIR="${SHARED_TASK_DATA_DIR:-}"
 LOCAL_STAGE_DIR="${LOCAL_STAGE_DIR-/tmp/nanochat_stage_$$}"
+PERSIST_RAW_CACHE="${PERSIST_RAW_CACHE:-1}"
+PERSIST_TASK_DATA_CACHE="${PERSIST_TASK_DATA_CACHE:-1}"
+PREPARE_DATA_WORKERS="${PREPARE_DATA_WORKERS:-}"
 
 DATA_ONLY="${DATA_ONLY:-0}"
 SKIP_PRETRAIN="${SKIP_PRETRAIN:-0}"
@@ -123,6 +126,11 @@ require_flag "SKIP_SFT" "$SKIP_SFT"
 require_flag "SKIP_EVAL" "$SKIP_EVAL"
 require_flag "SKIP_SUBMISSION" "$SKIP_SUBMISSION"
 require_flag "DRY_RUN" "$DRY_RUN"
+require_flag "PERSIST_RAW_CACHE" "$PERSIST_RAW_CACHE"
+require_flag "PERSIST_TASK_DATA_CACHE" "$PERSIST_TASK_DATA_CACHE"
+if [[ -n "$PREPARE_DATA_WORKERS" ]]; then
+    require_pos_int "PREPARE_DATA_WORKERS" "$PREPARE_DATA_WORKERS"
+fi
 
 if (( PT_BATCH % (PT_DEVICE_BATCH * NPROC) != 0 )); then
     echo "ERROR: PT_BATCH (${PT_BATCH}) must be divisible by PT_DEVICE_BATCH * NPROC (${PT_DEVICE_BATCH} * ${NPROC})." >&2
@@ -254,6 +262,8 @@ from pathlib import Path
 src = Path(sys.argv[1]).resolve()
 dst = Path(sys.argv[2])
 dst.mkdir(parents=True, exist_ok=True)
+if src == dst.resolve():
+    sys.exit(0)
 visited = set()
 for root, dirs, files in os.walk(src, followlinks=True):
     try:
@@ -272,6 +282,8 @@ for root, dirs, files in os.walk(src, followlinks=True):
     for fname in files:
         src_file = Path(root) / fname
         dst_file = target_dir / fname
+        if dst_file.is_symlink() and not dst_file.exists():
+            dst_file.unlink()
         if not dst_file.exists() and not dst_file.is_symlink():
             os.symlink(src_file, dst_file)
 PY
@@ -288,6 +300,184 @@ sync_dir_to_base() {
     else
         cp -r "${src_dir%/}/." "${dst_dir%/}/"
     fi
+}
+
+sync_source_atomic() {
+    local src_dir="$1"
+    local dst_dir="$2"
+    if [[ ! -f "${src_dir}/manifest.json" ]]; then
+        echo "ERROR: refusing to sync incomplete source (missing ${src_dir}/manifest.json)." >&2
+        return 1
+    fi
+    mkdir -p "$(dirname "$dst_dir")"
+    local stage_dst="${dst_dir}.syncing.$$"
+    local stale_dst="${dst_dir}.stale.$$"
+    rm -rf "$stage_dst" "$stale_dst"
+    if ! sync_dir_to_base "$src_dir" "$stage_dst" || [[ ! -f "${stage_dst}/manifest.json" ]]; then
+        rm -rf "$stage_dst"
+        echo "ERROR: failed to stage atomic sync ${src_dir} -> ${dst_dir}." >&2
+        return 1
+    fi
+    if [[ -e "$dst_dir" || -L "$dst_dir" ]]; then
+        mv "$dst_dir" "$stale_dst"
+    fi
+    if ! mv "$stage_dst" "$dst_dir"; then
+        if [[ -e "$stale_dst" && ! -e "$dst_dir" ]]; then
+            mv "$stale_dst" "$dst_dir" || true
+        fi
+        rm -rf "$stage_dst"
+        echo "ERROR: atomic swap failed for ${dst_dir}." >&2
+        return 1
+    fi
+    rm -rf "$stale_dst"
+}
+
+sync_new_real_files() {
+    local src_root="$1"
+    local dst_root="$2"
+    [[ -d "$src_root" ]] || return 0
+    "$PYTHON_BIN" - "$src_root" "$dst_root" <<'PY'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+dst = Path(sys.argv[2])
+dst.mkdir(parents=True, exist_ok=True)
+dst_resolved = dst.resolve()
+if src.resolve() == dst_resolved:
+    sys.exit(0)
+pid = os.getpid()
+
+for root, dirs, files in os.walk(src, followlinks=False):
+    # Do not traverse symlinked directories
+    dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
+    rel = Path(root).relative_to(src)
+    target_dir = dst_resolved / rel
+    # Write manifest.json LAST in each directory so a crash mid-sync never exposes a half-copied cache.
+    ordered = sorted(files, key=lambda n: (n == "manifest.json", n))
+    for fname in ordered:
+        if fname.endswith(".lock") or fname.endswith(".tmp"):
+            continue
+        src_file = Path(root) / fname
+        if src_file.is_symlink() or not src_file.is_file():
+            continue
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dst_file = target_dir / fname
+        tmp_dst = target_dir / f".{fname}.tmp.{pid}"
+        try:
+            # Pure copyfile (no chmod/chown/utime) to stay 100% NFSv4-safe on root-squashed PVCs.
+            shutil.copyfile(src_file, tmp_dst)
+            os.replace(tmp_dst, dst_file)
+        except Exception:
+            try:
+                tmp_dst.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        # Replace staged real file with symlink to persistent copy so /tmp space is reclaimed immediately.
+        tmp_link = src_file.with_name(f".{fname}.link.{pid}")
+        try:
+            tmp_link.unlink(missing_ok=True)
+            os.symlink(dst_file, tmp_link)
+            os.replace(tmp_link, src_file)
+        except Exception:
+            try:
+                tmp_link.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+PY
+}
+
+list_config_sources() {
+    local config_path="$1"
+    local kind="$2"
+    "$PYTHON_BIN" - "$config_path" "$kind" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+cfg_path = sys.argv[1]
+kind = sys.argv[2]
+if kind == "rl":
+    from nanochat.rl import PROBLEM_SOURCES
+    names = list(PROBLEM_SOURCES.keys())
+else:
+    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
+    names = list((cfg.get(kind) or {}).keys())
+for n in names:
+    print(n)
+PY
+}
+
+source_is_up_to_date() {
+    local real_base_dir="$1"
+    local kind="$2"
+    local name="$3"
+    local config_path="${4:-}"
+    NANOCHAT_BASE_DIR="$real_base_dir" "$PYTHON_BIN" - "$kind" "$name" "$config_path" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+from nanochat.datapipe import (
+    PIPELINE_VERSION,
+    exclude_signature,
+    read_manifest,
+    source_root,
+    suite_signature,
+)
+
+kind = sys.argv[1]
+name = sys.argv[2]
+config_path = sys.argv[3]
+
+if kind == "rl":
+    from nanochat.rl import PROBLEM_SOURCES, excluded_problems
+    spec = PROBLEM_SOURCES.get(name)
+    exclude_sig = exclude_signature(excluded_problems(name))
+else:
+    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    spec = (cfg.get(kind) or {}).get(name)
+    exclude_sig = None
+
+if spec is None:
+    sys.exit(1)
+
+old = read_manifest(name, kind)
+if not isinstance(old, dict):
+    sys.exit(1)
+if old.get("spec") != spec:
+    sys.exit(1)
+if old.get("pipeline_version") != PIPELINE_VERSION:
+    sys.exit(1)
+decontam = old.get("decontamination") or {}
+if decontam.get("suites") != suite_signature(["data/val"]):
+    sys.exit(1)
+if decontam.get("exclude") != exclude_sig:
+    sys.exit(1)
+
+outputs = old.get("outputs")
+if not isinstance(outputs, list) or not outputs:
+    sys.exit(1)
+root = Path(source_root(name, kind))
+for item in outputs:
+    if not isinstance(item, dict) or not item.get("file"):
+        sys.exit(1)
+    fpath = root / item["file"]
+    try:
+        st = fpath.stat()
+    except OSError:
+        sys.exit(1)
+    expected_bytes = item.get("bytes")
+    if not isinstance(expected_bytes, int) or st.st_size != expected_bytes:
+        sys.exit(1)
+
+sys.exit(0)
+PY
 }
 
 find_highest_valid_base_ckpt() {
@@ -588,35 +778,73 @@ print(f"Budget check PASSED: {total:.3e} / {budget:.3e} ({ratio:.4%})")
 PY
 
 # ---------------------------------------------------------------------------
-# Stage 2: NFS-safe Data + Tokenizer Build
+# Stage 2: NFS-safe Resumable Source-by-Source Data + Tokenizer Build
 # ---------------------------------------------------------------------------
 log "=== Stage 2: Data & Tokenizer Build (PT=${PT_DATA_CONFIG}, SFT=${SFT_DATA_CONFIG}) ==="
 REAL_BASE_DIR="$NANOCHAT_BASE_DIR"
 BUILD_BASE_DIR="$REAL_BASE_DIR"
 CLEANUP_STAGE_DIR=""
+USING_LOCAL_STAGE=0
 
 cleanup_stage() {
     if [[ -n "$CLEANUP_STAGE_DIR" && -d "$CLEANUP_STAGE_DIR" ]]; then
+        if [[ -L "${CLEANUP_STAGE_DIR}/raw" ]]; then
+            rm -f "${CLEANUP_STAGE_DIR}/raw"
+        fi
         rm -rf "$CLEANUP_STAGE_DIR"
     fi
 }
 trap cleanup_stage EXIT
 
-if [[ -n "$LOCAL_STAGE_DIR" ]]; then
-    BUILD_BASE_DIR="$LOCAL_STAGE_DIR"
-    if [[ "$DRY_RUN" -eq 0 ]]; then
-        mkdir -p "$BUILD_BASE_DIR" "$REAL_BASE_DIR"
-        CLEANUP_STAGE_DIR="$BUILD_BASE_DIR"
-        # Seed existing built tokenizer/data and leaf-symlink existing raw/task_data caches.
-        sync_dir_to_base "${REAL_BASE_DIR}/tokenizer" "${BUILD_BASE_DIR}/tokenizer"
-        sync_dir_to_base "${REAL_BASE_DIR}/data" "${BUILD_BASE_DIR}/data"
-        stage_readonly_tree "${REAL_BASE_DIR}/raw" "${BUILD_BASE_DIR}/raw"
-        stage_readonly_tree "${REAL_BASE_DIR}/task_data" "${BUILD_BASE_DIR}/task_data"
-    fi
+PREP_EXTRA_FLAGS=()
+if [[ -n "$PREPARE_DATA_WORKERS" ]]; then
+    PREP_EXTRA_FLAGS+=(--num-workers "$PREPARE_DATA_WORKERS")
 fi
 
-stage_readonly_tree "$SHARED_RAW_DIR" "${BUILD_BASE_DIR}/raw"
-stage_readonly_tree "$SHARED_TASK_DATA_DIR" "${BUILD_BASE_DIR}/task_data"
+if [[ -n "$LOCAL_STAGE_DIR" ]]; then
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        mkdir -p "$LOCAL_STAGE_DIR" "$REAL_BASE_DIR"
+        REAL_BASE_PHYS="$(cd "$REAL_BASE_DIR" && pwd -P)"
+        LOCAL_STAGE_PHYS="$(cd "$LOCAL_STAGE_DIR" && pwd -P)"
+        if [[ "$REAL_BASE_PHYS" != "$LOCAL_STAGE_PHYS" ]]; then
+            BUILD_BASE_DIR="$LOCAL_STAGE_DIR"
+            CLEANUP_STAGE_DIR="$BUILD_BASE_DIR"
+            USING_LOCAL_STAGE=1
+            # Seed tiny tokenizer/ only; data/ is built and synced source-by-source so /tmp stays bounded.
+            sync_dir_to_base "${REAL_BASE_DIR}/tokenizer" "${BUILD_BASE_DIR}/tokenizer"
+            if [[ "$PERSIST_RAW_CACHE" -eq 1 ]]; then
+                mkdir -p "${REAL_BASE_DIR}/raw"
+                stage_readonly_tree "$SHARED_RAW_DIR" "${REAL_BASE_DIR}/raw"
+                REAL_RAW_PHYS="$(cd "${REAL_BASE_DIR}/raw" && pwd -P)"
+                if [[ -L "${BUILD_BASE_DIR}/raw" ]]; then
+                    rm -f "${BUILD_BASE_DIR}/raw"
+                else
+                    rm -rf "${BUILD_BASE_DIR}/raw"
+                fi
+                ln -sfn "$REAL_RAW_PHYS" "${BUILD_BASE_DIR}/raw"
+            else
+                stage_readonly_tree "${REAL_BASE_DIR}/raw" "${BUILD_BASE_DIR}/raw"
+                stage_readonly_tree "$SHARED_RAW_DIR" "${BUILD_BASE_DIR}/raw"
+            fi
+            # Keep task_data/ on local stage during download (FileLock-safe on NFSv4), then persist real files.
+            stage_readonly_tree "${REAL_BASE_DIR}/task_data" "${BUILD_BASE_DIR}/task_data"
+            stage_readonly_tree "$SHARED_TASK_DATA_DIR" "${BUILD_BASE_DIR}/task_data"
+        fi
+    else
+        BUILD_BASE_DIR="$LOCAL_STAGE_DIR"
+        USING_LOCAL_STAGE=1
+        if [[ "$PERSIST_RAW_CACHE" -eq 1 ]]; then
+            stage_readonly_tree "$SHARED_RAW_DIR" "${REAL_BASE_DIR}/raw"
+            log "[DRY_RUN] symlink ${BUILD_BASE_DIR}/raw -> ${REAL_BASE_DIR}/raw (persistent raw shard cache)"
+        else
+            stage_readonly_tree "$SHARED_RAW_DIR" "${BUILD_BASE_DIR}/raw"
+        fi
+        stage_readonly_tree "$SHARED_TASK_DATA_DIR" "${BUILD_BASE_DIR}/task_data"
+    fi
+else
+    stage_readonly_tree "$SHARED_RAW_DIR" "${BUILD_BASE_DIR}/raw"
+    stage_readonly_tree "$SHARED_TASK_DATA_DIR" "${BUILD_BASE_DIR}/task_data"
+fi
 
 if [[ -n "$ALLOWLISTS_ENV" && -f "$ALLOWLISTS_ENV" ]]; then
     log "Sourcing compiled allowlists: ${ALLOWLISTS_ENV}"
@@ -626,26 +854,100 @@ elif [[ -n "$COMPILED_DIR" ]]; then
     log "WARNING: ${ALLOWLISTS_ENV} not found; assuming allowlist env vars are set or deterministic fallback applies."
 fi
 
-if [[ ! -f "${BUILD_BASE_DIR}/tokenizer/tokenizer.pkl" ]]; then
-    NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config configs/data/baseline.json --only fineweb
-    NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.tok_train --mixture fineweb
+if [[ ! -f "${REAL_BASE_DIR}/tokenizer/tokenizer.pkl" && ! -f "${BUILD_BASE_DIR}/tokenizer/tokenizer.pkl" ]]; then
+    if [[ "$USING_LOCAL_STAGE" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
+        if source_is_up_to_date "$REAL_BASE_DIR" "pretrain" "fineweb" "configs/data/baseline.json"; then
+            log "[pretrain:fineweb] already built in ${REAL_BASE_DIR}/data/fineweb; staging read-only for tok_train."
+            stage_readonly_tree "${REAL_BASE_DIR}/data/fineweb" "${BUILD_BASE_DIR}/data/fineweb"
+        else
+            NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config configs/data/baseline.json --only fineweb "${PREP_EXTRA_FLAGS[@]+"${PREP_EXTRA_FLAGS[@]}"}"
+            sync_source_atomic "${BUILD_BASE_DIR}/data/fineweb" "${REAL_BASE_DIR}/data/fineweb"
+        fi
+        NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.tok_train --mixture fineweb
+        sync_dir_to_base "${BUILD_BASE_DIR}/tokenizer" "${REAL_BASE_DIR}/tokenizer"
+        rm -rf "${BUILD_BASE_DIR}/data/fineweb" "${BUILD_BASE_DIR}/data/fineweb.building" "${BUILD_BASE_DIR}/data/fineweb.spill"
+    else
+        NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config configs/data/baseline.json --only fineweb "${PREP_EXTRA_FLAGS[@]+"${PREP_EXTRA_FLAGS[@]}"}"
+        NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.tok_train --mixture fineweb
+    fi
 else
-    log "Tokenizer already present at ${BUILD_BASE_DIR}/tokenizer/tokenizer.pkl; skipping tok_train."
+    log "Tokenizer already present at ${REAL_BASE_DIR}/tokenizer/tokenizer.pkl; skipping tok_train."
 fi
 
-NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config "$PT_DATA_CONFIG"
+build_staged_source() {
+    local kind="$1"
+    local src_name="$2"
+    local cfg_path="$3"
+    local rel_sub="data/${src_name}"
+    if [[ "$kind" != "pretrain" ]]; then
+        rel_sub="data/${kind}/${src_name}"
+    fi
+    if [[ "$DRY_RUN" -eq 0 ]] && source_is_up_to_date "$REAL_BASE_DIR" "$kind" "$src_name" "$cfg_path"; then
+        log "[${kind}:${src_name}] already built and verified in ${REAL_BASE_DIR}/${rel_sub}; skipping."
+        return 0
+    fi
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        rm -rf "${BUILD_BASE_DIR}/${rel_sub}" "${BUILD_BASE_DIR}/${rel_sub}.building" "${BUILD_BASE_DIR}/${rel_sub}.spill"
+    fi
+    if [[ "$kind" == "rl" ]]; then
+        NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --rl --only "$src_name" "${PREP_EXTRA_FLAGS[@]+"${PREP_EXTRA_FLAGS[@]}"}"
+    else
+        NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config "$cfg_path" --only "$src_name" "${PREP_EXTRA_FLAGS[@]+"${PREP_EXTRA_FLAGS[@]}"}"
+    fi
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        if [[ "$kind" != "pretrain" && "$PERSIST_TASK_DATA_CACHE" -eq 1 ]]; then
+            sync_new_real_files "${BUILD_BASE_DIR}/task_data" "${REAL_BASE_DIR}/task_data"
+        fi
+        sync_source_atomic "${BUILD_BASE_DIR}/${rel_sub}" "${REAL_BASE_DIR}/${rel_sub}"
+        rm -rf "${BUILD_BASE_DIR}/${rel_sub}" "${BUILD_BASE_DIR}/${rel_sub}.building" "${BUILD_BASE_DIR}/${rel_sub}.spill"
+        log "[${kind}:${src_name}] synced atomically to ${REAL_BASE_DIR}/${rel_sub} and freed local stage."
+    fi
+}
 
-SFT_PREP_FLAGS=(--config "$SFT_DATA_CONFIG")
-if [[ "$RL_ACTIVE" -eq 1 ]]; then
-    SFT_PREP_FLAGS+=(--rl)
-fi
-NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data "${SFT_PREP_FLAGS[@]}"
+if [[ "$USING_LOCAL_STAGE" -eq 1 ]]; then
+    PT_SOURCES=()
+    while IFS= read -r _src; do
+        [[ -n "$_src" ]] && PT_SOURCES+=("$_src")
+    done < <(list_config_sources "$PT_DATA_CONFIG" "pretrain")
+    if [[ "${#PT_SOURCES[@]}" -eq 0 ]]; then
+        NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config "$PT_DATA_CONFIG" "${PREP_EXTRA_FLAGS[@]+"${PREP_EXTRA_FLAGS[@]}"}"
+    else
+        for _src in "${PT_SOURCES[@]}"; do
+            build_staged_source "pretrain" "$_src" "$PT_DATA_CONFIG"
+        done
+    fi
 
-if [[ -n "$LOCAL_STAGE_DIR" && "$DRY_RUN" -eq 0 ]]; then
-    log "Syncing tokenizer/ and data/ from ${BUILD_BASE_DIR} -> ${REAL_BASE_DIR}"
-    sync_dir_to_base "${BUILD_BASE_DIR}/tokenizer" "${REAL_BASE_DIR}/tokenizer"
-    sync_dir_to_base "${BUILD_BASE_DIR}/data" "${REAL_BASE_DIR}/data"
+    SFT_SOURCES=()
+    while IFS= read -r _src; do
+        [[ -n "$_src" ]] && SFT_SOURCES+=("$_src")
+    done < <(list_config_sources "$SFT_DATA_CONFIG" "sft")
+    if [[ "${#SFT_SOURCES[@]}" -eq 0 ]]; then
+        NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config "$SFT_DATA_CONFIG" "${PREP_EXTRA_FLAGS[@]+"${PREP_EXTRA_FLAGS[@]}"}"
+    else
+        for _src in "${SFT_SOURCES[@]}"; do
+            build_staged_source "sft" "$_src" "$SFT_DATA_CONFIG"
+        done
+    fi
+
+    if [[ "$RL_ACTIVE" -eq 1 ]]; then
+        RL_SOURCES=()
+        while IFS= read -r _src; do
+            [[ -n "$_src" ]] && RL_SOURCES+=("$_src")
+        done < <(list_config_sources "" "rl")
+        for _src in "${RL_SOURCES[@]}"; do
+            build_staged_source "rl" "$_src" ""
+        done
+    fi
+else
+    NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config "$PT_DATA_CONFIG" "${PREP_EXTRA_FLAGS[@]+"${PREP_EXTRA_FLAGS[@]}"}"
+
+    SFT_PREP_FLAGS=(--config "$SFT_DATA_CONFIG")
+    if [[ "$RL_ACTIVE" -eq 1 ]]; then
+        SFT_PREP_FLAGS+=(--rl)
+    fi
+    NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data "${SFT_PREP_FLAGS[@]}" "${PREP_EXTRA_FLAGS[@]+"${PREP_EXTRA_FLAGS[@]}"}"
 fi
+
 export NANOCHAT_BASE_DIR="$REAL_BASE_DIR"
 
 if [[ "$DATA_ONLY" -eq 1 ]]; then
