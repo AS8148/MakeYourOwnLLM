@@ -1903,6 +1903,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("native", "vllm-xargs", "sglang-custom"),
         default="native",
     )
+    p_sweep.add_argument(
+        "--min-verdict-agreement",
+        type=float,
+        default=1.0,
+        help="Minimum verdict agreement rate vs baseline sweep point (default: 1.0; use 0.95 for non-batch-invariant FP8 GDN)",
+    )
     p_sweep.add_argument("--allow-model-dir-root", action="store_true")
     p_sweep.add_argument("--work-dir", type=Path)
     p_sweep.add_argument("--out", type=Path, help="Write structured JSON report to this path")
@@ -2031,6 +2037,7 @@ def main(argv: list[str] | None = None) -> int:
                 request_timeout_seconds=args.request_timeout_seconds,
                 snapshot_config_path=args.snapshot_config,
                 active_params=args.active_params,
+                min_verdict_agreement=float(args.min_verdict_agreement),
                 trust_remote_code=bool(args.trust_remote_code),
                 thinking_kwarg_mode=str(args.thinking_kwarg_mode),
                 reasoning_effort_true=str(args.reasoning_effort_true),

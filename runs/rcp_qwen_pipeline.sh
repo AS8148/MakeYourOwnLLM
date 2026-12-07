@@ -58,9 +58,10 @@ SERVER_READY_TIMEOUT="${SERVER_READY_TIMEOUT:-900}"
 LOCAL_CACHE_ROOT="${LOCAL_CACHE_ROOT:-/tmp/qwen4_cache_$(id -u)}"
 SERVE_SCRIPT="${SERVE_SCRIPT:-${REPO_ROOT}/runs/qwen_h100_serve.sh}"
 SFT_THINKING_BUDGET="${SFT_THINKING_BUDGET:-512}"
-PT_THINKING_BUDGET="${PT_THINKING_BUDGET:-64}"
+PT_THINKING_BUDGET="${PT_THINKING_BUDGET:-128}"
 PREFER_PT_CAPPED_THINKING="${PREFER_PT_CAPPED_THINKING:-0}"
 THINKING_BUDGET_MODE="${THINKING_BUDGET_MODE:-native}"
+SWEEP_MIN_VERDICT_AGREEMENT="${SWEEP_MIN_VERDICT_AGREEMENT:-0.95}"
 RUNNER_PYTHON="${RUNNER_PYTHON:-python3}"
 if [[ -z "${CLI_PYTHON:-}" ]]; then
     if [[ -x "${REPO_ROOT}/.venv/bin/python" ]]; then
@@ -113,9 +114,10 @@ Options:
   --python-synth-benchmark PATH  Optional prebuilt Lane 2 Python-Synth benchmark JSON
   --python-synth-candidates-jsonl PATH Optional pre-extracted Lane 2 Python-Synth candidates JSONL
   --sft-thinking-budget N        SFT think_true reasoning budget K (0 = uncapped, default: 512)
-  --pt-thinking-budget N         PT capped-thinking A/B budget K (0 = skip PT capped arm, default: 64)
+  --pt-thinking-budget N         PT capped-thinking A/B budget K (0 = skip PT capped arm, default: 128)
   --prefer-pt-capped-thinking    Promote PT capped thinking whenever it passes <=22h without regression
   --thinking-budget-mode MODE    auto|native|vllm-xargs|sglang-custom|off (default: native)
+  --sweep-min-verdict-agreement R Stage B2 sweep verdict agreement floor (default: 0.95)
   --runner-python PATH           Python executable for qwen_fast_runner (default: python3)
   --cli-python PATH              Python executable for qwen_prepack_cli/benchmark
   -h, --help                     Show this help
@@ -167,6 +169,7 @@ while [[ $# -gt 0 ]]; do
         --pt-thinking-budget) PT_THINKING_BUDGET="${2:?missing value for --pt-thinking-budget}"; shift 2 ;;
         --prefer-pt-capped-thinking) PREFER_PT_CAPPED_THINKING=1; shift ;;
         --thinking-budget-mode) THINKING_BUDGET_MODE="${2:?missing value for --thinking-budget-mode}"; shift 2 ;;
+        --sweep-min-verdict-agreement) SWEEP_MIN_VERDICT_AGREEMENT="${2:?missing value for --sweep-min-verdict-agreement}"; shift 2 ;;
         --runner-python) RUNNER_PYTHON="${2:?missing value for --runner-python}"; shift 2 ;;
         --cli-python) CLI_PYTHON="${2:?missing value for --cli-python}"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
@@ -865,7 +868,7 @@ run_phase_b() {
         fi
         local sweep_queue="${WORK_DIR}/checks/finemath_checked_check.jsonl"
         local sweep_budget_kv=""
-        local sweep_extra=(--num-gpus "$NUM_GPUS")
+        local sweep_extra=(--num-gpus "$NUM_GPUS" --min-verdict-agreement "$SWEEP_MIN_VERDICT_AGREEMENT")
         if [[ "$PT_THINKING_BUDGET" -gt 0 && "$resolved_budget_mode" != "off" && -f "${WORK_DIR}/checks/finemath_checked_check_think_true.jsonl" ]]; then
             local use_capped_sweep="0"
             if [[ "$PREFER_PT_CAPPED_THINKING" -eq 1 ]]; then

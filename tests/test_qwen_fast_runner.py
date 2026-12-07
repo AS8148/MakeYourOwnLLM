@@ -4642,7 +4642,7 @@ class LiveQwen4CompatTests(unittest.TestCase):
         from scripts.data_audit.qwen_finemath_complement_check import FINEMATH_COMPLEMENT_RUBRIC
         from scripts.data_audit import qwen_h100_benchmark as bench
 
-        self.assertIn("refuted", FINEMATH_RUBRIC.lower())
+        self.assertIn("refutation", FINEMATH_RUBRIC.lower())
         self.assertIn("erratum", FINEMATH_RUBRIC.lower())
         self.assertIn("refuted", FINEMATH_COMPLEMENT_RUBRIC.lower())
         self.assertIn("errata", FINEMATH_COMPLEMENT_RUBRIC.lower())
@@ -4656,9 +4656,11 @@ class LiveQwen4CompatTests(unittest.TestCase):
             "--revision", REVISION,
             "--endpoint", "http://127.0.0.1:8000",
             "--thinking-budget-mode", "native",
+            "--min-verdict-agreement", "0.95",
             "--sweep", "c32:concurrency=32,kv=auto,mtp=3,structured=0,local_tok=1,thinking_budget=128",
         ])
         self.assertEqual(ns.thinking_budget_mode, "native")
+        self.assertAlmostEqual(ns.min_verdict_agreement, 0.95)
         pts = [bench.parse_sweep_spec(s, ["http://127.0.0.1:8000"]) for s in ns.sweep]
         self.assertEqual(pts[0].thinking_budget, 128)
 
