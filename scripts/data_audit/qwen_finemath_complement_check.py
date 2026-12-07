@@ -66,6 +66,7 @@ FINEMATH_COMPLEMENT_RUBRIC = (
     'numeric arithmetic as answers_asked_question:"na", reasoning_valid:"valid", educational_substance:"high".\n'
     "REJECT non-English text, stripped-equation/blank-formula shells, spun/fake-author SEO farms, "
     "unanswered/dead-link forum stubs, custom essay mills, wrong-math/wrong-quantity explanations, "
+    "refuted/flagged-as-incorrect forum solutions or errata, "
     'and off-topic blogs as reasoning_valid:"flawed" or educational_substance:"low".\n'
     "Judge: answers_asked_question (yes|no|na for textbook/proof), "
     "reasoning_valid (valid|flawed|unclear), "

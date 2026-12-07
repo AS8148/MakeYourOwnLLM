@@ -1566,6 +1566,7 @@ def run_sweep_point(
     thinking_kwarg_mode: str = "auto",
     reasoning_effort_true: str = fast_runner.DEFAULT_REASONING_EFFORT_TRUE,
     reasoning_effort_false: str = fast_runner.DEFAULT_REASONING_EFFORT_FALSE,
+    thinking_budget_mode: str = "native",
     allow_model_dir_root: bool = False,
 ) -> dict[str, Any]:
     """Execute one sweep point via qwen_fast_runner and return telemetry + parsed replies + check report."""
@@ -1601,7 +1602,7 @@ def run_sweep_point(
         max_model_len=None,
         structured_json=point.structured_json,
         thinking_budget=point.thinking_budget,
-        thinking_budget_mode="native",
+        thinking_budget_mode=thinking_budget_mode,
         skip_thinking_budget_probe=False,
         max_retries=fast_runner.DEFAULT_MAX_RETRIES,
         progress_interval_seconds=0.0,
@@ -1662,6 +1663,7 @@ def run_micro_benchmark(
     thinking_kwarg_mode: str = "auto",
     reasoning_effort_true: str = fast_runner.DEFAULT_REASONING_EFFORT_TRUE,
     reasoning_effort_false: str = fast_runner.DEFAULT_REASONING_EFFORT_FALSE,
+    thinking_budget_mode: str = "native",
     allow_model_dir_root: bool = False,
 ) -> dict[str, Any]:
     """Run all sweep points for a check queue, verify 100% parity vs baseline, and project 469,225 calls."""
@@ -1702,6 +1704,7 @@ def run_micro_benchmark(
                 thinking_kwarg_mode=thinking_kwarg_mode,
                 reasoning_effort_true=reasoning_effort_true,
                 reasoning_effort_false=reasoning_effort_false,
+                thinking_budget_mode=thinking_budget_mode,
                 allow_model_dir_root=allow_model_dir_root,
             )
             for idx, pt in enumerate(sweep_points)
@@ -1895,6 +1898,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sweep.add_argument("--reasoning-effort-true", type=str, default=fast_runner.DEFAULT_REASONING_EFFORT_TRUE)
     p_sweep.add_argument("--reasoning-effort-false", type=str, default=fast_runner.DEFAULT_REASONING_EFFORT_FALSE)
+    p_sweep.add_argument(
+        "--thinking-budget-mode",
+        choices=("native", "vllm-xargs", "sglang-custom"),
+        default="native",
+    )
     p_sweep.add_argument("--allow-model-dir-root", action="store_true")
     p_sweep.add_argument("--work-dir", type=Path)
     p_sweep.add_argument("--out", type=Path, help="Write structured JSON report to this path")
@@ -2027,6 +2035,7 @@ def main(argv: list[str] | None = None) -> int:
                 thinking_kwarg_mode=str(args.thinking_kwarg_mode),
                 reasoning_effort_true=str(args.reasoning_effort_true),
                 reasoning_effort_false=str(args.reasoning_effort_false),
+                thinking_budget_mode=str(args.thinking_budget_mode),
                 allow_model_dir_root=bool(args.allow_model_dir_root),
             )
         elif args.command == "sft-ab-gate":

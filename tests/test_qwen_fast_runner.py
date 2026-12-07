@@ -4637,6 +4637,31 @@ class LiveQwen4CompatTests(unittest.TestCase):
         self.assertEqual(summary["unusable"], 0)
         self.assertEqual(observed_include_reasoning, [True])
 
+    def test_finemath_rubrics_cover_refutations_and_sweep_budget_mode(self) -> None:
+        from scripts.data_audit.qwen_finemath_check import FINEMATH_RUBRIC
+        from scripts.data_audit.qwen_finemath_complement_check import FINEMATH_COMPLEMENT_RUBRIC
+        from scripts.data_audit import qwen_h100_benchmark as bench
+
+        self.assertIn("refuted", FINEMATH_RUBRIC.lower())
+        self.assertIn("erratum", FINEMATH_RUBRIC.lower())
+        self.assertIn("refuted", FINEMATH_COMPLEMENT_RUBRIC.lower())
+        self.assertIn("errata", FINEMATH_COMPLEMENT_RUBRIC.lower())
+
+        p = bench.build_parser()
+        ns = p.parse_args([
+            "sweep",
+            "--lane", "finemath_audit",
+            "--queue", str(self.root / "q.jsonl"),
+            "--checkpoint", CHECKPOINT,
+            "--revision", REVISION,
+            "--endpoint", "http://127.0.0.1:8000",
+            "--thinking-budget-mode", "native",
+            "--sweep", "c32:concurrency=32,kv=auto,mtp=3,structured=0,local_tok=1,thinking_budget=128",
+        ])
+        self.assertEqual(ns.thinking_budget_mode, "native")
+        pts = [bench.parse_sweep_spec(s, ["http://127.0.0.1:8000"]) for s in ns.sweep]
+        self.assertEqual(pts[0].thinking_budget, 128)
+
 
 if __name__ == "__main__":
     unittest.main()

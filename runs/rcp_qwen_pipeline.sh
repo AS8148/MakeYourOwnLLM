@@ -863,7 +863,42 @@ run_phase_b() {
         if [[ "$sweep_c2" -gt 1024 ]]; then
             sweep_c2=1024
         fi
+        local sweep_queue="${WORK_DIR}/checks/finemath_checked_check.jsonl"
+        local sweep_budget_kv=""
         local sweep_extra=(--num-gpus "$NUM_GPUS")
+        if [[ "$PT_THINKING_BUDGET" -gt 0 && "$resolved_budget_mode" != "off" && -f "${WORK_DIR}/checks/finemath_checked_check_think_true.jsonl" ]]; then
+            local use_capped_sweep="0"
+            if [[ "$PREFER_PT_CAPPED_THINKING" -eq 1 ]]; then
+                use_capped_sweep="1"
+            elif [[ -f "${WORK_DIR}/receipts/finemath_checked_check.jsonl" ]]; then
+                use_capped_sweep="$(
+                    "$RUNNER_PYTHON" - "${WORK_DIR}/receipts/finemath_checked_check.jsonl" <<'PY'
+import json, sys
+
+total = 0
+bad = 0
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        row = json.loads(line)
+        if row.get("event") != "complete":
+            continue
+        total += 1
+        if row.get("status") != "scored":
+            bad += 1
+print("1" if total > 0 and (bad / total) > 0.05 else "0")
+PY
+                )"
+            fi
+            if [[ "$use_capped_sweep" == "1" ]]; then
+                sweep_queue="${WORK_DIR}/checks/finemath_checked_check_think_true.jsonl"
+                sweep_budget_kv=",thinking_budget=${PT_THINKING_BUDGET}"
+                sweep_extra+=(--thinking-budget-mode "$resolved_budget_mode")
+                log "Stage B2 sweeping capped-thinking arm (${sweep_queue}, thinking_budget=${PT_THINKING_BUDGET}, mode=${resolved_budget_mode})"
+            fi
+        fi
         if [[ "$TRUST_REMOTE_CODE" -eq 1 ]]; then
             sweep_extra+=(--trust-remote-code)
         fi
@@ -882,14 +917,14 @@ run_phase_b() {
         fi
         CUDA_VISIBLE_DEVICES="" "$CLI_PYTHON" -m scripts.data_audit.qwen_h100_benchmark sweep \
             --lane finemath_audit \
-            --queue "${WORK_DIR}/checks/finemath_checked_check.jsonl" \
+            --queue "$sweep_queue" \
             --benchmark "${WORK_DIR}/checks/finemath_checked_check.json" \
             --checkpoint "$CHECKPOINT" --revision "$REVISION" \
             --endpoint "http://${HOST}:${PORT}" \
             --snapshot-config "${SNAPSHOT_DIR}/config.json" \
             "${sweep_extra[@]}" \
-            --sweep "c${sweep_c1}:concurrency=${sweep_c1},kv=auto,mtp=${eff_mtp},structured=0,local_tok=1" \
-            --sweep "c${sweep_c2}:concurrency=${sweep_c2},kv=auto,mtp=${eff_mtp},structured=0,local_tok=1" \
+            --sweep "c${sweep_c1}:concurrency=${sweep_c1},kv=auto,mtp=${eff_mtp},structured=0,local_tok=1${sweep_budget_kv}" \
+            --sweep "c${sweep_c2}:concurrency=${sweep_c2},kv=auto,mtp=${eff_mtp},structured=0,local_tok=1${sweep_budget_kv}" \
             --out "${WORK_DIR}/reports/hopper_finemath_sweep.json"
         atomic_write_sentinel "${WORK_DIR}/sentinels/b2_hopper_sweep.done" "ok"
     fi
