@@ -201,9 +201,15 @@ if [[ "$THINKING_BUDGET_LP" -eq 1 && -n "$DFLASH2_MODEL" ]]; then
     exit 2
 fi
 
-# Capture `vllm serve --help` ONCE when DRY_RUN=0 (SIGPIPE-safe under `set -o pipefail`).
+# Capture `vllm serve --help` (and `--help=all` on newer grouped vLLM CLIs) ONCE when DRY_RUN=0.
 if [[ "$ENGINE" == "vllm" && "$DRY_RUN" -eq 0 ]] && command -v vllm >/dev/null 2>&1; then
     VLLM_HELP_TEXT="$(vllm serve --help 2>&1 || true)"
+    if [[ "$VLLM_HELP_TEXT" == *"--help=all"* ]]; then
+        VLLM_HELP_ALL="$(vllm serve --help=all 2>&1 || true)"
+        if [[ -n "$VLLM_HELP_ALL" ]]; then
+            VLLM_HELP_TEXT="$VLLM_HELP_ALL"
+        fi
+    fi
     VLLM_HELP_CAPTURED=1
 fi
 

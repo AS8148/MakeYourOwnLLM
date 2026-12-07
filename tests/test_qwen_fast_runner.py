@@ -4540,6 +4540,103 @@ class LiveQwen4CompatTests(unittest.TestCase):
         self.assertNotIn("language_model_only", captured_llm_kwargs)
         self.assertEqual(captured_llm_kwargs.get("limit_mm_per_prompt"), {"image": 0, "video": 0})
 
+    def test_vllm_grouped_help_all_discovery_and_include_reasoning_preserved(self) -> None:
+        # 1. Grouped vLLM `--help` advertising `--help=all` must fetch `--help=all` in qwen_h100_serve.sh.
+        fake_bin = self.root / "fake_bin_help_all"
+        fake_bin.mkdir()
+        (fake_bin / "vllm").write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if len(sys.argv) >= 3 and sys.argv[1] == 'serve' and sys.argv[2] == '--help':\n"
+            "    print('Config Groups:\\n  Use `--help=all` to show all available flags at once.')\n"
+            "    sys.exit(0)\n"
+            "if len(sys.argv) >= 3 and sys.argv[1] == 'serve' and sys.argv[2] == '--help=all':\n"
+            "    print('  --language-model-only\\n  --engram-config JSON\\n  --attention-config JSON\\n"
+            "  --disable-flashinfer-autotune\\n  --reasoning-config JSON')\n"
+            "    sys.exit(0)\n"
+            "print('EXEC_VLLM:', ' '.join(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "vllm").chmod(0o755)
+        model_dir = self.root / "qwen4_fp8"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"quantization_config": {"quant_method": "fp8"}}), encoding="utf-8"
+        )
+        (model_dir / "encoding_qwen4.py").write_text("reasoning_effort = 'off'\n", encoding="utf-8")
+        env_clean = {
+            k: v for k, v in os.environ.items()
+            if k not in ("CUDA_VISIBLE_DEVICES", "VLLM_BATCH_INVARIANT")
+        }
+        env_clean["PATH"] = f"{fake_bin}:{env_clean.get('PATH', '')}"
+        res = subprocess.run(
+            [
+                "bash", str(SERVE_SCRIPT),
+                "--allow-non-snapshot-dir", "--snapshot-dir", str(model_dir),
+                "--dp-size", "1", "--skip-preflight", "--reasoning-config", "auto",
+            ],
+            env=env_clean,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--language-model-only", res.stdout)
+        self.assertIn("--engram-config", res.stdout)
+        self.assertIn("--attention-config.indexer_kv_dtype fp8", res.stdout)
+        self.assertIn("--disable-flashinfer-autotune", res.stdout)
+        self.assertIn("--reasoning-config", res.stdout)
+
+        # 2. qwen_fast_runner keeps include_reasoning=True even on enable_thinking=False cases
+        # so Day-0 Qwen4 vLLM preserves choice["token_ids"] alongside reasoning_tokens=0.
+        observed_include_reasoning: list[bool] = []
+        queue_path = self.root / "off_inc.jsonl"
+        receipt_path = self.root / "off_inc.receipt.jsonl"
+        q_raw = json.dumps(make_row("c-off", "P1", enable_thinking=False, completion_cap=64), sort_keys=True) + "\n"
+        queue_path.write_text(q_raw, encoding="utf-8")
+        q_sha = sha256(q_raw.encode("utf-8")).hexdigest()
+
+        def tok_check(_idx: int, _body: dict) -> dict:
+            return {"tokens": [1, 2, 3, 4], "count": 4, "max_model_len": 4096}
+
+        def gen_check(_idx: int, req: dict) -> dict:
+            observed_include_reasoning.append(bool(req.get("include_reasoning")))
+            return make_reply(
+                req["request_id"],
+                TINY_REPLY,
+                prompt=[1, 2, 3, 4],
+                completion=10,
+                reasoning=0,
+            )
+
+        with mock_vllm_servers(
+            1,
+            snapshot_root=str(model_dir),
+            tokenize=tok_check,
+            generate=gen_check,
+            advertise_max_model_len=4096,
+        ) as (endpoints, _obs, _srvs):
+            ns = runner.build_parser().parse_args([
+                "--queue", str(queue_path),
+                "--queue-sha256", q_sha,
+                "--receipt", str(receipt_path),
+                "--checkpoint", CHECKPOINT,
+                "--revision", REVISION,
+                "--endpoint", endpoints[0],
+                "--allow-model-dir-root",
+                "--thinking-kwarg-mode", "reasoning_effort",
+                "--reasoning-effort-false", "off",
+                "--max-prompt-tokens", "512",
+                "--max-completion-tokens", "128",
+                "--wall-seconds", "30",
+                "--request-timeout-seconds", "5",
+                "--require-complete",
+            ])
+            summary = runner.run(ns)
+        self.assertEqual(summary["scored"], 1)
+        self.assertEqual(summary["unusable"], 0)
+        self.assertEqual(observed_include_reasoning, [True])
+
 
 if __name__ == "__main__":
     unittest.main()

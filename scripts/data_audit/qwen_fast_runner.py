@@ -2233,7 +2233,10 @@ def _generate_one(
         "max_completion_tokens": case.max_completion_tokens,
         "truncate_prompt_tokens": len(tokens),
         "return_token_ids": True,
-        "include_reasoning": case.enable_thinking,
+        # Keep include_reasoning=True even when enable_thinking=False: Day-0 Qwen4 vLLM
+        # (0.1.dev26393+) drops choice["token_ids"]=None when include_reasoning=False, which
+        # fails strict audit usage validation even though reasoning_tokens=0 and reasoning=None.
+        "include_reasoning": True,
         "request_id": identity["request_id"],
     }
     if structured_json:

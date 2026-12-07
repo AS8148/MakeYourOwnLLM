@@ -693,6 +693,13 @@ run_phase_b() {
         if [[ "$ENGINE" == "vllm" ]] && command -v vllm >/dev/null 2>&1; then
             local vllm_help_probe=""
             vllm_help_probe="$(vllm serve --help 2>&1 || true)"
+            if [[ "$vllm_help_probe" == *"--help=all"* ]]; then
+                local vllm_help_all=""
+                vllm_help_all="$(vllm serve --help=all 2>&1 || true)"
+                if [[ -n "$vllm_help_all" ]]; then
+                    vllm_help_probe="$vllm_help_all"
+                fi
+            fi
             if [[ "$vllm_help_probe" == *"--reasoning-config"* ]]; then
                 resolved_budget_mode="native"
             else
