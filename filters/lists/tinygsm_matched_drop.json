@@ -1,0 +1,248 @@
+{
+  "seed": 42,
+  "groups": "operations of the program (or not linear), category of its run",
+  "counts_from": "the verdicts No of the model per group (lists/tinygsm_qwen_no.txt.gz)",
+  "dropped": 179995,
+  "counts": {
+    "00 operations, number": {
+      "problems": 1886,
+      "dropped": 663
+    },
+    "01 operations, number": {
+      "problems": 102136,
+      "dropped": 10235
+    },
+    "02 operations, number": {
+      "problems": 139466,
+      "dropped": 25805
+    },
+    "03 operations, number": {
+      "problems": 121678,
+      "dropped": 30090
+    },
+    "04 operations, number": {
+      "problems": 70947,
+      "dropped": 23985
+    },
+    "05 operations, number": {
+      "problems": 49813,
+      "dropped": 17353
+    },
+    "06 operations, number": {
+      "problems": 26461,
+      "dropped": 10889
+    },
+    "07 operations, number": {
+      "problems": 16822,
+      "dropped": 6633
+    },
+    "08 operations, number": {
+      "problems": 8643,
+      "dropped": 3924
+    },
+    "09 operations, number": {
+      "problems": 4908,
+      "dropped": 2237
+    },
+    "10 operations, number": {
+      "problems": 2484,
+      "dropped": 1335
+    },
+    "102 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "11 operations, number": {
+      "problems": 1776,
+      "dropped": 859
+    },
+    "12 operations, number": {
+      "problems": 900,
+      "dropped": 452
+    },
+    "13 operations, number": {
+      "problems": 651,
+      "dropped": 318
+    },
+    "137 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "14 operations, number": {
+      "problems": 397,
+      "dropped": 191
+    },
+    "15 operations, number": {
+      "problems": 281,
+      "dropped": 128
+    },
+    "16 operations, number": {
+      "problems": 130,
+      "dropped": 71
+    },
+    "17 operations, number": {
+      "problems": 162,
+      "dropped": 70
+    },
+    "18 operations, number": {
+      "problems": 94,
+      "dropped": 46
+    },
+    "19 operations, number": {
+      "problems": 87,
+      "dropped": 38
+    },
+    "20 operations, number": {
+      "problems": 62,
+      "dropped": 27
+    },
+    "21 operations, number": {
+      "problems": 38,
+      "dropped": 28
+    },
+    "22 operations, number": {
+      "problems": 27,
+      "dropped": 11
+    },
+    "23 operations, number": {
+      "problems": 26,
+      "dropped": 13
+    },
+    "24 operations, number": {
+      "problems": 18,
+      "dropped": 9
+    },
+    "25 operations, number": {
+      "problems": 9,
+      "dropped": 5
+    },
+    "26 operations, number": {
+      "problems": 18,
+      "dropped": 7
+    },
+    "27 operations, number": {
+      "problems": 6,
+      "dropped": 4
+    },
+    "28 operations, number": {
+      "problems": 8,
+      "dropped": 6
+    },
+    "29 operations, number": {
+      "problems": 9,
+      "dropped": 5
+    },
+    "30 operations, number": {
+      "problems": 5,
+      "dropped": 3
+    },
+    "31 operations, number": {
+      "problems": 8,
+      "dropped": 2
+    },
+    "32 operations, number": {
+      "problems": 7,
+      "dropped": 6
+    },
+    "33 operations, number": {
+      "problems": 4,
+      "dropped": 2
+    },
+    "34 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "35 operations, number": {
+      "problems": 5,
+      "dropped": 4
+    },
+    "36 operations, number": {
+      "problems": 4,
+      "dropped": 4
+    },
+    "37 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "38 operations, number": {
+      "problems": 2,
+      "dropped": 0
+    },
+    "39 operations, number": {
+      "problems": 2,
+      "dropped": 2
+    },
+    "41 operations, number": {
+      "problems": 2,
+      "dropped": 1
+    },
+    "42 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "43 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "45 operations, number": {
+      "problems": 2,
+      "dropped": 1
+    },
+    "47 operations, number": {
+      "problems": 2,
+      "dropped": 0
+    },
+    "51 operations, number": {
+      "problems": 1,
+      "dropped": 0
+    },
+    "54 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "58 operations, number": {
+      "problems": 4,
+      "dropped": 0
+    },
+    "61 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "62 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "65 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "69 operations, number": {
+      "problems": 2,
+      "dropped": 2
+    },
+    "76 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "81 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "96 operations, number": {
+      "problems": 1,
+      "dropped": 1
+    },
+    "not linear, error": {
+      "problems": 44,
+      "dropped": 42
+    },
+    "not linear, not a number": {
+      "problems": 24234,
+      "dropped": 10577
+    },
+    "not linear, number": {
+      "problems": 99582,
+      "dropped": 33899
+    }
+  }
+}

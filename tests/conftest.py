@@ -70,8 +70,9 @@ def write_source(name, train, val):
 
 class FakeJudge:
     """
-    Says Yes to a number that the problem asks for, No to a program that fails, and no verdict to
-    a program that returns None, which the second call then judges No. With
+    Says Yes to a number that the problem asks for, No to a program that fails or returns a
+    negative count, and no verdict to a program that returns None, which the second call then
+    judges No. With
     `first_calls_before_interruption`, it raises Interrupted, as a job stopped in the middle.
     """
 
@@ -103,6 +104,8 @@ class FakeJudge:
         """The text of a first reply: reasoning, the end of the reasoning, then the answer."""
         if "fails with" in question:
             return "It divides by zero.</think>**Verdict: No**"
+        if "returns: -" in question:
+            return "A count cannot be negative.</think>Verdict: No"
         if "returns: None" in question:
             return "It prints.</think>I cannot tell."
         return "It matches.</think>The answer is right.\nVerdict: Yes"
@@ -127,6 +130,14 @@ def qwen_problems():
         "def solution():\n    return 12 + 5",
     )
     right = tinygsm_conversation(PROBLEM, RIGHT_PROGRAM)
+    # One group of length and run (one operation, a number) with 13 problems and 4 "No"
+    pens = [
+        tinygsm_conversation(
+            f"Mia has {n} pens and gives away 5 of them. How many pens does she have left?",
+            f"def solution():\n    return {n} - 5",
+        )
+        for n in range(1, 13)
+    ]
     return SimpleNamespace(
         problem=PROBLEM,
         right_program=RIGHT_PROGRAM,
@@ -134,6 +145,7 @@ def qwen_problems():
         wrong=[divides_by_zero, prints],
         tinygsm_train=[right, divides_by_zero, prints],
         tinygsm_val=[in_val],
+        pens=pens,
         gsm8k=gsm8k_conversation(),
         conversation=tinygsm_conversation,
         pipeline_document=pipeline_document,
@@ -145,6 +157,16 @@ def qwen_sources(tmp_path, monkeypatch, qwen_problems):
     """The built sources tinygsm_train and gsm8k_train; returns the output folder of the steps."""
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path / "base"))
     write_source("tinygsm_train", qwen_problems.tinygsm_train, qwen_problems.tinygsm_val)
+    write_source("gsm8k_train", [qwen_problems.gsm8k], [])
+    return tmp_path / "base" / "tinygsm_qwen"
+
+
+@pytest.fixture
+def qwen_matched_sources(tmp_path, monkeypatch, qwen_problems):
+    """As qwen_sources, with the 12 pens problems in tinygsm_train too."""
+    monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path / "base"))
+    train = qwen_problems.tinygsm_train + qwen_problems.pens
+    write_source("tinygsm_train", train, qwen_problems.tinygsm_val)
     write_source("gsm8k_train", [qwen_problems.gsm8k], [])
     return tmp_path / "base" / "tinygsm_qwen"
 

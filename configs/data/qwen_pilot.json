@@ -1,0 +1,7 @@
+{
+  "comment": "TinyGSM problems that an open-weight model did not judge wrong (filters/tinygsm.py, keep_agree) and their control at equal length (keep_matched); lists and data_flops written by scripts/review_tinygsm_qwen.py write-list. Build with: python -m scripts.prepare_data --config configs/data/qwen_pilot.json",
+  "sft": {
+    "tinygsm_agree": {"registry": "tinygsm", "filter": "filters.tinygsm:keep_agree", "data_flops": 3.77517697e+18, "notes": "Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920: 2 x 5e+09 active parameters x 377,517,697 tokens"},
+    "tinygsm_matched": {"registry": "tinygsm", "filter": "filters.tinygsm:keep_matched", "data_flops": 3.77517697e+18, "notes": "control of tinygsm_agree at equal length: in each group of operations and run, as many problems drawn at random (seed 42) as the model judged No there; counts per group from the labels of Qwen/Qwen4-35B-A3B@849378c8db0d4537b7c6731738147378729d8920: 2 x 5e+09 active parameters x 377,517,697 tokens"}
+  }
+}

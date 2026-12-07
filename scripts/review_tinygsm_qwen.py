@@ -1,7 +1,7 @@
 """
 Review the labels of scripts/label_tinygsm_qwen.py: count them, write the list of the TinyGSM
-problems judged "No" that the filter keep_agree of filters/tinygsm.py drops, and prepare the blind
-hand check of a sample by a person.
+problems judged "No" that the filter keep_agree of filters/tinygsm.py drops and the list of its
+control at equal length (keep_matched), and prepare the blind hand check of a sample by a person.
 
     python -m scripts.review_tinygsm_qwen summarize
     python -m scripts.review_tinygsm_qwen write-list --image-digest sha256:<image digest>
@@ -17,8 +17,13 @@ $NANOCHAT_BASE_DIR/tinygsm_qwen) and the built source (--source, default tinygsm
 - write-list: in the repository (--repo, default this checkout),
   filters/lists/tinygsm_qwen_no.txt.gz (the keys of the "No", sorted), its record
   filters/lists/tinygsm_qwen_no.json (model, revision, image digest, question, settings, counts,
-  tokens, data_flops) and configs/data/qwen_pilot.json, the data config of tinygsm_agree with
-  those data_flops;
+  tokens, data_flops), the control filters/lists/tinygsm_matched_drop.txt.gz with its record
+  (seed, counts per group), and configs/data/qwen_pilot.json, the data config of tinygsm_agree and
+  tinygsm_matched with those data_flops. The control drops, in each group of problems with the
+  same operations of the program (linear_operations, or "not linear") and the same category of its
+  run, as many problems as the model judged "No" there, drawn at random with --matched-seed among
+  all the problems of the group: the two sources keep as many problems, of the same length and
+  run, and differ only in who chose them;
 - hand-check: a blind sample of "No" and "Yes" with a fixed seed, as hand-check-items.txt for the
   person (problem, program and run, numbered, without the verdict) and hand-check-answers.json
   apart; hand-check-count counts the person's judgments by verdict of the model.
@@ -31,7 +36,12 @@ import os
 import random
 from collections import Counter
 
-from filters.tinygsm import JUDGED_WRONG_LIST, assistant_program, linear_operations
+from filters.tinygsm import (
+    JUDGED_WRONG_LIST,
+    MATCHED_DROP_LIST,
+    assistant_program,
+    linear_operations,
+)
 from scripts.label_tinygsm_qwen import (
     QUESTION,
     REFERENCE_LINE,
@@ -53,7 +63,8 @@ REPOSITORY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_CONFIG = os.path.join("configs", "data", "qwen_pilot.json")
 DATA_CONFIG_COMMENT = (
     "TinyGSM problems that an open-weight model did not judge wrong (filters/tinygsm.py, "
-    "keep_agree; list and data_flops written by scripts/review_tinygsm_qwen.py write-list). "
+    "keep_agree) and their control at equal length (keep_matched); lists and data_flops written "
+    "by scripts/review_tinygsm_qwen.py write-list. "
     "Build with: python -m scripts.prepare_data --config configs/data/qwen_pilot.json"
 )
 # What a person may answer about an item of the hand check.
@@ -123,12 +134,11 @@ def token_counts(labels_by_step):
     return tokens
 
 
-def summarize(out, source, active_parameters):
-    """The counts of all the labels in `out`, also written to summary.json."""
+def summarize(out, operations, active_parameters):
+    """The counts of all the labels in `out` (operations: of operations_groups), in summary.json."""
     labels = read_part_records(out, "labels")
     calibration = read_records(jsonl_path(out, "labels", "calibration"))
     repeat = read_records(jsonl_path(out, "labels", "repeat"))
-    operations = operations_groups(source)
     tokens = token_counts({"labels": labels, "calibration": calibration, "repeat": repeat})
     summary = {
         "verdicts": verdict_counts(labels),
@@ -151,7 +161,8 @@ def summarize(out, source, active_parameters):
 
 def summarize_command(args):
     """Print the counts of the labels."""
-    print(json.dumps(summarize(args.out, args.source, args.active_parameters), indent=2))
+    summary = summarize(args.out, operations_groups(args.source), args.active_parameters)
+    print(json.dumps(summary, indent=2))
 
 
 def write_key_list(path, keys):
@@ -164,36 +175,45 @@ def write_key_list(path, keys):
         f.write("".join(f"{key}\n" for key in keys).encode("utf-8"))
 
 
-def write_data_config(path, data_flops, notes):
-    """Write the data config of the source tinygsm_agree, one line per source as math_code.json."""
-    spec = {
-        "registry": "tinygsm",
-        "filter": "filters.tinygsm:keep_agree",
-        "data_flops": data_flops,
-        "notes": notes,
-    }
-    lines = [
-        "{",
-        f'  "comment": {json.dumps(DATA_CONFIG_COMMENT)},',
-        '  "sft": {',
-        f'    "tinygsm_agree": {json.dumps(spec)}',
-        "  }",
-        "}",
-    ]
+def write_data_config(path, sources):
+    """Write the data config of the SFT sources {alias: spec}, one line per source."""
+    lines = ["{", f'  "comment": {json.dumps(DATA_CONFIG_COMMENT)},', '  "sft": {']
+    specs = [f"    {json.dumps(alias)}: {json.dumps(spec)}" for alias, spec in sources.items()]
+    lines += [",\n".join(specs), "  }", "}"]
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         f.write("\n".join(lines) + "\n")
 
 
-def write_list_command(args):
+def write_json(path, record):
+    """Write a record as indented JSON."""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(record, f, indent=2)
+        f.write("\n")
+
+
+def matched_drop_keys(labels, operations, seed):
     """
-    Write into the repository the sorted keys of the "No", the record of the selection next to
-    them, and the data config of tinygsm_agree with the data_flops of the selection.
+    (keys, counts) of the control at equal length: in each group of operations and run category,
+    as many keys drawn at random as the model judged "No" there, among all the keys of the group,
+    whatever their verdict. Groups and keys are sorted before the draws, so a seed always gives
+    the same keys; counts is {group: {"problems", "dropped"}}.
     """
-    summary = summarize(args.out, args.source, args.active_parameters)
-    with open(os.path.join(args.out, "settings.json"), encoding="utf-8") as f:
-        settings = json.load(f)
-    labels = read_part_records(args.out, "labels")
+    groups = {}
+    for label in labels:
+        groups.setdefault(f"{operations[label['key']]}, {label['outcome']}", []).append(label)
+    rng = random.Random(seed)
+    keys, counts = [], {}
+    for group in sorted(groups):
+        members = groups[group]
+        dropped = sum(label["verdict"] == "No" for label in members)
+        keys += rng.sample(sorted(label["key"] for label in members), dropped)
+        counts[group] = {"problems": len(members), "dropped": dropped}
+    return sorted(keys), counts
+
+
+def write_model_list(args, labels, summary, settings):
+    """Write the sorted keys of the "No" and the record of the selection."""
     keys = sorted(label["key"] for label in labels if label["verdict"] == "No")
     list_path = os.path.join(args.repo, "filters", JUDGED_WRONG_LIST)
     write_key_list(list_path, keys)
@@ -208,15 +228,68 @@ def write_list_command(args):
         "tokens": summary["tokens"],
         "data_flops": summary["data_flops"],
     }
-    with open(list_path.removesuffix(".txt.gz") + ".json", "w", encoding="utf-8") as f:
-        json.dump(record, f, indent=2)
-        f.write("\n")
-    notes = (
+    write_json(list_path.removesuffix(".txt.gz") + ".json", record)
+    print(f"{len(keys):,} keys written to {list_path}")
+
+
+def write_matched_list(args, labels, operations):
+    """Write the keys that the control at equal length drops and its record."""
+    keys, counts = matched_drop_keys(labels, operations, args.matched_seed)
+    list_path = os.path.join(args.repo, "filters", MATCHED_DROP_LIST)
+    write_key_list(list_path, keys)
+    record = {
+        "seed": args.matched_seed,
+        "groups": "operations of the program (or not linear), category of its run",
+        "counts_from": f"the verdicts No of the model per group ({JUDGED_WRONG_LIST})",
+        "dropped": len(keys),
+        "counts": counts,
+    }
+    write_json(list_path.removesuffix(".txt.gz") + ".json", record)
+    print(f"{len(keys):,} keys written to {list_path}")
+
+
+def data_sources(args, settings, summary):
+    """
+    The specs of tinygsm_agree and tinygsm_matched. Both declare the data_flops of the selection:
+    the control draws its counts per group from the same labels.
+    """
+    model = (
         f"{args.model_id}@{settings['revision']}: {FLOPS_PER_PARAMETER_TOKEN} x "
         f"{args.active_parameters:g} active parameters x {summary['tokens']['total']:,} tokens"
     )
-    write_data_config(os.path.join(args.repo, DATA_CONFIG), summary["data_flops"], notes)
-    print(f"{len(keys):,} keys written to {list_path}")
+    matched = (
+        "control of tinygsm_agree at equal length: in each group of operations and run, as many "
+        f"problems drawn at random (seed {args.matched_seed}) as the model judged No there; "
+        f"counts per group from the labels of {model}"
+    )
+    filters = {
+        "tinygsm_agree": ("filters.tinygsm:keep_agree", model),
+        "tinygsm_matched": ("filters.tinygsm:keep_matched", matched),
+    }
+    specs = {}
+    for alias, (name, notes) in filters.items():
+        specs[alias] = {
+            "registry": "tinygsm",
+            "filter": name,
+            "data_flops": summary["data_flops"],
+            "notes": notes,
+        }
+    return specs
+
+
+def write_list_command(args):
+    """
+    Write into the repository the list of the model and the list of its control, with their
+    records, and the data config of tinygsm_agree and tinygsm_matched.
+    """
+    operations = operations_groups(args.source)
+    summary = summarize(args.out, operations, args.active_parameters)
+    with open(os.path.join(args.out, "settings.json"), encoding="utf-8") as f:
+        settings = json.load(f)
+    labels = read_part_records(args.out, "labels")
+    write_model_list(args, labels, summary, settings)
+    write_matched_list(args, labels, operations)
+    write_data_config(os.path.join(args.repo, DATA_CONFIG), data_sources(args, settings, summary))
 
 
 # -----------------------------------------------------------------------------
@@ -289,6 +362,7 @@ def build_parser():
     write_list.add_argument("--image-digest", type=str, required=True, help="of the vLLM image")
     write_list.add_argument("--model-id", type=str, default="Qwen/Qwen4-35B-A3B", help="hub id")
     write_list.add_argument("--repo", type=str, default=REPOSITORY_ROOT, help="repository root")
+    write_list.add_argument("--matched-seed", type=int, default=42, help="of the control draws")
     hand_check = steps.add_parser("hand-check", parents=[common], help="sample for a person")
     hand_check.add_argument("--items-per-verdict", type=int, default=25, help="No and Yes items")
     hand_check.add_argument("--seed", type=int, default=42, help="of the sample and its order")

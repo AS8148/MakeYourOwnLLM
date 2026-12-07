@@ -1,0 +1,493 @@
+{
+  "model": "Qwen/Qwen4-35B-A3B",
+  "revision": "849378c8db0d4537b7c6731738147378729d8920",
+  "image_digest": "sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae",
+  "question": "Here is a grade-school math problem and {work} written to solve it.\n\nProblem:\n{problem}\n\n{label}:\n{text}\n\n{result_line}\n\nIs this the correct answer to the problem? Check the {noun} against the problem briefly.\nEnd your reply with exactly one line: \"Verdict: Yes\" or \"Verdict: No\".",
+  "calibration_line": "The solution's final answer is: {answer}",
+  "settings": {
+    "revision": "849378c8db0d4537b7c6731738147378729d8920",
+    "max_model_len": 4096,
+    "max_tokens": 512,
+    "reasoning_effort": "low",
+    "next_tokens": 20,
+    "temperature": 0.0
+  },
+  "counts": {
+    "verdicts": {
+      "total": 673866,
+      "Yes": 493871,
+      "No": 179995,
+      "none": 0,
+      "no_share": 0.267108000700436
+    },
+    "verdicts_by_outcome": {
+      "error": {
+        "total": 44,
+        "Yes": 2,
+        "No": 42,
+        "none": 0,
+        "no_share": 0.9545454545454546
+      },
+      "not a number": {
+        "total": 24234,
+        "Yes": 13657,
+        "No": 10577,
+        "none": 0,
+        "no_share": 0.4364529173887926
+      },
+      "number": {
+        "total": 649588,
+        "Yes": 480212,
+        "No": 169376,
+        "none": 0,
+        "no_share": 0.26074373295073183
+      }
+    },
+    "verdicts_by_operations": {
+      "00 operations": {
+        "total": 1886,
+        "Yes": 1223,
+        "No": 663,
+        "none": 0,
+        "no_share": 0.3515376458112407
+      },
+      "01 operations": {
+        "total": 102136,
+        "Yes": 91901,
+        "No": 10235,
+        "none": 0,
+        "no_share": 0.10020952455549463
+      },
+      "02 operations": {
+        "total": 139466,
+        "Yes": 113661,
+        "No": 25805,
+        "none": 0,
+        "no_share": 0.18502717508209887
+      },
+      "03 operations": {
+        "total": 121678,
+        "Yes": 91588,
+        "No": 30090,
+        "none": 0,
+        "no_share": 0.24729203307089204
+      },
+      "04 operations": {
+        "total": 70947,
+        "Yes": 46962,
+        "No": 23985,
+        "none": 0,
+        "no_share": 0.33806926297095014
+      },
+      "05 operations": {
+        "total": 49813,
+        "Yes": 32460,
+        "No": 17353,
+        "none": 0,
+        "no_share": 0.34836287716058056
+      },
+      "06 operations": {
+        "total": 26461,
+        "Yes": 15572,
+        "No": 10889,
+        "none": 0,
+        "no_share": 0.411511280752806
+      },
+      "07 operations": {
+        "total": 16822,
+        "Yes": 10189,
+        "No": 6633,
+        "none": 0,
+        "no_share": 0.3943050766852931
+      },
+      "08 operations": {
+        "total": 8643,
+        "Yes": 4719,
+        "No": 3924,
+        "none": 0,
+        "no_share": 0.45400902464422077
+      },
+      "09 operations": {
+        "total": 4908,
+        "Yes": 2671,
+        "No": 2237,
+        "none": 0,
+        "no_share": 0.45578647106764464
+      },
+      "10 operations": {
+        "total": 2484,
+        "Yes": 1149,
+        "No": 1335,
+        "none": 0,
+        "no_share": 0.5374396135265701
+      },
+      "102 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "11 operations": {
+        "total": 1776,
+        "Yes": 917,
+        "No": 859,
+        "none": 0,
+        "no_share": 0.48367117117117114
+      },
+      "12 operations": {
+        "total": 900,
+        "Yes": 448,
+        "No": 452,
+        "none": 0,
+        "no_share": 0.5022222222222222
+      },
+      "13 operations": {
+        "total": 651,
+        "Yes": 333,
+        "No": 318,
+        "none": 0,
+        "no_share": 0.48847926267281105
+      },
+      "137 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "14 operations": {
+        "total": 397,
+        "Yes": 206,
+        "No": 191,
+        "none": 0,
+        "no_share": 0.4811083123425693
+      },
+      "15 operations": {
+        "total": 281,
+        "Yes": 153,
+        "No": 128,
+        "none": 0,
+        "no_share": 0.4555160142348754
+      },
+      "16 operations": {
+        "total": 130,
+        "Yes": 59,
+        "No": 71,
+        "none": 0,
+        "no_share": 0.5461538461538461
+      },
+      "17 operations": {
+        "total": 162,
+        "Yes": 92,
+        "No": 70,
+        "none": 0,
+        "no_share": 0.43209876543209874
+      },
+      "18 operations": {
+        "total": 94,
+        "Yes": 48,
+        "No": 46,
+        "none": 0,
+        "no_share": 0.48936170212765956
+      },
+      "19 operations": {
+        "total": 87,
+        "Yes": 49,
+        "No": 38,
+        "none": 0,
+        "no_share": 0.4367816091954023
+      },
+      "20 operations": {
+        "total": 62,
+        "Yes": 35,
+        "No": 27,
+        "none": 0,
+        "no_share": 0.43548387096774194
+      },
+      "21 operations": {
+        "total": 38,
+        "Yes": 10,
+        "No": 28,
+        "none": 0,
+        "no_share": 0.7368421052631579
+      },
+      "22 operations": {
+        "total": 27,
+        "Yes": 16,
+        "No": 11,
+        "none": 0,
+        "no_share": 0.4074074074074074
+      },
+      "23 operations": {
+        "total": 26,
+        "Yes": 13,
+        "No": 13,
+        "none": 0,
+        "no_share": 0.5
+      },
+      "24 operations": {
+        "total": 18,
+        "Yes": 9,
+        "No": 9,
+        "none": 0,
+        "no_share": 0.5
+      },
+      "25 operations": {
+        "total": 9,
+        "Yes": 4,
+        "No": 5,
+        "none": 0,
+        "no_share": 0.5555555555555556
+      },
+      "26 operations": {
+        "total": 18,
+        "Yes": 11,
+        "No": 7,
+        "none": 0,
+        "no_share": 0.3888888888888889
+      },
+      "27 operations": {
+        "total": 6,
+        "Yes": 2,
+        "No": 4,
+        "none": 0,
+        "no_share": 0.6666666666666666
+      },
+      "28 operations": {
+        "total": 8,
+        "Yes": 2,
+        "No": 6,
+        "none": 0,
+        "no_share": 0.75
+      },
+      "29 operations": {
+        "total": 9,
+        "Yes": 4,
+        "No": 5,
+        "none": 0,
+        "no_share": 0.5555555555555556
+      },
+      "30 operations": {
+        "total": 5,
+        "Yes": 2,
+        "No": 3,
+        "none": 0,
+        "no_share": 0.6
+      },
+      "31 operations": {
+        "total": 8,
+        "Yes": 6,
+        "No": 2,
+        "none": 0,
+        "no_share": 0.25
+      },
+      "32 operations": {
+        "total": 7,
+        "Yes": 1,
+        "No": 6,
+        "none": 0,
+        "no_share": 0.8571428571428571
+      },
+      "33 operations": {
+        "total": 4,
+        "Yes": 2,
+        "No": 2,
+        "none": 0,
+        "no_share": 0.5
+      },
+      "34 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "35 operations": {
+        "total": 5,
+        "Yes": 1,
+        "No": 4,
+        "none": 0,
+        "no_share": 0.8
+      },
+      "36 operations": {
+        "total": 4,
+        "Yes": 0,
+        "No": 4,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "37 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "38 operations": {
+        "total": 2,
+        "Yes": 2,
+        "No": 0,
+        "none": 0,
+        "no_share": 0.0
+      },
+      "39 operations": {
+        "total": 2,
+        "Yes": 0,
+        "No": 2,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "41 operations": {
+        "total": 2,
+        "Yes": 1,
+        "No": 1,
+        "none": 0,
+        "no_share": 0.5
+      },
+      "42 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "43 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "45 operations": {
+        "total": 2,
+        "Yes": 1,
+        "No": 1,
+        "none": 0,
+        "no_share": 0.5
+      },
+      "47 operations": {
+        "total": 2,
+        "Yes": 2,
+        "No": 0,
+        "none": 0,
+        "no_share": 0.0
+      },
+      "51 operations": {
+        "total": 1,
+        "Yes": 1,
+        "No": 0,
+        "none": 0,
+        "no_share": 0.0
+      },
+      "54 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "58 operations": {
+        "total": 4,
+        "Yes": 4,
+        "No": 0,
+        "none": 0,
+        "no_share": 0.0
+      },
+      "61 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "62 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "65 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "69 operations": {
+        "total": 2,
+        "Yes": 0,
+        "No": 2,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "76 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "81 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "96 operations": {
+        "total": 1,
+        "Yes": 0,
+        "No": 1,
+        "none": 0,
+        "no_share": 1.0
+      },
+      "not linear": {
+        "total": 123860,
+        "Yes": 79342,
+        "No": 44518,
+        "none": 0,
+        "no_share": 0.3594219279832068
+      }
+    },
+    "second_calls": {
+      "total": 46526,
+      "Yes": 19475,
+      "No": 27051,
+      "none": 0,
+      "no_share": 0.5814168421957615
+    },
+    "calibration": {
+      "total": 7117,
+      "Yes": 6982,
+      "No": 135,
+      "none": 0,
+      "no_share": 0.018968666572994237
+    },
+    "calibration_second_calls": 61,
+    "repeat": {
+      "compared": 5000,
+      "equal": 4804,
+      "equal_share": 0.9608
+    },
+    "active_parameters": 5000000000.0,
+    "data_flops": 3.77517697e+18
+  },
+  "tokens": {
+    "labels": {
+      "read": 224173765,
+      "written": 147577264
+    },
+    "calibration": {
+      "read": 2046968,
+      "written": 920144
+    },
+    "repeat": {
+      "read": 1690434,
+      "written": 1109122
+    },
+    "total": 377517697
+  },
+  "data_flops": 3.77517697e+18
+}

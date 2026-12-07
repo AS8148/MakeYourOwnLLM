@@ -1,6 +1,7 @@
 """
 Filters of the TinyGSM SFT sources `tinygsm_train`, `tinygsm_linear`, `tinygsm_short_linear` and
-`tinygsm_dev` (configs/data/math_code.json), and `tinygsm_agree` (configs/data/qwen_pilot.json).
+`tinygsm_dev` (configs/data/math_code.json), and `tinygsm_agree` and `tinygsm_matched`
+(configs/data/qwen_pilot.json).
 
 A conversation (tasks/tinygsm.py) is a question in the `python_math` format and an assistant message
 holding one ```python block with a function `solution()` that returns the answer.
@@ -8,8 +9,9 @@ holding one ```python block with a function `solution()` that returns the answer
 - tinygsm_train: every other problem;
 - tinygsm_linear: the problems of tinygsm_train whose program is linear (below);
 - tinygsm_short_linear: the linear problems with at most MAX_SHORT_OPERATIONS binary operations;
-- tinygsm_agree: the problems of tinygsm_train that an open-weight model did not judge wrong.
-All five drop the problems of the course exclusion list (filters/common.py) and the problems whose
+- tinygsm_agree: the problems of tinygsm_train that an open-weight model did not judge wrong;
+- tinygsm_matched: its control: as many problems dropped at random in each group of length and run.
+All six drop the problems of the course exclusion list (filters/common.py) and the problems whose
 program does not parse (rule (a) below): a reference answer that is not valid Python teaches
 nothing and cannot be scored. Every other problem is in exactly one of tinygsm_train and
 tinygsm_dev.
@@ -39,7 +41,8 @@ problems judged wrong from a committed list, JUDGED_WRONG_LIST, which scripts/re
 writes with a record of the model, the question, the counts and the data_flops of the selection
 (scripts/label_tinygsm_qwen.py made the labels). The team decided to select TinyGSM this way, as the
 course rules allow a selection by an open-weight model run locally, and made this list the one
-exception to our coding rule against lookup tables of specific problems.
+exception to our coding rule against lookup tables of specific problems. The control
+tinygsm_matched reads MATCHED_DROP_LIST, which the same script draws from those labels.
 """
 
 import ast
@@ -73,7 +76,9 @@ OPERATORS = {
 }
 # The keys (doc_key) of the problems judged wrong, one per line, at a path relative to the package.
 JUDGED_WRONG_LIST = os.path.join("lists", "tinygsm_qwen_no.txt.gz")
-# The folder of this package, where the filter finds JUDGED_WRONG_LIST.
+# The keys that the control of the model drops, in the same format.
+MATCHED_DROP_LIST = os.path.join("lists", "tinygsm_matched_drop.txt.gz")
+# The folder of this package, where the filters find the lists.
 FILTERS_DIR = os.path.dirname(os.path.abspath(__file__))
 # Why a program is not linear, one name per broken rule of the module docstring.
 REJECTION_REASONS = (
@@ -272,7 +277,7 @@ def keep_short_linear(document, record):
 
 
 @cache
-def _judged_wrong_keys(path):
+def _listed_keys(path):
     """The keys of the list at `path`, read once per process."""
     assert os.path.exists(path), (
         f"{path} is missing: write it with python -m scripts.review_tinygsm_qwen write-list, "
@@ -282,11 +287,21 @@ def _judged_wrong_keys(path):
         return frozenset(f.read().split())
 
 
-def keep_agree(document, record):
-    """True for a problem that keep_train keeps and that the model did not judge wrong."""
+def _kept_and_not_listed(document, record, list_name):
+    """True for a problem that keep_train keeps and whose key is not in the list `list_name`."""
     if not keep_train(document, record):
         return False
-    return doc_key(document) not in _judged_wrong_keys(os.path.join(FILTERS_DIR, JUDGED_WRONG_LIST))
+    return doc_key(document) not in _listed_keys(os.path.join(FILTERS_DIR, list_name))
+
+
+def keep_agree(document, record):
+    """True for a problem that keep_train keeps and that the model did not judge wrong."""
+    return _kept_and_not_listed(document, record, JUDGED_WRONG_LIST)
+
+
+def keep_matched(document, record):
+    """True for a problem that keep_train keeps and that the control at equal length keeps."""
+    return _kept_and_not_listed(document, record, MATCHED_DROP_LIST)
 
 
 def keep_dev(document, record):

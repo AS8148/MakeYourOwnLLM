@@ -468,14 +468,18 @@ every step resumes after an interruption. `write-list` writes the keys (`doc_key
 digest, question, settings, counts, tokens, `data_flops`) and `configs/data/qwen_pilot.json`, whose
 `data_flops` are 2 × 5e9 active parameters × every token the model read and wrote (labels, second calls,
 calibration, repeat). `--trust-remote-code` runs the tokenizer code of the model repository, which we read
-first: it only turns text into tokens.
+first: it only turns text into tokens. The control `tinygsm_matched` (`filters.tinygsm:keep_matched`, list
+`filters/lists/tinygsm_matched_drop.txt.gz`) drops, in each group of programs with the same number of operations
+and the same run category, as many problems as the model judged `No` there, drawn at random (`--matched-seed`).
 
 **Why.** TinyGSM is the largest source of the `solution()` format of `python_math`, but its programs were
 written by GPT-3.5 and some do not answer their problem; training on them teaches wrong programs in exactly the
 format that is scored. Whether a program answers its problem is no rule that code can state, so a model judges
 it; it only decides what to keep (§8), its text is never training data, and its FLOPs count in C_data. The
 calibration on the GSM8K solutions, which are all correct, measures the false alarms; the repeat, in other
-batches, measures how stable the verdicts are; a person checks a blind sample of `No` and `Yes`.
+batches, measures how stable the verdicts are; a person checks a blind sample of `No` and `Yes`. The model
+says `No` more often to longer programs, so the control keeps as many problems of the same length and run as
+`tinygsm_agree`: comparing the two measures the judgment of the model, not a shift towards shorter programs.
 
 ### 5.2 Tokenizer (fixed)
 
@@ -1023,7 +1027,7 @@ for SFT and RL arms.
 ├── configs/
 │   ├── data/*.json                      # data configs: which sources to build (baseline, example, smoke)
 │   ├── data/math_code.json              # our data config: sources and their filters (§5.1)
-│   ├── data/qwen_pilot.json             # tinygsm_agree, written by review_tinygsm_qwen write-list (§5.1)
+│   ├── data/qwen_pilot.json             # tinygsm_agree, tinygsm_matched: review_tinygsm_qwen write-list (§5.1)
 │   ├── plans/example.json               # an experiment design for scripts/plan_budget.py
 │   ├── mixtures/*.json                  # pretraining data mixtures (token proportions of built sources)
 │   └── mixtures/math_code.json          # our pretraining mixture (§9)
@@ -1032,9 +1036,11 @@ for SFT and RL arms.
 │   ├── common.py                        # Python parsing, dev split, course exclusion list
 │   ├── codeparrot.py                    # keep_parsable_python
 │   ├── gsm8k.py                         # keep_train, keep_short, keep_one_call, keep_dev
-│   ├── tinygsm.py                       # keep_train, keep_linear, keep_short_linear, keep_dev, keep_agree
+│   ├── tinygsm.py                       # keep_train, keep_linear, keep_short_linear, keep_dev, keep_agree,
+│   │                                    #   keep_matched
 │   ├── mbpp.py                          # keep_train
-│   └── lists/tinygsm_qwen_no.txt.gz     # TinyGSM problems judged wrong by the model, and their record (.json)
+│   └── lists/                           # keys dropped by keep_agree (tinygsm_qwen_no.txt.gz) and keep_matched
+│                                        #   (tinygsm_matched_drop.txt.gz), each with its record (.json)
 ├── nanochat/
 │   ├── compute.py                       # budget + FLOP accounting + ledger                   [do not modify]
 │   ├── inference.py                     # MeteredLM, metered model access of the solver       [do not modify]
