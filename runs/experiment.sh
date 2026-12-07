@@ -1,65 +1,810 @@
-#!/bin/bash
-# Rebuild and package the fixed data-v1 recipe; never infer on the audit panel here.
-# NPROC=4 bash runs/experiment.sh             # batch-matched, single-node CUDA
-# bash runs/experiment.sh --plan             # offline; no install, writes, or training
+#!/usr/bin/env bash
+# Production v8.1 RCP-ready end-to-end experiment runner for CS433 d12 policy.
+# Rebuilds data, tokenizer, pretraining, SFT, optional RL, evaluation, and submission
+# within the <=98% compute cap (B = 3.0e18 FLOPs).
+#
+# Examples:
+#   NPROC=4 bash runs/experiment.sh                               # full 0-FLOP end-to-end
+#   NPROC=4 COMPILED_DIR=/mnt/scratch/qwen/compiled bash runs/experiment.sh
+#   DRY_RUN=1 NPROC=4 bash runs/experiment.sh                     # print commands only
+#   DATA_ONLY=1 bash runs/experiment.sh                           # build data + tokenizer only
 set -euo pipefail
 
-# The packaged copy is run from the tagged repository root. The source runner
-# also supports invocation by path from outside the project.
+# Locate repository root cleanly whether invoked directly or from a packaged copy.
 if [[ ! -f pyproject.toml || ! -f runs/experiment.sh ]]; then
     cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 fi
 [[ -f pyproject.toml && -f runs/experiment.sh ]] || {
-    echo 'Run the packaged experiment.sh from the tagged repository root.' >&2
+    echo 'Run runs/experiment.sh from the repository root.' >&2
     exit 2
 }
-NPROC=${NPROC:-1}
-case "$NPROC" in
-    1|2|4|8) ;;
-    *) echo 'NPROC must be 1, 2, 4 or 8 for the fixed global batches.' >&2; exit 2 ;;
-esac
-common=(--phase=safe "--ranks=$NPROC")
-case "${1:-}" in
-    --plan)
-        [[ $# == 1 ]] || exit 2
-        exec "${DATA_V1_PYTHON:-python3}" -m scripts.data_v1_experiment plan "${common[@]}"
-        ;;
-    '') [[ $# == 0 ]] || exit 2 ;;
-    *) echo 'Usage: bash runs/experiment.sh [--plan]' >&2; exit 2 ;;
-esac
+
 if [[ -n ${RANK:-} || -n ${LOCAL_RANK:-} || -n ${WORLD_SIZE:-} ]]; then
-    echo 'Launch this once per node, not under torchrun or another rank launcher.' >&2
+    echo 'Launch runs/experiment.sh once per node, not under torchrun or another rank launcher.' >&2
     exit 2
 fi
 
-# Keep built sources, tokenizer, checkpoints and receipts away from other runs.
-# Public catalog downloads are sufficient. No pre-existing derived cache is used.
-parent=${DATA_V1_OUTPUT_ROOT:-results}
-mkdir -p -- "$parent"
-work=$(mktemp -d -- "$(cd -- "$parent" && pwd -P)/data-v1-safe.XXXXXXXX")
-export NANOCHAT_BASE_DIR="$work/cache"
-export OMP_NUM_THREADS=1
-printf 'Isolated run directory: %s\n' "$work"
+# ---------------------------------------------------------------------------
+# Environment knobs & validation
+# ---------------------------------------------------------------------------
+NPROC="${NPROC:-1}"
+case "$NPROC" in
+    1|2|4|8) ;;
+    *) echo "ERROR: NPROC must be 1, 2, 4, or 8 (got '${NPROC}')." >&2; exit 2 ;;
+esac
 
-if [[ -n ${DATA_V1_PYTHON:-} ]]; then
-    python=$DATA_V1_PYTHON   # optional existing interpreter with the locked GPU dependencies
-else
-    command -v uv >/dev/null || { echo 'Install uv or set DATA_V1_PYTHON to a GPU project interpreter.' >&2; exit 2; }
-    export UV_PROJECT_ENVIRONMENT="$work/env"
-    uv sync --locked --extra gpu
-    python="$work/env/bin/python"
+SEED="${SEED:-42}"
+DEPTH="${DEPTH:-12}"
+PT_BATCH="${PT_BATCH:-512}"
+PT_DEVICE_BATCH="${PT_DEVICE_BATCH:-32}"
+SFT_BATCH="${SFT_BATCH:-128}"
+RL_MATH_TOKENS="${RL_MATH_TOKENS:-10000000}"
+RL_CODE_TOKENS="${RL_CODE_TOKENS:-10000000}"
+SKIP_RL="${SKIP_RL:-0}"
+SFT_STEPS="${SFT_STEPS:-192}"
+PRETRAIN_SAVE_EVERY="${PRETRAIN_SAVE_EVERY:-500}"
+KEEP_LAST_CKPTS="${KEEP_LAST_CKPTS:-2}"
+PRETRAIN_RESUME_FROM_STEP="${PRETRAIN_RESUME_FROM_STEP:-auto}"
+PT_MIXTURE="${PT_MIXTURE:-configs/mixtures/final_pt.json}"
+FINAL_MIXTURE="${FINAL_MIXTURE:-}"
+FINAL_MIXTURE_START="${FINAL_MIXTURE_START:-}"
+SFT_MIXTURE="${SFT_MIXTURE:-}"
+COMPILED_DIR="${COMPILED_DIR:-}"
+SHARED_RAW_DIR="${SHARED_RAW_DIR:-}"
+SHARED_TASK_DATA_DIR="${SHARED_TASK_DATA_DIR:-}"
+LOCAL_STAGE_DIR="${LOCAL_STAGE_DIR-/tmp/nanochat_stage_$$}"
+
+DATA_ONLY="${DATA_ONLY:-0}"
+SKIP_PRETRAIN="${SKIP_PRETRAIN:-0}"
+SKIP_SFT="${SKIP_SFT:-0}"
+SKIP_EVAL="${SKIP_EVAL:-0}"
+SKIP_SUBMISSION="${SKIP_SUBMISSION:-0}"
+DRY_RUN="${DRY_RUN:-0}"
+
+PLAN_FILE="${PLAN_FILE:-configs/plans/final_d12.json}"
+TAG="${TAG:-d${DEPTH}_final_s${SEED}}"
+RESULTS_DIR="${RESULTS_DIR:-results/${TAG}}"
+SUBMISSION_DIR="${SUBMISSION_DIR:-submission/${TAG}}"
+WANDB_RUN="${WANDB_RUN:-dummy}"
+
+export NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-${HOME:-/tmp}/.cache/nanochat}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+
+require_int() {
+    local name="$1"
+    local val="$2"
+    if [[ ! "$val" =~ ^-?[0-9]+$ ]]; then
+        echo "ERROR: ${name} must be an integer (got '${val}')." >&2
+        exit 2
+    fi
+}
+
+require_nonneg_int() {
+    local name="$1"
+    local val="$2"
+    if [[ ! "$val" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: ${name} must be a non-negative integer (got '${val}')." >&2
+        exit 2
+    fi
+}
+
+require_pos_int() {
+    local name="$1"
+    local val="$2"
+    if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
+        echo "ERROR: ${name} must be a positive integer (got '${val}')." >&2
+        exit 2
+    fi
+}
+
+require_flag() {
+    local name="$1"
+    local val="$2"
+    case "$val" in
+        0|1) ;;
+        *) echo "ERROR: ${name} must be 0 or 1 (got '${val}')." >&2; exit 2 ;;
+    esac
+}
+
+require_int "SEED" "$SEED"
+require_pos_int "DEPTH" "$DEPTH"
+require_pos_int "PT_BATCH" "$PT_BATCH"
+require_pos_int "PT_DEVICE_BATCH" "$PT_DEVICE_BATCH"
+require_pos_int "SFT_BATCH" "$SFT_BATCH"
+require_nonneg_int "RL_MATH_TOKENS" "$RL_MATH_TOKENS"
+require_nonneg_int "RL_CODE_TOKENS" "$RL_CODE_TOKENS"
+require_pos_int "SFT_STEPS" "$SFT_STEPS"
+require_int "PRETRAIN_SAVE_EVERY" "$PRETRAIN_SAVE_EVERY"
+require_nonneg_int "KEEP_LAST_CKPTS" "$KEEP_LAST_CKPTS"
+require_flag "SKIP_RL" "$SKIP_RL"
+require_flag "DATA_ONLY" "$DATA_ONLY"
+require_flag "SKIP_PRETRAIN" "$SKIP_PRETRAIN"
+require_flag "SKIP_SFT" "$SKIP_SFT"
+require_flag "SKIP_EVAL" "$SKIP_EVAL"
+require_flag "SKIP_SUBMISSION" "$SKIP_SUBMISSION"
+require_flag "DRY_RUN" "$DRY_RUN"
+
+if (( PT_BATCH % (PT_DEVICE_BATCH * NPROC) != 0 )); then
+    echo "ERROR: PT_BATCH (${PT_BATCH}) must be divisible by PT_DEVICE_BATCH * NPROC (${PT_DEVICE_BATCH} * ${NPROC})." >&2
+    exit 2
 fi
-run=("$python" -m scripts.data_v1_experiment)
-common+=("--output=$work/results")
 
-"${run[@]}" runtime "${common[@]}"
-# build delegates to scripts.prepare_data and scripts.tok_train; preflight checks
-# the exact SFT roster/cap before paying for the scripts.base_train stage.
-"${run[@]}" build "${common[@]}" --execute
-"${run[@]}" preflight "${common[@]}"
-"${run[@]}" pt "${common[@]}" --execute
-"${run[@]}" sft "${common[@]}" --execute
-# Uses scripts.make_submission with a data card resolved from training receipts.
-"${run[@]}" package "${common[@]}" "--submission=$work/submission" "--team=${DATA_V1_TEAM:-Data v1}"
-printf 'Submission: %s/submission\n' "$work"
-printf 'Full acceptance is separate and must wait until selection is closed.\n'
+if (( SFT_BATCH % NPROC != 0 )); then
+    echo "ERROR: SFT_BATCH (${SFT_BATCH}) must be divisible by NPROC (${NPROC})." >&2
+    exit 2
+fi
+SFT_PER_RANK=$(( SFT_BATCH / NPROC ))
+if [[ -z "${SFT_DEVICE_BATCH:-}" ]]; then
+    if (( SFT_PER_RANK < 32 )); then
+        SFT_DEVICE_BATCH="$SFT_PER_RANK"
+    else
+        SFT_DEVICE_BATCH=32
+    fi
+fi
+require_pos_int "SFT_DEVICE_BATCH" "$SFT_DEVICE_BATCH"
+if (( SFT_PER_RANK % SFT_DEVICE_BATCH != 0 )); then
+    echo "ERROR: SFT_DEVICE_BATCH (${SFT_DEVICE_BATCH}) must divide SFT_BATCH / NPROC (${SFT_PER_RANK})." >&2
+    exit 2
+fi
+
+RL_ACTIVE=0
+if [[ "$SKIP_RL" -eq 0 ]] && (( RL_MATH_TOKENS > 0 || RL_CODE_TOKENS > 0 )); then
+    RL_ACTIVE=1
+fi
+
+if [[ -z "${PRETRAIN_STEPS:-}" ]]; then
+    if [[ "$RL_ACTIVE" -eq 1 ]]; then
+        PRETRAIN_STEPS=7146
+    else
+        PRETRAIN_STEPS=7198
+    fi
+fi
+require_pos_int "PRETRAIN_STEPS" "$PRETRAIN_STEPS"
+
+if [[ "$PRETRAIN_RESUME_FROM_STEP" != "auto" ]]; then
+    require_int "PRETRAIN_RESUME_FROM_STEP" "$PRETRAIN_RESUME_FROM_STEP"
+fi
+
+if [[ ( -n "$FINAL_MIXTURE" && -z "$FINAL_MIXTURE_START" ) || ( -z "$FINAL_MIXTURE" && -n "$FINAL_MIXTURE_START" ) ]]; then
+    echo "ERROR: FINAL_MIXTURE and FINAL_MIXTURE_START must either both be set or both be unset." >&2
+    exit 2
+fi
+
+# Auto-detect existing Python interpreter (NEVER recreate venvs per run).
+if [[ -z "${PYTHON_BIN:-}" ]]; then
+    if [[ -n "${DATA_V1_PYTHON:-}" ]]; then
+        PYTHON_BIN="$DATA_V1_PYTHON"
+    elif [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
+        PYTHON_BIN="${VIRTUAL_ENV}/bin/python"
+    elif [[ -x ".venv/bin/python" ]]; then
+        PYTHON_BIN=".venv/bin/python"
+    else
+        PYTHON_BIN="python3"
+    fi
+fi
+if [[ -n "$FINAL_MIXTURE_START" ]]; then
+    "$PYTHON_BIN" - "$FINAL_MIXTURE_START" <<'PY' || exit 2
+import math, sys
+try:
+    v = float(sys.argv[1])
+except ValueError:
+    raise SystemExit(f"ERROR: FINAL_MIXTURE_START must be a float in (0, 1) (got {sys.argv[1]!r})")
+if not math.isfinite(v) or not (0.0 < v < 1.0):
+    raise SystemExit(f"ERROR: FINAL_MIXTURE_START must be a float in (0, 1) (got {sys.argv[1]!r})")
+PY
+fi
+
+TORCHRUN_BIN="$(dirname "$PYTHON_BIN")/torchrun"
+if [[ ! -x "$TORCHRUN_BIN" ]]; then
+    TORCHRUN_BIN="torchrun"
+fi
+
+if [[ -n "$COMPILED_DIR" ]]; then
+    COMPILED_DIR="${COMPILED_DIR%/}"
+    PT_DATA_CONFIG="${COMPILED_DIR}/final_pt.json"
+    SFT_DATA_CONFIG="${COMPILED_DIR}/final_sft.json"
+    ALLOWLISTS_ENV="${COMPILED_DIR}/allowlists.env"
+else
+    PT_DATA_CONFIG="configs/data/final_pt.json"
+    SFT_DATA_CONFIG="configs/data/final_sft.json"
+    ALLOWLISTS_ENV=""
+fi
+
+log() {
+    printf '[experiment.sh %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+print_cmd() {
+    printf '  '
+    printf '%q ' "$@"
+    printf '\n'
+}
+
+run_cmd() {
+    print_cmd "$@"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        return 0
+    fi
+    "$@"
+}
+
+run_train_module() {
+    local module="$1"
+    shift
+    if [[ "$NPROC" -gt 1 ]]; then
+        run_cmd "$TORCHRUN_BIN" --standalone --nproc_per_node="$NPROC" -m "$module" -- "$@"
+    else
+        run_cmd "$PYTHON_BIN" -m "$module" "$@"
+    fi
+}
+
+stage_readonly_tree() {
+    local src_root="$1"
+    local dst_root="$2"
+    [[ -n "$src_root" && -d "$src_root" ]] || return 0
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log "[DRY_RUN] leaf-symlink ${src_root} -> ${dst_root}"
+        return 0
+    fi
+    "$PYTHON_BIN" - "$src_root" "$dst_root" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1]).resolve()
+dst = Path(sys.argv[2])
+dst.mkdir(parents=True, exist_ok=True)
+visited = set()
+for root, dirs, files in os.walk(src, followlinks=True):
+    try:
+        st = os.stat(root)
+        key = (st.st_dev, st.st_ino)
+    except OSError:
+        dirs[:] = []
+        continue
+    if key in visited:
+        dirs[:] = []
+        continue
+    visited.add(key)
+    rel = Path(root).relative_to(src)
+    target_dir = dst / rel
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for fname in files:
+        src_file = Path(root) / fname
+        dst_file = target_dir / fname
+        if not dst_file.exists() and not dst_file.is_symlink():
+            os.symlink(src_file, dst_file)
+PY
+}
+
+sync_dir_to_base() {
+    local src_dir="$1"
+    local dst_dir="$2"
+    [[ -d "$src_dir" ]] || return 0
+    mkdir -p "$dst_dir"
+    if command -v rsync >/dev/null 2>&1; then
+        rsync -a "${src_dir%/}/" "${dst_dir%/}/"
+    else
+        cp -a "${src_dir%/}/." "${dst_dir%/}/"
+    fi
+}
+
+find_highest_valid_base_ckpt() {
+    local ckpt_dir="$1"
+    local expected_nproc="$2"
+    local max_step="${3:-}"
+    "$PYTHON_BIN" - "$ckpt_dir" "$expected_nproc" "$max_step" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+ckpt_dir = Path(sys.argv[1])
+expected_nproc = int(sys.argv[2])
+max_step = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
+
+def valid_pt_file(path: Path) -> bool:
+    try:
+        st = path.stat()
+        if st.st_size <= 0:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4)
+        return head.startswith(b"PK\x03\x04") or head.startswith(b"\x80")
+    except OSError:
+        return False
+
+if not ckpt_dir.is_dir():
+    print(-1)
+    sys.exit(0)
+
+candidates = []
+for meta_path in ckpt_dir.glob("meta_*.json"):
+    m = re.fullmatch(r"meta_(\d+)\.json", meta_path.name)
+    if m:
+        step = int(m.group(1))
+        if max_step is not None and step > max_step:
+            continue
+        candidates.append((step, meta_path))
+candidates.sort(key=lambda x: x[0], reverse=True)
+
+for step, meta_path in candidates:
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        continue
+    if not isinstance(meta, dict):
+        continue
+    if meta.get("step") != step:
+        continue
+    if meta.get("world_size") != expected_nproc:
+        continue
+    model_path = ckpt_dir / f"model_{step:06d}.pt"
+    if not valid_pt_file(model_path):
+        continue
+    shard_prefix = f"optim_{step:06d}_rank"
+    actual_shards = {p.name for p in ckpt_dir.glob(f"{shard_prefix}*.pt")}
+    expected_shards = {f"{shard_prefix}{r}.pt" for r in range(expected_nproc)}
+    if actual_shards != expected_shards:
+        continue
+    if not all(valid_pt_file(ckpt_dir / name) for name in expected_shards):
+        continue
+    print(step)
+    sys.exit(0)
+
+print(-1)
+PY
+}
+
+prune_base_checkpoints() {
+    local ckpt_dir="$1"
+    local keep_last="$2"
+    local final_step="$3"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+        log "[DRY_RUN] prune intermediate base checkpoints in ${ckpt_dir} (keep_last=${keep_last}, preserve final=${final_step} with optimizer)"
+        return 0
+    fi
+    "$PYTHON_BIN" - "$ckpt_dir" "$keep_last" "$final_step" <<'PY'
+import re
+import sys
+from pathlib import Path
+
+ckpt_dir = Path(sys.argv[1])
+keep_last = int(sys.argv[2])
+final_step = int(sys.argv[3])
+if not ckpt_dir.is_dir():
+    sys.exit(0)
+
+steps = set()
+for p in ckpt_dir.iterdir():
+    m = re.match(r"^(?:meta|model|optim)_(\d+)(?:_rank\d+)?\.(?:json|pt)$", p.name)
+    if m:
+        steps.add(int(m.group(1)))
+
+ordered = sorted(steps, reverse=True)
+keep = set(ordered[:keep_last])
+keep.add(final_step)
+
+for p in ckpt_dir.iterdir():
+    m = re.match(r"^(?:meta|model|optim)_(\d+)(?:_rank\d+)?\.(?:json|pt)$", p.name)
+    if m and int(m.group(1)) not in keep:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+PY
+}
+
+is_valid_sft_ckpt() {
+    local ckpt_dir="$1"
+    local target_step="$2"
+    "$PYTHON_BIN" - "$ckpt_dir" "$target_step" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+ckpt_dir = Path(sys.argv[1])
+step = int(sys.argv[2])
+meta_path = ckpt_dir / f"meta_{step:06d}.json"
+model_path = ckpt_dir / f"model_{step:06d}.pt"
+try:
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict) or meta.get("step") != step:
+        sys.exit(1)
+    if model_path.stat().st_size <= 0:
+        sys.exit(1)
+    with model_path.open("rb") as fh:
+        head = fh.read(4)
+    if not (head.startswith(b"PK\x03\x04") or head.startswith(b"\x80")):
+        sys.exit(1)
+except (OSError, json.JSONDecodeError, ValueError):
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
+resolve_sft_mixture() {
+    local sft_cfg_path="$1"
+    "$PYTHON_BIN" - "$sft_cfg_path" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+keys = set((cfg.get("sft") or {}).keys())
+parts = []
+if "final_gsm8k" in keys:
+    parts.append("final_gsm8k:8")
+if "final_mbpp" in keys:
+    parts.append("final_mbpp:8")
+if "final_tinygsm_qwen" in keys:
+    parts.append("final_tinygsm_qwen:@23000")
+elif "final_tinygsm_clean" in keys:
+    parts.append("final_tinygsm_clean:@23000")
+if "final_smoltalk_py_qwen" in keys:
+    parts.append("final_smoltalk_py_qwen:@11850")
+elif "final_smoltalk_py_clean" in keys:
+    parts.append("final_smoltalk_py_clean:@11850")
+if "final_magicoder_py_qwen" in keys:
+    parts.append("final_magicoder_py_qwen:@3650")
+elif "final_magicoder_py_clean" in keys:
+    parts.append("final_magicoder_py_clean:@3650")
+if "final_metamath_qwen" in keys:
+    parts.append("final_metamath_qwen:1")
+elif "final_metamath_arith" in keys:
+    parts.append("final_metamath_arith:1")
+if not parts:
+    raise SystemExit(f"No recognized SFT mixture keys in {sys.argv[1]} (found {sorted(keys)})")
+print(",".join(parts))
+PY
+}
+
+inspect_rl_progress() {
+    local rl_root="$1"
+    local tag="$2"
+    local target_math="$3"
+    local target_code="$4"
+    "$PYTHON_BIN" - "$rl_root" "$tag" "$target_math" "$target_code" <<'PY'
+import json
+import re
+import sys
+from pathlib import Path
+
+rl_root = Path(sys.argv[1])
+tag = sys.argv[2]
+target_math = float(sys.argv[3])
+target_code = float(sys.argv[4])
+
+def valid_pt_file(path: Path) -> bool:
+    try:
+        if path.stat().st_size <= 0:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4)
+        return head.startswith(b"PK\x03\x04") or head.startswith(b"\x80")
+    except OSError:
+        return False
+
+best = None  # ((done_total, tag_priority, step), src_tag, step, rem_math, rem_code)
+for priority, cand_tag in ((1, tag), (0, f"{tag}_resume_src")):
+    ckpt_dir = rl_root / cand_tag
+    if not ckpt_dir.is_dir():
+        continue
+    for meta_path in ckpt_dir.glob("meta_*.json"):
+        m = re.fullmatch(r"meta_(\d+)\.json", meta_path.name)
+        if not m:
+            continue
+        step = int(m.group(1))
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        if not valid_pt_file(ckpt_dir / f"model_{step:06d}.pt"):
+            continue
+        stages = ((meta.get("compute_ledger") or {}).get("stages") or [])
+        done_math = sum(float(s.get("math_tokens", 0.0)) for s in stages if isinstance(s, dict) and s.get("stage") == "rl")
+        done_code = sum(float(s.get("code_tokens", 0.0)) for s in stages if isinstance(s, dict) and s.get("stage") == "rl")
+        rem_math = max(0, int(round(target_math - done_math)))
+        rem_code = max(0, int(round(target_code - done_code)))
+        score = (done_math + done_code, priority, step)
+        if best is None or score > best[0]:
+            best = (score, cand_tag, step, rem_math, rem_code)
+
+if best is None:
+    print(f"fresh {tag} -1 {int(target_math)} {int(target_code)}")
+    sys.exit(0)
+
+_, best_tag, best_step, rem_math, rem_code = best
+if rem_math == 0 and rem_code == 0:
+    print(f"done {best_tag} {best_step} 0 0")
+else:
+    print(f"resume {best_tag} {best_step} {rem_math} {rem_code}")
+PY
+}
+
+stage_rl_resume_source() {
+    local rl_root="$1"
+    local src_tag="$2"
+    local dst_tag="$3"
+    local step="$4"
+    local main_tag="$5"
+    "$PYTHON_BIN" - "$rl_root" "$src_tag" "$dst_tag" "$step" "$main_tag" <<'PY'
+import shutil
+import sys
+from pathlib import Path
+
+rl_root = Path(sys.argv[1])
+src_dir = rl_root / sys.argv[2]
+dst_dir = rl_root / sys.argv[3]
+step = int(sys.argv[4])
+main_dir = rl_root / sys.argv[5]
+
+model_name = f"model_{step:06d}.pt"
+meta_name = f"meta_{step:06d}.json"
+if src_dir.resolve() != dst_dir.resolve():
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for name in (model_name, meta_name):
+        tmp = dst_dir / f".{name}.tmp"
+        shutil.copy2(src_dir / name, tmp)
+        tmp.replace(dst_dir / name)
+    for p in dst_dir.iterdir():
+        if p.name not in (model_name, meta_name):
+            p.unlink(missing_ok=True)
+
+# Clear stale lower-progress checkpoints from main_dir so resumed chat_rl (which resets step=0)
+# cannot be shadowed by an earlier preempted checkpoint with a higher step number.
+if main_dir.is_dir() and main_dir.resolve() != dst_dir.resolve():
+    for p in main_dir.iterdir():
+        if p.is_file() or p.is_symlink():
+            p.unlink(missing_ok=True)
+PY
+}
+
+# ---------------------------------------------------------------------------
+# Stage 1: Budget pre-check (<= 98% cap on default plan)
+# ---------------------------------------------------------------------------
+log "=== Stage 1: Budget Pre-Check (${PLAN_FILE}) ==="
+"$PYTHON_BIN" -m scripts.plan_budget --plan "$PLAN_FILE"
+"$PYTHON_BIN" - "$PLAN_FILE" <<'PY'
+import json
+import sys
+from pathlib import Path
+from scripts.plan_budget import cost
+
+plan_path = Path(sys.argv[1])
+plan = json.loads(plan_path.read_text(encoding="utf-8"))
+report = cost(plan)
+total = float(report["total"])
+budget = float(report["budget"])
+ratio = total / budget
+if not report.get("within"):
+    raise SystemExit(f"ERROR: plan {plan_path} exceeds compute budget ({ratio:.4%})")
+if plan_path.as_posix().endswith("configs/plans/final_d12.json") and ratio > 0.9805:
+    raise SystemExit(f"ERROR: default plan {plan_path} exceeds 98.05% cap ({ratio:.4%})")
+print(f"Budget check PASSED: {total:.3e} / {budget:.3e} ({ratio:.4%})")
+PY
+
+# ---------------------------------------------------------------------------
+# Stage 2: NFS-safe Data + Tokenizer Build
+# ---------------------------------------------------------------------------
+log "=== Stage 2: Data & Tokenizer Build (PT=${PT_DATA_CONFIG}, SFT=${SFT_DATA_CONFIG}) ==="
+REAL_BASE_DIR="$NANOCHAT_BASE_DIR"
+BUILD_BASE_DIR="$REAL_BASE_DIR"
+CLEANUP_STAGE_DIR=""
+
+cleanup_stage() {
+    if [[ -n "$CLEANUP_STAGE_DIR" && -d "$CLEANUP_STAGE_DIR" ]]; then
+        rm -rf "$CLEANUP_STAGE_DIR"
+    fi
+}
+trap cleanup_stage EXIT
+
+if [[ -n "$LOCAL_STAGE_DIR" ]]; then
+    BUILD_BASE_DIR="$LOCAL_STAGE_DIR"
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        mkdir -p "$BUILD_BASE_DIR" "$REAL_BASE_DIR"
+        CLEANUP_STAGE_DIR="$BUILD_BASE_DIR"
+        # Seed existing built tokenizer/data and leaf-symlink existing raw/task_data caches.
+        sync_dir_to_base "${REAL_BASE_DIR}/tokenizer" "${BUILD_BASE_DIR}/tokenizer"
+        sync_dir_to_base "${REAL_BASE_DIR}/data" "${BUILD_BASE_DIR}/data"
+        stage_readonly_tree "${REAL_BASE_DIR}/raw" "${BUILD_BASE_DIR}/raw"
+        stage_readonly_tree "${REAL_BASE_DIR}/task_data" "${BUILD_BASE_DIR}/task_data"
+    fi
+fi
+
+stage_readonly_tree "$SHARED_RAW_DIR" "${BUILD_BASE_DIR}/raw"
+stage_readonly_tree "$SHARED_TASK_DATA_DIR" "${BUILD_BASE_DIR}/task_data"
+
+if [[ -n "$ALLOWLISTS_ENV" && -f "$ALLOWLISTS_ENV" ]]; then
+    log "Sourcing compiled allowlists: ${ALLOWLISTS_ENV}"
+    # shellcheck disable=SC1090
+    source "$ALLOWLISTS_ENV"
+elif [[ -n "$COMPILED_DIR" ]]; then
+    log "WARNING: ${ALLOWLISTS_ENV} not found; assuming allowlist env vars are set or deterministic fallback applies."
+fi
+
+if [[ ! -f "${BUILD_BASE_DIR}/tokenizer/tokenizer.pkl" ]]; then
+    NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config configs/data/baseline.json --only fineweb
+    NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.tok_train --mixture fineweb
+else
+    log "Tokenizer already present at ${BUILD_BASE_DIR}/tokenizer/tokenizer.pkl; skipping tok_train."
+fi
+
+NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data --config "$PT_DATA_CONFIG"
+
+SFT_PREP_FLAGS=(--config "$SFT_DATA_CONFIG")
+if [[ "$RL_ACTIVE" -eq 1 ]]; then
+    SFT_PREP_FLAGS+=(--rl)
+fi
+NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.prepare_data "${SFT_PREP_FLAGS[@]}"
+
+if [[ -n "$LOCAL_STAGE_DIR" && "$DRY_RUN" -eq 0 ]]; then
+    log "Syncing tokenizer/ and data/ from ${BUILD_BASE_DIR} -> ${REAL_BASE_DIR}"
+    sync_dir_to_base "${BUILD_BASE_DIR}/tokenizer" "${REAL_BASE_DIR}/tokenizer"
+    sync_dir_to_base "${BUILD_BASE_DIR}/data" "${REAL_BASE_DIR}/data"
+fi
+export NANOCHAT_BASE_DIR="$REAL_BASE_DIR"
+
+if [[ "$DATA_ONLY" -eq 1 ]]; then
+    log "DATA_ONLY=1 requested; exiting after data & tokenizer build."
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Stage 3: Pretraining (with downward checkpoint validation & pruning)
+# ---------------------------------------------------------------------------
+BASE_CKPT_DIR="${NANOCHAT_BASE_DIR}/base_checkpoints/${TAG}"
+if [[ "$SKIP_PRETRAIN" -eq 1 ]]; then
+    log "=== Stage 3: Pretraining skipped (SKIP_PRETRAIN=1) ==="
+else
+    log "=== Stage 3: Pretraining (TAG=${TAG}, steps=${PRETRAIN_STEPS}, NPROC=${NPROC}) ==="
+    RESOLVED_RESUME_STEP=-1
+    if [[ "$PRETRAIN_RESUME_FROM_STEP" == "auto" ]]; then
+        RESOLVED_RESUME_STEP="$(find_highest_valid_base_ckpt "$BASE_CKPT_DIR" "$NPROC" "$PRETRAIN_STEPS")"
+    else
+        RESOLVED_RESUME_STEP="$PRETRAIN_RESUME_FROM_STEP"
+    fi
+
+    if [[ "$RESOLVED_RESUME_STEP" -eq "$PRETRAIN_STEPS" ]]; then
+        log "Valid terminal base checkpoint at step ${PRETRAIN_STEPS} found in ${BASE_CKPT_DIR}; skipping pretraining."
+    else
+        PT_ARGS=(
+            "--depth=${DEPTH}"
+            "--model-tag=${TAG}"
+            "--mixture=${PT_MIXTURE}"
+            "--num-iterations=${PRETRAIN_STEPS}"
+            "--batch-size=${PT_BATCH}"
+            "--device-batch-size=${PT_DEVICE_BATCH}"
+            "--seed=${SEED}"
+            "--data-seed=${SEED}"
+            "--lossless-packing"
+            "--save-every=${PRETRAIN_SAVE_EVERY}"
+            "--run=${WANDB_RUN}"
+        )
+        if [[ -n "$FINAL_MIXTURE" ]]; then
+            PT_ARGS+=("--final-mixture=${FINAL_MIXTURE}")
+        fi
+        if [[ -n "$FINAL_MIXTURE_START" ]]; then
+            PT_ARGS+=("--final-mixture-start=${FINAL_MIXTURE_START}")
+        fi
+        if [[ "$RESOLVED_RESUME_STEP" -gt 0 ]]; then
+            log "Resuming pretraining from validated checkpoint step ${RESOLVED_RESUME_STEP}."
+            PT_ARGS+=("--resume-from-step=${RESOLVED_RESUME_STEP}")
+        fi
+        run_train_module scripts.base_train "${PT_ARGS[@]}"
+        prune_base_checkpoints "$BASE_CKPT_DIR" "$KEEP_LAST_CKPTS" "$PRETRAIN_STEPS"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Stage 4: SFT
+# ---------------------------------------------------------------------------
+SFT_CKPT_DIR="${NANOCHAT_BASE_DIR}/chatsft_checkpoints/${TAG}"
+if [[ "$SKIP_SFT" -eq 1 ]]; then
+    log "=== Stage 4: SFT skipped (SKIP_SFT=1) ==="
+else
+    log "=== Stage 4: SFT (TAG=${TAG}, steps=${SFT_STEPS}, batch=${SFT_BATCH}, device_batch=${SFT_DEVICE_BATCH}) ==="
+    if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT_CKPT_DIR" "$SFT_STEPS"; then
+        log "Valid terminal SFT checkpoint at step ${SFT_STEPS} found in ${SFT_CKPT_DIR}; skipping SFT."
+    else
+        if [[ -n "$SFT_MIXTURE" ]]; then
+            RESOLVED_SFT_MIXTURE="$SFT_MIXTURE"
+        else
+            RESOLVED_SFT_MIXTURE="$(resolve_sft_mixture "$SFT_DATA_CONFIG")"
+        fi
+        log "Resolved SFT mixture: ${RESOLVED_SFT_MIXTURE}"
+        SFT_ARGS=(
+            "--model-tag=${TAG}"
+            "--model-step=${PRETRAIN_STEPS}"
+            "--output-tag=${TAG}"
+            "--mixture=${RESOLVED_SFT_MIXTURE}"
+            "--data-seed=${SEED}"
+            "--batch-size=${SFT_BATCH}"
+            "--device-batch-size=${SFT_DEVICE_BATCH}"
+            "--num-iterations=${SFT_STEPS}"
+            "--require-exact-steps"
+            "--load-optimizer=1"
+            "--require-optimizer-state"
+            "--val-every=-1"
+            "--save-every=48"
+            "--run=${WANDB_RUN}"
+        )
+        run_train_module scripts.chat_sft "${SFT_ARGS[@]}"
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Stage 5: Optional RL
+# ---------------------------------------------------------------------------
+FINAL_SPEC="sft:${TAG}"
+if [[ "$RL_ACTIVE" -eq 1 ]]; then
+    RL_ROOT="${NANOCHAT_BASE_DIR}/chatrl_checkpoints"
+    RL_CKPT_DIR="${RL_ROOT}/${TAG}"
+    RL_RESUME_TAG="${TAG}_resume_src"
+    log "=== Stage 5: RL (math=${RL_MATH_TOKENS}, code=${RL_CODE_TOKENS}) ==="
+    read -r rl_status rl_src_tag rl_step rl_rem_math rl_rem_code <<< "$(inspect_rl_progress "$RL_ROOT" "$TAG" "$RL_MATH_TOKENS" "$RL_CODE_TOKENS")"
+    if [[ "$DRY_RUN" -eq 0 && "$rl_status" == "done" ]]; then
+        if [[ "$rl_src_tag" != "$TAG" ]]; then
+            stage_rl_resume_source "$RL_ROOT" "$rl_src_tag" "$TAG" "$rl_step" "$rl_src_tag"
+        fi
+        rm -rf "${RL_ROOT}/${RL_RESUME_TAG}"
+        log "RL already completed at step ${rl_step} in ${RL_CKPT_DIR}; skipping RL."
+    elif [[ "$DRY_RUN" -eq 0 && "$rl_status" == "resume" ]]; then
+        log "Resuming RL from ${rl_src_tag} step ${rl_step} (remaining math=${rl_rem_math}, code=${rl_rem_code})."
+        stage_rl_resume_source "$RL_ROOT" "$rl_src_tag" "$RL_RESUME_TAG" "$rl_step" "$TAG"
+        run_train_module scripts.chat_rl \
+            "--source=rl" \
+            "--model-tag=${RL_RESUME_TAG}" \
+            "--model-step=${rl_step}" \
+            "--output-tag=${TAG}" \
+            "--math-tokens=${rl_rem_math}" \
+            "--code-tokens=${rl_rem_code}" \
+            "--run=${WANDB_RUN}"
+        rm -rf "${RL_ROOT}/${RL_RESUME_TAG}"
+    else
+        run_train_module scripts.chat_rl \
+            "--source=sft" \
+            "--model-tag=${TAG}" \
+            "--model-step=${SFT_STEPS}" \
+            "--output-tag=${TAG}" \
+            "--math-tokens=${RL_MATH_TOKENS}" \
+            "--code-tokens=${RL_CODE_TOKENS}" \
+            "--run=${WANDB_RUN}"
+    fi
+    FINAL_SPEC="rl:${TAG}"
+else
+    log "=== Stage 5: RL disabled (SKIP_RL=${SKIP_RL}, math=${RL_MATH_TOKENS}, code=${RL_CODE_TOKENS}) ==="
+fi
+
+# ---------------------------------------------------------------------------
+# Stage 6: Evaluation & Submission Packaging
+# ---------------------------------------------------------------------------
+if [[ "$SKIP_EVAL" -eq 0 ]]; then
+    log "=== Stage 6a: Evaluation (${FINAL_SPEC}) ==="
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        mkdir -p "$RESULTS_DIR"
+    fi
+    run_cmd "$PYTHON_BIN" -m scripts.evaluate \
+        --model "$FINAL_SPEC" \
+        --output "${RESULTS_DIR}/eval.json" \
+        --save-outputs "${RESULTS_DIR}/outputs.jsonl"
+else
+    log "=== Stage 6a: Evaluation skipped (SKIP_EVAL=1) ==="
+fi
+
+if [[ "$SKIP_SUBMISSION" -eq 0 ]]; then
+    log "=== Stage 6b: Submission Packaging (${FINAL_SPEC} -> ${SUBMISSION_DIR}) ==="
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+        mkdir -p "$SUBMISSION_DIR"
+    fi
+    run_cmd "$PYTHON_BIN" -m scripts.make_submission \
+        --model "$FINAL_SPEC" \
+        --runner runs/experiment.sh \
+        --out "$SUBMISSION_DIR"
+else
+    log "=== Stage 6b: Submission skipped (SKIP_SUBMISSION=1) ==="
+fi
+
+log "Done (FINAL_SPEC=${FINAL_SPEC})."

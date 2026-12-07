@@ -80,6 +80,8 @@ parser.add_argument("--fp8", action="store_true", help="enable FP8 training (req
 parser.add_argument("--fp8-recipe", type=str, default="tensorwise", choices=["rowwise", "tensorwise"], help="FP8 scaling recipe: tensorwise (faster, recommended) or rowwise (more accurate but slower)")
 # Data
 parser.add_argument("--mixture", type=str, default="configs/mixtures/baseline.json", help="data mixture: json file, inline json, or 'source:weight,...'")
+parser.add_argument("--final-mixture", type=str, default=None, help="optional phase-2 annealing mixture: json file, inline json, or 'source:weight,...'")
+parser.add_argument("--final-mixture-start", type=float, default=None, help="fraction of --num-iterations in (0, 1) at which to switch to --final-mixture")
 parser.add_argument("--lossless-packing", action="store_true", default=argparse.SUPPRESS,
                     help="preserve document tails and balance actual targets in training only")
 parser.add_argument("--data-seed", type=int, default=argparse.SUPPRESS,
@@ -147,6 +149,16 @@ def check_data_options():
         or args.consumed_receipts is not None or consumed_terminal_only
     ):
         parser.error("--lossless-packing and --data-seed do not support PT train views or consumed receipts")
+    if (args.final_mixture is None) != (args.final_mixture_start is None):
+        parser.error("--final-mixture and --final-mixture-start must be supplied together")
+    if args.final_mixture is not None and (
+        pt_order_manifest is not None
+        or hasattr(args, "train_view")
+        or hasattr(args, "train_view_sha256")
+        or args.consumed_receipts is not None
+        or consumed_terminal_only
+    ):
+        parser.error("--final-mixture does not support --pt-order-manifest, PT train views, or consumed receipts")
 
 check_data_options()
 train_view = None
@@ -229,12 +241,43 @@ elif args.init_from is not None:
 # Verify checkpoint data inputs before loading the tokenizer or constructing the model.
 if train_view is None:
     mixture = load_mixture(args.mixture)
+if (args.final_mixture is None) != (args.final_mixture_start is None):
+    parser.error("--final-mixture and --final-mixture-start must be supplied together")
+final_mixture = None
+final_mixture_step = None
+if args.final_mixture is not None:
+    if (
+        pt_order_manifest is not None
+        or train_view is not None
+        or hasattr(args, "train_view")
+        or hasattr(args, "train_view_sha256")
+        or args.consumed_receipts is not None
+        or consumed_terminal_only
+    ):
+        parser.error("--final-mixture does not support --pt-order-manifest, PT train views, or consumed receipts")
+    if not math.isfinite(args.final_mixture_start) or not (0.0 < args.final_mixture_start < 1.0):
+        parser.error("--final-mixture-start must be a finite float strictly between 0 and 1")
+    final_mixture = load_mixture(args.final_mixture)
+    final_mixture_step = round(args.final_mixture_start * args.num_iterations)
+    if not (0 < final_mixture_step < args.num_iterations):
+        parser.error("--final-mixture-start must resolve to a step strictly between 0 and --num-iterations")
+all_sources = list(dict.fromkeys(name for name, _ in [*mixture, *(final_mixture or ())]))
 if pt_order_manifest is not None and (
     not lossless_packing or data_seed is None or all(name != PT_ORDER_SOURCE for name, _ in mixture)
 ):
     parser.error("--pt-order-manifest requires seeded lossless packing with the reviewed FineWeb source")
 if resuming and meta_data.get("mixture") is not None and meta_data["mixture"] != dict(mixture):
     raise ValueError("Resume requires the checkpoint's training mixture")
+if resuming:
+    saved_final_mixture = meta_data.get("final_mixture")
+    saved_final_mixture_step = meta_data.get("final_mixture_step")
+    if (saved_final_mixture is None) != (final_mixture is None):
+        raise ValueError("Resume requires the checkpoint's final_mixture configuration")
+    if saved_final_mixture is not None:
+        if saved_final_mixture != dict(final_mixture):
+            raise ValueError("Resume requires the checkpoint's final_mixture")
+        if saved_final_mixture_step != final_mixture_step:
+            raise ValueError("Resume requires the checkpoint's final_mixture_step")
 if resuming and meta_data.get("user_config", {}).get("train_view_sha256") != getattr(args, "train_view_sha256", None):
     raise ValueError("Resume requires the checkpoint's PT train view digest")
 ordered_training = lossless_packing or data_seed is not None
@@ -245,13 +288,17 @@ dataloader_resume_state_dict = meta_data["dataloader_state_dict"] if resuming el
 if ordered_training:
     if ddp_world_size > 1 and not is_ddp_initialized():
         raise ValueError("Distributed lossless or seeded training requires an initialized process group")
-    pretrain_fingerprints = fingerprints([name for name, _ in mixture], "pretrain")
+    pretrain_fingerprints = fingerprints(all_sources, "pretrain")
     if resuming and (
         list(meta_data["mixture"].items()) != list(mixture)
+        or (
+            final_mixture is not None
+            and list(meta_data["final_mixture"].items()) != list(final_mixture)
+        )
         or meta_data["compute_ledger"]["stages"][-1]["data"]["pretrain"] != pretrain_fingerprints
     ):
         raise ValueError("Resume requires the checkpoint's exact training source order and fingerprints")
-    train_paths = {name: list_parquet_files(name, "train") for name, _ in mixture}
+    train_paths = {name: list_parquet_files(name, "train") for name in all_sources}
     file_rows = {PT_ORDER_SOURCE: []} if pt_order_manifest is not None else None
     data_identity = ordered_data_identity(
         train_paths, Path(base_dir) / "tokenizer" / "tokenizer.pkl", resume_state_dict=dataloader_resume_state_dict,
@@ -280,6 +327,8 @@ if ordered_training:
 else:
     train_paths = train_view.pt_paths(ddp_world_size) if train_view is not None else None
 print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
+if final_mixture is not None:
+    print0(f"Final annealing mixture (from step {final_mixture_step}/{args.num_iterations}): {format_mixture(final_mixture)}")
 
 # The vocabulary size is also needed to initialize the model.
 tokenizer = get_tokenizer()
@@ -656,6 +705,9 @@ world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per 
 assert batch_size % (args.device_batch_size * ddp_world_size) == 0, (
     f"--batch-size ({batch_size}) must be a multiple of --device-batch-size x GPUs ({args.device_batch_size} x {ddp_world_size})")
 grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
+final_mixture_start_batch = (
+    final_mixture_step * grad_accum_steps if final_mixture_step is not None else None
+)
 print0(f"Tokens / micro-batch / rank: {args.device_batch_size} x {args.max_seq_len} = {tokens_per_fwdbwd:,}")
 print0(f"Tokens / micro-batch: {world_tokens_per_fwdbwd:,}")
 print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {grad_accum_steps}")
@@ -678,12 +730,14 @@ if lossless_packing:
         tokenizer, args.device_batch_size, args.max_seq_len, mixture, device=device,
         resume_state_dict=dataloader_resume_state_dict, data_seed=data_seed, source_paths=train_paths,
         order_plan=order_plan,
+        final_mixture=final_mixture, final_mixture_start_batch=final_mixture_start_batch,
     )
 else:
     train_loader = tokenizing_distributed_data_loader_with_state_bos_bestfit(
         tokenizer, args.device_batch_size, args.max_seq_len, split="train", mixture=mixture, device=device,
         resume_state_dict=dataloader_resume_state_dict, source_paths=train_paths, data_seed=data_seed,
         stage_batch=consumed.stage_batch if consumed is not None and train_view is not None else None,
+        final_mixture=final_mixture, final_mixture_start_batch=final_mixture_start_batch,
     )
 # The pending batch is already prefetched at an optimizer-step boundary. Save
 # the cursor after the last trained batch so resume regenerates, not skips, it.
@@ -761,13 +815,18 @@ while True:
                 summary = summarize_lossless_packing(rank_states)
                 packing_meta["lossless_packing"] = summary
                 print0(f"Step {step:05d} | Lossless packing: {json.dumps(summary)}")
+        final_mixture_meta = (
+            {"final_mixture": dict(final_mixture), "final_mixture_step": final_mixture_step}
+            if final_mixture is not None else {}
+        )
         checkpoint_save_error = None
         try:
             ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "base_train", flops_so_far,
                                       run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
                                       mixture=dict(mixture), init_from=args.init_from,
                                       data={"pretrain": pretrain_fingerprints if ordered_training else
-                                            fingerprints([name for name, _ in mixture], "pretrain")}, **order_metadata)
+                                            fingerprints(all_sources, "pretrain")},
+                                      **order_metadata, **final_mixture_meta)
             save_checkpoint(
                 checkpoint_dir,
                 step,
@@ -789,6 +848,7 @@ while True:
                     "dataloader_state_dict": checkpoint_data_state,
                     **packing_meta,
                     "mixture": dict(mixture),
+                    **final_mixture_meta,
                     "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
                     "parent_ledger": parent_ledger, # compute of the parent checkpoint (needed to resume)
                     "loop_state": { # all loop state (other than step) so that we can resume training

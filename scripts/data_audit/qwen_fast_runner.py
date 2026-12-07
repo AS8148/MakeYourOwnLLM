@@ -90,6 +90,10 @@ RETRYABLE_STATUS_CODES = frozenset({429, 502, 503, 504})
 MIN_THINKING_BUDGET = 16
 THINKING_BUDGET_COMPLETION_HEADROOM = 96
 THINKING_BUDGET_MODES = ("native", "vllm-xargs", "sglang-custom")
+THINKING_KWARG_MODES = ("auto", "enable_thinking", "reasoning_effort")
+DEFAULT_REASONING_EFFORT_TRUE = "low"
+DEFAULT_REASONING_EFFORT_FALSE = "off"
+DEFAULT_REASONING_PARSER = "qwen4"
 _THINKING_BUDGET_PROBE_PROMPT = (
     'Compute 17*23 + 19*29 + 31*37 step by step, then reply ONLY with {"ok":true}.'
 )
@@ -870,6 +874,82 @@ class ModelPinInfo:
     max_model_len: int | None
 
 
+def _resolve_thinking_kwarg_mode(
+    mode: str,
+    snapshot_root: str | Path | None = None,
+) -> str:
+    """Resolve `auto|enable_thinking|reasoning_effort` against optional local snapshot files."""
+    if mode not in THINKING_KWARG_MODES:
+        raise WorkerError(
+            f"unsupported --thinking-kwarg-mode: {mode!r} (expected one of {THINKING_KWARG_MODES})"
+        )
+    if mode != "auto":
+        return mode
+    if snapshot_root is not None:
+        root_path = Path(snapshot_root)
+        if root_path.is_dir():
+            candidates = [root_path / "tokenizer_config.json", *sorted(root_path.glob("encoding_*.py"))]
+            chunks: list[str] = []
+            for path in candidates:
+                if path.is_file():
+                    with suppress(OSError):
+                        chunks.append(path.read_text(encoding="utf-8", errors="ignore"))
+            if chunks:
+                combined = "\n".join(chunks)
+                if "reasoning_effort" in combined and "enable_thinking" not in combined:
+                    return "reasoning_effort"
+    return "enable_thinking"
+
+
+def _build_thinking_kwargs(
+    enable_thinking: bool,
+    mode: str = "enable_thinking",
+    effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
+    effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
+) -> dict[str, Any]:
+    """Build `chat_template_kwargs` / `apply_chat_template` kwargs for the resolved mode."""
+    if mode == "reasoning_effort":
+        effort = effort_true if enable_thinking else effort_false
+        if not isinstance(effort, str) or not effort.strip():
+            raise WorkerError(f"reasoning_effort value must be a non-empty string (got {effort!r})")
+        return {"reasoning_effort": effort}
+    if mode == "enable_thinking":
+        return {"enable_thinking": bool(enable_thinking)}
+    raise WorkerError(f"unsupported resolved thinking_kwarg_mode: {mode!r}")
+
+
+def _validate_model_dir_root(
+    root: str,
+    revision: str,
+    *,
+    allow_model_dir_root: bool,
+    expected_model_root: str | Path | None = None,
+) -> None:
+    path = PurePosixPath(root)
+    if not path.is_absolute():
+        raise WorkerError(f"model root must be an absolute path (got {root!r})")
+    if path.parts[-2:] == ("snapshots", revision):
+        return
+    if not allow_model_dir_root:
+        raise WorkerError(f"model root {root!r} does not end in /snapshots/{revision}")
+    root_path = Path(root)
+    if not (root_path.is_dir() and (root_path / "config.json").is_file()):
+        raise WorkerError(
+            f"model root {root!r} is not a local model directory containing config.json"
+        )
+    if expected_model_root is not None:
+        exp_path = Path(expected_model_root)
+        if exp_path.exists():
+            try:
+                same = root_path.resolve(strict=True) == exp_path.resolve(strict=True)
+            except OSError:
+                same = False
+            if not same:
+                raise WorkerError(
+                    f"server model root {root!r} does not match expected model directory {str(expected_model_root)!r}"
+                )
+
+
 def _check_models(
     client: KeepAliveClient,
     endpoints: list[str],
@@ -877,6 +957,9 @@ def _check_models(
     revision: str,
     deadline: Deadline,
     timeout: float,
+    *,
+    allow_model_dir_root: bool = False,
+    expected_model_root: str | Path | None = None,
 ) -> ModelPinInfo:
     roots: set[str] = set()
     max_lens: list[int] = []
@@ -889,9 +972,17 @@ def _check_models(
         root = card.get("root")
         if card.get("id") != model or not isinstance(root, str):
             raise WorkerError(f"replica {endpoint} does not advertise the pinned local snapshot")
-        path = PurePosixPath(root)
-        if not path.is_absolute() or path.parts[-2:] != ("snapshots", revision):
-            raise WorkerError(f"replica {endpoint} does not advertise the pinned local snapshot")
+        try:
+            _validate_model_dir_root(
+                root,
+                revision,
+                allow_model_dir_root=allow_model_dir_root,
+                expected_model_root=expected_model_root,
+            )
+        except WorkerError as exc:
+            if not allow_model_dir_root:
+                raise WorkerError(f"replica {endpoint} does not advertise the pinned local snapshot") from None
+            raise WorkerError(f"replica {endpoint}: {exc}") from None
         roots.add(root)
         ml = card.get("max_model_len")
         if worker._integer(ml, 1):
@@ -905,14 +996,26 @@ def _check_models(
     )
 
 
-def _chat_payload_base(case: Case, model: str) -> dict[str, Any]:
+def _chat_payload_base(
+    case: Case,
+    model: str,
+    *,
+    thinking_kwarg_mode: str = "enable_thinking",
+    reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
+    reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
+) -> dict[str, Any]:
     return {
         "model": model,
         "messages": [{"role": "user", "content": case.prompt}],
         "add_generation_prompt": True,
         "continue_final_message": False,
         "add_special_tokens": False,
-        "chat_template_kwargs": {"enable_thinking": case.enable_thinking},
+        "chat_template_kwargs": _build_thinking_kwargs(
+            case.enable_thinking,
+            thinking_kwarg_mode,
+            reasoning_effort_true,
+            reasoning_effort_false,
+        ),
     }
 
 
@@ -941,6 +1044,9 @@ def _probe_thinking_budget(
     timeout: float,
     *,
     thinking_budget_mode: str,
+    thinking_kwarg_mode: str = "enable_thinking",
+    reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
+    reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
 ) -> int:
     """Send 1 diagnostic request to prove the live server honors thinking budgets and audit telemetry."""
     probe_budget = _THINKING_BUDGET_PROBE_BUDGET
@@ -956,7 +1062,9 @@ def _probe_thinking_budget(
         "add_generation_prompt": True,
         "continue_final_message": False,
         "add_special_tokens": False,
-        "chat_template_kwargs": {"enable_thinking": True},
+        "chat_template_kwargs": _build_thinking_kwargs(
+            True, thinking_kwarg_mode, reasoning_effort_true, reasoning_effort_false
+        ),
         "n": 1,
         "stream": False,
         "seed": 0,
@@ -1044,8 +1152,18 @@ def _remote_tokenize(
     model: str,
     deadline: Deadline,
     timeout: float,
+    *,
+    thinking_kwarg_mode: str = "enable_thinking",
+    reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
+    reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
 ) -> tuple[dict[str, Any], list[int], int]:
-    chat = _chat_payload_base(case, model)
+    chat = _chat_payload_base(
+        case,
+        model,
+        thinking_kwarg_mode=thinking_kwarg_mode,
+        reasoning_effort_true=reasoning_effort_true,
+        reasoning_effort_false=reasoning_effort_false,
+    )
     tokenized = client.request_json(endpoint, "/tokenize", deadline, timeout, chat)
     tokens = tokenized.get("tokens")
     count, context = tokenized.get("count"), tokenized.get("max_model_len")
@@ -1063,28 +1181,50 @@ def _remote_tokenize(
 class LocalTokenizerAdapter:
     """Thin wrapper around a pinned HF AutoTokenizer verified against `/v1/models` `root`."""
 
-    def __init__(self, tokenizer: Any, snapshot_root: str, max_model_len: int):
+    def __init__(
+        self,
+        tokenizer: Any,
+        snapshot_root: str,
+        max_model_len: int,
+        *,
+        thinking_kwarg_mode: str = "enable_thinking",
+        reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
+        reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
+    ):
         self.tokenizer = tokenizer
         self.snapshot_root = snapshot_root
         self.max_model_len = int(max_model_len)
+        self.thinking_kwarg_mode = thinking_kwarg_mode
+        self.reasoning_effort_true = reasoning_effort_true
+        self.reasoning_effort_false = reasoning_effort_false
         self._batch_enabled = True
 
     def tokenize_case(self, case: Case) -> list[int]:
         messages = [{"role": "user", "content": case.prompt}]
+        think_kwargs = _build_thinking_kwargs(
+            case.enable_thinking,
+            self.thinking_kwarg_mode,
+            self.reasoning_effort_true,
+            self.reasoning_effort_false,
+        )
         try:
             raw = self.tokenizer.apply_chat_template(
                 messages,
                 tokenize=True,
                 add_generation_prompt=True,
-                enable_thinking=case.enable_thinking,
+                **think_kwargs,
             )
         except TypeError as exc:
             # Never silently drop enable_thinking=False; only fall back if enable_thinking=True
             # and the tokenizer's apply_chat_template signature explicitly rejects that kwarg.
-            if not case.enable_thinking or "enable_thinking" not in str(exc):
+            if (
+                self.thinking_kwarg_mode != "enable_thinking"
+                or not case.enable_thinking
+                or "enable_thinking" not in str(exc)
+            ):
                 raise WorkerError(
                     f"local tokenizer apply_chat_template failed for case {case.id} "
-                    f"(enable_thinking={case.enable_thinking}): {exc}"
+                    f"(enable_thinking={case.enable_thinking}, kwargs={think_kwargs}): {exc}"
                 ) from None
             raw = self.tokenizer.apply_chat_template(
                 messages,
@@ -1106,15 +1246,25 @@ class LocalTokenizerAdapter:
         if not batch:
             return []
         conversations = [[{"role": "user", "content": c.prompt}] for c in batch]
+        think_kwargs = _build_thinking_kwargs(
+            enable_thinking,
+            self.thinking_kwarg_mode,
+            self.reasoning_effort_true,
+            self.reasoning_effort_false,
+        )
         try:
             raw = self.tokenizer.apply_chat_template(
                 conversations,
                 tokenize=True,
                 add_generation_prompt=True,
-                enable_thinking=enable_thinking,
+                **think_kwargs,
             )
         except TypeError as exc:
-            if not enable_thinking or "enable_thinking" not in str(exc):
+            if (
+                self.thinking_kwarg_mode != "enable_thinking"
+                or not enable_thinking
+                or "enable_thinking" not in str(exc)
+            ):
                 return None
             try:
                 raw = self.tokenizer.apply_chat_template(
@@ -1185,14 +1335,30 @@ def load_local_tokenizer(
     deadline: Deadline | None = None,
     timeout: float = 30.0,
     require_local: bool = False,
+    trust_remote_code: bool = False,
+    allow_model_dir_root: bool = False,
+    thinking_kwarg_mode: str = "enable_thinking",
+    reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
+    reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
 ) -> LocalTokenizerAdapter | None:
     """Load and pin a local HF tokenizer matching `/v1/models` `root`, or return None to fall back."""
     target_path = str(tokenizer_path) if tokenizer_path is not None else pin.snapshot_root
     posix_target = PurePosixPath(target_path)
     if tokenizer_obj is None:
-        if not posix_target.is_absolute() or posix_target.parts[-2:] != ("snapshots", revision):
+        if not posix_target.is_absolute():
+            raise WorkerError(f"local tokenizer path {target_path!r} must be an absolute path")
+        if not allow_model_dir_root and posix_target.parts[-2:] != ("snapshots", revision):
             raise WorkerError(
                 f"local tokenizer path {target_path!r} does not end in /snapshots/{revision}"
+            )
+        if (
+            allow_model_dir_root
+            and posix_target.parts[-2:] != ("snapshots", revision)
+            and Path(target_path).is_dir()
+            and not (Path(target_path) / "config.json").is_file()
+        ):
+            raise WorkerError(
+                f"local tokenizer path {target_path!r} does not contain config.json"
             )
         if tokenizer_path is not None and posix_target != PurePosixPath(pin.snapshot_root):
             # Allow symlink-equivalent paths only if both exist and resolve identically.
@@ -1219,7 +1385,10 @@ def load_local_tokenizer(
         try:
             transformers_mod = importlib.import_module("transformers")
             auto_tok = transformers_mod.AutoTokenizer
-            tok = auto_tok.from_pretrained(target_path, local_files_only=True)
+            tok_kwargs: dict[str, Any] = {"local_files_only": True}
+            if trust_remote_code:
+                tok_kwargs["trust_remote_code"] = True
+            tok = auto_tok.from_pretrained(target_path, **tok_kwargs)
         except Exception as exc:
             if require_local:
                 raise WorkerError(f"failed to load local tokenizer from {target_path}: {exc}") from None
@@ -1248,11 +1417,26 @@ def load_local_tokenizer(
         probed_context: int | None = None
         for p_case in probes:
             _, remote_tokens, srv_ctx = _remote_tokenize(
-                client, probe_endpoint, p_case, pin.served_model, deadline, timeout
+                client,
+                probe_endpoint,
+                p_case,
+                pin.served_model,
+                deadline,
+                timeout,
+                thinking_kwarg_mode=thinking_kwarg_mode,
+                reasoning_effort_true=reasoning_effort_true,
+                reasoning_effort_false=reasoning_effort_false,
             )
             probed_context = srv_ctx if probed_context is None else min(probed_context, srv_ctx)
             effective_ctx = int(context or probed_context)
-            adapter = LocalTokenizerAdapter(tok, pin.snapshot_root, effective_ctx)
+            adapter = LocalTokenizerAdapter(
+                tok,
+                pin.snapshot_root,
+                effective_ctx,
+                thinking_kwarg_mode=thinking_kwarg_mode,
+                reasoning_effort_true=reasoning_effort_true,
+                reasoning_effort_false=reasoning_effort_false,
+            )
             local_tokens = adapter.tokenize_case(p_case)
             if local_tokens != remote_tokens:
                 raise WorkerError(
@@ -1260,6 +1444,24 @@ def load_local_tokenizer(
                     f"(enable_thinking={p_case.enable_thinking}): "
                     f"local={len(local_tokens)} tokens, server={len(remote_tokens)} tokens"
                 )
+            if p_case.enable_thinking is False and hasattr(tok, "decode") and callable(tok.decode):
+                tail_ids = local_tokens[-16:]
+                decoded_tail: Any = None
+                try:
+                    decoded_tail = tok.decode(tail_ids, skip_special_tokens=False)
+                except TypeError:
+                    with suppress(TypeError, ValueError, RuntimeError):
+                        decoded_tail = tok.decode(tail_ids)
+                except (ValueError, RuntimeError):
+                    decoded_tail = None
+                if isinstance(decoded_tail, str):
+                    last_open = decoded_tail.rfind("<think>")
+                    last_close = decoded_tail.rfind("</think>")
+                    if last_open != -1 and last_open > last_close:
+                        raise WorkerError(
+                            f"local tokenizer emitted unclosed <think> tag for enable_thinking=False "
+                            f"on case {p_case.id} (tail={decoded_tail!r}); check --thinking-kwarg-mode"
+                        )
             # Verify batched apply_chat_template parity against remote /tokenize; disable batch if it fails or disagrees.
             if batch_verified:
                 second_case = next(
@@ -1281,7 +1483,14 @@ def load_local_tokenizer(
         raise WorkerError(
             "cannot determine max_model_len for --local-tokenizer; pass --max-model-len or enable /v1/models max_model_len"
         )
-    final_adapter = LocalTokenizerAdapter(tok, pin.snapshot_root, int(context))
+    final_adapter = LocalTokenizerAdapter(
+        tok,
+        pin.snapshot_root,
+        int(context),
+        thinking_kwarg_mode=thinking_kwarg_mode,
+        reasoning_effort_true=reasoning_effort_true,
+        reasoning_effort_false=reasoning_effort_false,
+    )
     final_adapter._batch_enabled = batch_verified
     return final_adapter
 
@@ -1543,7 +1752,9 @@ def _resolve_worker_gpu_id(rank: int) -> str:
     return str(rank)
 
 
-def _resolve_offline_engram_cpu_offload(engram_mode: str) -> bool:
+def _resolve_offline_engram_cpu_offload(engram_mode: str) -> bool | None:
+    if engram_mode == "off":
+        return None
     if engram_mode == "gpu":
         return False
     if engram_mode == "cpu":
@@ -1583,10 +1794,12 @@ def _offline_vllm_worker_process(
     kv_cache_dtype: str,
     mtp_tokens: int,
     structured_json: bool,
-    engram_cpu_offload: bool,
+    engram_cpu_offload: bool | None,
     task_queue: Any,
     result_queue: Any,
     thinking_budget: int | None = None,
+    trust_remote_code: bool = False,
+    reasoning_parser: str = DEFAULT_REASONING_PARSER,
 ) -> None:
     """Persistent per-GPU worker running one independent vllm.LLM(tensor_parallel_size=1) replica.
 
@@ -1594,6 +1807,8 @@ def _offline_vllm_worker_process(
     """
     os.environ["CUDA_VISIBLE_DEVICES"] = gpu_id
     try:
+        import inspect
+
         vllm_mod = importlib.import_module("vllm")
         reasoning_mod = importlib.import_module("vllm.reasoning")
         LLM = vllm_mod.LLM
@@ -1603,7 +1818,27 @@ def _offline_vllm_worker_process(
             "StructuredOutputsParams",
             None,
         )
-        parser_cls = reasoning_mod.ReasoningParserManager.get_reasoning_parser("qwen4")
+        parser_cls = (
+            reasoning_mod.ReasoningParserManager.get_reasoning_parser(reasoning_parser)
+            if reasoning_parser and reasoning_parser.lower() not in ("off", "none")
+            else None
+        )
+
+        llm_params = inspect.signature(LLM.__init__).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in llm_params.values())
+        engine_arg_names: set[str] | None = None
+        with suppress(Exception):
+            arg_utils = importlib.import_module("vllm.engine.arg_utils")
+            engine_args_cls = getattr(arg_utils, "EngineArgs", None)
+            if engine_args_cls is not None:
+                engine_arg_names = set(inspect.signature(engine_args_cls.__init__).parameters)
+
+        def _supports_llm_kwarg(name: str) -> bool:
+            if name in llm_params:
+                return True
+            if engine_arg_names is not None:
+                return name in engine_arg_names
+            return has_var_kw
 
         llm_kwargs: dict[str, Any] = {
             "model": snapshot_dir,
@@ -1613,12 +1848,18 @@ def _offline_vllm_worker_process(
             "kv_cache_dtype": kv_cache_dtype,
             "enable_prefix_caching": True,
             "enable_chunked_prefill": True,
-            "language_model_only": True,
         }
-        if engram_cpu_offload:
-            llm_kwargs["engram_config"] = {"cpu_offload": True, "dp_shared_memory": False}
-        else:
-            llm_kwargs["engram_config"] = {"cpu_offload": False}
+        if trust_remote_code and _supports_llm_kwarg("trust_remote_code"):
+            llm_kwargs["trust_remote_code"] = True
+        if _supports_llm_kwarg("language_model_only"):
+            llm_kwargs["language_model_only"] = True
+        elif _supports_llm_kwarg("limit_mm_per_prompt"):
+            llm_kwargs["limit_mm_per_prompt"] = {"image": 0, "video": 0}
+        if engram_cpu_offload is not None and _supports_llm_kwarg("engram_config"):
+            if engram_cpu_offload:
+                llm_kwargs["engram_config"] = {"cpu_offload": True, "dp_shared_memory": False}
+            else:
+                llm_kwargs["engram_config"] = {"cpu_offload": False}
         if mtp_tokens > 0:
             llm_kwargs["speculative_config"] = {
                 "method": "mtp",
@@ -1626,8 +1867,6 @@ def _offline_vllm_worker_process(
                 "index_share_for_mtp_iteration": True,
             }
         if thinking_budget is not None:
-            import inspect
-
             sp_params = inspect.signature(SamplingParams).parameters
             if "thinking_token_budget" not in sp_params:
                 raise RuntimeError(
@@ -1646,9 +1885,7 @@ def _offline_vllm_worker_process(
                 raise RuntimeError(
                     "vllm.config.ReasoningConfig lacks reasoning_start_str/reasoning_end_str"
                 )
-            llm_params = inspect.signature(LLM.__init__).parameters
-            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in llm_params.values())
-            if "reasoning_config" not in llm_params and not has_var_kw:
+            if not _supports_llm_kwarg("reasoning_config"):
                 raise RuntimeError("vllm.LLM.__init__ does not accept reasoning_config")
             llm_kwargs["reasoning_config"] = ReasoningConfig(
                 reasoning_start_str="<think>",
@@ -1656,7 +1893,7 @@ def _offline_vllm_worker_process(
             )
         llm = LLM(**llm_kwargs)
         tokenizer = llm.get_tokenizer()
-        parser = parser_cls(tokenizer)
+        parser = parser_cls(tokenizer) if parser_cls is not None else None
         result_queue.put({"type": "ready", "rank": rank, "ok": True})
     except Exception as exc:
         result_queue.put({"type": "ready", "rank": rank, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
@@ -1731,8 +1968,14 @@ class OfflineVLLMBackend:
         kv_cache_dtype: str = "auto",
         mtp_tokens: int = 3,
         structured_json: bool = False,
-        engram_cpu_offload: bool = True,
+        engram_cpu_offload: bool | None = True,
         thinking_budget: int | None = None,
+        trust_remote_code: bool = False,
+        reasoning_parser: str = DEFAULT_REASONING_PARSER,
+        allow_model_dir_root: bool = False,
+        thinking_kwarg_mode: str = "auto",
+        reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
+        reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
         _skip_vllm_check: bool = False,
         _worker_target: Any = None,
     ):
@@ -1741,9 +1984,11 @@ class OfflineVLLMBackend:
                 "offline-vllm backend requires `vllm` (Day-0 Qwen4 container: `vllm/vllm-openai:qwen4`). "
                 "On CPU/dev machines without vLLM installed, use the default `--backend http` mode."
             )
-        path = PurePosixPath(str(snapshot_dir))
-        if not path.is_absolute() or path.parts[-2:] != ("snapshots", revision):
-            raise WorkerError(f"--snapshot-dir must be an absolute path ending in /snapshots/{revision}")
+        _validate_model_dir_root(
+            str(snapshot_dir),
+            revision,
+            allow_model_dir_root=allow_model_dir_root,
+        )
         self.snapshot_dir = str(snapshot_dir)
         self.model = model
         self.revision = revision
@@ -1753,12 +1998,17 @@ class OfflineVLLMBackend:
         self.kv_cache_dtype = kv_cache_dtype
         self.mtp_tokens = int(mtp_tokens)
         self.structured_json = bool(structured_json)
-        self.engram_cpu_offload = bool(engram_cpu_offload)
+        self.engram_cpu_offload = None if engram_cpu_offload is None else bool(engram_cpu_offload)
         if thinking_budget is not None and (type(thinking_budget) is not int or thinking_budget < MIN_THINKING_BUDGET):
             raise WorkerError(
                 f"require thinking_budget to be None or an integer >= {MIN_THINKING_BUDGET} (got {thinking_budget!r})"
             )
         self.thinking_budget = thinking_budget
+        self.trust_remote_code = bool(trust_remote_code)
+        self.reasoning_parser = str(reasoning_parser)
+        self.thinking_kwarg_mode = _resolve_thinking_kwarg_mode(thinking_kwarg_mode, self.snapshot_dir)
+        self.reasoning_effort_true = str(reasoning_effort_true)
+        self.reasoning_effort_false = str(reasoning_effort_false)
         self._worker_target = _worker_target or _offline_vllm_worker_process
 
     def _poll_result(self, result_queue: Any, expected_ranks: set[int], procs: dict[int, Any]) -> dict[str, Any]:
@@ -1797,8 +2047,18 @@ class OfflineVLLMBackend:
             tok = tokenizer_obj
         else:
             transformers_mod = importlib.import_module("transformers")
-            tok = transformers_mod.AutoTokenizer.from_pretrained(self.snapshot_dir, local_files_only=True)
-        adapter = LocalTokenizerAdapter(tok, self.snapshot_dir, self.max_model_len)
+            tok_kwargs: dict[str, Any] = {"local_files_only": True}
+            if self.trust_remote_code:
+                tok_kwargs["trust_remote_code"] = True
+            tok = transformers_mod.AutoTokenizer.from_pretrained(self.snapshot_dir, **tok_kwargs)
+        adapter = LocalTokenizerAdapter(
+            tok,
+            self.snapshot_dir,
+            self.max_model_len,
+            thinking_kwarg_mode=self.thinking_kwarg_mode,
+            reasoning_effort_true=self.reasoning_effort_true,
+            reasoning_effort_false=self.reasoning_effort_false,
+        )
 
         active_workers = min(self.num_workers, max(1, len(cases)))
         ctx = mp.get_context("spawn")
@@ -1820,6 +2080,10 @@ class OfflineVLLMBackend:
                 }
                 if self.thinking_budget is not None:
                     worker_kwargs["thinking_budget"] = self.thinking_budget
+                if self.trust_remote_code:
+                    worker_kwargs["trust_remote_code"] = True
+                if self.reasoning_parser != DEFAULT_REASONING_PARSER:
+                    worker_kwargs["reasoning_parser"] = self.reasoning_parser
                 p = ctx.Process(
                     target=self._worker_target,
                     args=(rank, _resolve_worker_gpu_id(rank), self.snapshot_dir, self.model),
@@ -2040,6 +2304,12 @@ def _execute_http_pipeline(
     thinking_budget_mode: str = "native",
     skip_thinking_budget_probe: bool = False,
     drain_state: DrainState | None = None,
+    trust_remote_code: bool = False,
+    thinking_kwarg_mode: str = "auto",
+    reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
+    reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
+    allow_model_dir_root: bool = False,
+    expected_model_root: str | Path | None = None,
 ) -> dict[str, Any]:
     endpoint_pool = EndpointPool(endpoints)
     tokenizer_mode = "remote_concurrent"
@@ -2055,7 +2325,20 @@ def _execute_http_pipeline(
         max_retries=max_retries,
         drain_state=drain_state,
     ) as client:
-        pin = _check_models(client, endpoints, model, revision, deadline, timeout)
+        pin = _check_models(
+            client,
+            endpoints,
+            model,
+            revision,
+            deadline,
+            timeout,
+            allow_model_dir_root=allow_model_dir_root,
+            expected_model_root=expected_model_root,
+        )
+        resolved_thinking_kwarg_mode = _resolve_thinking_kwarg_mode(
+            thinking_kwarg_mode,
+            tokenizer_path if tokenizer_path is not None else pin.snapshot_root,
+        )
 
         if thinking_budget is not None and not skip_thinking_budget_probe:
             probe_reasoning_tokens = _probe_thinking_budget(
@@ -2065,6 +2348,9 @@ def _execute_http_pipeline(
                 deadline,
                 timeout,
                 thinking_budget_mode=thinking_budget_mode,
+                thinking_kwarg_mode=resolved_thinking_kwarg_mode,
+                reasoning_effort_true=reasoning_effort_true,
+                reasoning_effort_false=reasoning_effort_false,
             )
 
         if local_tokenizer:
@@ -2080,6 +2366,11 @@ def _execute_http_pipeline(
                 deadline=deadline,
                 timeout=timeout,
                 require_local=require_local_tokenizer,
+                trust_remote_code=trust_remote_code,
+                allow_model_dir_root=allow_model_dir_root,
+                thinking_kwarg_mode=resolved_thinking_kwarg_mode,
+                reasoning_effort_true=reasoning_effort_true,
+                reasoning_effort_false=reasoning_effort_false,
             )
             if local_adapter is not None:
                 tokenizer_mode = "local_pinned"
@@ -2211,13 +2502,29 @@ def _execute_http_pipeline(
                 tokenized_wave: list[tuple[Case, dict[str, Any], list[int], int]] = []
                 if local_adapter is not None:
                     for case in wave:
-                        chat = _chat_payload_base(case, model)
+                        chat = _chat_payload_base(
+                            case,
+                            model,
+                            thinking_kwarg_mode=resolved_thinking_kwarg_mode,
+                            reasoning_effort_true=reasoning_effort_true,
+                            reasoning_effort_false=reasoning_effort_false,
+                        )
                         toks_list = local_token_cache.pop(case.id).tolist()
                         tokenized_wave.append((case, chat, toks_list, local_adapter.max_model_len))
                 else:
                     def _tok_with_release(ep_i: int, ep_url: str, c: Case) -> tuple[dict[str, Any], list[int], int]:
                         try:
-                            return _remote_tokenize(client, ep_url, c, model, deadline, timeout)
+                            return _remote_tokenize(
+                                client,
+                                ep_url,
+                                c,
+                                model,
+                                deadline,
+                                timeout,
+                                thinking_kwarg_mode=resolved_thinking_kwarg_mode,
+                                reasoning_effort_true=reasoning_effort_true,
+                                reasoning_effort_false=reasoning_effort_false,
+                            )
                         finally:
                             endpoint_pool.release(ep_i)
 
@@ -2372,6 +2679,7 @@ def _execute_http_pipeline(
 
         result: dict[str, Any] = {
             "tokenizer_mode": tokenizer_mode,
+            "thinking_kwarg_mode": resolved_thinking_kwarg_mode,
             "snapshot_root": pin.snapshot_root,
             "endpoint_dispatched": endpoint_pool.dispatched_counts(),
             "http_retries": client.retry_count,
@@ -2511,16 +2819,16 @@ def run(
                     f"(case {case.id!r} has max_completion_tokens={case.max_completion_tokens})"
                 )
 
-    # Resolve active_params for live C_data telemetry.
+    # Resolve active_params for live C_data telemetry (explicit --active-params overrides --snapshot-config).
     snapshot_config = getattr(args, "snapshot_config", None)
     active_params_arg = getattr(args, "active_params", None)
-    if snapshot_config is not None:
+    if active_params_arg is not None:
+        active_params = _parse_positive_active_params(active_params_arg)
+        active_params_source = "explicit_caller"
+    elif snapshot_config is not None:
         info = load_active_params_from_snapshot_config(snapshot_config)
         active_params = int(info["active_params"])
         active_params_source = str(info["source"])
-    elif active_params_arg is not None:
-        active_params = int(active_params_arg)
-        active_params_source = "explicit_caller"
     else:
         active_params = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
         active_params_source = "pre_run_reference_estimate"
@@ -2617,6 +2925,24 @@ def run(
                     "fsync_count": receipt.fsync_count,
                 }
                 if remaining_cases and deadline.remaining() > 0 and not drain_state.is_draining():
+                    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+                    thinking_kwarg_mode = str(getattr(args, "thinking_kwarg_mode", "auto") or "auto")
+                    reasoning_effort_true = str(
+                        getattr(args, "reasoning_effort_true", DEFAULT_REASONING_EFFORT_TRUE)
+                        or DEFAULT_REASONING_EFFORT_TRUE
+                    )
+                    reasoning_effort_false = str(
+                        getattr(args, "reasoning_effort_false", DEFAULT_REASONING_EFFORT_FALSE)
+                        or DEFAULT_REASONING_EFFORT_FALSE
+                    )
+                    reasoning_parser = str(
+                        getattr(args, "reasoning_parser", DEFAULT_REASONING_PARSER) or DEFAULT_REASONING_PARSER
+                    )
+                    allow_model_dir_root = bool(getattr(args, "allow_model_dir_root", False))
+                    expected_model_root = (
+                        getattr(args, "tokenizer_path", None)
+                        or (Path(snapshot_config).parent if snapshot_config is not None else None)
+                    )
                     if backend == "offline-vllm":
                         snap_dir = getattr(args, "snapshot_dir", None)
                         if not snap_dir:
@@ -2636,6 +2962,12 @@ def run(
                             structured_json=structured_json,
                             engram_cpu_offload=engram_cpu_offload,
                             thinking_budget=thinking_budget,
+                            trust_remote_code=trust_remote_code,
+                            reasoning_parser=reasoning_parser,
+                            allow_model_dir_root=allow_model_dir_root,
+                            thinking_kwarg_mode=thinking_kwarg_mode,
+                            reasoning_effort_true=reasoning_effort_true,
+                            reasoning_effort_false=reasoning_effort_false,
                         )
                         planned = plan_execution_order(
                             remaining_cases,
@@ -2655,6 +2987,7 @@ def run(
                         )
                         extra = {
                             "tokenizer_mode": "offline_vllm_local",
+                            "thinking_kwarg_mode": engine.thinking_kwarg_mode,
                             "endpoint_dispatched": {endpoints[0]: len(planned)},
                             "http_retries": 0,
                             "fsync_count": receipt.fsync_count,
@@ -2688,6 +3021,12 @@ def run(
                             thinking_budget_mode=thinking_budget_mode,
                             skip_thinking_budget_probe=skip_thinking_budget_probe,
                             drain_state=drain_state,
+                            trust_remote_code=trust_remote_code,
+                            thinking_kwarg_mode=thinking_kwarg_mode,
+                            reasoning_effort_true=reasoning_effort_true,
+                            reasoning_effort_false=reasoning_effort_false,
+                            allow_model_dir_root=allow_model_dir_root,
+                            expected_model_root=expected_model_root,
                         )
                 receipt.flush()
                 if receipt.stopped.is_set():
@@ -2726,6 +3065,19 @@ def run(
         Path(telemetry_out).parent.mkdir(parents=True, exist_ok=True)
         Path(telemetry_out).write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return summary
+
+
+def _parse_positive_active_params(raw: str | int | float) -> int:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"active_params must be a finite positive number (got {raw!r})") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(f"active_params must be a finite positive number (got {raw!r})")
+    rounded = round(val)
+    if rounded <= 0:
+        raise ValueError(f"active_params must round to >= 1 (got {raw!r})")
+    return int(rounded)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2888,7 +3240,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--telemetry-out", type=Path, help="Optional path to write JSON telemetry summary")
     parser.add_argument("--snapshot-config", type=Path, help="Optional snapshot config.json for exact C_data active_params")
-    parser.add_argument("--active-params", type=worker._positive, help="Optional explicit active_params for telemetry")
+    parser.add_argument(
+        "--active-params",
+        type=_parse_positive_active_params,
+        help="Optional explicit active_params override (int or float, e.g. 3.8e9) for telemetry",
+    )
 
     # Offline vllm.LLM backend options
     parser.add_argument("--snapshot-dir", type=Path, help="Pinned local snapshot directory for --backend offline-vllm")
@@ -2912,8 +3268,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="MTP speculative token depth for offline-vllm; 0 disables (default: 3)",
     )
     parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Pass trust_remote_code=True to local HF AutoTokenizer and offline vLLM",
+    )
+    parser.add_argument(
+        "--thinking-kwarg-mode",
+        choices=THINKING_KWARG_MODES,
+        default="auto",
+        help="Chat-template thinking kwarg mode: auto|enable_thinking|reasoning_effort (default: auto)",
+    )
+    parser.add_argument(
+        "--reasoning-effort-true",
+        type=str,
+        default=DEFAULT_REASONING_EFFORT_TRUE,
+        help="reasoning_effort value when enable_thinking=True in reasoning_effort mode (default: low)",
+    )
+    parser.add_argument(
+        "--reasoning-effort-false",
+        type=str,
+        default=DEFAULT_REASONING_EFFORT_FALSE,
+        help="reasoning_effort value when enable_thinking=False in reasoning_effort mode (default: off)",
+    )
+    parser.add_argument(
+        "--reasoning-parser",
+        type=str,
+        default=DEFAULT_REASONING_PARSER,
+        help="Reasoning parser name for offline-vllm (default: qwen4)",
+    )
+    parser.add_argument(
+        "--allow-model-dir-root",
+        action="store_true",
+        help="Allow local model directory roots without /snapshots/<40-hex> when config.json exists",
+    )
+    parser.add_argument(
         "--engram-mode",
-        choices=("auto", "gpu", "cpu"),
+        choices=("auto", "gpu", "cpu", "off"),
         default="auto",
         help="Engram placement for --backend offline-vllm (default: auto)",
     )

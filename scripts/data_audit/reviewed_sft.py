@@ -8,25 +8,36 @@ reservation. Use `*_reason` only on the already selected train side of a
 frozen fitted split; they do not repartition or alter a conversation.
 """
 
+import json
 from functools import cache
+from hashlib import sha256
 from pathlib import Path
 
 from nanochat.common import get_base_dir
 from nanochat.datapipe import sha256_file
 from scripts.data_v1_filters import _tiny_entry, sft_partition
-from tasks.eval_suite import extract_program, render_mbpp_question, render_python_math_question
+from tasks.eval_suite import (
+    extract_program,
+    render_mbpp_question,
+    render_python_math_question,
+)
 
 from .reviewed_sft_gsm import has_contradiction
 from .reviewed_sft_mbpp_rules import reference_reason
 from .reviewed_sft_tiny_returns import interface_reason
 from .reviewed_sft_tiny_semantics import semantic_reason
 
-
 _MBPP_PINS = {
     'train': (374, '09d125ca31edacb7800be8c67c45abff618faf0214ff551291817d06bdb914ae'),
     'prompt': (10, 'a053e4bb85ceb77430ae80592addb4ca4dc6ba087592f9e04537800ee88b7431'),
     'validation': (90, '3f0ec060987432d99fe8fb409d31e6c67445b208a01741c5583517c80a10fe80'),
 }
+_MBPP_CONTENT_PINS = {
+    'train': 'c76c1708f281555a31136287526e234a080aca9bb0ef7a6e1bbdf10f7f531041',
+    'prompt': '0249c8679c0b117c4578c5eaacf9d63554da2d8e17d6e0790ed827135f7022c9',
+    'validation': 'e984535248fb9d6c22c9dc56f7d6c9c7ef557068a81815aaa166908e9296d279',
+}
+_MBPP_COLUMNS = ['text', 'code', 'test_list', 'test_setup_code']
 _TINY_PREFIX = render_python_math_question('')
 _PYTHON_OPEN, _PYTHON_CLOSE = '```python\n', '\n```'
 
@@ -65,43 +76,66 @@ def tinygsm_reason(document, record=None, *, include_parity=True):
     return semantic_reason(question, source, response, fn, standalone, include_parity=include_parity)
 
 
+def _canonical_mbpp_row_bytes(row):
+    return json.dumps(
+        [row['text'], row['code'], row['test_list'], row['test_setup_code']],
+        ensure_ascii=False,
+        separators=(',', ':'),
+    ).encode('utf-8')
+
+
 def _mbpp_paths(base):
     root = base / 'task_data' / 'google-research-datasets--mbpp' / 'full'
-    return [(root / split / '00000.parquet', count, digest) for split, (count, digest) in _MBPP_PINS.items()]
+    return [
+        (root / split / '00000.parquet', count, digest, _MBPP_CONTENT_PINS[split])
+        for split, (count, digest) in _MBPP_PINS.items()
+    ]
 
 
 def _mbpp_cache_key(base):
     # A no-cache or stale-cache miss can become usable when the publisher task
     # finishes populating the cache. No quality gate downloads inputs itself.
     try:
-        return tuple((path, count, digest, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-                     for path, count, digest in _mbpp_paths(base) for stat in (path.stat(),))
+        return tuple((path, count, digest, content_digest, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                     for path, count, digest, content_digest in _mbpp_paths(base) for stat in (path.stat(),))
     except FileNotFoundError:
         return None
 
 
 @cache
 def _mbpp_index(files):
+    import pyarrow as pa
     from pyarrow.parquet import ParquetFile
 
     indexed = {}
-    for path, count, digest, *_ in files:
-        if sha256_file(path) != digest:
+    for path, count, digest, content_digest, *_ in files:
+        raw_ok = sha256_file(path) == digest
+        try:
+            with ParquetFile(path) as shard:
+                if shard.metadata.num_rows != count:
+                    return None
+                content_hash = None if raw_ok else sha256()
+                row_count = 0
+                for batch in shard.iter_batches(columns=_MBPP_COLUMNS):
+                    for row in batch.to_pylist():
+                        row_count += 1
+                        if content_hash is not None:
+                            content_hash.update(_canonical_mbpp_row_bytes(row))
+                            content_hash.update(b'\n')
+                        text, code, tests = row['text'], row['code'], row['test_list']
+                        prompt = render_mbpp_question(text, tests[:1])
+                        response = _PYTHON_OPEN + code.replace('\r\n', '\n').strip('\n') + _PYTHON_CLOSE
+                        key = prompt, response
+                        if key in indexed and indexed[key] != row:
+                            indexed[key] = None  # A visible assertion cannot disambiguate hidden fixtures.
+                        elif key not in indexed:
+                            indexed[key] = row
+                if row_count != count:
+                    return None
+                if content_hash is not None and content_hash.hexdigest() != content_digest:
+                    return None
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, pa.ArrowException):
             return None
-        with ParquetFile(path) as shard:
-            if shard.metadata.num_rows != count:
-                return None
-            columns = ['text', 'code', 'test_list', 'test_setup_code']
-            for batch in shard.iter_batches(columns=columns):
-                for row in batch.to_pylist():
-                    text, code, tests = row['text'], row['code'], row['test_list']
-                    prompt = render_mbpp_question(text, tests[:1])
-                    response = _PYTHON_OPEN + code.replace('\r\n', '\n').strip('\n') + _PYTHON_CLOSE
-                    key = prompt, response
-                    if key in indexed and indexed[key] != row:
-                        indexed[key] = None  # A visible assertion cannot disambiguate hidden fixtures.
-                    elif key not in indexed:
-                        indexed[key] = row
     return indexed
 
 

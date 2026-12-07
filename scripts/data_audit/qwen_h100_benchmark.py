@@ -1480,9 +1480,10 @@ def _load_replies_and_evaluate(
     active_params: int | None = None,
     snapshot_config_path: Path | None = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any], dict[str, Any] | None]:
+    eff_snap = None if active_params is not None else snapshot_config_path
     if lane == "finemath_audit":
         replies, usage = load_finemath_replies_from_receipt(
-            receipt_path, active_params=active_params, snapshot_config_path=snapshot_config_path
+            receipt_path, active_params=active_params, snapshot_config_path=eff_snap
         )
         report = (
             evaluate_finemath_check(benchmark, replies, usage_summary=usage)
@@ -1492,7 +1493,7 @@ def _load_replies_and_evaluate(
         return replies, usage, report
     if lane == "finemath_complement":
         replies, usage = load_finemath_replies_from_receipt(
-            receipt_path, active_params=active_params, snapshot_config_path=snapshot_config_path
+            receipt_path, active_params=active_params, snapshot_config_path=eff_snap
         )
         report = (
             evaluate_finemath_complement_check(benchmark, replies, usage_summary=usage)
@@ -1502,19 +1503,19 @@ def _load_replies_and_evaluate(
         return replies, usage, report
     if lane == "metamath":
         replies, usage = load_metamath_replies_from_receipt(
-            receipt_path, active_params=active_params, snapshot_config_path=snapshot_config_path
+            receipt_path, active_params=active_params, snapshot_config_path=eff_snap
         )
         report = evaluate_metamath_check(benchmark, replies) if benchmark is not None else None
         return replies, usage, report
     if lane == "tinygsm":
         replies, usage = load_tinygsm_replies_from_receipt(
-            receipt_path, active_params=active_params, snapshot_config_path=snapshot_config_path
+            receipt_path, active_params=active_params, snapshot_config_path=eff_snap
         )
         report = evaluate_tinygsm_check(benchmark, replies) if benchmark is not None else None
         return replies, usage, report
     if lane == "python_synth":
         replies, usage = load_python_synth_replies_from_receipt(
-            receipt_path, active_params=active_params, snapshot_config_path=snapshot_config_path
+            receipt_path, active_params=active_params, snapshot_config_path=eff_snap
         )
         report = evaluate_python_synth_check(benchmark, replies) if benchmark is not None else None
         return replies, usage, report
@@ -1561,6 +1562,11 @@ def run_sweep_point(
     snapshot_config_path: Path | None = None,
     active_params: int | None = None,
     tokenizer_obj: Any = None,
+    trust_remote_code: bool = False,
+    thinking_kwarg_mode: str = "auto",
+    reasoning_effort_true: str = fast_runner.DEFAULT_REASONING_EFFORT_TRUE,
+    reasoning_effort_false: str = fast_runner.DEFAULT_REASONING_EFFORT_FALSE,
+    allow_model_dir_root: bool = False,
 ) -> dict[str, Any]:
     """Execute one sweep point via qwen_fast_runner and return telemetry + parsed replies + check report."""
     q_sha, max_p, max_c = _queue_token_caps(queue_path, expected_lane=lane)
@@ -1602,6 +1608,11 @@ def run_sweep_point(
         telemetry_out=None,
         snapshot_config=snapshot_config_path,
         active_params=active_params,
+        trust_remote_code=trust_remote_code,
+        thinking_kwarg_mode=thinking_kwarg_mode,
+        reasoning_effort_true=reasoning_effort_true,
+        reasoning_effort_false=reasoning_effort_false,
+        allow_model_dir_root=allow_model_dir_root,
     )
     telemetry = fast_runner.run(ns, tokenizer_obj=tokenizer_obj)
     replies, usage, report = _load_replies_and_evaluate(
@@ -1647,18 +1658,23 @@ def run_micro_benchmark(
     active_params: int | None = None,
     min_verdict_agreement: float = 1.0,
     tokenizer_obj: Any = None,
+    trust_remote_code: bool = False,
+    thinking_kwarg_mode: str = "auto",
+    reasoning_effort_true: str = fast_runner.DEFAULT_REASONING_EFFORT_TRUE,
+    reasoning_effort_false: str = fast_runner.DEFAULT_REASONING_EFFORT_FALSE,
+    allow_model_dir_root: bool = False,
 ) -> dict[str, Any]:
     """Run all sweep points for a check queue, verify 100% parity vs baseline, and project 469,225 calls."""
     if not sweep_points:
         raise ValueError("at least one sweep point is required")
 
-    if snapshot_config_path is not None:
+    if active_params is not None:
+        resolved_params = int(active_params)
+        params_source = "explicit_caller"
+    elif snapshot_config_path is not None:
         info = load_active_params_from_snapshot_config(snapshot_config_path)
         resolved_params = int(info["active_params"])
         params_source = str(info["source"])
-    elif active_params is not None:
-        resolved_params = int(active_params)
-        params_source = "explicit_caller"
     else:
         resolved_params = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
         params_source = "pre_run_reference_estimate"
@@ -1682,6 +1698,11 @@ def run_micro_benchmark(
                 snapshot_config_path=snapshot_config_path,
                 active_params=resolved_params,
                 tokenizer_obj=tokenizer_obj,
+                trust_remote_code=trust_remote_code,
+                thinking_kwarg_mode=thinking_kwarg_mode,
+                reasoning_effort_true=reasoning_effort_true,
+                reasoning_effort_false=reasoning_effort_false,
+                allow_model_dir_root=allow_model_dir_root,
             )
             for idx, pt in enumerate(sweep_points)
         ]
@@ -1865,6 +1886,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_sweep.add_argument("--wall-seconds", type=int, default=1800)
     p_sweep.add_argument("--request-timeout-seconds", type=int, default=120)
     p_sweep.add_argument("--snapshot-config", type=Path)
+    p_sweep.add_argument("--active-params", type=fast_runner._parse_positive_active_params, default=None)
+    p_sweep.add_argument("--trust-remote-code", action="store_true")
+    p_sweep.add_argument(
+        "--thinking-kwarg-mode",
+        choices=fast_runner.THINKING_KWARG_MODES,
+        default="auto",
+    )
+    p_sweep.add_argument("--reasoning-effort-true", type=str, default=fast_runner.DEFAULT_REASONING_EFFORT_TRUE)
+    p_sweep.add_argument("--reasoning-effort-false", type=str, default=fast_runner.DEFAULT_REASONING_EFFORT_FALSE)
+    p_sweep.add_argument("--allow-model-dir-root", action="store_true")
     p_sweep.add_argument("--work-dir", type=Path)
     p_sweep.add_argument("--out", type=Path, help="Write structured JSON report to this path")
 
@@ -1876,6 +1907,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ab.add_argument("--true-receipt", type=Path, required=True, help="Receipt from enable_thinking=True arm")
     p_ab.add_argument("--max-delta-pp", type=float, default=2.0)
     p_ab.add_argument("--snapshot-config", type=Path)
+    p_ab.add_argument("--active-params", type=fast_runner._parse_positive_active_params, default=None)
     p_ab.add_argument("--out", type=Path)
 
     # Subcommand 3: offline wall-clock & C_data projection from measured tok/s
@@ -1891,6 +1923,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_proj.add_argument("--lane3-thinking-budget", type=_parse_optional_budget_str, default=None)
     p_proj.add_argument("--lane4-thinking-budget", type=_parse_optional_budget_str, default=None)
     p_proj.add_argument("--snapshot-config", type=Path)
+    p_proj.add_argument("--active-params", type=fast_runner._parse_positive_active_params, default=None)
     p_proj.add_argument("--out", type=Path)
 
     # Subcommand 3.5: Sequential PT capped-thinking A/B gate (Lane 3 -> Lane 4)
@@ -1922,6 +1955,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pt_ab.add_argument("--prefer-capped-thinking", action="store_true")
     p_pt_ab.add_argument("--num-gpus", type=int, default=4)
     p_pt_ab.add_argument("--snapshot-config", type=Path)
+    p_pt_ab.add_argument("--active-params", type=fast_runner._parse_positive_active_params, default=None)
     p_pt_ab.add_argument("--out", type=Path)
 
     # Subcommand 4: mandatory 2-min 1,000-doc Lane 4 COMPLEMENT pilot sizing & <=22.0h wall-clock gate
@@ -1951,6 +1985,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pilot.add_argument("--lane3-thinking-budget", type=_parse_optional_budget_str, default=None)
     p_pilot.add_argument("--lane4-thinking-budget", type=_parse_optional_budget_str, default=None)
     p_pilot.add_argument("--snapshot-config", type=Path)
+    p_pilot.add_argument("--active-params", type=fast_runner._parse_positive_active_params, default=None)
     p_pilot.add_argument("--out", type=Path)
 
     return parser
@@ -1987,14 +2022,28 @@ def main(argv: list[str] | None = None) -> int:
                 wall_seconds=args.wall_seconds,
                 request_timeout_seconds=args.request_timeout_seconds,
                 snapshot_config_path=args.snapshot_config,
+                active_params=args.active_params,
+                trust_remote_code=bool(args.trust_remote_code),
+                thinking_kwarg_mode=str(args.thinking_kwarg_mode),
+                reasoning_effort_true=str(args.reasoning_effort_true),
+                reasoning_effort_false=str(args.reasoning_effort_false),
+                allow_model_dir_root=bool(args.allow_model_dir_root),
             )
         elif args.command == "sft-ab-gate":
             bench = json.loads(args.benchmark.read_text(encoding="utf-8"))
             _, f_usage, f_report = _load_replies_and_evaluate(
-                args.lane, args.false_receipt, bench, snapshot_config_path=args.snapshot_config
+                args.lane,
+                args.false_receipt,
+                bench,
+                active_params=args.active_params,
+                snapshot_config_path=args.snapshot_config,
             )
             _, t_usage, t_report = _load_replies_and_evaluate(
-                args.lane, args.true_receipt, bench, snapshot_config_path=args.snapshot_config
+                args.lane,
+                args.true_receipt,
+                bench,
+                active_params=args.active_params,
+                snapshot_config_path=args.snapshot_config,
             )
             assert f_report is not None and t_report is not None
             gate = evaluate_sft_thinking_ab_gate(
@@ -2010,7 +2059,10 @@ def main(argv: list[str] | None = None) -> int:
                 "true_arm_report": t_report,
             }
         elif args.command == "pt-ab-gate":
-            if args.snapshot_config is not None:
+            if args.active_params is not None:
+                ap = int(args.active_params)
+                src = "explicit_caller"
+            elif args.snapshot_config is not None:
                 info = load_active_params_from_snapshot_config(args.snapshot_config)
                 ap = int(info["active_params"])
                 src = str(info["source"])
@@ -2019,10 +2071,18 @@ def main(argv: list[str] | None = None) -> int:
                 src = "pre_run_reference_estimate"
             bench = json.loads(args.benchmark.read_text(encoding="utf-8"))
             _, f_usage, f_report = _load_replies_and_evaluate(
-                args.lane, args.false_receipt, bench, snapshot_config_path=args.snapshot_config
+                args.lane,
+                args.false_receipt,
+                bench,
+                active_params=args.active_params,
+                snapshot_config_path=args.snapshot_config,
             )
             _, c_usage, c_report = _load_replies_and_evaluate(
-                args.lane, args.capped_receipt, bench, snapshot_config_path=args.snapshot_config
+                args.lane,
+                args.capped_receipt,
+                bench,
+                active_params=args.active_params,
+                snapshot_config_path=args.snapshot_config,
             )
             assert f_report is not None and c_report is not None
             gate = evaluate_pt_thinking_ab_gate(
@@ -2056,7 +2116,10 @@ def main(argv: list[str] | None = None) -> int:
                 "capped_arm_report": c_report,
             }
         elif args.command == "complement-pilot":
-            if args.snapshot_config is not None:
+            if args.active_params is not None:
+                ap = int(args.active_params)
+                src = "explicit_caller"
+            elif args.snapshot_config is not None:
                 info = load_active_params_from_snapshot_config(args.snapshot_config)
                 ap = int(info["active_params"])
                 src = str(info["source"])
@@ -2088,7 +2151,10 @@ def main(argv: list[str] | None = None) -> int:
                 ),
             }
         else:
-            if args.snapshot_config is not None:
+            if args.active_params is not None:
+                ap = int(args.active_params)
+                src = "explicit_caller"
+            elif args.snapshot_config is not None:
                 info = load_active_params_from_snapshot_config(args.snapshot_config)
                 ap = int(info["active_params"])
                 src = str(info["source"])

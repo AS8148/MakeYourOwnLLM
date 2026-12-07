@@ -4029,5 +4029,517 @@ class CappedThinkingBudgetAndPTABGateTests(unittest.TestCase):
         self.assertTrue((work_dir / "sentinels" / "phase_b.done").exists())
 
 
+class LiveQwen4CompatTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="qwen4_live_compat_")
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_serve_script_bf16_h200_downgrade_dp1_api_count_and_live_help_gating(self) -> None:
+        env_clean = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+        fake_bin = self.root / "fake_bin"
+        fake_bin.mkdir()
+
+        # Fake H200 nvidia-smi (1 GPU, 143771 MiB) + fake df + fake free/awk
+        (fake_bin / "nvidia-smi").write_text(
+            "#!/usr/bin/env bash\necho '0, NVIDIA H200, 143771, 700'\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "nvidia-smi").chmod(0o755)
+        (fake_bin / "df").write_text(
+            '#!/usr/bin/env bash\nif [[ "$*" == *"--output=avail"* ]]; then printf "Avail\\n64G\\n"; else echo "tmpfs 64G 0 64G /dev/shm"; fi\n',
+            encoding="utf-8",
+        )
+        (fake_bin / "df").chmod(0o755)
+        (fake_bin / "awk").write_text(
+            '#!/usr/bin/env bash\nif [[ "$*" == *"/proc/meminfo"* ]]; then echo "128"; else exec /usr/bin/awk "$@"; fi\n',
+            encoding="utf-8",
+        )
+        (fake_bin / "awk").chmod(0o755)
+
+        # 1. BF16 nested text_config without quantization_config on H200 -> auto downgrades to cpu + 256/16384!
+        bf16_snap = self.root / "bf16_model" / "snapshots" / REVISION
+        bf16_snap.mkdir(parents=True)
+        (bf16_snap / "config.json").write_text(
+            json.dumps({"text_config": {"dtype": "bfloat16", "hidden_size": 2048}}),
+            encoding="utf-8",
+        )
+        env_h200 = dict(env_clean, PATH=f"{fake_bin}:{env_clean['PATH']}", CGROUP_ROOT=str(self.root / "no_cg"))
+        bf16_res = subprocess.run(
+            [
+                "bash", str(SERVE_SCRIPT),
+                "--engram-mode", "auto", "--dp-size", "1", "--dry-run", "--snapshot-dir", str(bf16_snap),
+            ],
+            env=env_h200,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(bf16_res.returncode, 0, bf16_res.stderr)
+        self.assertIn("Resolved Engram mode: cpu", bf16_res.stdout)
+        self.assertIn("--api-server-count 1", bf16_res.stdout)
+        self.assertIn("--max-num-seqs 256", bf16_res.stdout)
+        self.assertIn("--max-num-batched-tokens 16384", bf16_res.stdout)
+
+        # 2. FP8 config.json on H200 -> stays gpu + 512/32768!
+        fp8_snap = self.root / "fp8_model" / "snapshots" / REVISION
+        fp8_snap.mkdir(parents=True)
+        (fp8_snap / "config.json").write_text(
+            json.dumps({"text_config": {"dtype": "bfloat16"}, "quantization_config": {"quant_method": "fp8"}}),
+            encoding="utf-8",
+        )
+        fp8_res = subprocess.run(
+            [
+                "bash", str(SERVE_SCRIPT),
+                "--engram-mode", "auto", "--dp-size", "1", "--dry-run", "--snapshot-dir", str(fp8_snap),
+            ],
+            env=env_h200,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(fp8_res.returncode, 0, fp8_res.stderr)
+        self.assertIn("Resolved Engram mode: gpu", fp8_res.stdout)
+        self.assertIn("--max-num-seqs 512", fp8_res.stdout)
+
+        # 3. --allow-non-snapshot-dir + --engram-mode off + --tp-size 2 + --quantization fp8 + --reasoning-parser off + --trust-remote-code
+        direct_dir = self.root / "qwen4-35b-a3b"
+        direct_dir.mkdir()
+        (direct_dir / "config.json").write_text(json.dumps({"dtype": "bfloat16"}), encoding="utf-8")
+        (direct_dir / "encoding_qwen4.py").write_text("SUPPORTED_REASONING_EFFORTS = ('xhigh', 'high', 'low', 'off')\n", encoding="utf-8")
+        direct_res = subprocess.run(
+            [
+                "bash", str(SERVE_SCRIPT),
+                "--allow-non-snapshot-dir", "--snapshot-dir", str(direct_dir),
+                "--dp-size", "1", "--tp-size", "2", "--engram-mode", "off",
+                "--quantization", "fp8", "--reasoning-parser", "off", "--trust-remote-code",
+                "--dry-run", "--skip-preflight",
+            ],
+            env=env_clean,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(direct_res.returncode, 0, direct_res.stderr)
+        self.assertIn("--tensor-parallel-size 2", direct_res.stdout)
+        self.assertIn("--api-server-count 1", direct_res.stdout)
+        self.assertIn("--quantization fp8", direct_res.stdout)
+        self.assertIn("--trust-remote-code", direct_res.stdout)
+        self.assertNotIn("--engram-config", direct_res.stdout)
+        self.assertNotIn("--reasoning-parser", direct_res.stdout)
+
+        # 4. Live DRY_RUN=0 with vllm lacking --language-model-only & --engram-config -> fallback --limit-mm-per-prompt + auto --trust-remote-code!
+        (fake_bin / "vllm").write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if len(sys.argv) >= 3 and sys.argv[1] == 'serve' and sys.argv[2] == '--help':\n"
+            "    print('  --limit-mm-per-prompt JSON')\n"
+            "    sys.exit(0)\n"
+            "print('EXEC_VLLM:', ' '.join(sys.argv[1:]))\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "vllm").chmod(0o755)
+        live_res = subprocess.run(
+            [
+                "bash", str(SERVE_SCRIPT),
+                "--allow-non-snapshot-dir", "--snapshot-dir", str(direct_dir),
+                "--dp-size", "1", "--skip-preflight",
+            ],
+            env=dict(env_clean, PATH=f"{fake_bin}:{env_clean['PATH']}", VLLM_BATCH_INVARIANT="1"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(live_res.returncode, 0, live_res.stderr)
+        self.assertIn("--limit-mm-per-prompt", live_res.stdout)
+        self.assertNotIn("--language-model-only", live_res.stdout)
+        self.assertNotIn("--engram-config", live_res.stdout)
+        self.assertIn("--trust-remote-code", live_res.stdout)
+
+    def test_reasoning_effort_kwarg_mode_trust_remote_code_and_allow_model_dir_root(self) -> None:
+        # 1. _resolve_thinking_kwarg_mode auto detection
+        both_dir = self.root / "both_enc"
+        both_dir.mkdir()
+        (both_dir / "encoding_qwen4.py").write_text(
+            "def f(enable_thinking=None, reasoning_effort=None): pass\n", encoding="utf-8"
+        )
+        self.assertEqual(runner._resolve_thinking_kwarg_mode("auto", both_dir), "enable_thinking")
+
+        effort_only_dir = self.root / "effort_only"
+        effort_only_dir.mkdir()
+        (effort_only_dir / "encoding_custom.py").write_text(
+            "def f(reasoning_effort='off'): pass\n", encoding="utf-8"
+        )
+        self.assertEqual(runner._resolve_thinking_kwarg_mode("auto", effort_only_dir), "reasoning_effort")
+        self.assertEqual(runner._build_thinking_kwargs(True, "reasoning_effort", "low", "off"), {"reasoning_effort": "low"})
+        self.assertEqual(runner._build_thinking_kwargs(False, "reasoning_effort", "low", "off"), {"reasoning_effort": "off"})
+
+        # 2. HTTP pipeline with --allow-model-dir-root + --thinking-kwarg-mode reasoning_effort ("low"/"off")
+        direct_model = self.root / "qwen4-35b-a3b"
+        direct_model.mkdir()
+        (direct_model / "config.json").write_text(
+            json.dumps({"num_active_parameters": 3_000_000_000, "text_config": {"dtype": "bfloat16"}}),
+            encoding="utf-8",
+        )
+
+        observed_tok_kwargs: list[dict] = []
+        observed_gen_kwargs: list[dict] = []
+
+        def _tok_fn(_idx, body):
+            observed_tok_kwargs.append(dict(body.get("chat_template_kwargs") or {}))
+            return {"tokens": [1, 2, 3, 4], "count": 4, "max_model_len": 4096}
+
+        def _gen_fn(_idx, body):
+            observed_gen_kwargs.append(dict(body.get("chat_template_kwargs") or {}))
+            is_think = (body.get("chat_template_kwargs") or {}).get("reasoning_effort") == "low"
+            return make_reply(
+                body["request_id"],
+                TINY_REPLY,
+                prompt=[1, 2, 3, 4],
+                completion=18 if is_think else 10,
+                reasoning=8 if is_think else 0,
+            )
+
+        q_path = self.root / "re_queue.jsonl"
+        q_raw = "\n".join(
+            json.dumps(r, sort_keys=True)
+            for r in (
+                make_row("c-off", "P1", enable_thinking=False, completion_cap=64),
+                make_row("c-low", "P2", enable_thinking=True, completion_cap=128),
+            )
+        ) + "\n"
+        q_path.write_text(q_raw, encoding="utf-8")
+        q_sha = sha256(q_raw.encode("utf-8")).hexdigest()
+        rec_path = self.root / "re_receipt.jsonl"
+
+        with mock_vllm_servers(
+            1,
+            snapshot_root=str(direct_model),
+            tokenize=_tok_fn,
+            generate=_gen_fn,
+            advertise_max_model_len=4096,
+        ) as (endpoints, _obs, _srvs):
+            # Without --allow-model-dir-root, direct model dir MUST fail strict pin!
+            ns_strict = runner.build_parser().parse_args([
+                "--queue", str(q_path), "--queue-sha256", q_sha, "--receipt", str(self.root / "strict.jsonl"),
+                "--checkpoint", CHECKPOINT, "--revision", REVISION, "--endpoint", endpoints[0],
+                "--max-prompt-tokens", "500", "--max-completion-tokens", "500",
+                "--wall-seconds", "30", "--request-timeout-seconds", "10",
+            ])
+            with self.assertRaises(runner.WorkerError):
+                runner.run(ns_strict)
+
+            # With --allow-model-dir-root + --thinking-kwarg-mode reasoning_effort -> succeeds and sends low/off!
+            ns_ok = runner.build_parser().parse_args([
+                "--queue", str(q_path), "--queue-sha256", q_sha, "--receipt", str(rec_path),
+                "--checkpoint", CHECKPOINT, "--revision", REVISION, "--endpoint", endpoints[0],
+                "--max-prompt-tokens", "500", "--max-completion-tokens", "500",
+                "--wall-seconds", "30", "--request-timeout-seconds", "10",
+                "--allow-model-dir-root", "--trust-remote-code",
+                "--thinking-kwarg-mode", "reasoning_effort",
+                "--reasoning-effort-true", "low", "--reasoning-effort-false", "off",
+                "--snapshot-config", str(direct_model / "config.json"),
+            ])
+            summary = runner.run(ns_ok)
+            self.assertEqual(summary["thinking_kwarg_mode"], "reasoning_effort")
+            self.assertEqual(summary["completed_cases"], 2)
+            self.assertIn({"reasoning_effort": "off"}, observed_tok_kwargs)
+            self.assertIn({"reasoning_effort": "low"}, observed_tok_kwargs)
+            self.assertIn({"reasoning_effort": "off"}, observed_gen_kwargs)
+            self.assertIn({"reasoning_effort": "low"}, observed_gen_kwargs)
+
+        # 3. load_local_tokenizer passes trust_remote_code=True and rejects unclosed <think> on enable_thinking=False!
+        import types
+
+        seen_from_pretrained: dict[str, object] = {}
+
+        class _BadNoThinkTok:
+            def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True, **kwargs):
+                return [1, 2, 3, 4]
+
+            def decode(self, ids, skip_special_tokens=False):
+                return "<|im_start|>assistant\n<think>\n"
+
+        fake_tf = types.SimpleNamespace(
+            AutoTokenizer=types.SimpleNamespace(
+                from_pretrained=lambda path, **kw: (seen_from_pretrained.update(kw), _BadNoThinkTok())[1]
+            )
+        )
+        with (
+            mock_vllm_servers(
+                1,
+                snapshot_root=str(direct_model),
+                tokenize=lambda _i, _b: {"tokens": [1, 2, 3, 4], "count": 4, "max_model_len": 4096},
+                advertise_max_model_len=4096,
+            ) as (endpoints, _obs, _srvs),
+            runner.KeepAliveClient() as client,
+        ):
+            pin = runner._check_models(
+                client, endpoints, f"{CHECKPOINT}@{REVISION}", REVISION,
+                runner.Deadline(time.time_ns() + 10**10, time.monotonic_ns() + 10**10), 5.0,
+                allow_model_dir_root=True,
+            )
+            probe_case = worker.Case(
+                id="c-off", type="tinygsm_audit", mode="m", enable_thinking=False,
+                prompt="P", max_prompt_tokens=64, max_completion_tokens=64,
+                row_sha256="a" * 64,
+            )
+            with (
+                patch.object(runner.importlib, "import_module", return_value=fake_tf),
+                self.assertRaises(runner.WorkerError) as ctx,
+            ):
+                runner.load_local_tokenizer(
+                    pin=pin,
+                    revision=REVISION,
+                    client=client,
+                    probe_endpoint=endpoints[0],
+                    probe_cases=[probe_case],
+                    deadline=runner.Deadline(time.time_ns() + 10**10, time.monotonic_ns() + 10**10),
+                    timeout=5.0,
+                    require_local=True,
+                    trust_remote_code=True,
+                    allow_model_dir_root=True,
+                )
+            self.assertIn("unclosed <think>", str(ctx.exception))
+            self.assertTrue(seen_from_pretrained.get("trust_remote_code"))
+
+    def test_prepack_compile_allowlists_env_and_active_params_override(self) -> None:
+        from scripts.data_audit import qwen_prepack_cli as cli
+
+        out_dir = self.root / "compiled_out"
+        override_params = 4_200_000_000
+        rc = cli.main([
+            "compile",
+            "--out-dir", str(out_dir),
+            "--active-params", str(override_params),
+        ])
+        self.assertEqual(rc, 0)
+        summary = json.loads((out_dir / "compile_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(summary["active_params"], override_params)
+        self.assertEqual(summary["active_params_source"], "explicit_cli_override")
+        env_file = Path(summary["allowlists_env_path"])
+        self.assertTrue(env_file.is_file())
+        # Verify allowlists.env is valid bash syntax
+        chk = subprocess.run(["bash", "-n", str(env_file)], capture_output=True, text=True, check=False)
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+    def test_rcp_pipeline_model_dir_symlink_and_dp1_num_gpus(self) -> None:
+        # Verify --model-dir creates 0-byte symlink into WORK_DIR/model_pin/snapshots/<rev> and --num-gpus 1 on DP_SIZE=1
+        model_dir = self.root / "cached_qwen4"
+        model_dir.mkdir()
+        (model_dir / "config.json").write_text(
+            json.dumps({"text_config": {"dtype": "bfloat16", "hidden_size": 2048}}),
+            encoding="utf-8",
+        )
+        work_dir = self.root / "rcp_work_dp1"
+        work_dir.mkdir()
+        # Invoke a tiny shell harness sourcing ensure_model_dir_pin / checking --help + CLI flags
+        help_res = subprocess.run(
+            ["bash", str(RCP_PIPELINE_SCRIPT), "--help"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        for flag in (
+            "--model-dir",
+            "--trust-remote-code",
+            "--tp-size",
+            "--mtp-tokens",
+            "--reasoning-parser",
+            "--thinking-kwarg-mode",
+            "--reasoning-effort-true",
+            "--reasoning-effort-false",
+            "--active-params",
+            "--tinygsm-benchmark",
+            "--python-synth-benchmark",
+        ):
+            self.assertIn(flag, help_res.stdout)
+
+        # Verify pipeline script contains --num-gpus "$NUM_GPUS" for sweep, pt-ab-gate, and complement-pilot
+        txt = RCP_PIPELINE_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('NUM_GPUS=$(( DP_SIZE * TP_SIZE ))', txt)
+        self.assertGreaterEqual(txt.count('--num-gpus "$NUM_GPUS"'), 3)
+
+        # Verify --model-dir creates 0-byte symlink when invoked in phase-c with minimal pilot report (CPU-only, fast!)
+        (work_dir / "reports").mkdir(parents=True, exist_ok=True)
+        (work_dir / "reports" / "complement_pilot_decision.json").write_text(
+            json.dumps({"pilot_decision": {"enable_lane4": False}}),
+            encoding="utf-8",
+        )
+        res_c = subprocess.run(
+            [
+                "bash", str(RCP_PIPELINE_SCRIPT), "phase-c",
+                "--work-dir", str(work_dir),
+                "--model-dir", str(model_dir),
+                "--revision", REVISION,
+                "--dp-size", "1",
+                "--active-params", "3500000000",
+                "--cli-python", sys.executable,
+                "--runner-python", sys.executable,
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_c.returncode, 0, f"STDOUT:\n{res_c.stdout}\nSTDERR:\n{res_c.stderr}")
+        pin_link = work_dir / "model_pin" / "snapshots" / REVISION
+        self.assertTrue(pin_link.is_symlink())
+        self.assertEqual(pin_link.resolve(), model_dir.resolve())
+        compiled_summary = json.loads((work_dir / "compiled" / "compile_summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(compiled_summary["active_params"], 3_500_000_000)
+        self.assertTrue((work_dir / "compiled" / "allowlists.env").is_file())
+
+    def test_serve_multi_replica_tp2_slices_gpus_per_replica(self) -> None:
+        env_clean = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
+        res = subprocess.run(
+            [
+                "bash", str(SERVE_SCRIPT),
+                "--snapshot-dir", f"/tmp/m/snapshots/{REVISION}",
+                "--dp-size", "2", "--tp-size", "2", "--multi-replica", "--dry-run", "--skip-preflight",
+            ],
+            env=env_clean,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("2 independent TP=2 servers", res.stdout)
+        self.assertIn("Replica 0 (CUDA_VISIBLE_DEVICES=0,1,", res.stdout)
+        self.assertIn("Replica 1 (CUDA_VISIBLE_DEVICES=2,3,", res.stdout)
+
+    def test_active_params_overrides_unparseable_snapshot_config_across_runner_and_benchmark(self) -> None:
+        from scripts.data_audit import qwen_h100_benchmark as bench
+
+        # Config with novel unrecognized layer_type that would fail load_active_params_from_snapshot_config
+        novel_model = self.root / "novel_qwen4"
+        novel_model.mkdir()
+        novel_cfg = novel_model / "config.json"
+        novel_cfg.write_text(
+            json.dumps({
+                "num_hidden_layers": 1,
+                "hidden_size": 128,
+                "vocab_size": 1000,
+                "num_attention_heads": 2,
+                "layer_types": ["novel_qwen4_op"],
+            }),
+            encoding="utf-8",
+        )
+        q_path = self.root / "ap_q.jsonl"
+        q_raw = json.dumps(make_row("ap-1", "P", enable_thinking=False, completion_cap=64), sort_keys=True) + "\n"
+        q_path.write_text(q_raw, encoding="utf-8")
+        q_sha = sha256(q_raw.encode("utf-8")).hexdigest()
+        rec_path = self.root / "ap_rec.jsonl"
+
+        with mock_vllm_servers(
+            1,
+            snapshot_root=str(novel_model),
+            tokenize=lambda _i, _b: {"tokens": [1, 2, 3, 4], "count": 4, "max_model_len": 4096},
+            generate=lambda _i, b: make_reply(b["request_id"], TINY_REPLY, prompt=[1, 2, 3, 4], completion=10),
+            advertise_max_model_len=4096,
+        ) as (endpoints, _obs, _srvs):
+            # Scientific notation 3.8e9 MUST override --snapshot-config without crashing!
+            ns = runner.build_parser().parse_args([
+                "--queue", str(q_path), "--queue-sha256", q_sha, "--receipt", str(rec_path),
+                "--checkpoint", CHECKPOINT, "--revision", REVISION, "--endpoint", endpoints[0],
+                "--max-prompt-tokens", "500", "--max-completion-tokens", "500",
+                "--wall-seconds", "30", "--request-timeout-seconds", "10",
+                "--allow-model-dir-root", "--snapshot-config", str(novel_cfg),
+                "--active-params", "3.8e9",
+            ])
+            summary = runner.run(ns)
+            self.assertEqual(summary["active_params"], 3_800_000_000)
+            self.assertEqual(summary["active_params_source"], "explicit_caller")
+
+        # Verify benchmark `project` and `complement-pilot` honor `--active-params 3.8e9` over novel_cfg!
+        proj_out = self.root / "proj.json"
+        rc_proj = bench.main([
+            "project", "--prefill-tok-s", "50000", "--decode-tok-s", "5000",
+            "--snapshot-config", str(novel_cfg), "--active-params", "3.8e9", "--out", str(proj_out),
+        ])
+        self.assertEqual(rc_proj, 0)
+        proj = json.loads(proj_out.read_text(encoding="utf-8"))
+        self.assertEqual(proj["projection"]["active_params"], 3_800_000_000)
+
+        pilot_out = self.root / "pilot.json"
+        rc_pilot = bench.main([
+            "complement-pilot", "--prefill-tok-s", "50000", "--decode-tok-s", "5000",
+            "--mean-bpe", "1500", "--p-drop-pilot", "0.25",
+            "--snapshot-config", str(novel_cfg), "--active-params", "3.8e9", "--out", str(pilot_out),
+        ])
+        self.assertEqual(rc_pilot, 0)
+        pilot = json.loads(pilot_out.read_text(encoding="utf-8"))
+        self.assertIn("pilot_decision", pilot)
+
+    def test_offline_vllm_worker_kwarg_inspection_fallback_and_engram_off(self) -> None:
+        import queue as std_queue
+        import types
+
+        captured_llm_kwargs: dict[str, object] = {}
+
+        class _FakeEngineArgs:
+            # Simulates a vLLM build WITHOUT language_model_only or engram_config, WITH limit_mm_per_prompt & trust_remote_code
+            def __init__(self, model=None, tensor_parallel_size=1, max_model_len=4096,
+                         gpu_memory_utilization=0.92, kv_cache_dtype="auto",
+                         enable_prefix_caching=True, enable_chunked_prefill=True,
+                         trust_remote_code=False, limit_mm_per_prompt=None):
+                pass
+
+        class _FakeLLM:
+            def __init__(self, **kwargs):
+                captured_llm_kwargs.update(kwargs)
+
+            def get_tokenizer(self):
+                return object()
+
+        fake_vllm = types.SimpleNamespace(LLM=_FakeLLM, SamplingParams=object)
+        fake_reasoning = types.SimpleNamespace(
+            ReasoningParserManager=types.SimpleNamespace(get_reasoning_parser=lambda name: (lambda tok: None))
+        )
+        fake_arg_utils = types.SimpleNamespace(EngineArgs=_FakeEngineArgs)
+        fake_sampling_params = types.SimpleNamespace(StructuredOutputsParams=None)
+
+        def _fake_import(name: str):
+            if name == "vllm":
+                return fake_vllm
+            if name == "vllm.reasoning":
+                return fake_reasoning
+            if name == "vllm.engine.arg_utils":
+                return fake_arg_utils
+            if name == "vllm.sampling_params":
+                return fake_sampling_params
+            raise ImportError(name)
+
+        task_q: std_queue.Queue = std_queue.Queue()
+        res_q: std_queue.Queue = std_queue.Queue()
+        task_q.put(None)  # exit immediately after ready
+        with patch.object(runner.importlib, "import_module", side_effect=_fake_import):
+            runner._offline_vllm_worker_process(
+                rank=0,
+                gpu_id="0",
+                snapshot_dir=f"/tmp/m/snapshots/{REVISION}",
+                model=f"{CHECKPOINT}@{REVISION}",
+                max_model_len=4096,
+                gpu_memory_utilization=0.92,
+                kv_cache_dtype="auto",
+                mtp_tokens=0,
+                structured_json=False,
+                engram_cpu_offload=None,
+                task_queue=task_q,
+                result_queue=res_q,
+                trust_remote_code=True,
+                reasoning_parser="off",
+            )
+        ready = res_q.get_nowait()
+        self.assertTrue(ready["ok"], ready)
+        self.assertTrue(captured_llm_kwargs.get("trust_remote_code"))
+        self.assertNotIn("engram_config", captured_llm_kwargs)
+        self.assertNotIn("language_model_only", captured_llm_kwargs)
+        self.assertEqual(captured_llm_kwargs.get("limit_mm_per_prompt"), {"image": 0, "video": 0})
+
+
 if __name__ == "__main__":
     unittest.main()

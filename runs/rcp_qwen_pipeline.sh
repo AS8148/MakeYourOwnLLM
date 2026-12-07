@@ -29,11 +29,21 @@ HF_HOME="${HF_HOME:-}"
 CHECKPOINT="${CHECKPOINT:-Qwen/Qwen4-35B-A3B-FP8}"
 REVISION="${REVISION:-}"
 SNAPSHOT_DIR="${SNAPSHOT_DIR:-}"
+MODEL_DIR="${MODEL_DIR:-}"
+ALLOW_MODEL_DIR_ROOT="${ALLOW_MODEL_DIR_ROOT:-0}"
+TRUST_REMOTE_CODE="${TRUST_REMOTE_CODE:-0}"
 ENGINE="${ENGINE:-vllm}"
 ENGRAM_MODE="${ENGRAM_MODE:-auto}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 DP_SIZE="${DP_SIZE:-4}"
+TP_SIZE="${TP_SIZE:-1}"
+MTP_TOKENS="${MTP_TOKENS:-3}"
+REASONING_PARSER="${REASONING_PARSER:-qwen4}"
+THINKING_KWARG_MODE="${THINKING_KWARG_MODE:-auto}"
+REASONING_EFFORT_TRUE="${REASONING_EFFORT_TRUE:-low}"
+REASONING_EFFORT_FALSE="${REASONING_EFFORT_FALSE:-off}"
+ACTIVE_PARAMS="${ACTIVE_PARAMS:-}"
 CONCURRENCY="${CONCURRENCY:-512}"
 WORKERS="${WORKERS:-16}"
 N_DRAW="${N_DRAW:-1600000}"
@@ -79,20 +89,33 @@ Options:
   --work-dir PATH                Shared PVC working directory (default: $WORK_DIR)
   --base-dir PATH                Nanochat data cache directory (default: $NANOCHAT_BASE_DIR)
   --snapshot-dir PATH            Pinned local snapshot ending in /snapshots/<40-hex-revision>
+  --model-dir PATH               Direct local model dir (creates 0-byte symlink into WORK_DIR/model_pin/snapshots/<rev>)
   --checkpoint NS/MODEL          HF model identifier (default: Qwen/Qwen4-35B-A3B-FP8)
-  --revision HEX40               Optional HF revision pin for snapshot_download
+  --revision HEX40               Optional HF revision pin for snapshot_download or --model-dir
+  --trust-remote-code            Enable --trust-remote-code for vLLM server & local HF tokenizer
   --engine vllm|sglang           Inference engine for phase-b (default: vllm)
-  --engram-mode auto|gpu|cpu     Engram placement for phase-b (default: auto)
+  --engram-mode auto|gpu|cpu|off Engram placement for phase-b (default: auto)
   --port PORT                    Loopback server port (default: 8000)
   --dp-size N                    GPUs / DP replicas (default: 4)
+  --tp-size N                    Tensor-parallel size per replica (default: 1)
+  --mtp-tokens 0|1|2|3           MTP speculative depth (default: 3)
+  --reasoning-parser NAME|off    Reasoning parser name or 'off' (default: qwen4)
+  --thinking-kwarg-mode MODE     auto|enable_thinking|reasoning_effort (default: auto)
+  --reasoning-effort-true VAL    reasoning_effort when thinking=True (default: low)
+  --reasoning-effort-false VAL   reasoning_effort when thinking=False (default: off)
+  --active-params N              Optional explicit active_params override for C_data metering
   --concurrency N                Fast runner concurrency (default: 512)
   --workers N                    Parallel emit-queues workers in phase-a (default: 16)
   --n-draw N                     Lane 4 uniform draw size (default: 1600000)
   --pilot-n N                    Lane 4 pilot size (default: 1000)
+  --tinygsm-benchmark PATH       Optional prebuilt Lane 1 TinyGSM benchmark JSON
+  --tinygsm-candidates-jsonl PATH Optional pre-extracted Lane 1 TinyGSM candidates JSONL
+  --python-synth-benchmark PATH  Optional prebuilt Lane 2 Python-Synth benchmark JSON
+  --python-synth-candidates-jsonl PATH Optional pre-extracted Lane 2 Python-Synth candidates JSONL
   --sft-thinking-budget N        SFT think_true reasoning budget K (0 = uncapped, default: 512)
   --pt-thinking-budget N         PT capped-thinking A/B budget K (0 = skip PT capped arm, default: 64)
   --prefer-pt-capped-thinking    Promote PT capped thinking whenever it passes <=22h without regression
-  --thinking-budget-mode MODE    native|vllm-xargs|sglang-custom (default: native)
+  --thinking-budget-mode MODE    auto|native|vllm-xargs|sglang-custom|off (default: native)
   --runner-python PATH           Python executable for qwen_fast_runner (default: python3)
   --cli-python PATH              Python executable for qwen_prepack_cli/benchmark
   -h, --help                     Show this help
@@ -117,16 +140,29 @@ while [[ $# -gt 0 ]]; do
         --work-dir) WORK_DIR="${2:?missing value for --work-dir}"; shift 2 ;;
         --base-dir) NANOCHAT_BASE_DIR="${2:?missing value for --base-dir}"; shift 2 ;;
         --snapshot-dir) SNAPSHOT_DIR="${2:?missing value for --snapshot-dir}"; shift 2 ;;
+        --model-dir) MODEL_DIR="${2:?missing value for --model-dir}"; shift 2 ;;
         --checkpoint) CHECKPOINT="${2:?missing value for --checkpoint}"; shift 2 ;;
         --revision) REVISION="${2:?missing value for --revision}"; shift 2 ;;
+        --trust-remote-code) TRUST_REMOTE_CODE=1; shift ;;
         --engine) ENGINE="${2:?missing value for --engine}"; shift 2 ;;
         --engram-mode) ENGRAM_MODE="${2:?missing value for --engram-mode}"; shift 2 ;;
         --port) PORT="${2:?missing value for --port}"; shift 2 ;;
         --dp-size) DP_SIZE="${2:?missing value for --dp-size}"; shift 2 ;;
+        --tp-size) TP_SIZE="${2:?missing value for --tp-size}"; shift 2 ;;
+        --mtp-tokens) MTP_TOKENS="${2:?missing value for --mtp-tokens}"; shift 2 ;;
+        --reasoning-parser) REASONING_PARSER="${2:?missing value for --reasoning-parser}"; shift 2 ;;
+        --thinking-kwarg-mode) THINKING_KWARG_MODE="${2:?missing value for --thinking-kwarg-mode}"; shift 2 ;;
+        --reasoning-effort-true) REASONING_EFFORT_TRUE="${2:?missing value for --reasoning-effort-true}"; shift 2 ;;
+        --reasoning-effort-false) REASONING_EFFORT_FALSE="${2:?missing value for --reasoning-effort-false}"; shift 2 ;;
+        --active-params) ACTIVE_PARAMS="${2:?missing value for --active-params}"; shift 2 ;;
         --concurrency) CONCURRENCY="${2:?missing value for --concurrency}"; shift 2 ;;
         --workers) WORKERS="${2:?missing value for --workers}"; shift 2 ;;
         --n-draw) N_DRAW="${2:?missing value for --n-draw}"; shift 2 ;;
         --pilot-n) PILOT_N="${2:?missing value for --pilot-n}"; shift 2 ;;
+        --tinygsm-benchmark) TINYGSM_BENCHMARK="${2:?missing value for --tinygsm-benchmark}"; shift 2 ;;
+        --tinygsm-candidates-jsonl) TINYGSM_CANDIDATES_JSONL="${2:?missing value for --tinygsm-candidates-jsonl}"; shift 2 ;;
+        --python-synth-benchmark) PYTHON_SYNTH_BENCHMARK="${2:?missing value for --python-synth-benchmark}"; shift 2 ;;
+        --python-synth-candidates-jsonl) PYTHON_SYNTH_CANDIDATES_JSONL="${2:?missing value for --python-synth-candidates-jsonl}"; shift 2 ;;
         --sft-thinking-budget) SFT_THINKING_BUDGET="${2:?missing value for --sft-thinking-budget}"; shift 2 ;;
         --pt-thinking-budget) PT_THINKING_BUDGET="${2:?missing value for --pt-thinking-budget}"; shift 2 ;;
         --prefer-pt-capped-thinking) PREFER_PT_CAPPED_THINKING=1; shift ;;
@@ -155,9 +191,22 @@ case "$PREFER_PT_CAPPED_THINKING" in
     *) echo "ERROR: PREFER_PT_CAPPED_THINKING must be 0 or 1 (got '${PREFER_PT_CAPPED_THINKING}')." >&2; exit 2 ;;
 esac
 case "$THINKING_BUDGET_MODE" in
-    native|vllm-xargs|sglang-custom) ;;
-    *) echo "ERROR: THINKING_BUDGET_MODE must be native, vllm-xargs, or sglang-custom (got '${THINKING_BUDGET_MODE}')." >&2; exit 2 ;;
+    auto|native|vllm-xargs|sglang-custom|off) ;;
+    *) echo "ERROR: THINKING_BUDGET_MODE must be auto, native, vllm-xargs, sglang-custom, or off (got '${THINKING_BUDGET_MODE}')." >&2; exit 2 ;;
 esac
+case "$THINKING_KWARG_MODE" in
+    auto|enable_thinking|reasoning_effort) ;;
+    *) echo "ERROR: THINKING_KWARG_MODE must be auto, enable_thinking, or reasoning_effort (got '${THINKING_KWARG_MODE}')." >&2; exit 2 ;;
+esac
+if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: TP_SIZE must be a positive integer (got '${TP_SIZE}')." >&2
+    exit 2
+fi
+case "$MTP_TOKENS" in
+    0|1|2|3) ;;
+    *) echo "ERROR: MTP_TOKENS must be 0, 1, 2, or 3 (got '${MTP_TOKENS}')." >&2; exit 2 ;;
+esac
+NUM_GPUS=$(( DP_SIZE * TP_SIZE ))
 
 log() {
     printf '[rcp_qwen_pipeline %s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2
@@ -172,7 +221,33 @@ atomic_write_sentinel() {
     mv -f "$tmp" "$sentinel"
 }
 
+ensure_model_dir_pin() {
+    if [[ -z "$MODEL_DIR" ]]; then
+        return 0
+    fi
+    MODEL_DIR="${MODEL_DIR%/}"
+    if [[ ! -d "$MODEL_DIR" || ! -f "${MODEL_DIR}/config.json" ]]; then
+        echo "ERROR: --model-dir must be an existing directory containing config.json (got '${MODEL_DIR}')." >&2
+        exit 2
+    fi
+    if [[ -z "$REVISION" ]]; then
+        REVISION="$(sha256sum "${MODEL_DIR}/config.json" | awk '{print substr($1, 1, 40)}')"
+    fi
+    if [[ ! "$REVISION" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "ERROR: REVISION for --model-dir must be 40-char lowercase hex (got '${REVISION}')." >&2
+        exit 2
+    fi
+    local real_model_dir
+    real_model_dir="$(cd "$MODEL_DIR" && pwd -P)"
+    mkdir -p "${WORK_DIR}/model_pin/snapshots"
+    local pin_link="${WORK_DIR}/model_pin/snapshots/${REVISION}"
+    ln -sfn "$real_model_dir" "$pin_link"
+    SNAPSHOT_DIR="$pin_link"
+    ALLOW_MODEL_DIR_ROOT=1
+}
+
 load_snapshot_pin() {
+    ensure_model_dir_pin
     if [[ -z "$SNAPSHOT_DIR" && -f "${WORK_DIR}/snapshot_pin.env" ]]; then
         # shellcheck disable=SC1091
         source "${WORK_DIR}/snapshot_pin.env"
@@ -224,7 +299,8 @@ run_phase_a() {
     log "Starting Phase A (CPU-only prep, WORKERS=${WORKERS}, WORK_DIR=${WORK_DIR})"
     mkdir -p "${WORK_DIR}/checks" "${WORK_DIR}/queues" "${WORK_DIR}/reports" "${WORK_DIR}/receipts" "${WORK_DIR}/sentinels" "${WORK_DIR}/telemetry"
 
-    # 1. Pin HF snapshot onto PVC (download if SNAPSHOT_DIR not yet provided)
+    # 1. Pin HF snapshot onto PVC (or symlink --model-dir / download if SNAPSHOT_DIR not yet provided)
+    ensure_model_dir_pin
     if [[ -z "$SNAPSHOT_DIR" ]]; then
         mkdir -p "$HF_HOME"
         log "Downloading/pinning HF snapshot ${CHECKPOINT} (revision=${REVISION:-main}) into ${HF_HOME}..."
@@ -246,18 +322,35 @@ PY
 SNAPSHOT_DIR="${SNAPSHOT_DIR}"
 CHECKPOINT="${CHECKPOINT}"
 REVISION="${REVISION}"
+MODEL_DIR="${MODEL_DIR}"
+ALLOW_MODEL_DIR_ROOT="${ALLOW_MODEL_DIR_ROOT}"
 EOF
 
-    # 2. Compute & pin exact snapshot active_params JSON via pure-stdlib _qwen_snapshot_config
+    # 2. Compute & pin exact snapshot active_params JSON via pure-stdlib _qwen_snapshot_config (or --active-params override)
     log "Writing ${WORK_DIR}/snapshot_active_params.json from ${SNAPSHOT_DIR}/config.json..."
-    "$CLI_PYTHON" - "${SNAPSHOT_DIR}/config.json" "${WORK_DIR}/snapshot_active_params.json" <<'PY'
+    "$CLI_PYTHON" - "${SNAPSHOT_DIR}/config.json" "${WORK_DIR}/snapshot_active_params.json" "${ACTIVE_PARAMS}" <<'PY'
 import json
+import math
 import sys
+from hashlib import sha256
 from pathlib import Path
 from scripts.data_audit._qwen_snapshot_config import load_active_params_from_snapshot_config
 
-info = load_active_params_from_snapshot_config(sys.argv[1])
+cfg_path = Path(sys.argv[1])
 out = Path(sys.argv[2])
+override = sys.argv[3].strip()
+if override:
+    val = float(override)
+    if not math.isfinite(val) or val <= 0:
+        raise SystemExit(f"ERROR: --active-params must be finite positive (got {override!r})")
+    info = {
+        "active_params": int(round(val)),
+        "source": "explicit_cli_override",
+        "config_path": str(cfg_path),
+        "config_sha256": sha256(cfg_path.read_bytes()).hexdigest(),
+    }
+else:
+    info = load_active_params_from_snapshot_config(cfg_path)
 out.write_text(json.dumps(info, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 PY
 
@@ -469,6 +562,24 @@ PY
     local telemetry_json="${WORK_DIR}/telemetry/${stage_name}.json"
     mkdir -p "$(dirname "$receipt_path")" "$(dirname "$telemetry_json")"
 
+    local runner_compat_flags=()
+    if [[ "$TRUST_REMOTE_CODE" -eq 1 ]]; then
+        runner_compat_flags+=(--trust-remote-code)
+    fi
+    if [[ "$ALLOW_MODEL_DIR_ROOT" -eq 1 ]]; then
+        runner_compat_flags+=(--allow-model-dir-root)
+    fi
+    if [[ "$THINKING_KWARG_MODE" != "auto" ]]; then
+        runner_compat_flags+=(
+            --thinking-kwarg-mode "$THINKING_KWARG_MODE"
+            --reasoning-effort-true "$REASONING_EFFORT_TRUE"
+            --reasoning-effort-false "$REASONING_EFFORT_FALSE"
+        )
+    fi
+    if [[ -n "$ACTIVE_PARAMS" ]]; then
+        runner_compat_flags+=(--active-params "$ACTIVE_PARAMS")
+    fi
+
     log "Running stage ${stage_name} (queue=$(basename "$queue_path"), concurrency=${CONCURRENCY})..."
     CUDA_VISIBLE_DEVICES="" TOKENIZERS_PARALLELISM=true \
         "$RUNNER_PYTHON" -m scripts.data_audit.qwen_fast_runner \
@@ -493,6 +604,7 @@ PY
         --fsync-batch-size "$FSYNC_BATCH_SIZE" \
         --fsync-interval-seconds "$FSYNC_INTERVAL_SECONDS" \
         --telemetry-out "$telemetry_json" \
+        "${runner_compat_flags[@]+"${runner_compat_flags[@]}"}" \
         "${extra_flags[@]+"${extra_flags[@]}"}" &
     RUNNER_PID=$!
 
@@ -576,12 +688,42 @@ run_phase_b() {
     trap handle_termination_signal TERM INT
     trap stop_server EXIT
 
-    local serve_extra=()
-    if [[ "$THINKING_BUDGET_MODE" == "vllm-xargs" || "$THINKING_BUDGET_MODE" == "sglang-custom" ]]; then
-        serve_extra=(--mtp-tokens 0 --thinking-budget-logits-processor)
+    local resolved_budget_mode="$THINKING_BUDGET_MODE"
+    if [[ "$resolved_budget_mode" == "auto" ]]; then
+        if [[ "$ENGINE" == "vllm" ]] && command -v vllm >/dev/null 2>&1; then
+            local vllm_help_probe=""
+            vllm_help_probe="$(vllm serve --help 2>&1 || true)"
+            if [[ "$vllm_help_probe" == *"--reasoning-config"* ]]; then
+                resolved_budget_mode="native"
+            else
+                resolved_budget_mode="off"
+            fi
+        elif [[ "$ENGINE" == "sglang" ]]; then
+            resolved_budget_mode="sglang-custom"
+        else
+            resolved_budget_mode="native"
+        fi
     fi
 
-    log "Launching inference server via ${SERVE_SCRIPT} (--engine ${ENGINE}, --engram-mode ${ENGRAM_MODE}, mode=${THINKING_BUDGET_MODE})..."
+    local eff_mtp="$MTP_TOKENS"
+    local serve_extra=(--tp-size "$TP_SIZE" --reasoning-parser "$REASONING_PARSER")
+    if [[ "$resolved_budget_mode" == "vllm-xargs" || "$resolved_budget_mode" == "sglang-custom" ]]; then
+        eff_mtp=0
+        serve_extra+=(--mtp-tokens 0 --thinking-budget-logits-processor)
+    else
+        serve_extra+=(--mtp-tokens "$MTP_TOKENS")
+    fi
+    if [[ "$resolved_budget_mode" == "off" ]]; then
+        serve_extra+=(--reasoning-config off)
+    fi
+    if [[ "$TRUST_REMOTE_CODE" -eq 1 ]]; then
+        serve_extra+=(--trust-remote-code)
+    fi
+    if [[ "$ALLOW_MODEL_DIR_ROOT" -eq 1 ]]; then
+        serve_extra+=(--allow-non-snapshot-dir)
+    fi
+
+    log "Launching inference server via ${SERVE_SCRIPT} (--engine ${ENGINE}, --engram-mode ${ENGRAM_MODE}, dp=${DP_SIZE}, tp=${TP_SIZE}, mode=${resolved_budget_mode})..."
     TOKENIZERS_PARALLELISM=false bash "$SERVE_SCRIPT" \
         --engine "$ENGINE" \
         --engram-mode "$ENGRAM_MODE" \
@@ -596,12 +738,12 @@ run_phase_b() {
     wait_for_server_ready
 
     local sft_budget_flags=()
-    if [[ "$SFT_THINKING_BUDGET" -gt 0 ]]; then
-        sft_budget_flags=(--thinking-budget "$SFT_THINKING_BUDGET" --thinking-budget-mode "$THINKING_BUDGET_MODE")
+    if [[ "$resolved_budget_mode" != "off" && "$SFT_THINKING_BUDGET" -gt 0 ]]; then
+        sft_budget_flags=(--thinking-budget "$SFT_THINKING_BUDGET" --thinking-budget-mode "$resolved_budget_mode")
     fi
     local pt_budget_flags=()
-    if [[ "$PT_THINKING_BUDGET" -gt 0 ]]; then
-        pt_budget_flags=(--thinking-budget "$PT_THINKING_BUDGET" --thinking-budget-mode "$THINKING_BUDGET_MODE")
+    if [[ "$resolved_budget_mode" != "off" && "$PT_THINKING_BUDGET" -gt 0 ]]; then
+        pt_budget_flags=(--thinking-budget "$PT_THINKING_BUDGET" --thinking-budget-mode "$resolved_budget_mode")
     fi
 
     # Stage B1: Check suites (False + capped-thinking arms) & SFT thinking A/B gates
@@ -612,7 +754,7 @@ run_phase_b() {
         run_scoring_stage "b1_finemath_checked_check_think_true" \
             "${WORK_DIR}/checks/finemath_checked_check_think_true.jsonl" \
             "${WORK_DIR}/receipts/finemath_checked_check_think_true.jsonl" \
-            "${pt_budget_flags[@]}"
+            "${pt_budget_flags[@]+"${pt_budget_flags[@]}"}"
     fi
 
     run_scoring_stage "b1_finemath_complement_check" \
@@ -622,7 +764,7 @@ run_phase_b() {
         run_scoring_stage "b1_finemath_complement_check_think_true" \
             "${WORK_DIR}/checks/finemath_complement_check_think_true.jsonl" \
             "${WORK_DIR}/receipts/finemath_complement_check_think_true.jsonl" \
-            "${pt_budget_flags[@]}"
+            "${pt_budget_flags[@]+"${pt_budget_flags[@]}"}"
     fi
 
     run_scoring_stage "b1_metamath_check_think_false" \
@@ -633,6 +775,11 @@ run_phase_b() {
         "${WORK_DIR}/receipts/metamath_check_think_true.jsonl" \
         "${sft_budget_flags[@]+"${sft_budget_flags[@]}"}"
 
+    local bench_ap_flags=()
+    if [[ -n "$ACTIVE_PARAMS" ]]; then
+        bench_ap_flags=(--active-params "$ACTIVE_PARAMS")
+    fi
+
     if [[ ! -f "${WORK_DIR}/sentinels/b1_metamath_ab_gate.done" ]]; then
         CUDA_VISIBLE_DEVICES="" "$CLI_PYTHON" -m scripts.data_audit.qwen_h100_benchmark sft-ab-gate \
             --lane metamath \
@@ -640,6 +787,7 @@ run_phase_b() {
             --false-receipt "${WORK_DIR}/receipts/metamath_check_think_false.jsonl" \
             --true-receipt "${WORK_DIR}/receipts/metamath_check_think_true.jsonl" \
             --snapshot-config "${SNAPSHOT_DIR}/config.json" \
+            "${bench_ap_flags[@]+"${bench_ap_flags[@]}"}" \
             --out "${WORK_DIR}/reports/metamath_ab_gate.json"
         atomic_write_sentinel "${WORK_DIR}/sentinels/b1_metamath_ab_gate.done" "ok"
     fi
@@ -659,6 +807,7 @@ run_phase_b() {
                 --false-receipt "${WORK_DIR}/receipts/tinygsm_check_think_false.jsonl" \
                 --true-receipt "${WORK_DIR}/receipts/tinygsm_check_think_true.jsonl" \
                 --snapshot-config "${SNAPSHOT_DIR}/config.json" \
+                "${bench_ap_flags[@]+"${bench_ap_flags[@]}"}" \
                 --out "${WORK_DIR}/reports/tinygsm_ab_gate.json"
             atomic_write_sentinel "${WORK_DIR}/sentinels/b1_tinygsm_ab_gate.done" "ok"
         fi
@@ -679,6 +828,7 @@ run_phase_b() {
                 --false-receipt "${WORK_DIR}/receipts/python_synth_check_think_false.jsonl" \
                 --true-receipt "${WORK_DIR}/receipts/python_synth_check_think_true.jsonl" \
                 --snapshot-config "${SNAPSHOT_DIR}/config.json" \
+                "${bench_ap_flags[@]+"${bench_ap_flags[@]}"}" \
                 --out "${WORK_DIR}/reports/python_synth_ab_gate.json"
             atomic_write_sentinel "${WORK_DIR}/sentinels/b1_python_synth_ab_gate.done" "ok"
         fi
@@ -699,8 +849,30 @@ run_phase_b() {
     local EFFECTIVE_SFT_MODE="${tg_sft_code}_${py_sft_code}_F_F"
     log "Resolved Stage B1 EFFECTIVE_SFT_MODE=${EFFECTIVE_SFT_MODE} (SFT_THINKING_BUDGET=${SFT_THINKING_BUDGET}, PT_THINKING_BUDGET=${PT_THINKING_BUDGET})"
 
-    # Stage B2: Hopper micro-benchmark & verdict parity sweep (verify c512 vs c1024 & structured JSON)
+    # Stage B2: Hopper micro-benchmark & verdict parity sweep (scaled dynamically to CONCURRENCY & MTP)
     if [[ ! -f "${WORK_DIR}/sentinels/b2_hopper_sweep.done" ]]; then
+        local sweep_c1="$CONCURRENCY"
+        local sweep_c2=$(( CONCURRENCY * 2 ))
+        if [[ "$sweep_c2" -gt 1024 ]]; then
+            sweep_c2=1024
+        fi
+        local sweep_extra=(--num-gpus "$NUM_GPUS")
+        if [[ "$TRUST_REMOTE_CODE" -eq 1 ]]; then
+            sweep_extra+=(--trust-remote-code)
+        fi
+        if [[ "$ALLOW_MODEL_DIR_ROOT" -eq 1 ]]; then
+            sweep_extra+=(--allow-model-dir-root)
+        fi
+        if [[ "$THINKING_KWARG_MODE" != "auto" ]]; then
+            sweep_extra+=(
+                --thinking-kwarg-mode "$THINKING_KWARG_MODE"
+                --reasoning-effort-true "$REASONING_EFFORT_TRUE"
+                --reasoning-effort-false "$REASONING_EFFORT_FALSE"
+            )
+        fi
+        if [[ -n "$ACTIVE_PARAMS" ]]; then
+            sweep_extra+=(--active-params "$ACTIVE_PARAMS")
+        fi
         CUDA_VISIBLE_DEVICES="" "$CLI_PYTHON" -m scripts.data_audit.qwen_h100_benchmark sweep \
             --lane finemath_audit \
             --queue "${WORK_DIR}/checks/finemath_checked_check.jsonl" \
@@ -708,8 +880,9 @@ run_phase_b() {
             --checkpoint "$CHECKPOINT" --revision "$REVISION" \
             --endpoint "http://${HOST}:${PORT}" \
             --snapshot-config "${SNAPSHOT_DIR}/config.json" \
-            --sweep "c512:concurrency=512,kv=auto,mtp=3,structured=0,local_tok=1" \
-            --sweep "c1024:concurrency=1024,kv=auto,mtp=3,structured=0,local_tok=1" \
+            "${sweep_extra[@]}" \
+            --sweep "c${sweep_c1}:concurrency=${sweep_c1},kv=auto,mtp=${eff_mtp},structured=0,local_tok=1" \
+            --sweep "c${sweep_c2}:concurrency=${sweep_c2},kv=auto,mtp=${eff_mtp},structured=0,local_tok=1" \
             --out "${WORK_DIR}/reports/hopper_finemath_sweep.json"
         atomic_write_sentinel "${WORK_DIR}/sentinels/b2_hopper_sweep.done" "ok"
     fi
@@ -758,10 +931,14 @@ PY
             --sft-mode "$EFFECTIVE_SFT_MODE"
             --lane5-candidates "$mm_cands"
             --max-wall-hours 22.0
+            --num-gpus "$NUM_GPUS"
             --snapshot-config "${SNAPSHOT_DIR}/config.json"
         )
-        if [[ "$SFT_THINKING_BUDGET" -gt 0 ]]; then
+        if [[ "$resolved_budget_mode" != "off" && "$SFT_THINKING_BUDGET" -gt 0 ]]; then
             pt_ab_common+=(--sft-thinking-budget "$SFT_THINKING_BUDGET")
+        fi
+        if [[ -n "$ACTIVE_PARAMS" ]]; then
+            pt_ab_common+=(--active-params "$ACTIVE_PARAMS")
         fi
         if [[ "$mm_think" == "true" ]]; then
             pt_ab_common+=(--lane5-enable-thinking)
@@ -849,8 +1026,8 @@ PY
 
     # Stage B3: Lane 4 1,000-doc pilot scoring + complement-pilot decision
     local l4_budget_flags=()
-    if [[ "$L4_BUDGET" -gt 0 ]]; then
-        l4_budget_flags=(--thinking-budget "$L4_BUDGET" --thinking-budget-mode "$THINKING_BUDGET_MODE")
+    if [[ "$resolved_budget_mode" != "off" && "$L4_BUDGET" -gt 0 ]]; then
+        l4_budget_flags=(--thinking-budget "$L4_BUDGET" --thinking-budget-mode "$resolved_budget_mode")
     fi
     if [[ "$L4_DECISION" == "fallback_deterministic" ]]; then
         log "Lane 4 fell back to deterministic in Stage B2.5; skipping Stage B3 pilot scoring."
@@ -885,13 +1062,13 @@ PY
                 l5_flags+=(--lane5-enable-thinking)
             fi
             local pilot_budget_flags=()
-            if [[ "$SFT_THINKING_BUDGET" -gt 0 ]]; then
+            if [[ "$resolved_budget_mode" != "off" && "$SFT_THINKING_BUDGET" -gt 0 ]]; then
                 pilot_budget_flags+=(--sft-thinking-budget "$SFT_THINKING_BUDGET")
             fi
-            if [[ "$L3_BUDGET" -gt 0 ]]; then
+            if [[ "$resolved_budget_mode" != "off" && "$L3_BUDGET" -gt 0 ]]; then
                 pilot_budget_flags+=(--lane3-thinking-budget "$L3_BUDGET")
             fi
-            if [[ "$L4_BUDGET" -gt 0 ]]; then
+            if [[ "$resolved_budget_mode" != "off" && "$L4_BUDGET" -gt 0 ]]; then
                 pilot_budget_flags+=(--lane4-thinking-budget "$L4_BUDGET")
             fi
             CUDA_VISIBLE_DEVICES="" "$CLI_PYTHON" -m scripts.data_audit.qwen_h100_benchmark complement-pilot \
@@ -903,7 +1080,9 @@ PY
                 "${l5_flags[@]}" \
                 "${pilot_budget_flags[@]+"${pilot_budget_flags[@]}"}" \
                 --max-wall-hours 22.0 \
+                --num-gpus "$NUM_GPUS" \
                 --snapshot-config "${SNAPSHOT_DIR}/config.json" \
+                "${bench_ap_flags[@]+"${bench_ap_flags[@]}"}" \
                 --out "${WORK_DIR}/reports/complement_pilot_decision.json"
             atomic_write_sentinel "${WORK_DIR}/sentinels/b3_complement_pilot_decision.done" "ok"
         fi
@@ -915,7 +1094,7 @@ PY
         tg_arm="$(read_ab_gate_arm "$RUNNER_PYTHON" "${WORK_DIR}/reports/tinygsm_ab_gate.json" "skip")"
         if [[ "$tg_arm" != "skip" && -f "${WORK_DIR}/queues/tinygsm_think_${tg_arm}/tinygsm_prod.jsonl" ]]; then
             local tg_flags=()
-            if [[ "$tg_arm" == "true" && "$SFT_THINKING_BUDGET" -gt 0 ]]; then
+            if [[ "$tg_arm" == "true" && "${#sft_budget_flags[@]}" -gt 0 ]]; then
                 tg_flags=("${sft_budget_flags[@]}")
             fi
             run_scoring_stage "b4_tinygsm_prod" \
@@ -930,7 +1109,7 @@ PY
         py_arm="$(read_ab_gate_arm "$RUNNER_PYTHON" "${WORK_DIR}/reports/python_synth_ab_gate.json" "skip")"
         if [[ "$py_arm" != "skip" && -f "${WORK_DIR}/queues/python_synth_think_${py_arm}/python_synth_prod.jsonl" ]]; then
             local py_flags=()
-            if [[ "$py_arm" == "true" && "$SFT_THINKING_BUDGET" -gt 0 ]]; then
+            if [[ "$py_arm" == "true" && "${#sft_budget_flags[@]}" -gt 0 ]]; then
                 py_flags=("${sft_budget_flags[@]}")
             fi
             run_scoring_stage "b4_python_synth_prod" \
@@ -969,14 +1148,14 @@ PY
             40k_true)
                 mm_q_dir="${WORK_DIR}/queues/metamath_40k_think_true/metamath"
                 mm_q_file="${mm_q_dir}/metamath_prod_think_true.jsonl"
-                if [[ "$SFT_THINKING_BUDGET" -gt 0 ]]; then
+                if [[ "${#sft_budget_flags[@]}" -gt 0 ]]; then
                     mm_flags=("${sft_budget_flags[@]}")
                 fi
                 ;;
             20k_true)
                 mm_q_dir="${WORK_DIR}/queues/metamath_20k_think_true/metamath"
                 mm_q_file="${mm_q_dir}/metamath_prod_think_true.jsonl"
-                if [[ "$SFT_THINKING_BUDGET" -gt 0 ]]; then
+                if [[ "${#sft_budget_flags[@]}" -gt 0 ]]; then
                     mm_flags=("${sft_budget_flags[@]}")
                 fi
                 ;;
@@ -990,8 +1169,8 @@ PY
         log "Lane 3 fell back to deterministic in Stage B2.5; skipping Stage B4 finemath_checked production scoring."
     else
         local l3_budget_flags=()
-        if [[ "$L3_BUDGET" -gt 0 ]]; then
-            l3_budget_flags=(--thinking-budget "$L3_BUDGET" --thinking-budget-mode "$THINKING_BUDGET_MODE")
+        if [[ "$resolved_budget_mode" != "off" && "$L3_BUDGET" -gt 0 ]]; then
+            l3_budget_flags=(--thinking-budget "$L3_BUDGET" --thinking-budget-mode "$resolved_budget_mode")
         fi
         run_scoring_stage "b4_finemath_checked_prod" \
             "$L3_QUEUE_FILE" \
@@ -1089,6 +1268,9 @@ run_phase_c() {
         --finemath-complement-target-tokens 994280735
         --complement-pilot-report "${WORK_DIR}/reports/complement_pilot_decision.json"
     )
+    if [[ -n "$ACTIVE_PARAMS" ]]; then
+        cmd+=(--active-params "$ACTIVE_PARAMS")
+    fi
     if [[ -n "$l3_ab_chk" && -f "$l3_ab_chk" ]]; then
         cmd+=(--finemath-checked-ab-check-receipt "$l3_ab_chk")
     fi

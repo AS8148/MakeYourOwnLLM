@@ -91,6 +91,7 @@ parser.add_argument("--val-suite", type=str, default="data/val", help="validatio
 parser.add_argument("--save-every", type=int, default=-1, help="save a checkpoint every N steps (-1 = only at the end)")
 # Data mixture
 parser.add_argument("--mixture", type=str, default="gsm8k:4,mbpp:8,tinygsm:1,smoltalk:1", help="SFT mixture over built SFT sources, see tasks/registry.py")
+parser.add_argument("--seed", type=int, default=None, help="backward-compatible alias for --data-seed")
 add_exposure_arguments(parser)
 add_roster_arguments(parser)
 add_terminal_weight_arguments(parser)
@@ -104,7 +105,13 @@ optimizer_required = getattr(args, "require_optimizer_state", False)
 def prepare_startup_data():
     if optimizer_required and args.load_optimizer != 1:
         raise ValueError("--require-optimizer-state requires --load-optimizer=1")
+    has_data_seed = hasattr(args, "data_seed")
     data_seed = getattr(args, "data_seed", None)
+    seed_alias = getattr(args, "seed", None)
+    if seed_alias is not None:
+        if has_data_seed and data_seed != seed_alias:
+            raise ValueError(f"--seed ({seed_alias}) conflicts with --data-seed ({data_seed})")
+        data_seed = seed_alias
     roster_options = sft_roster_options(args)
     explicit_roster = roster_options is not None
     weight_options = terminal_weight_options(args, explicit_roster=explicit_roster)

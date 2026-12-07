@@ -263,6 +263,7 @@ def tokenizing_distributed_data_loader_with_state_lossless(
     tokenizer, B, T, mixture, tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None, *, data_seed=None, source_paths=None,
     order_plan: "PTOrderPlan | None" = None,
+    final_mixture=None, final_mixture_start_batch=None,
 ):
     """Yield training (inputs, targets, state after this batch), without cropping.
 
@@ -271,19 +272,42 @@ def tokenizing_distributed_data_loader_with_state_lossless(
     is inserted. A partial document resumes by row/token offset, not saved text
     or token buffers. Resume requires unchanged parquet layout and tokenizer.
     An active PT order changes epoch-one FineWeb row order, not cursor units.
+    When final_mixture and final_mixture_start_batch are provided, switch to
+    final_mixture once batch_index >= final_mixture_start_batch and balance
+    deficits on targets delivered since the switch.
     """
+    if (final_mixture is None) != (final_mixture_start_batch is None):
+        raise ValueError("final_mixture and final_mixture_start_batch must be provided together")
+    if final_mixture is not None:
+        if not final_mixture:
+            raise ValueError("final_mixture must be non-empty")
+        if (
+            isinstance(final_mixture_start_batch, bool)
+            or not isinstance(final_mixture_start_batch, int)
+            or final_mixture_start_batch < 0
+        ):
+            raise ValueError("final_mixture_start_batch must be a nonnegative integer")
+        if order_plan is not None:
+            raise ValueError("order_plan cannot be combined with final_mixture")
     _, rank, _, world_size = get_dist_info()
     if order_plan is not None:
         from nanochat.pt_order import SOURCE
 
         order_plan.validate_loader(mixture=mixture, source_paths=source_paths, data_seed=data_seed,
                                    world_size=world_size, rank=rank, context=T, device_batch_size=B)
+    all_sources = list(dict.fromkeys(name for name, _ in [*mixture, *(final_mixture or ())]))
     resume_sources = resume_state_dict["sources"] if resume_state_dict is not None else {}
-    target_tokens = resume_state_dict["target_tokens"].copy() if resume_state_dict is not None else {
-        name: 0 for name, _ in mixture
-    }
+    target_tokens = {name: 0 for name in all_sources}
+    if resume_state_dict is not None:
+        target_tokens.update(resume_state_dict["target_tokens"])
+    batch_index = resume_state_dict.get("next_batch_index", 0) if resume_state_dict is not None else 0
+    saved_phase2_start = (
+        resume_state_dict.get("final_mixture_start_target_tokens")
+        if resume_state_dict is not None else None
+    )
+    phase2_start_tokens = dict(saved_phase2_start) if saved_phase2_start is not None else None
     streams = {}
-    for name, _ in mixture:
+    for name in all_sources:
         paths = list_parquet_files(name, "train") if source_paths is None else source_paths[name]
         resume = resume_sources.get(name)
         batches = _ordered_text_batches(
@@ -291,18 +315,43 @@ def tokenizing_distributed_data_loader_with_state_lossless(
             order_plan=order_plan if order_plan is not None and name == SOURCE else None,
         )
         streams[name] = _SourceTokenStream(tokenizer, tokenizer_threads, batches, resume)
-    total = sum(target_tokens.values())
 
     def pack_rows(rows):
-        nonlocal total
-        for row in rows:
-            total += T
-            name, _ = max(mixture, key=lambda nw: nw[1] * total - target_tokens[nw[0]])
-            streams[name].fill(row)
-            target_tokens[name] += T
+        nonlocal batch_index, phase2_start_tokens
+        if final_mixture is not None and batch_index >= final_mixture_start_batch:
+            if phase2_start_tokens is None:
+                phase2_start_tokens = target_tokens.copy()
+            active_mixture = final_mixture
+            phase2_total = sum(target_tokens[n] - phase2_start_tokens.get(n, 0) for n in all_sources)
+            for row in rows:
+                phase2_total += T
+                name, _ = max(
+                    active_mixture,
+                    key=lambda nw: nw[1] * phase2_total - (target_tokens[nw[0]] - phase2_start_tokens.get(nw[0], 0)),
+                )
+                streams[name].fill(row)
+                target_tokens[name] += T
+        else:
+            total = sum(target_tokens.values())
+            for row in rows:
+                total += T
+                name, _ = max(mixture, key=lambda nw: nw[1] * total - target_tokens[nw[0]])
+                streams[name].fill(row)
+                target_tokens[name] += T
+        batch_index += 1
         sources = {name: stream.state() for name, stream in streams.items()}
         wraps = {name: s["cursor"]["epoch"] - 1 if s["cursor"] is not None else 0 for name, s in sources.items()}
-        return {"sources": sources, "target_tokens": target_tokens.copy(), "wraps": wraps}
+        state = {
+            "sources": sources,
+            "target_tokens": target_tokens.copy(),
+            "wraps": wraps,
+        }
+        if final_mixture is not None:
+            state["next_batch_index"] = batch_index
+            state["final_mixture_start_target_tokens"] = (
+                None if phase2_start_tokens is None else phase2_start_tokens.copy()
+            )
+        return state
 
     try:
         yield from _device_batches(B, T, device, pack_rows)
@@ -324,12 +373,14 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None,
     buffer_size=1000, *, source_paths=None, stage_batch=None, data_seed=None,
+    final_mixture=None, final_mixture_start_batch=None,
 ):
     """
     BOS-aligned dataloader with Best-Fit Cropping over a mixture of sources.
 
     mixture: list of (source_name, weight) with weights summing to 1 (see dataset.load_mixture).
-    For the "val" split, sources without validation files are skipped (and weights renormalized).
+    For the "val" split, sources without validation files are skipped (and weights renormalized),
+    and final_mixture / final_mixture_start_batch are ignored.
     source_paths can pin the exact parquet roster of a prepared split.
     stage_batch optionally observes the pending CPU tensors before their device copy.
     data_seed optionally shuffles train files and groups before DDP sharding.
@@ -343,15 +394,29 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
     Yields (inputs, targets, state_dict); state_dict can be passed back as resume_state_dict.
     """
     assert split in ["train", "val"], "split must be 'train' or 'val'"
+    if (final_mixture is None) != (final_mixture_start_batch is None):
+        raise ValueError("final_mixture and final_mixture_start_batch must be provided together")
+    if final_mixture is not None:
+        if not final_mixture:
+            raise ValueError("final_mixture must be non-empty")
+        if (
+            isinstance(final_mixture_start_batch, bool)
+            or not isinstance(final_mixture_start_batch, int)
+            or final_mixture_start_batch < 0
+        ):
+            raise ValueError("final_mixture_start_batch must be a nonnegative integer")
     if data_seed is not None and split != "train":
         raise ValueError("data_seed is supported only for training")
     if split == "val":
+        final_mixture = None
+        final_mixture_start_batch = None
         mixture = [(name, w) for name, w in mixture if
                    (list_parquet_files(name, "val") if source_paths is None else source_paths[name])]
         assert mixture, "None of the sources in the mixture has validation files"
         total = sum(w for _, w in mixture)
         mixture = [(name, w / total) for name, w in mixture]
 
+    all_sources = list(dict.fromkeys(name for name, _ in [*mixture, *(final_mixture or ())]))
     row_capacity = T + 1
     resume_sources = resume_state_dict["sources"] if resume_state_dict is not None else {}
     if data_seed is not None:
@@ -361,28 +426,41 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 name, list_parquet_files(name, split) if source_paths is None else source_paths[name],
                 rank, world_size, data_seed, tokenizer_batch_size, resume_sources.get(name),
             )
-            for name, _ in mixture
+            for name in all_sources
         }
     elif source_paths is None:
         iterators = {name: _source_batches(name, split, resume_sources.get(name), tokenizer_batch_size)
-                     for name, _ in mixture}
+                     for name in all_sources}
     else:
         iterators = {name: _source_batches(name, split, resume_sources.get(name), tokenizer_batch_size,
-                                          parquet_paths=source_paths[name]) for name, _ in mixture}
+                                          parquet_paths=source_paths[name]) for name in all_sources}
     begin = {"pq_idx": 0, "rg_idx": 0, "epoch": 1}
     if data_seed is not None:
         begin.update(group_phase=0, row_phase=0, row=0)
-    source_states = {name: dict(resume_sources.get(name, begin)) for name, _ in mixture}
-    source_tokens = {name: 0 for name, _ in mixture}
+    source_states = {name: dict(resume_sources.get(name, begin)) for name in all_sources}
+    source_tokens = {name: 0 for name in all_sources}
     if resume_state_dict is not None:
         source_tokens.update({k: v for k, v in resume_state_dict["tokens"].items() if k in source_tokens})
+        batch_index = resume_state_dict.get("next_batch_index" if data_seed is not None else "batch_index", 0)
+        saved_start_tokens = resume_state_dict.get("final_mixture_start_tokens")
+        final_mixture_start_tokens = dict(saved_start_tokens) if saved_start_tokens is not None else None
+    else:
+        batch_index = 0
+        final_mixture_start_tokens = None
     bos_token = tokenizer.get_bos_token_id()
     doc_buffer = LengthBuckets()
 
-    def refill_buffer():
+    def refill_buffer(active_mixture, baseline_tokens):
         # pick the source that is most behind its target share of tokens
-        total_tokens = sum(source_tokens.values())
-        name = max(mixture, key=lambda nw: nw[1] * (total_tokens + 1) - source_tokens[nw[0]])[0]
+        if baseline_tokens is None:
+            total_tokens = sum(source_tokens.values())
+            name = max(active_mixture, key=lambda nw: nw[1] * (total_tokens + 1) - source_tokens[nw[0]])[0]
+        else:
+            total_tokens = sum(source_tokens[n] - baseline_tokens.get(n, 0) for n in all_sources)
+            name = max(
+                active_mixture,
+                key=lambda nw: nw[1] * (total_tokens + 1) - (source_tokens[nw[0]] - baseline_tokens.get(nw[0], 0)),
+            )[0]
         doc_batch, source_states[name] = next(iterators[name])
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token, num_threads=tokenizer_threads)
         for tokens in token_lists:
@@ -391,12 +469,22 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
             source_tokens[name] += length
 
     def pack_rows(row_buffer):
+        nonlocal batch_index, final_mixture_start_tokens
+        current_batch_index = batch_index
+        if final_mixture is not None and current_batch_index >= final_mixture_start_batch:
+            if final_mixture_start_tokens is None:
+                final_mixture_start_tokens = dict(source_tokens)
+            active_mixture = final_mixture
+            baseline_tokens = final_mixture_start_tokens
+        else:
+            active_mixture = mixture
+            baseline_tokens = None
         for row_idx in range(B):
             pos = 0
             while pos < row_capacity:
                 # Ensure buffer has documents
                 while len(doc_buffer) < buffer_size:
-                    refill_buffer()
+                    refill_buffer(active_mixture, baseline_tokens)
 
                 remaining = row_capacity - pos
 
@@ -411,12 +499,24 @@ def tokenizing_distributed_data_loader_with_state_bos_bestfit(
                     row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
                     pos += remaining
 
-        return {
+        batch_index = current_batch_index + 1
+        state = {
             "sources": {name: dict(s) for name, s in source_states.items()},
             "tokens": dict(source_tokens),
         }
+        if final_mixture is not None:
+            state["batch_index"] = current_batch_index
+            state["next_batch_index"] = batch_index
+            state["final_mixture_start_tokens"] = (
+                None if final_mixture_start_tokens is None else dict(final_mixture_start_tokens)
+            )
+        return state
 
-    yield from _device_batches(B, T, device, pack_rows, stage_batch)
+    try:
+        yield from _device_batches(B, T, device, pack_rows, stage_batch)
+    finally:
+        for it in iterators.values():
+            it.close()
 
 def tokenizing_distributed_data_loader_bos_bestfit(*args, **kwargs):
     """Helper that omits state_dict from yields."""

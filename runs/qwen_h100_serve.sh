@@ -24,10 +24,13 @@ set -euo pipefail
 ENGINE="vllm"
 SNAPSHOT_DIR=""
 CHECKPOINT="Qwen/Qwen4-35B-A3B-FP8"
+REVISION_OVERRIDE=""
 HOST="127.0.0.1"
 PORT=8000
 DP_SIZE=4
+TP_SIZE=1
 API_SERVER_COUNT=4
+USER_SET_API_SERVER_COUNT=0
 MAX_MODEL_LEN=4096
 GPU_MEM_UTIL="0.92"
 MAX_NUM_SEQS=256
@@ -35,14 +38,20 @@ MAX_NUM_BATCHED_TOKENS=16384
 USER_SET_MAX_NUM_SEQS=0
 USER_SET_MAX_BATCHED=0
 KV_CACHE_DTYPE="auto"
+QUANTIZATION="auto"
 MTP_TOKENS=3
 DFLASH2_MODEL=""
+REASONING_PARSER="qwen4"
 REASONING_CONFIG="auto"
 RESOLVED_REASONING_CONFIG=""
 RESOLVED_REASONING_CONFIG_LABEL=""
 THINKING_BUDGET_LP=0
 ENGRAM_MODE="auto"
 RESOLVED_ENGRAM_MODE=""
+TRUST_REMOTE_CODE=0
+ALLOW_NON_SNAPSHOT_DIR=0
+VLLM_HELP_TEXT=""
+VLLM_HELP_CAPTURED=0
 MIN_DETECTED_VRAM_MIB=0
 MULTI_REPLICA=0
 DRY_RUN=0
@@ -63,21 +72,27 @@ Required:
 
 Options:
   --engine vllm|sglang           Inference engine (default: vllm)
-  --engram-mode auto|gpu|cpu     Engram table placement: auto (gpu on >=120GiB H200, cpu on 80GiB H100), gpu, or cpu (default: auto)
+  --engram-mode auto|gpu|cpu|off Engram table placement: auto (gpu on >=120GiB H200 FP8, cpu on 80GiB H100 or BF16), gpu, cpu, or off (default: auto)
   --checkpoint NS/MODEL          Model alias prefix (default: Qwen/Qwen4-35B-A3B-FP8)
+  --revision HEX40               Optional 40-hex revision pin when using --allow-non-snapshot-dir
+  --allow-non-snapshot-dir       Allow direct local model dir without /snapshots/<40-hex> (requires config.json)
   --host IP                      Bind address (default: 127.0.0.1)
   --port PORT                    Base TCP port (default: 8000)
-  --dp-size N                    Data-parallel replicas / GPUs (default: 4)
-  --api-server-count N           vLLM frontend API server workers (default: 4)
+  --dp-size N                    Data-parallel replicas (default: 4)
+  --tp-size N                    Tensor-parallel size per replica (default: 1)
+  --api-server-count N           vLLM frontend API server workers (default: DP_SIZE)
   --max-model-len N              Context cap (default: 4096)
   --gpu-memory-utilization F     GPU VRAM fraction (default: 0.92)
   --max-num-seqs N               Max concurrent sequences per DP rank (default: 256 cpu / 512 gpu)
   --max-num-batched-tokens N     Max batched prefill+decode tokens per rank (default: 16384 cpu / 32768 gpu)
   --kv-cache-dtype auto|nvfp4|fp8 KV cache dtype sweep knob (default: auto)
+  --quantization auto|none|fp8   Explicit quantization flag (default: auto = omit)
   --mtp-tokens 0|1|2|3           Lossless MTP speculative depth; 0 disables (default: 3)
   --dflash2-model PATH           Optional SGLang DFlash2 draft model path (sglang only)
+  --reasoning-parser NAME|off    Reasoning parser name or 'off' to omit (default: qwen4)
   --reasoning-config JSON|auto|off
                                  vLLM --reasoning-config JSON for native thinking_token_budget (default: auto)
+  --trust-remote-code            Pass --trust-remote-code to vLLM/SGLang (auto-enabled when DRY_RUN=0 and encoding_*.py exists)
   --thinking-budget-logits-processor
                                  Enable optional Tier-3 thinking-budget logits processor (requires --mtp-tokens 0)
   --multi-replica                Launch DP_SIZE independent TP=1 processes on ports PORT..PORT+N-1
@@ -93,18 +108,24 @@ while [[ $# -gt 0 ]]; do
         --engram-mode) ENGRAM_MODE="${2:?missing value for --engram-mode}"; shift 2 ;;
         --snapshot-dir) SNAPSHOT_DIR="${2:?missing value for --snapshot-dir}"; shift 2 ;;
         --checkpoint) CHECKPOINT="${2:?missing value for --checkpoint}"; shift 2 ;;
+        --revision) REVISION_OVERRIDE="${2:?missing value for --revision}"; shift 2 ;;
+        --allow-non-snapshot-dir) ALLOW_NON_SNAPSHOT_DIR=1; shift ;;
         --host) HOST="${2:?missing value for --host}"; shift 2 ;;
         --port) PORT="${2:?missing value for --port}"; shift 2 ;;
         --dp-size) DP_SIZE="${2:?missing value for --dp-size}"; shift 2 ;;
-        --api-server-count) API_SERVER_COUNT="${2:?missing value for --api-server-count}"; shift 2 ;;
+        --tp-size) TP_SIZE="${2:?missing value for --tp-size}"; shift 2 ;;
+        --api-server-count) API_SERVER_COUNT="${2:?missing value for --api-server-count}"; USER_SET_API_SERVER_COUNT=1; shift 2 ;;
         --max-model-len) MAX_MODEL_LEN="${2:?missing value for --max-model-len}"; shift 2 ;;
         --gpu-memory-utilization) GPU_MEM_UTIL="${2:?missing value for --gpu-memory-utilization}"; shift 2 ;;
         --max-num-seqs) MAX_NUM_SEQS="${2:?missing value for --max-num-seqs}"; USER_SET_MAX_NUM_SEQS=1; shift 2 ;;
         --max-num-batched-tokens) MAX_NUM_BATCHED_TOKENS="${2:?missing value for --max-num-batched-tokens}"; USER_SET_MAX_BATCHED=1; shift 2 ;;
         --kv-cache-dtype) KV_CACHE_DTYPE="${2:?missing value for --kv-cache-dtype}"; shift 2 ;;
+        --quantization) QUANTIZATION="${2:?missing value for --quantization}"; shift 2 ;;
         --mtp-tokens) MTP_TOKENS="${2:?missing value for --mtp-tokens}"; shift 2 ;;
         --dflash2-model) DFLASH2_MODEL="${2:?missing value for --dflash2-model}"; shift 2 ;;
+        --reasoning-parser) REASONING_PARSER="${2:?missing value for --reasoning-parser}"; shift 2 ;;
         --reasoning-config) REASONING_CONFIG="${2:?missing value for --reasoning-config}"; shift 2 ;;
+        --trust-remote-code) TRUST_REMOTE_CODE=1; shift ;;
         --thinking-budget-logits-processor) THINKING_BUDGET_LP=1; shift ;;
         --multi-replica) MULTI_REPLICA=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
@@ -120,14 +141,24 @@ case "$ENGINE" in
 esac
 
 case "$ENGRAM_MODE" in
-    auto|gpu|cpu) ;;
-    *) echo "ERROR: --engram-mode must be 'auto', 'gpu', or 'cpu' (got '$ENGRAM_MODE')" >&2; exit 2 ;;
+    auto|gpu|cpu|off) ;;
+    *) echo "ERROR: --engram-mode must be 'auto', 'gpu', 'cpu', or 'off' (got '$ENGRAM_MODE')" >&2; exit 2 ;;
 esac
 
 case "$KV_CACHE_DTYPE" in
     auto|nvfp4|fp8) ;;
     *) echo "ERROR: --kv-cache-dtype must be auto, nvfp4, or fp8 (got '$KV_CACHE_DTYPE')" >&2; exit 2 ;;
 esac
+
+case "$QUANTIZATION" in
+    auto|none|fp8) ;;
+    *) echo "ERROR: --quantization must be auto, none, or fp8 (got '$QUANTIZATION')" >&2; exit 2 ;;
+esac
+
+if [[ -z "$REASONING_PARSER" ]]; then
+    echo "ERROR: --reasoning-parser must be a parser name or 'off'." >&2
+    exit 2
+fi
 
 case "$MTP_TOKENS" in
     0|1|2|3) ;;
@@ -145,10 +176,15 @@ require_positive_int() {
 
 require_positive_int "--port" "$PORT"
 require_positive_int "--dp-size" "$DP_SIZE"
+require_positive_int "--tp-size" "$TP_SIZE"
+if [[ "$USER_SET_API_SERVER_COUNT" -eq 0 ]]; then
+    API_SERVER_COUNT="$DP_SIZE"
+fi
 require_positive_int "--api-server-count" "$API_SERVER_COUNT"
 require_positive_int "--max-model-len" "$MAX_MODEL_LEN"
 require_positive_int "--max-num-seqs" "$MAX_NUM_SEQS"
 require_positive_int "--max-num-batched-tokens" "$MAX_NUM_BATCHED_TOKENS"
+REQUIRED_GPUS=$(( DP_SIZE * TP_SIZE ))
 
 if [[ -n "$DFLASH2_MODEL" && "$ENGINE" != "sglang" ]]; then
     echo "ERROR: --dflash2-model is only supported with --engine sglang." >&2
@@ -165,6 +201,20 @@ if [[ "$THINKING_BUDGET_LP" -eq 1 && -n "$DFLASH2_MODEL" ]]; then
     exit 2
 fi
 
+# Capture `vllm serve --help` ONCE when DRY_RUN=0 (SIGPIPE-safe under `set -o pipefail`).
+if [[ "$ENGINE" == "vllm" && "$DRY_RUN" -eq 0 ]] && command -v vllm >/dev/null 2>&1; then
+    VLLM_HELP_TEXT="$(vllm serve --help 2>&1 || true)"
+    VLLM_HELP_CAPTURED=1
+fi
+
+_vllm_supports_flag() {
+    local flag="$1"
+    if [[ "$DRY_RUN" -eq 1 || "$VLLM_HELP_CAPTURED" -eq 0 ]]; then
+        return 0
+    fi
+    [[ "$VLLM_HELP_TEXT" == *"$flag"* ]]
+}
+
 DEFAULT_VLLM_REASONING_CONFIG='{"reasoning_start_str":"<think>","reasoning_end_str":"</think>"}'
 if [[ "$ENGINE" == "vllm" ]]; then
     if [[ "$REASONING_CONFIG" == "off" ]]; then
@@ -174,17 +224,9 @@ if [[ "$ENGINE" == "vllm" ]]; then
         if [[ "$DRY_RUN" -eq 1 ]]; then
             RESOLVED_REASONING_CONFIG="$DEFAULT_VLLM_REASONING_CONFIG"
             RESOLVED_REASONING_CONFIG_LABEL="${RESOLVED_REASONING_CONFIG} (auto/dry-run)"
-        elif command -v vllm >/dev/null 2>&1; then
-            # Capture help text without piping into `grep -q` so `set -o pipefail` cannot
-            # false-fail on SIGPIPE (exit 141) when `vllm serve --help` prints large output.
-            VLLM_HELP_TEXT="$(vllm serve --help 2>&1 || true)"
-            if [[ "$VLLM_HELP_TEXT" == *"--reasoning-config"* ]]; then
-                RESOLVED_REASONING_CONFIG="$DEFAULT_VLLM_REASONING_CONFIG"
-                RESOLVED_REASONING_CONFIG_LABEL="${RESOLVED_REASONING_CONFIG} (auto)"
-            else
-                RESOLVED_REASONING_CONFIG=""
-                RESOLVED_REASONING_CONFIG_LABEL="off (auto: vllm serve --help did not advertise --reasoning-config)"
-            fi
+        elif [[ "$VLLM_HELP_CAPTURED" -eq 1 && "$VLLM_HELP_TEXT" == *"--reasoning-config"* ]]; then
+            RESOLVED_REASONING_CONFIG="$DEFAULT_VLLM_REASONING_CONFIG"
+            RESOLVED_REASONING_CONFIG_LABEL="${RESOLVED_REASONING_CONFIG} (auto)"
         else
             RESOLVED_REASONING_CONFIG=""
             RESOLVED_REASONING_CONFIG_LABEL="off (auto: vllm serve --help did not advertise --reasoning-config)"
@@ -224,25 +266,51 @@ if [[ -z "$SNAPSHOT_DIR" ]]; then
     exit 2
 fi
 
-# Strip trailing slash if present and validate strict /snapshots/<40-hex-revision> pin.
+# Strip trailing slash if present and validate strict /snapshots/<40-hex-revision> pin
+# (or direct model directory when --allow-non-snapshot-dir is explicitly passed).
 SNAPSHOT_DIR="${SNAPSHOT_DIR%/}"
-if [[ ! "$SNAPSHOT_DIR" =~ ^/.+/snapshots/([0-9a-f]{40})$ ]]; then
+REVISION=""
+if [[ "$SNAPSHOT_DIR" =~ ^/.+/snapshots/([0-9a-f]{40})$ ]]; then
+    REVISION="${BASH_REMATCH[1]}"
+elif [[ "$ALLOW_NON_SNAPSHOT_DIR" -eq 1 && "$SNAPSHOT_DIR" == /* ]]; then
+    if [[ -n "$REVISION_OVERRIDE" ]]; then
+        if [[ ! "$REVISION_OVERRIDE" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: --revision must be a 40-char lowercase hex digest (got '$REVISION_OVERRIDE')." >&2
+            exit 2
+        fi
+        REVISION="$REVISION_OVERRIDE"
+    fi
+else
     echo "ERROR: --snapshot-dir must be an absolute path ending in /snapshots/<40-hex-revision>." >&2
     echo "       Got: $SNAPSHOT_DIR" >&2
     exit 2
 fi
-REVISION="${BASH_REMATCH[1]}"
 
 if [[ ! "$CHECKPOINT" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     echo "ERROR: --checkpoint must be namespace/model (got '$CHECKPOINT')." >&2
     exit 2
 fi
 
-SERVED_MODEL="${CHECKPOINT}@${REVISION}"
+if [[ -n "$REVISION" ]]; then
+    SERVED_MODEL="${CHECKPOINT}@${REVISION}"
+else
+    SERVED_MODEL="${CHECKPOINT}"
+fi
 
 if [[ "$DRY_RUN" -eq 0 && ! -d "$SNAPSHOT_DIR" ]]; then
     echo "ERROR: Snapshot directory does not exist: $SNAPSHOT_DIR" >&2
     exit 2
+fi
+if [[ "$DRY_RUN" -eq 0 && "$ALLOW_NON_SNAPSHOT_DIR" -eq 1 && ! -f "${SNAPSHOT_DIR}/config.json" ]]; then
+    echo "ERROR: --allow-non-snapshot-dir requires ${SNAPSHOT_DIR}/config.json to exist." >&2
+    exit 2
+fi
+
+# Auto-enable --trust-remote-code when launching live against snapshots containing custom encoding_*.py.
+if [[ "$DRY_RUN" -eq 0 && "$TRUST_REMOTE_CODE" -eq 0 && -d "$SNAPSHOT_DIR" ]]; then
+    if compgen -G "${SNAPSHOT_DIR}/encoding_*.py" >/dev/null 2>&1; then
+        TRUST_REMOTE_CODE=1
+    fi
 fi
 
 _trim_ws() {
@@ -281,8 +349,8 @@ validate_cuda_visible_devices() {
             cleaned+=("$dev")
         done
         CUDA_DEV_LIST=("${cleaned[@]}")
-        if [[ "${#CUDA_DEV_LIST[@]}" -lt "$DP_SIZE" ]]; then
-            echo "ERROR: CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}' exposes ${#CUDA_DEV_LIST[@]} GPU(s) (< --dp-size ${DP_SIZE})." >&2
+        if [[ "${#CUDA_DEV_LIST[@]}" -lt "$REQUIRED_GPUS" ]]; then
+            echo "ERROR: CUDA_VISIBLE_DEVICES='${CUDA_VISIBLE_DEVICES}' exposes ${#CUDA_DEV_LIST[@]} GPU(s) (< required ${REQUIRED_GPUS} for --dp-size ${DP_SIZE} --tp-size ${TP_SIZE})." >&2
             exit 2
         fi
         CUDA_VISIBLE_EXPLICIT=1
@@ -295,8 +363,30 @@ validate_cuda_visible_devices
 case "$ENGRAM_MODE" in
     gpu) RESOLVED_ENGRAM_MODE="gpu" ;;
     cpu) RESOLVED_ENGRAM_MODE="cpu" ;;
+    off) RESOLVED_ENGRAM_MODE="off" ;;
     auto) RESOLVED_ENGRAM_MODE="cpu" ;;
 esac
+
+_is_unquantized_bf16_or_fp16_config() {
+    local cfg_path="$1"
+    [[ -f "$cfg_path" ]] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$cfg_path" <<'PY' >/dev/null 2>&1
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        cfg = json.load(fh)
+except Exception:
+    sys.exit(1)
+if not isinstance(cfg, dict):
+    sys.exit(1)
+tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+if cfg.get("quantization_config") or tc.get("quantization_config"):
+    sys.exit(1)
+dtype = str(cfg.get("torch_dtype") or cfg.get("dtype") or tc.get("torch_dtype") or tc.get("dtype") or "").lower()
+sys.exit(0 if dtype in ("bfloat16", "bf16", "float16", "fp16") else 1)
+PY
+}
 
 detect_cgroup_avail_gb() {
     # Reclaimable-aware Kubernetes cgroup v2 / v1 memory availability in GiB.
@@ -380,9 +470,9 @@ preflight_checks() {
         gpu_lines="$(nvidia-smi --query-gpu=index,name,memory.total,power.limit --format=csv,noheader,nounits)"
     fi
     gpu_count="$(printf '%s\n' "$gpu_lines" | grep -c . || true)"
-    echo "Detected GPUs: ${gpu_count} (required: ${DP_SIZE})"
-    if [[ "$gpu_count" -lt "$DP_SIZE" ]]; then
-        echo "ERROR: Need at least ${DP_SIZE} GPUs, found ${gpu_count}." >&2
+    echo "Detected GPUs: ${gpu_count} (required: ${REQUIRED_GPUS})"
+    if [[ "$gpu_count" -lt "$REQUIRED_GPUS" ]]; then
+        echo "ERROR: Need at least ${REQUIRED_GPUS} GPUs, found ${gpu_count}." >&2
         exit 1
     fi
 
@@ -419,7 +509,12 @@ preflight_checks() {
 
     if [[ "$ENGRAM_MODE" == "auto" ]]; then
         if [[ "$MIN_DETECTED_VRAM_MIB" -ge "$H200_VRAM_THRESHOLD_MIB" ]]; then
-            RESOLVED_ENGRAM_MODE="gpu"
+            if [[ -f "${SNAPSHOT_DIR}/config.json" ]] && _is_unquantized_bf16_or_fp16_config "${SNAPSHOT_DIR}/config.json"; then
+                RESOLVED_ENGRAM_MODE="cpu"
+                echo "NOTE: ${SNAPSHOT_DIR}/config.json declares unquantized BF16/FP16 weights without quantization_config; downgrading --engram-mode auto -> cpu on H200."
+            else
+                RESOLVED_ENGRAM_MODE="gpu"
+            fi
         else
             RESOLVED_ENGRAM_MODE="cpu"
         fi
@@ -440,7 +535,7 @@ preflight_checks() {
         fi
     fi
 
-    if [[ "$RESOLVED_ENGRAM_MODE" == "gpu" ]]; then
+    if [[ "$RESOLVED_ENGRAM_MODE" == "gpu" || "$RESOLVED_ENGRAM_MODE" == "off" ]]; then
         min_ram_hard=24
         rec_ram_gb=48
     elif [[ "$MULTI_REPLICA" -eq 1 && "$ENGINE" == "vllm" ]]; then
@@ -463,10 +558,10 @@ preflight_checks() {
     df -h /dev/shm || true
     local shm_avail_gb
     shm_avail_gb="$(df -BG --output=avail /dev/shm | tail -n 1 | tr -dc '0-9')"
-    if [[ "$RESOLVED_ENGRAM_MODE" == "gpu" ]]; then
-        echo "Available /dev/shm: ${shm_avail_gb} GiB (required >= ${MIN_SHM_GPU_GB} GiB for GPU-resident Engram IPC)"
+    if [[ "$RESOLVED_ENGRAM_MODE" == "gpu" || "$RESOLVED_ENGRAM_MODE" == "off" ]]; then
+        echo "Available /dev/shm: ${shm_avail_gb} GiB (required >= ${MIN_SHM_GPU_GB} GiB for GPU-resident/off Engram IPC)"
         if [[ "${shm_avail_gb:-0}" -lt "$MIN_SHM_GPU_GB" ]]; then
-            echo "ERROR: /dev/shm has only ${shm_avail_gb} GiB free (< ${MIN_SHM_GPU_GB} GiB required in GPU Engram mode)." >&2
+            echo "ERROR: /dev/shm has only ${shm_avail_gb} GiB free (< ${MIN_SHM_GPU_GB} GiB required in ${RESOLVED_ENGRAM_MODE} Engram mode)." >&2
             echo "       In Docker use --shm-size=8g; on EPFL RCP / Run:ai pass --large-shm." >&2
             exit 1
         fi
@@ -549,18 +644,23 @@ fi
 export VLLM_USE_DEEP_GEMM="${VLLM_USE_DEEP_GEMM:-1}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
+if [[ -n "${VLLM_BATCH_INVARIANT:-}" ]]; then
+    export VLLM_BATCH_INVARIANT
+fi
 
 build_vllm_cmd() {
     local port_arg="$1"
     local dp_arg="$2"
     local api_count_arg="$3"
-    local engram_cfg
+    local engram_cfg=""
     if [[ "$RESOLVED_ENGRAM_MODE" == "gpu" ]]; then
         engram_cfg='{"cpu_offload":false}'
-    elif [[ "$dp_arg" -eq 1 ]]; then
-        engram_cfg='{"cpu_offload":true,"dp_shared_memory":false}'
-    else
-        engram_cfg='{"cpu_offload":true,"dp_shared_memory":true}'
+    elif [[ "$RESOLVED_ENGRAM_MODE" == "cpu" ]]; then
+        if [[ "$dp_arg" -eq 1 ]]; then
+            engram_cfg='{"cpu_offload":true,"dp_shared_memory":false}'
+        else
+            engram_cfg='{"cpu_offload":true,"dp_shared_memory":true}'
+        fi
     fi
 
     CMD=(
@@ -569,10 +669,18 @@ build_vllm_cmd() {
         --host "$HOST"
         --port "$port_arg"
         --data-parallel-size "$dp_arg"
-        --tensor-parallel-size 1
+        --tensor-parallel-size "$TP_SIZE"
         --api-server-count "$api_count_arg"
-        --language-model-only
-        --engram-config "$engram_cfg"
+    )
+    if _vllm_supports_flag "--language-model-only"; then
+        CMD+=(--language-model-only)
+    else
+        CMD+=(--limit-mm-per-prompt '{"image":0,"video":0}')
+    fi
+    if [[ -n "$engram_cfg" ]] && _vllm_supports_flag "--engram-config"; then
+        CMD+=(--engram-config "$engram_cfg")
+    fi
+    CMD+=(
         --max-model-len "$MAX_MODEL_LEN"
         --gpu-memory-utilization "$GPU_MEM_UTIL"
         --max-num-seqs "$MAX_NUM_SEQS"
@@ -580,10 +688,22 @@ build_vllm_cmd() {
         --enable-prefix-caching
         --enable-chunked-prefill
         --kv-cache-dtype "$KV_CACHE_DTYPE"
-        --attention-config.indexer_kv_dtype fp8
-        --disable-flashinfer-autotune
-        --reasoning-parser qwen4
     )
+    if [[ "$QUANTIZATION" != "auto" && "$QUANTIZATION" != "none" ]]; then
+        CMD+=(--quantization "$QUANTIZATION")
+    fi
+    if _vllm_supports_flag "--attention-config.indexer_kv_dtype" || _vllm_supports_flag "--attention-config"; then
+        CMD+=(--attention-config.indexer_kv_dtype fp8)
+    fi
+    if _vllm_supports_flag "--disable-flashinfer-autotune"; then
+        CMD+=(--disable-flashinfer-autotune)
+    fi
+    if [[ "$TRUST_REMOTE_CODE" -eq 1 ]]; then
+        CMD+=(--trust-remote-code)
+    fi
+    if [[ "$REASONING_PARSER" != "off" ]]; then
+        CMD+=(--reasoning-parser "$REASONING_PARSER")
+    fi
     if [[ -n "$RESOLVED_REASONING_CONFIG" ]]; then
         CMD+=(--reasoning-config "$RESOLVED_REASONING_CONFIG")
     fi
@@ -602,9 +722,11 @@ build_sglang_cmd() {
     local port_arg="$1"
     local dp_arg="$2"
     local sglang_kv="auto"
-    local engram_flag="--ple-offload-embedding"
+    local engram_flag=""
     if [[ "$RESOLVED_ENGRAM_MODE" == "gpu" ]]; then
         engram_flag="--no-ple-offload-embedding"
+    elif [[ "$RESOLVED_ENGRAM_MODE" == "cpu" ]]; then
+        engram_flag="--ple-offload-embedding"
     fi
     case "$KV_CACHE_DTYPE" in
         auto) sglang_kv="auto" ;;
@@ -619,8 +741,12 @@ build_sglang_cmd() {
         --host "$HOST"
         --port "$port_arg"
         --dp-size "$dp_arg"
-        --tp-size 1
-        "$engram_flag"
+        --tp-size "$TP_SIZE"
+    )
+    if [[ -n "$engram_flag" ]]; then
+        CMD+=("$engram_flag")
+    fi
+    CMD+=(
         --context-length "$MAX_MODEL_LEN"
         --mem-fraction-static "$GPU_MEM_UTIL"
         --max-running-requests "$MAX_NUM_SEQS"
@@ -628,8 +754,16 @@ build_sglang_cmd() {
         --kv-cache-dtype "$sglang_kv"
         --attention-backend flashinfer
         --qsa-indexer-dtype fp8_e4m3
-        --reasoning-parser qwen4
     )
+    if [[ "$QUANTIZATION" != "auto" && "$QUANTIZATION" != "none" ]]; then
+        CMD+=(--quantization "$QUANTIZATION")
+    fi
+    if [[ "$TRUST_REMOTE_CODE" -eq 1 ]]; then
+        CMD+=(--trust-remote-code)
+    fi
+    if [[ "$REASONING_PARSER" != "off" ]]; then
+        CMD+=(--reasoning-parser "$REASONING_PARSER")
+    fi
     if [[ "$THINKING_BUDGET_LP" -eq 1 ]]; then
         CMD+=(--enable-custom-logit-processor)
     fi
@@ -675,7 +809,7 @@ if [[ "$MULTI_REPLICA" -eq 0 ]]; then
     else
         build_sglang_cmd "$PORT" "$DP_SIZE"
     fi
-    echo "Endpoint:     http://${HOST}:${PORT} (unified DP=${DP_SIZE}, TP=1)"
+    echo "Endpoint:     http://${HOST}:${PORT} (unified DP=${DP_SIZE}, TP=${TP_SIZE})"
     echo "Command:"
     print_cmd "${CMD[@]}"
     if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -683,7 +817,7 @@ if [[ "$MULTI_REPLICA" -eq 0 ]]; then
     fi
     exec "${CMD[@]}"
 else
-    echo "Mode:         Multi-replica (${DP_SIZE} independent TP=1 servers on ports ${PORT}..$((PORT + DP_SIZE - 1)))"
+    echo "Mode:         Multi-replica (${DP_SIZE} independent TP=${TP_SIZE} servers on ports ${PORT}..$((PORT + DP_SIZE - 1)))"
     PIDS=()
     cleanup() {
         for pid in "${PIDS[@]:-}"; do
@@ -697,23 +831,31 @@ else
     if [[ "$CUDA_VISIBLE_EXPLICIT" -eq 1 ]]; then
         GPU_IDS=("${CUDA_DEV_LIST[@]}")
     else
-        for ((i = 0; i < DP_SIZE; i++)); do
+        for ((i = 0; i < REQUIRED_GPUS; i++)); do
             GPU_IDS+=("$i")
         done
     fi
 
     for ((i = 0; i < DP_SIZE; i++)); do
         replica_port=$((PORT + i))
-        gpu_id="${GPU_IDS[$i]}"
+        gpu_slice=""
+        for ((t = 0; t < TP_SIZE; t++)); do
+            dev="${GPU_IDS[$((i * TP_SIZE + t))]}"
+            if [[ -z "$gpu_slice" ]]; then
+                gpu_slice="$dev"
+            else
+                gpu_slice="${gpu_slice},${dev}"
+            fi
+        done
         if [[ "$ENGINE" == "vllm" ]]; then
             build_vllm_cmd "$replica_port" 1 1
         else
             build_sglang_cmd "$replica_port" 1
         fi
-        printf 'Replica %d (CUDA_VISIBLE_DEVICES=%s, http://%s:%d):\n  ' "$i" "$gpu_id" "$HOST" "$replica_port"
+        printf 'Replica %d (CUDA_VISIBLE_DEVICES=%s, http://%s:%d):\n  ' "$i" "$gpu_slice" "$HOST" "$replica_port"
         print_cmd "${CMD[@]}"
         if [[ "$DRY_RUN" -eq 0 ]]; then
-            CUDA_VISIBLE_DEVICES="$gpu_id" "${CMD[@]}" &
+            CUDA_VISIBLE_DEVICES="$gpu_slice" "${CMD[@]}" &
             PIDS+=("$!")
         fi
     done

@@ -20,6 +20,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import shlex
 import shutil
 import sys
 from concurrent.futures import Future, ProcessPoolExecutor
@@ -141,56 +142,58 @@ def collect_canonical_finemath_benchmark_sources(
     """
     import pyarrow.parquet as pq
 
+    from scripts.data_audit import reviewed_pretrain
     from scripts.data_audit.reviewed_sft import keep_gsm8k
     from tasks.gsm8k import GSM8K
 
     base_str = str(Path(base_dir))
-    fm_files = sorted((Path(base_str) / "raw/HuggingFaceTB--finemath/finemath-4plus/train").glob("*.parquet"))
-    if not fm_files:
-        raise RuntimeError(f"FineMath parquets not found under {base_str}")
-    fm_checked_docs: list[dict[str, Any]] = []
-    fm_comp_docs: list[dict[str, Any]] = []
-    for fpath in fm_files:
-        pf = pq.ParquetFile(fpath, memory_map=False)
-        n_rgs = pf.num_row_groups
-        rg_idxs = sorted({int(i * n_rgs / 5) for i in range(5)})
-        for rgi in rg_idxs:
-            texts = pf.read_row_group(rgi, columns=["text"]).column("text").to_pylist()
-            step = max(1, len(texts) // 40)
-            for loc_i in range(0, len(texts), step)[:40]:
-                text = texts[loc_i]
-                tier = classify_finemath(text, {"text": text})
-                if (
-                    tier in (FineMathTier.CHECKED_ARITHMETIC, FineMathTier.COMPLEMENT)
-                    and finemath_content_junk_reason(text) is None
-                ):
-                    if tier == FineMathTier.CHECKED_ARITHMETIC:
-                        fm_checked_docs.append({"text": text})
-                    else:
-                        fm_comp_docs.append({"text": text})
-
-    fw_files = sorted((Path(base_str) / "raw/HuggingFaceFW--fineweb/sample-10BT/train").glob("*.parquet"))
-    fw_noise_docs: list[dict[str, Any]] = []
-    for fpath in fw_files:
-        if len(fw_noise_docs) >= 200:
-            break
-        pf = pq.ParquetFile(fpath, memory_map=False)
-        n_rgs = pf.num_row_groups
-        rg_idxs = sorted({int(i * n_rgs / 10) for i in range(10)})
-        for rgi in rg_idxs:
-            if len(fw_noise_docs) >= 200:
-                break
-            texts = pf.read_row_group(rgi, columns=["text"]).column("text").to_pylist()
-            step = max(1, len(texts) // 300)
-            for text in texts[::step][:300]:
-                if len(fw_noise_docs) < 200 and 150 <= len(text) <= 2500 and "=" not in text:
-                    fw_noise_docs.append({"text": text})
-
     prev_env = os.environ.get("NANOCHAT_BASE_DIR")
     changed_env = prev_env != base_str
     if changed_env:
         os.environ["NANOCHAT_BASE_DIR"] = base_str
+        reviewed_pretrain._CACHED_BPE_TOKENIZER = None
     try:
+        fm_files = sorted((Path(base_str) / "raw/HuggingFaceTB--finemath/finemath-4plus/train").glob("*.parquet"))
+        if not fm_files:
+            raise RuntimeError(f"FineMath parquets not found under {base_str}")
+        fm_checked_docs: list[dict[str, Any]] = []
+        fm_comp_docs: list[dict[str, Any]] = []
+        for fpath in fm_files:
+            pf = pq.ParquetFile(fpath, memory_map=False)
+            n_rgs = pf.num_row_groups
+            rg_idxs = sorted({int(i * n_rgs / 5) for i in range(5)})
+            for rgi in rg_idxs:
+                texts = pf.read_row_group(rgi, columns=["text"]).column("text").to_pylist()
+                step = max(1, len(texts) // 40)
+                for loc_i in range(0, len(texts), step)[:40]:
+                    text = texts[loc_i]
+                    tier = classify_finemath(text, {"text": text})
+                    if (
+                        tier in (FineMathTier.CHECKED_ARITHMETIC, FineMathTier.COMPLEMENT)
+                        and finemath_content_junk_reason(text) is None
+                    ):
+                        if tier == FineMathTier.CHECKED_ARITHMETIC:
+                            fm_checked_docs.append({"text": text})
+                        else:
+                            fm_comp_docs.append({"text": text})
+
+        fw_files = sorted((Path(base_str) / "raw/HuggingFaceFW--fineweb/sample-10BT/train").glob("*.parquet"))
+        fw_noise_docs: list[dict[str, Any]] = []
+        for fpath in fw_files:
+            if len(fw_noise_docs) >= 200:
+                break
+            pf = pq.ParquetFile(fpath, memory_map=False)
+            n_rgs = pf.num_row_groups
+            rg_idxs = sorted({int(i * n_rgs / 10) for i in range(10)})
+            for rgi in rg_idxs:
+                if len(fw_noise_docs) >= 200:
+                    break
+                texts = pf.read_row_group(rgi, columns=["text"]).column("text").to_pylist()
+                step = max(1, len(texts) // 300)
+                for text in texts[::step][:300]:
+                    if len(fw_noise_docs) < 200 and 150 <= len(text) <= 2500 and "=" not in text:
+                        fw_noise_docs.append({"text": text})
+
         gsm_raw = GSM8K(subset="main", split="train")
         gsm_clean_all = [gsm_raw[i] for i in range(len(gsm_raw)) if keep_gsm8k(gsm_raw[i])]
         gsm_docs = gsm_clean_all[:-1]
@@ -200,6 +203,7 @@ def collect_canonical_finemath_benchmark_sources(
                 os.environ.pop("NANOCHAT_BASE_DIR", None)
             else:
                 os.environ["NANOCHAT_BASE_DIR"] = prev_env
+            reviewed_pretrain._CACHED_BPE_TOKENIZER = None
 
     return fm_checked_docs, fm_comp_docs, fw_noise_docs, gsm_docs
 
@@ -1696,6 +1700,7 @@ def compile_prepack_artifacts(
     *,
     out_dir: Path,
     snapshot_config: Path | None = None,
+    active_params_override: float | None = None,
     # Optional per-lane check benchmark + check receipt + opposite-arm A/B receipt + prod receipt(s) + metadata JSONL
     tinygsm_check_benchmark: Path | None = None,
     tinygsm_check_receipt: Path | None = None,
@@ -1799,7 +1804,13 @@ def compile_prepack_artifacts(
             f"finemath_complement_target_tokens must be a positive integer (got {resolved_fm_comp_target!r})"
         )
 
-    if snapshot_config is not None:
+    if active_params_override is not None:
+        val = float(active_params_override)
+        if not math.isfinite(val) or val <= 0:
+            raise ValueError(f"--active-params must be a finite positive number (got {active_params_override!r})")
+        active_params = round(val)
+        ap_source = "explicit_cli_override"
+    elif snapshot_config is not None:
         ap_info = load_active_params_from_snapshot_config(snapshot_config)
         active_params = int(ap_info["active_params"])
         ap_source = str(ap_info["source"])
@@ -2266,6 +2277,35 @@ def compile_prepack_artifacts(
             f"C_data parity mismatch: declared ({declared_total}) != metered ({metered_active_flops})"
         )
 
+    # Emit shell-sourceable allowlists.env exporting exact CS433_*_ALLOWLIST[_PATH] + *_SHA256 vars.
+    allowlists_env_path = out_dir / "allowlists.env"
+    env_lines = [
+        "# Generated by scripts/data_audit/qwen_prepack_cli.py compile",
+        "# Source before running scripts.prepare_data with compiled final_pt.json / final_sft.json.",
+    ]
+    env_specs: list[tuple[str, tuple[str, ...], str]] = [
+        ("finemath_checked", ("CS433_FINEMATH_CHECKED_ALLOWLIST",), "CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256"),
+        (
+            "finemath_complement",
+            ("CS433_FINEMATH_COMPLEMENT_ALLOWLIST_PATH", "CS433_FINEMATH_COMPLEMENT_ALLOWLIST"),
+            "CS433_FINEMATH_COMPLEMENT_ALLOWLIST_SHA256",
+        ),
+        ("tinygsm", ("CS433_TINYGSM_ALLOWLIST",), "CS433_TINYGSM_ALLOWLIST_SHA256"),
+        ("smoltalk_py", ("CS433_SMOLTALK_PY_ALLOWLIST",), "CS433_SMOLTALK_PY_ALLOWLIST_SHA256"),
+        ("magicoder_py", ("CS433_MAGICODER_PY_ALLOWLIST",), "CS433_MAGICODER_PY_ALLOWLIST_SHA256"),
+        ("metamath", ("CS433_METAMATH_ALLOWLIST",), "CS433_METAMATH_ALLOWLIST_SHA256"),
+    ]
+    for lane_key, path_vars, sha_var in env_specs:
+        entry = allowlists.get(lane_key)
+        if not isinstance(entry, dict):
+            continue
+        p_val = str(Path(entry["path"]).resolve())
+        s_val = str(entry["sha256"])
+        for pv in path_vars:
+            env_lines.append(f"export {pv}={shlex.quote(p_val)}")
+        env_lines.append(f"export {sha_var}={shlex.quote(s_val)}")
+    allowlists_env_path.write_text("\n".join(env_lines) + "\n", encoding="utf-8")
+
     summary = {
         "schema": CLI_SCHEMA,
         "command": "compile",
@@ -2273,6 +2313,7 @@ def compile_prepack_artifacts(
         "active_params_source": ap_source,
         "lanes": lane_status,
         "allowlists": allowlists,
+        "allowlists_env_path": str(allowlists_env_path),
         "final_pt_path": str(pt_cfg_path),
         "final_sft_path": str(sft_cfg_path),
         "c_data_parity": {
@@ -2294,6 +2335,7 @@ def cmd_compile(args: argparse.Namespace) -> dict[str, Any]:
     return compile_prepack_artifacts(
         out_dir=Path(args.out_dir),
         snapshot_config=args.snapshot_config,
+        active_params_override=args.active_params,
         tinygsm_check_benchmark=args.tinygsm_check_benchmark,
         tinygsm_check_receipt=args.tinygsm_check_receipt,
         tinygsm_ab_check_receipt=args.tinygsm_ab_check_receipt,
@@ -2404,6 +2446,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_c = sub.add_parser("compile", help="Verify receipts & check gates, write allowlists, emit final_pt.json & final_sft.json")
     p_c.add_argument("--out-dir", type=Path, required=True)
     p_c.add_argument("--snapshot-config", type=Path)
+    p_c.add_argument(
+        "--active-params",
+        type=float,
+        default=None,
+        help="Optional explicit active_params override (int/float) for C_data metering",
+    )
     p_c.add_argument("--tinygsm-check-benchmark", type=Path)
     p_c.add_argument("--tinygsm-check-receipt", type=Path)
     p_c.add_argument("--tinygsm-ab-check-receipt", type=Path)

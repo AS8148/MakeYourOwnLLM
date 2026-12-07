@@ -1077,7 +1077,8 @@ def is_multi_block_python_response(asst_text: str) -> bool:
     return len(_CODE_FENCE_BLOCK_RE.findall(asst_text)) > 1
 
 
-def _keep_python_synth_common(document: dict[str, Any]) -> bool:
+def _python_synth_quality_ok(document: dict[str, Any]) -> bool:
+    """Deterministic Python-synth quality predicate without train/holdout partitioning."""
     msgs = document.get("messages")
     if not isinstance(msgs, list) or len(msgs) != 2:
         return False
@@ -1088,8 +1089,6 @@ def _keep_python_synth_common(document: dict[str, Any]) -> bool:
     if not isinstance(user_text, str) or not isinstance(asst_text, str):
         return False
     if "```python" not in asst_text:
-        return False
-    if sft_partition(document) != "train":
         return False
     if is_unit_test_writing_prompt(user_text) or is_docstring_only_prompt(user_text):
         return False
@@ -1108,6 +1107,23 @@ def _keep_python_synth_common(document: dict[str, Any]) -> bool:
     if info["has_executable_assert"] or info["has_top_level_call"]:
         return sandbox_verify_python_snippet(code)
     return True
+
+
+def _keep_python_synth_common(document: dict[str, Any]) -> bool:
+    msgs = document.get("messages")
+    if not isinstance(msgs, list) or len(msgs) != 2:
+        return False
+    if msgs[0].get("role") != "user" or msgs[1].get("role") != "assistant":
+        return False
+    user_text = msgs[0].get("content")
+    asst_text = msgs[1].get("content")
+    if not isinstance(user_text, str) or not isinstance(asst_text, str):
+        return False
+    if "```python" not in asst_text:
+        return False
+    if sft_partition(document) != "train":
+        return False
+    return _python_synth_quality_ok(document)
 
 
 def keep_smoltalk_python_synth(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
@@ -1301,6 +1317,32 @@ def metamath_hygiene_defect_reason(rtype: str, query: str, response: str) -> str
     return None
 
 
+def _list_parquet_files_recursive(root: Path) -> list[Path]:
+    """List *.parquet files under root, following symlinks safely with cycle protection."""
+    if not root.exists():
+        return []
+    found: list[Path] = []
+    seen_dirs: set[tuple[int, int]] = set()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+        try:
+            st = os.stat(dirpath)
+        except OSError:
+            dirnames[:] = []
+            continue
+        key = (st.st_dev, st.st_ino)
+        if key in seen_dirs:
+            dirnames[:] = []
+            continue
+        seen_dirs.add(key)
+        dirnames.sort()
+        for fname in filenames:
+            if fname.endswith(".parquet"):
+                candidate = Path(dirpath) / fname
+                if candidate.is_file():
+                    found.append(candidate)
+    return sorted(found)
+
+
 @cache
 def _scan_clean_metamath_by_parent(base_dir_str: str) -> dict[str, dict[str, tuple[tuple[int, str, str], ...]]]:
     """Scan cached MetaMathQA parquets once, returning clean parent-grouped `(tier, tie, doc_key)` tuples.
@@ -1343,7 +1385,7 @@ def _scan_clean_metamath_by_parent(base_dir_str: str) -> dict[str, dict[str, tup
                 os.environ["NANOCHAT_BASE_DIR"] = prev_env
 
     mm_root = Path(base_dir_str) / "task_data" / "meta-math--MetaMathQA"
-    parquets = sorted(mm_root.glob("**/*.parquet"))
+    parquets = _list_parquet_files_recursive(mm_root)
     if not parquets:
         raise RuntimeError(f"MetaMathQA parquet cache not found under {mm_root}")
 

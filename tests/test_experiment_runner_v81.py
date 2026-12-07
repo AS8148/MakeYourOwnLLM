@@ -1,0 +1,542 @@
+"""Regression tests for v8.1 runs/experiment.sh, final_d12 budget cap, and chat_sft --seed alias."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXPERIMENT_SCRIPT = REPO_ROOT / "runs" / "experiment.sh"
+PLAN_FILE = REPO_ROOT / "configs" / "plans" / "final_d12.json"
+
+
+def _write_fake_pt(path: Path, *, valid: bool = True, empty: bool = False) -> None:
+    if empty:
+        path.write_bytes(b"")
+    elif valid:
+        path.write_bytes(b"PK\x03\x04fake-pytorch-zip-payload")
+    else:
+        path.write_bytes(b"CORRUPT_HEADER_NOT_ZIP_OR_PICKLE")
+
+
+class ExperimentRunnerV81Tests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="exp_v81_test_")
+        self.root = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _base_env(self, base_dir: Path | None = None) -> dict[str, str]:
+        env = dict(os.environ)
+        for key in (
+            "RANK",
+            "LOCAL_RANK",
+            "WORLD_SIZE",
+            "COMPILED_DIR",
+            "FINAL_MIXTURE",
+            "FINAL_MIXTURE_START",
+            "SFT_MIXTURE",
+            "PRETRAIN_STEPS",
+            "SFT_DEVICE_BATCH",
+            "SKIP_RL",
+            "SKIP_PRETRAIN",
+            "SKIP_SFT",
+            "SKIP_EVAL",
+            "SKIP_SUBMISSION",
+            "DATA_ONLY",
+            "SHARED_RAW_DIR",
+            "SHARED_TASK_DATA_DIR",
+        ):
+            env.pop(key, None)
+        env["NANOCHAT_BASE_DIR"] = str(base_dir or (self.root / "base"))
+        env["LOCAL_STAGE_DIR"] = ""
+        env["PYTHON_BIN"] = sys.executable
+        env["DRY_RUN"] = "1"
+        return env
+
+    def test_syntax_executable_and_make_submission_check_runner(self) -> None:
+        mode = EXPERIMENT_SCRIPT.stat().st_mode
+        self.assertTrue(bool(mode & stat.S_IXUSR), "runs/experiment.sh must be executable")
+
+        chk = subprocess.run(
+            ["bash", "-n", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stderr)
+
+        from scripts.make_submission import check_runner
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            check_runner(str(EXPERIMENT_SCRIPT))
+        self.assertNotIn("WARNING runner:", buf.getvalue())
+
+    def test_final_d12_plan_budget_within_98_percent_cap(self) -> None:
+        from scripts.plan_budget import cost
+
+        plan = json.loads(PLAN_FILE.read_text(encoding="utf-8"))
+        pt_stage = next(s for s in plan["train"] if s.get("stage") == "pretraining")
+        self.assertEqual(pt_stage["steps"], 7146)
+        report = cost(plan)
+        self.assertTrue(report["within"])
+        ratio = report["total"] / report["budget"]
+        self.assertLessEqual(ratio, 0.9805)
+        self.assertGreater(ratio, 0.975)
+
+        cli = subprocess.run(
+            [sys.executable, "-m", "scripts.plan_budget", "--plan", str(PLAN_FILE)],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        self.assertIn("within budget", cli.stdout.lower())
+
+    def test_chat_sft_seed_alias_and_conflict(self) -> None:
+        help_res = subprocess.run(
+            [sys.executable, "-m", "scripts.chat_sft", "--help"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--seed", help_res.stdout)
+
+        conflict = subprocess.run(
+            [sys.executable, "-m", "scripts.chat_sft", "--seed", "42", "--data-seed", "7"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertIn("--seed (42) conflicts with --data-seed (7)", conflict.stderr)
+
+        # Also test conflict when --data-seed explicitly equals default 42 while --seed is 99!
+        conflict_default = subprocess.run(
+            [sys.executable, "-m", "scripts.chat_sft", "--seed", "99", "--data-seed", "42"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(conflict_default.returncode, 0)
+        self.assertIn("--seed (99) conflicts with --data-seed (42)", conflict_default.stderr)
+
+        # Verify --seed 99 alone resolves data_seed=99 (reaches study_data check against --train-view)
+        # and --seed 99 --data-seed 99 is accepted without conflict!
+        seed_only = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.chat_sft",
+                "--seed",
+                "99",
+                "--train-view",
+                "/nonexistent/view.json",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(seed_only.returncode, 0)
+        self.assertIn("--data-seed, exact row counts", seed_only.stderr)
+        self.assertNotIn("conflicts with --data-seed", seed_only.stderr)
+
+        seed_matching = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "scripts.chat_sft",
+                "--seed",
+                "99",
+                "--data-seed",
+                "99",
+                "--train-view",
+                "/nonexistent/view.json",
+            ],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(seed_matching.returncode, 0)
+        self.assertIn("--data-seed, exact row counts", seed_matching.stderr)
+        self.assertNotIn("conflicts with --data-seed", seed_matching.stderr)
+
+    def test_dry_run_zero_flop_and_skip_rl_and_data_only(self) -> None:
+        env = self._base_env()
+        env.update({"NPROC": "4", "SEED": "42"})
+        res = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        out = res.stdout
+        self.assertIn("scripts.prepare_data --config configs/data/baseline.json --only fineweb", out)
+        self.assertIn("scripts.tok_train --mixture fineweb", out)
+        self.assertIn("scripts.prepare_data --config configs/data/final_pt.json", out)
+        self.assertIn("scripts.prepare_data --config configs/data/final_sft.json --rl", out)
+        self.assertIn("--nproc_per_node=4 -m scripts.base_train --", out)
+        self.assertIn("--num-iterations=7146", out)
+        self.assertIn("--seed=42", out)
+        self.assertIn("--data-seed=42", out)
+        self.assertIn("--lossless-packing", out)
+        self.assertIn("scripts.chat_sft", out)
+        self.assertIn("--val-every=-1", out)
+        self.assertIn("--save-every=48", out)
+        self.assertIn("--require-exact-steps", out)
+        self.assertIn("--load-optimizer=1", out)
+        self.assertIn("--require-optimizer-state", out)
+        self.assertIn(
+            "Resolved SFT mixture: final_gsm8k:8,final_mbpp:8,final_tinygsm_clean:@23000,"
+            "final_smoltalk_py_clean:@11850,final_magicoder_py_clean:@3650,final_metamath_arith:1",
+            out,
+        )
+        self.assertIn(
+            "--mixture=final_gsm8k:8,final_mbpp:8,final_tinygsm_clean:@23000,"
+            "final_smoltalk_py_clean:@11850,final_magicoder_py_clean:@3650,final_metamath_arith:1",
+            out.replace("\\,", ","),
+        )
+        self.assertIn("scripts.chat_rl", out)
+        self.assertIn("scripts.evaluate --model rl:d12_final_s42", out)
+        self.assertIn("scripts.make_submission --model rl:d12_final_s42 --runner runs/experiment.sh", out)
+
+        # SKIP_RL=1 -> PRETRAIN_STEPS defaults to 7198, no --rl, FINAL_SPEC=sft:...
+        env_no_rl = self._base_env()
+        env_no_rl.update({"NPROC": "8", "SKIP_RL": "1"})
+        res_no_rl = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_no_rl,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_no_rl.returncode, 0, res_no_rl.stderr)
+        self.assertIn("--num-iterations=7198", res_no_rl.stdout)
+        self.assertIn("--device-batch-size=16", res_no_rl.stdout)  # min(32, 128/8) = 16
+        self.assertIn("=== Stage 5: RL disabled", res_no_rl.stdout)
+        stage5_onward = res_no_rl.stdout.split("=== Stage 5:", 1)[1]
+        self.assertNotIn("scripts.chat_rl", stage5_onward)
+        self.assertIn("--model sft:d12_final_s42", res_no_rl.stdout)
+
+        # DATA_ONLY=1 exits before Stage 3
+        env_data = self._base_env()
+        env_data["DATA_ONLY"] = "1"
+        res_data = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_data,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_data.returncode, 0, res_data.stderr)
+        self.assertIn("scripts.prepare_data", res_data.stdout)
+        self.assertNotIn("=== Stage 3: Pretraining", res_data.stdout)
+
+    def test_dry_run_compiled_qwen_mode_and_annealing(self) -> None:
+        compiled = self.root / "compiled"
+        compiled.mkdir()
+        (compiled / "final_pt.json").write_text(json.dumps({"pretrain": {}}), encoding="utf-8")
+        (compiled / "final_sft.json").write_text(
+            json.dumps({
+                "sft": {
+                    "final_gsm8k": {},
+                    "final_mbpp": {},
+                    "final_tinygsm_qwen": {},
+                    "final_smoltalk_py_qwen": {},
+                    "final_magicoder_py_qwen": {},
+                    "final_metamath_qwen": {},
+                }
+            }),
+            encoding="utf-8",
+        )
+        (compiled / "allowlists.env").write_text(
+            "export CS433_TEST_SOURCED=1\n",
+            encoding="utf-8",
+        )
+        env = self._base_env()
+        env.update({
+            "COMPILED_DIR": str(compiled),
+            "FINAL_MIXTURE": "configs/mixtures/final_pt.json",
+            "FINAL_MIXTURE_START": "0.85",
+        })
+        res = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        out = res.stdout
+        self.assertIn(f"Sourcing compiled allowlists: {compiled / 'allowlists.env'}", out)
+        self.assertIn(f"scripts.prepare_data --config {compiled / 'final_pt.json'}", out)
+        self.assertIn(f"scripts.prepare_data --config {compiled / 'final_sft.json'}", out)
+        self.assertIn("--final-mixture=configs/mixtures/final_pt.json", out)
+        self.assertIn("--final-mixture-start=0.85", out)
+        self.assertIn(
+            "Resolved SFT mixture: final_gsm8k:8,final_mbpp:8,final_tinygsm_qwen:@23000,"
+            "final_smoltalk_py_qwen:@11850,final_magicoder_py_qwen:@3650,final_metamath_qwen:1",
+            out,
+        )
+        self.assertIn(
+            "--mixture=final_gsm8k:8,final_mbpp:8,final_tinygsm_qwen:@23000,"
+            "final_smoltalk_py_qwen:@11850,final_magicoder_py_qwen:@3650,final_metamath_qwen:1",
+            out.replace("\\,", ","),
+        )
+
+    def test_downward_checkpoint_validator_skips_corrupted_and_empty_shards(self) -> None:
+        base_dir = self.root / "resume_base"
+        ckpt_dir = base_dir / "base_checkpoints" / "d12_final_s42"
+        ckpt_dir.mkdir(parents=True)
+
+        # Step 7294: exceeds PRETRAIN_STEPS=7146 -> must skip!
+        (ckpt_dir / "meta_007294.json").write_text(json.dumps({"step": 7294, "world_size": 2}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_007294.pt")
+        for r in range(2):
+            _write_fake_pt(ckpt_dir / f"optim_007294_rank{r}.pt")
+
+        # Step 2500: extra optimizer rank2 shard alongside NPROC=2 -> must skip (base_train exact rank roster)!
+        (ckpt_dir / "meta_002500.json").write_text(json.dumps({"step": 2500, "world_size": 2}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_002500.pt")
+        for r in range(3):
+            _write_fake_pt(ckpt_dir / f"optim_002500_rank{r}.pt")
+
+        # Step 2000: world_size mismatch (4 != NPROC=2) -> must skip
+        (ckpt_dir / "meta_002000.json").write_text(json.dumps({"step": 2000, "world_size": 4}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_002000.pt")
+        for r in range(2):
+            _write_fake_pt(ckpt_dir / f"optim_002000_rank{r}.pt")
+
+        # Step 1500: corrupted JSON -> must skip
+        (ckpt_dir / "meta_001500.json").write_text("{corrupt json", encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_001500.pt")
+        for r in range(2):
+            _write_fake_pt(ckpt_dir / f"optim_001500_rank{r}.pt")
+
+        # Step 1000: empty rank1 optimizer shard -> must skip
+        (ckpt_dir / "meta_001000.json").write_text(json.dumps({"step": 1000, "world_size": 2}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_001000.pt")
+        _write_fake_pt(ckpt_dir / "optim_001000_rank0.pt")
+        _write_fake_pt(ckpt_dir / "optim_001000_rank1.pt", empty=True)
+
+        # Step 750: bad magic bytes on model -> must skip
+        (ckpt_dir / "meta_000750.json").write_text(json.dumps({"step": 750, "world_size": 2}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_000750.pt", valid=False)
+        for r in range(2):
+            _write_fake_pt(ckpt_dir / f"optim_000750_rank{r}.pt")
+
+        # Step 500: completely valid -> MUST resume from 500!
+        (ckpt_dir / "meta_000500.json").write_text(json.dumps({"step": 500, "world_size": 2}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_000500.pt")
+        for r in range(2):
+            _write_fake_pt(ckpt_dir / f"optim_000500_rank{r}.pt")
+
+        env = self._base_env(base_dir)
+        env["NPROC"] = "2"
+        res = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("--resume-from-step=500", res.stdout)
+
+        # Now add valid terminal step 7146 -> must SKIP pretraining completely!
+        (ckpt_dir / "meta_007146.json").write_text(json.dumps({"step": 7146, "world_size": 2}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_007146.pt")
+        for r in range(2):
+            _write_fake_pt(ckpt_dir / f"optim_007146_rank{r}.pt")
+
+        res_done = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_done.returncode, 0, res_done.stderr)
+        self.assertIn("skipping pretraining", res_done.stdout.lower())
+        stage3_out = res_done.stdout.split("=== Stage 3: Pretraining", 1)[1].split("=== Stage 4: SFT", 1)[0]
+        self.assertNotIn("scripts.base_train", stage3_out)
+
+    def test_invalid_sft_device_batch_and_annealing_rejected(self) -> None:
+        env = self._base_env()
+        env.update({"NPROC": "4", "SFT_DEVICE_BATCH": "7"})
+        res = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 2)
+        self.assertIn("SFT_DEVICE_BATCH", res.stderr)
+
+        env_bad_anneal = self._base_env()
+        env_bad_anneal.update({"FINAL_MIXTURE": "configs/mixtures/final_pt.json", "FINAL_MIXTURE_START": "6000"})
+        res_anneal = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_bad_anneal,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_anneal.returncode, 2)
+        self.assertIn("FINAL_MIXTURE_START", res_anneal.stderr)
+
+        env_half_anneal = self._base_env()
+        env_half_anneal.update({"FINAL_MIXTURE": "configs/mixtures/final_pt.json"})
+        res_half = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_half_anneal,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_half.returncode, 2)
+        self.assertIn("FINAL_MIXTURE", res_half.stderr)
+
+    def _extract_shell_functions(self) -> str:
+        """Extract pure helper function definitions from runs/experiment.sh without running Stage 1+."""
+        lines = EXPERIMENT_SCRIPT.read_text(encoding="utf-8").splitlines()
+        marker = "# Stage 1: Budget pre-check"
+        body = []
+        for ln in lines:
+            if marker in ln:
+                break
+            body.append(ln)
+        return "\n".join(body) + "\n"
+
+    def test_live_helpers_stage_readonly_tree_prune_and_rl_resume(self) -> None:
+        # Run extracted helpers in a subshell with DRY_RUN=0 against temp directories.
+        src_raw = self.root / "shared_raw"
+        (src_raw / "ds_a" / "train").mkdir(parents=True)
+        (src_raw / "ds_a" / "train" / "00000.parquet").write_bytes(b"parquet-a")
+        linked_target = self.root / "external_ds"
+        linked_target.mkdir()
+        (linked_target / "00001.parquet").write_bytes(b"parquet-b")
+        os.symlink(linked_target, src_raw / "ds_linked")
+
+        dst_raw = self.root / "staged_raw"
+
+        base_ckpt = self.root / "base_ckpts"
+        base_ckpt.mkdir()
+        for step in (500, 1000, 1500, 7146):
+            (base_ckpt / f"meta_{step:06d}.json").write_text(json.dumps({"step": step, "world_size": 2}), encoding="utf-8")
+            _write_fake_pt(base_ckpt / f"model_{step:06d}.pt")
+            for r in range(2):
+                _write_fake_pt(base_ckpt / f"optim_{step:06d}_rank{r}.pt")
+
+        rl_root = self.root / "chatrl_checkpoints"
+        rl_dir = rl_root / "d12_final_s42"
+        rl_dir.mkdir(parents=True)
+        # Preempted run at step 100 with 5M math + 5M code
+        (rl_dir / "meta_000100.json").write_text(
+            json.dumps({
+                "compute_ledger": {
+                    "stages": [{"stage": "rl", "math_tokens": 5_000_000, "code_tokens": 5_000_000}]
+                }
+            }),
+            encoding="utf-8",
+        )
+        _write_fake_pt(rl_dir / "model_000100.pt")
+
+        helper_src = self._extract_shell_functions()
+        harness = self.root / "helper_harness.sh"
+        harness.write_text(
+            helper_src
+            + "\n"
+            + "DRY_RUN=0\n"
+            + f'stage_readonly_tree "{src_raw}" "{dst_raw}"\n'
+            + f'prune_base_checkpoints "{base_ckpt}" 2 7146\n'
+            + f'echo "RL1=$(inspect_rl_progress "{rl_root}" "d12_final_s42" 10000000 10000000)"\n'
+            + f'stage_rl_resume_source "{rl_root}" "d12_final_s42" "d12_final_s42_resume_src" 100 "d12_final_s42"\n'
+            + f'echo "RL2=$(inspect_rl_progress "{rl_root}" "d12_final_s42" 10000000 10000000)"\n',
+            encoding="utf-8",
+        )
+        env = self._base_env()
+        env["DRY_RUN"] = "0"
+        res = subprocess.run(["bash", str(harness)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+        # 1. stage_readonly_tree: real writable subdirs, leaf file symlinks, symlinked dir traversed
+        self.assertTrue((dst_raw / "ds_a" / "train").is_dir())
+        self.assertFalse((dst_raw / "ds_a" / "train").is_symlink())
+        self.assertTrue((dst_raw / "ds_a" / "train" / "00000.parquet").is_symlink())
+        self.assertTrue((dst_raw / "ds_linked").is_dir())
+        self.assertFalse((dst_raw / "ds_linked").is_symlink())
+        self.assertTrue((dst_raw / "ds_linked" / "00001.parquet").is_symlink())
+
+        # 2. prune_base_checkpoints: keep latest 2 (1500, 7146) + final 7146 with optimizer shards; delete 500, 1000
+        self.assertFalse((base_ckpt / "model_000500.pt").exists())
+        self.assertFalse((base_ckpt / "model_001000.pt").exists())
+        self.assertTrue((base_ckpt / "model_001500.pt").exists())
+        self.assertTrue((base_ckpt / "model_007146.pt").exists())
+        self.assertTrue((base_ckpt / "optim_007146_rank0.pt").exists())
+        self.assertTrue((base_ckpt / "optim_007146_rank1.pt").exists())
+
+        # 3. RL resume staging: step 100 staged into _resume_src, main dir cleared so lower-step completed run wins!
+        self.assertIn("RL1=resume d12_final_s42 100 5000000 5000000", res.stdout)
+        self.assertIn("RL2=resume d12_final_s42_resume_src 100 5000000 5000000", res.stdout)
+        self.assertFalse((rl_dir / "model_000100.pt").exists())
+        self.assertTrue((rl_root / "d12_final_s42_resume_src" / "model_000100.pt").exists())
+
+        # Simulate resumed chat_rl finishing in step 80 (< 100!) with cumulative 10M+10M in ledger
+        (rl_dir / "meta_000080.json").write_text(
+            json.dumps({
+                "compute_ledger": {
+                    "stages": [
+                        {"stage": "rl", "math_tokens": 5_000_000, "code_tokens": 5_000_000},
+                        {"stage": "rl", "math_tokens": 5_000_000, "code_tokens": 5_000_000},
+                    ]
+                }
+            }),
+            encoding="utf-8",
+        )
+        _write_fake_pt(rl_dir / "model_000080.pt")
+        harness2 = self.root / "helper_harness2.sh"
+        harness2.write_text(
+            helper_src
+            + f'\necho "RL3=$(inspect_rl_progress "{rl_root}" "d12_final_s42" 10000000 10000000)"\n',
+            encoding="utf-8",
+        )
+        res2 = subprocess.run(["bash", str(harness2)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        self.assertIn("RL3=done d12_final_s42 80 0 0", res2.stdout)
+        from nanochat.checkpoint_manager import find_last_step
+        self.assertEqual(find_last_step(str(rl_dir)), 80)
+
+
+if __name__ == "__main__":
+    unittest.main()

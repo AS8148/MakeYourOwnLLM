@@ -248,6 +248,276 @@ class LosslessPackingTests(unittest.TestCase):
                     self.assertEqual(continuation, expected[rank])
                     self.assertNotEqual([batch[1] for batch in continuation], [batch[1] for batch in expected[1 - rank]])
 
+    def test_annealing_validation_and_val_ignore(self):
+        self.write("a", [[1, 2, 3, 4]])
+        self.write("b", [[10, 11, 12, 13]])
+        with self.assertRaisesRegex(ValueError, "provided together"):
+            next(tokenizing_distributed_data_loader_with_state_lossless(
+                IntegerTokenizer(), 1, 2, (("a", 1.0),), device="cpu", source_paths=self.sources,
+                final_mixture=(("b", 1.0),),
+            ))
+        with self.assertRaisesRegex(ValueError, "provided together"):
+            next(tokenizing_distributed_data_loader_with_state_lossless(
+                IntegerTokenizer(), 1, 2, (("a", 1.0),), device="cpu", source_paths=self.sources,
+                final_mixture_start_batch=2,
+            ))
+        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
+            next(tokenizing_distributed_data_loader_with_state_lossless(
+                IntegerTokenizer(), 1, 2, (("a", 1.0),), device="cpu", source_paths=self.sources,
+                final_mixture=(("b", 1.0),), final_mixture_start_batch=-1,
+            ))
+        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
+            next(tokenizing_distributed_data_loader_with_state_lossless(
+                IntegerTokenizer(), 1, 2, (("a", 1.0),), device="cpu", source_paths=self.sources,
+                final_mixture=(("b", 1.0),), final_mixture_start_batch=True,
+            ))
+        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
+            next(tokenizing_distributed_data_loader_with_state_bos_bestfit(
+                IntegerTokenizer(), 1, 2, "train", (("a", 1.0),), device="cpu", buffer_size=1,
+                source_paths=self.sources, final_mixture=(("b", 1.0),), final_mixture_start_batch=1.5,
+            ))
+        with self.assertRaisesRegex(ValueError, "provided together"):
+            next(tokenizing_distributed_data_loader_with_state_bos_bestfit(
+                IntegerTokenizer(), 1, 2, "train", (("a", 1.0),), device="cpu", buffer_size=1,
+                source_paths=self.sources, final_mixture=(("b", 1.0),),
+            ))
+        # split="val" must ignore both final_mixture and final_mixture_start_batch
+        with patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}), closing(
+            tokenizing_distributed_data_loader_with_state_bos_bestfit(
+                IntegerTokenizer(), 1, 2, "val", (("a", 1.0),), device="cpu", buffer_size=1,
+                source_paths=self.sources, final_mixture=(("b", 1.0),), final_mixture_start_batch=0,
+            )
+        ) as val_batches:
+            _, targets, state = snapshot(next(val_batches))
+        self.assertEqual(set(state["tokens"]), {"a"})
+        self.assertNotIn("final_mixture_start_tokens", state)
+        self.assertTrue(all(tok in (0, 1, 2, 3, 4) for tok in targets[0]))
+
+    def test_lossless_annealing_before_at_after_switch_and_phase2_only_source(self):
+        self.write("a", [[1] * 25])
+        self.write("b", [[2] * 25])
+        self.write("c", [[3] * 25])
+        phase1 = (("a", 0.75), ("b", 0.25))
+        phase2 = (("b", 0.50), ("c", 0.50))
+        switch_batch = 4
+        B, T = 2, 4
+        with patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}), closing(
+            tokenizing_distributed_data_loader_with_state_lossless(
+                IntegerTokenizer(), B, T, phase1, device="cpu", tokenizer_batch_size=2,
+                source_paths=self.sources, final_mixture=phase2, final_mixture_start_batch=switch_batch,
+            )
+        ) as batches:
+            snaps = [snapshot(batch) for batch in islice(batches, 12)]
+
+        # Before switch: batches 0..3 -> c is untouched, phase2 snapshot is None
+        for idx in range(switch_batch):
+            _, _, state = snaps[idx]
+            self.assertEqual(state["next_batch_index"], idx + 1)
+            self.assertIsNone(state["final_mixture_start_target_tokens"])
+            self.assertEqual(state["target_tokens"]["c"], 0)
+            self.assertIsNone(state["sources"]["c"]["cursor"])
+        phase1_end_tokens = snaps[switch_batch - 1][2]["target_tokens"]
+        self.assertEqual(phase1_end_tokens["a"], 24)
+        self.assertEqual(phase1_end_tokens["b"], 8)
+        self.assertEqual(phase1_end_tokens["c"], 0)
+
+        # At and after switch: batches 4..11 -> snapshot frozen at phase1_end_tokens, a stops, b/c split 50/50
+        for idx in range(switch_batch, len(snaps)):
+            _, _, state = snaps[idx]
+            self.assertEqual(state["next_batch_index"], idx + 1)
+            self.assertEqual(state["final_mixture_start_target_tokens"], phase1_end_tokens)
+            self.assertEqual(state["target_tokens"]["a"], phase1_end_tokens["a"])
+        final_tokens = snaps[-1][2]["target_tokens"]
+        p2_b = final_tokens["b"] - phase1_end_tokens["b"]
+        p2_c = final_tokens["c"] - phase1_end_tokens["c"]
+        self.assertEqual(p2_b + p2_c, (len(snaps) - switch_batch) * B * T)
+        self.assertEqual(p2_b, p2_c)
+
+    def test_lossless_annealing_exact_resume_across_switch_multirank(self):
+        for name, base in [("a", 1), ("b", 50), ("c", 100)]:
+            self.write(name, [list(range(base + i, base + i + 6)) for i in range(0, 30, 5)], group_size=2)
+        phase1 = (("a", 0.70), ("b", 0.30))
+        phase2 = (("a", 0.20), ("b", 0.30), ("c", 0.50))
+        switch_batch = 5
+        B, T, world = 2, 4, 2
+        for rank in range(world):
+            with patch.dict(os.environ, {"RANK": str(rank), "LOCAL_RANK": str(rank), "WORLD_SIZE": str(world)}):
+                with closing(tokenizing_distributed_data_loader_with_state_lossless(
+                    IntegerTokenizer(), B, T, phase1, device="cpu", tokenizer_batch_size=2,
+                    source_paths=self.sources, data_seed=47,
+                    final_mixture=phase2, final_mixture_start_batch=switch_batch,
+                )) as batches:
+                    full = [snapshot(batch) for batch in islice(batches, 12)]
+                # Resume before switch (idx=2), right at switch boundary (idx=4 -> next=5),
+                # immediately after switch (idx=5), and deep inside phase 2 (idx=7).
+                for idx in (2, switch_batch - 1, switch_batch, 7):
+                    with self.subTest(rank=rank, resume_after_batch=idx):
+                        saved_state = json.loads(json.dumps(full[idx][2]))
+                        with closing(tokenizing_distributed_data_loader_with_state_lossless(
+                            IntegerTokenizer(), B, T, phase1, device="cpu", tokenizer_batch_size=2,
+                            source_paths=self.sources, data_seed=47, resume_state_dict=saved_state,
+                            final_mixture=phase2, final_mixture_start_batch=switch_batch,
+                        )) as resumed:
+                            got = [snapshot(batch) for batch in islice(resumed, len(full) - idx - 1)]
+                        self.assertEqual(got, full[idx + 1:])
+
+    def test_ordered_identity_covers_phase2_only_source(self):
+        tok_path = self.write_tokenizer()
+        self.write("a", [[1, 2, 3]], group_size=1)
+        self.write("c", [[4, 5], [6, 7]], group_size=1)
+        all_paths = {"a": self.sources["a"], "c": self.sources["c"]}
+        identity = {"identity": ordered_data_identity(all_paths, tok_path)}
+        # Reordering all_sources must be rejected on ordered resume
+        with self.assertRaisesRegex(ValueError, "exact training Parquet layout"):
+            ordered_data_identity({"c": self.sources["c"], "a": self.sources["a"]}, tok_path, resume_state_dict=identity)
+
+    def test_bos_bestfit_annealing_seeded_and_unseeded_resume(self):
+        self.write("a", [[1, 1, 1] for _ in range(12)], group_size=1)
+        self.write("b", [[2, 2, 2] for _ in range(12)], group_size=1)
+        self.write("c", [[3, 3, 3] for _ in range(12)], group_size=1)
+        phase1 = (("a", 0.5), ("b", 0.5))
+        phase2 = (("c", 1.0),)
+        switch_batch = 3
+
+        def make_loader(seed=None, state=None):
+            return tokenizing_distributed_data_loader_with_state_bos_bestfit(
+                IntegerTokenizer(), 1, 2, "train", phase1, device="cpu", buffer_size=1,
+                tokenizer_batch_size=1, source_paths=self.sources, data_seed=seed,
+                resume_state_dict=state, final_mixture=phase2, final_mixture_start_batch=switch_batch,
+            )
+
+        with patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}):
+            # Seeded: resumes from next_batch_index (completed state)
+            with closing(make_loader(seed=47)) as seeded:
+                prefix = [snapshot(batch) for batch in islice(seeded, 5)]
+                expected = [snapshot(batch) for batch in islice(seeded, 4)]
+            self.assertEqual(prefix[switch_batch - 1][2]["batch_index"], switch_batch - 1)
+            self.assertEqual(prefix[switch_batch - 1][2]["next_batch_index"], switch_batch)
+            self.assertIsNone(prefix[switch_batch - 1][2]["final_mixture_start_tokens"])
+            self.assertEqual(prefix[switch_batch - 1][2]["tokens"]["c"], 0)
+            self.assertIsNotNone(prefix[switch_batch][2]["final_mixture_start_tokens"])
+            self.assertGreater(prefix[-1][2]["tokens"]["c"], 0)
+            with closing(make_loader(seed=47, state=json.loads(json.dumps(prefix[-1][2])))) as resumed_seeded:
+                got_seeded = [snapshot(batch) for batch in islice(resumed_seeded, 4)]
+            self.assertEqual(got_seeded, expected)
+
+            # Unseeded: resumes from batch_index (prefetched state)
+            with closing(make_loader(seed=None)) as unseeded:
+                unseeded_snaps = [snapshot(batch) for batch in islice(unseeded, 5)]
+            prefetched_state = json.loads(json.dumps(unseeded_snaps[switch_batch][2]))
+            self.assertEqual(prefetched_state["batch_index"], switch_batch)
+            self.assertEqual(prefetched_state["next_batch_index"], switch_batch + 1)
+            with closing(make_loader(seed=None, state=prefetched_state)) as resumed_unseeded:
+                first_resumed = snapshot(next(resumed_unseeded))
+            self.assertEqual(first_resumed[2]["batch_index"], switch_batch)
+            self.assertEqual(first_resumed[2]["next_batch_index"], switch_batch + 1)
+            self.assertEqual(
+                first_resumed[2]["final_mixture_start_tokens"],
+                prefetched_state["final_mixture_start_tokens"],
+            )
+
+    def test_base_train_annealing_end_to_end_resume_and_rejections(self):
+        import subprocess
+        import sys
+        from hashlib import sha256
+
+        import torch
+
+        from nanochat.tokenizer import RustBPETokenizer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            docs_a = [f"Alpha doc {i}: red blue green yellow " * 4 for i in range(40)]
+            docs_b = [f"Beta doc {i}: one two three four five " * 4 for i in range(40)]
+            docs_c = [f"Gamma doc {i}: python math code test " * 4 for i in range(40)]
+            tok = RustBPETokenizer.train_from_iterator(iter(docs_a + docs_b + docs_c), vocab_size=288)
+            tok.save(base / "tokenizer")
+            specials = {tok.encode_special(s) for s in tok.get_special_tokens()}
+            sizes = [0 if i in specials else len(tok.decode_single_token_bytes(i)) for i in range(tok.get_vocab_size())]
+            torch.save(torch.tensor(sizes, dtype=torch.int32), base / "tokenizer" / "token_bytes.pt")
+            for name, docs in [("src_a", docs_a), ("src_b", docs_b), ("src_c", docs_c)]:
+                root = base / "data" / name
+                tp = root / "train" / "00000.parquet"
+                vp = root / "val" / "00000.parquet"
+                write_parquet_docs(docs, str(tp), row_group_size=10)
+                write_parquet_docs(docs[:4], str(vp), row_group_size=4)
+                fp = sha256(
+                    (sha256(tp.read_bytes()).hexdigest() + sha256(vp.read_bytes()).hexdigest()).encode()
+                ).hexdigest()
+                (root / "manifest.json").write_text(json.dumps({"fingerprint": fp}), encoding="utf-8")
+
+            env = {
+                **os.environ,
+                "NANOCHAT_BASE_DIR": str(base),
+                "CUDA_VISIBLE_DEVICES": "",
+                "NANOCHAT_DTYPE": "float32",
+                "TORCH_COMPILE_DISABLE": "1",
+                "OMP_NUM_THREADS": "1",
+                "WANDB_MODE": "disabled",
+            }
+            common = [
+                sys.executable, "-m", "scripts.base_train",
+                "--device-type", "cpu",
+                "--depth", "2", "--aspect-ratio", "16", "--head-dim", "16", "--max-seq-len", "16",
+                "--device-batch-size", "1", "--batch-size", "2",
+                "--warmup-steps", "1", "--eval-every", "-1", "--sample-every", "-1",
+                "--seed", "42", "--lossless-packing", "--data-seed", "42",
+                "--mixture", "src_a:0.75,src_b:0.25",
+                "--final-mixture", "src_b:0.5,src_c:0.5",
+                "--final-mixture-start", "0.5",
+            ]
+            # 1. Uninterrupted 4 steps vs save at step 2 + resume to step 4
+            r1 = subprocess.run(common + ["--num-iterations", "4", "--model-tag", "full4"], check=False, env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
+            r2 = subprocess.run(common + ["--num-iterations", "4", "--save-every", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            for p in (base / "base_checkpoints" / "split4").glob("*000004*"):
+                p.unlink()
+            r3 = subprocess.run(common + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True)
+            self.assertEqual(r3.returncode, 0, msg=r3.stderr)
+
+            meta2 = json.loads((base / "base_checkpoints" / "split4" / "meta_000002.json").read_text(encoding="utf-8"))
+            meta4_full = json.loads((base / "base_checkpoints" / "full4" / "meta_000004.json").read_text(encoding="utf-8"))
+            meta4_split = json.loads((base / "base_checkpoints" / "split4" / "meta_000004.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta2["lossless_packing"]["target_tokens"]["src_c"], 0)
+            self.assertGreater(meta4_full["lossless_packing"]["target_tokens"]["src_c"], 0)
+            self.assertEqual(meta4_full["lossless_packing"], meta4_split["lossless_packing"])
+            self.assertEqual(meta4_full["final_mixture"], {"src_b": 0.5, "src_c": 0.5})
+            self.assertEqual(meta4_full["final_mixture_step"], 2)
+            self.assertEqual(meta4_full["compute_ledger"]["stages"][-1]["final_mixture"], {"src_b": 0.5, "src_c": 0.5})
+            self.assertEqual(meta4_full["compute_ledger"]["stages"][-1]["final_mixture_step"], 2)
+            self.assertEqual(set(meta4_full["compute_ledger"]["stages"][-1]["data"]["pretrain"]), {"src_a", "src_b", "src_c"})
+
+            w_full = torch.load(base / "base_checkpoints" / "full4" / "model_000004.pt", map_location="cpu")
+            w_split = torch.load(base / "base_checkpoints" / "split4" / "model_000004.pt", map_location="cpu")
+            for k in w_full:
+                self.assertTrue(torch.equal(w_full[k], w_split[k]), f"weight mismatch in {k}")
+
+            # 2. Resume rejections: reordered final_mixture, wrong start step, omitted final_mixture, incompatible --train-view
+            bad_order = [a if a != "src_b:0.5,src_c:0.5" else "src_c:0.5,src_b:0.5" for a in common]
+            self.assertNotEqual(
+                subprocess.run(bad_order + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True).returncode,
+                0,
+            )
+            bad_start = [a if a != "0.5" else "0.25" for a in common]
+            self.assertNotEqual(
+                subprocess.run(bad_start + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True).returncode,
+                0,
+            )
+            no_final = [a for a in common if a not in ("--final-mixture", "src_b:0.5,src_c:0.5", "--final-mixture-start", "0.5")]
+            self.assertNotEqual(
+                subprocess.run(no_final + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True).returncode,
+                0,
+            )
+            with_tv = subprocess.run(
+                [sys.executable, "-m", "scripts.base_train", "--device-type", "cpu", "--num-iterations", "4",
+                 "--mixture", "src_a:1.0", "--final-mixture", "src_b:1.0", "--final-mixture-start", "0.5",
+                 "--train-view", "/nonexistent/view.json"],
+                check=False, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(with_tv.returncode, 0)
+            self.assertIn("does not support", with_tv.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
