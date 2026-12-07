@@ -23,9 +23,9 @@ os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
 import time
 import wandb
 import torch
-from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
+from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized, is_ddp_requested
 from nanochat.tokenizer import get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_model, load_optimizer_state
+from nanochat.checkpoint_manager import save_checkpoint, load_model
 from nanochat.gpt import GPT
 from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
 from nanochat.loss_eval import evaluate_bpb
@@ -34,12 +34,20 @@ from nanochat.flash_attention import HAS_FA3
 from nanochat.compute import ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
 from nanochat.inference import MeteredLM, load_solver_class
 from scripts.evaluate import run_suite, summarize
+from scripts.data_v1_sft import (
+    ExactSFTStream, SFTExposure, add_exposure_arguments, load_sft_optimizer_state, new_exposure_path, write_exposure,
+)
 from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
 from scripts.mini_views import add_view_arguments, build_sft_view, view_for_args
+from scripts.sft_selected_roster import add_roster_arguments, build_sft_roster, sft_roster_options
+from scripts.sft_terminal_weight import (
+    add_terminal_weight_arguments, load_terminal_weights, require_terminal_weight_agreement, terminal_weight_options,
+    terminal_weighted_loss,
+)
 from scripts.sft_validation import match_validation
 from tasks.eval_suite import load_suite, format_summary
-from tasks.registry import build_sft_mixture, mixture_sources
-from nanochat.datapipe import fingerprints
+from tasks.registry import build_sft_mixture, mixture_sources, parse_sft_mixture
+from nanochat.datapipe import fingerprints, sha256_file
 import random
 from dataclasses import asdict
 
@@ -56,8 +64,12 @@ parser.add_argument("--model-tag", type=str, default=None, help="model tag to lo
 parser.add_argument("--model-step", type=int, default=None, help="model step to load from")
 parser.add_argument("--output-tag", type=str, default=None, help="tag of the output checkpoint directory (default: same as --model-tag)")
 parser.add_argument("--load-optimizer", type=int, default=1, help="load parent optimizer state and group settings, keeping SFT learning rates (0=no, 1=yes; use 0 for AdamW pretraining parents)")
+parser.add_argument("--require-optimizer-state", action="store_true", default=argparse.SUPPRESS,
+                    help="fail if any requested parent optimizer shard is unavailable (requires --load-optimizer=1)")
 # Training horizon
 parser.add_argument("--num-iterations", type=int, default=-1, help="requested step cap (-1 = mixture-driven stop; prefetch can stop accumulation-one runs a step early)")
+parser.add_argument("--require-exact-steps", action="store_true", default=argparse.SUPPRESS,
+                    help="require a positive step cap and fail before terminal save if the SFT roster runs out early")
 # Batch sizes (default: inherit from pretrained checkpoint)
 parser.add_argument("--max-seq-len", type=int, default=None, help="SFT sequence length (2 to the parent model context; default: inherit from parent)")
 parser.add_argument("--device-batch-size", type=int, default=None, help="per-device batch size (default: inherit from pretrain)")
@@ -79,16 +91,61 @@ parser.add_argument("--val-suite", type=str, default="data/val", help="validatio
 parser.add_argument("--save-every", type=int, default=-1, help="save a checkpoint every N steps (-1 = only at the end)")
 # Data mixture
 parser.add_argument("--mixture", type=str, default="gsm8k:4,mbpp:8,tinygsm:1,smoltalk:1", help="SFT mixture over built SFT sources, see tasks/registry.py")
+add_exposure_arguments(parser)
+add_roster_arguments(parser)
+add_terminal_weight_arguments(parser)
 add_view_arguments(parser)
 add_training_arguments(parser)
 args = parser.parse_args()
 user_config = vars(args).copy()
-train_view = view_for_args(args, kind="sft", mixture=args.mixture)
+optimizer_required = getattr(args, "require_optimizer_state", False)
+
+
+def prepare_startup_data():
+    if optimizer_required and args.load_optimizer != 1:
+        raise ValueError("--require-optimizer-state requires --load-optimizer=1")
+    data_seed = getattr(args, "data_seed", None)
+    roster_options = sft_roster_options(args)
+    explicit_roster = roster_options is not None
+    weight_options = terminal_weight_options(args, explicit_roster=explicit_roster)
+    exact_steps = getattr(args, "require_exact_steps", False) or explicit_roster
+    exposure_arg = getattr(args, "sft_exposure", None)
+    exact_rows = any(isinstance(weight, int) for _, weight in parse_sft_mixture(args.mixture))
+    study_data = data_seed is not None or exact_rows or exact_steps or exposure_arg is not None
+    if study_data and (hasattr(args, "train_view") or hasattr(args, "train_view_sha256")):
+        raise ValueError("--data-seed, exact row counts, --require-exact-steps and --sft-exposure require native SFT, not --train-view")
+    if study_data and args.consumed_receipts is not None:
+        raise ValueError("study SFT data options cannot be combined with legacy --consumed-receipts; use --sft-exposure")
+    if exact_steps and args.num_iterations <= 0:
+        exact_option = "--sft-roster" if explicit_roster else "--require-exact-steps"
+        raise ValueError(f"{exact_option} requires a positive --num-iterations")
+    if exposure_arg is not None and not exact_steps:
+        raise ValueError("--sft-exposure requires --require-exact-steps")
+    exposure_path = new_exposure_path(exposure_arg) if exposure_arg is not None else None
+    terminal_weights = load_terminal_weights(**weight_options) if weight_options is not None else None
+    selected_data = build_sft_roster(args.mixture, **roster_options) if explicit_roster else None
+    train_view = view_for_args(args, kind="sft", mixture=args.mixture)
+    return data_seed, explicit_roster, exact_steps, exposure_path, terminal_weights, selected_data, train_view
+
+
+startup_error = None
+try:
+    data_seed, explicit_roster, exact_steps, exposure_path, terminal_weights, selected_data, train_view = prepare_startup_data()
+except Exception as exc:
+    if not is_ddp_requested():
+        if isinstance(exc, (OSError, ValueError)):
+            parser.error(str(exc))
+        raise
+    # Do not let a local parse, pin or file error strand peers at startup.
+    startup_error, terminal_weights = exc, None
 # -----------------------------------------------------------------------------
 
 # Compute init
 device_type = autodetect_device_type() if args.device_type == "" else args.device_type
 ddp, ddp_rank, ddp_local_rank, ddp_world_size, device = compute_init(device_type)
+if ddp:
+    require_terminal_weight_agreement(terminal_weights.digest if terminal_weights is not None else None,
+                                      error=startup_error)
 master_process = ddp_rank == 0
 print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 synchronize = torch.cuda.synchronize if device_type == "cuda" else lambda: None
@@ -99,6 +156,20 @@ if device_type == "cuda":
     print0(f"GPU: {gpu_device_name} | Peak FLOPS (BF16): {gpu_peak_flops:.2e}")
 else:
     gpu_peak_flops = float('inf')  # MFU not meaningful for CPU/MPS
+
+
+def check_rank_error(error, context):
+    if not ddp:
+        if error is not None:
+            raise error
+        return
+    failed = torch.tensor(error is not None, dtype=torch.int32, device=device)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX)
+    if failed.item():
+        errors = [None] * ddp_world_size
+        dist.all_gather_object(errors, None if error is None else f"{type(error).__name__}: {error}")
+        detail = "; ".join(f"rank {rank}: {message}" for rank, message in enumerate(errors) if message is not None)
+        raise RuntimeError(f"{context}: {detail}")
 
 # wandb logging init
 use_dummy_wandb = args.run == "dummy" or not master_process
@@ -143,6 +214,20 @@ for name, fallback, source in [
     ("matrix_lr",         0.02,  pretrain_user_config),
 ]:
     _inherit_parent_arg(name, fallback, source)
+if terminal_weights is not None:
+    weight_error = None
+    try:
+        if type(model) is not GPT:
+            raise ValueError("SFT terminal weighting requires the stock GPT cross-entropy objective")
+        weight_layout = dict(seq_len=args.max_seq_len, microbatch=args.device_batch_size, batch_size=args.batch_size,
+                             world_size=ddp_world_size, num_iterations=args.num_iterations)
+        tokenizer = terminal_weights.bind(selected_data[0], layout=weight_layout,
+                                          tokenizer_path=os.path.join(get_base_dir(), "tokenizer", "tokenizer.pkl"))
+        if tokenizer.get_vocab_size() != model.config.vocab_size:
+            raise ValueError("SFT terminal weighting tokenizer vocabulary differs from the model")
+    except Exception as exc:
+        weight_error = exc
+    check_rank_error(weight_error, "SFT terminal weighting inputs failed verification")
 
 orig_model = model
 model = torch.compile(model, dynamic=False)
@@ -167,7 +252,16 @@ optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_
 # Keep the fresh SFT group LRs instead of the parent's scheduled LRs.
 base_dir = get_base_dir()
 if args.load_optimizer:
-    optimizer_data = load_optimizer_state(args.source, device, rank=ddp_rank, model_tag=args.model_tag, step=args.model_step)
+    optimizer_error = None
+    try:
+        optimizer_data = load_sft_optimizer_state(args.source, device, rank=ddp_rank, model_tag=args.model_tag,
+                                                  step=args.model_step, required=optimizer_required)
+    except Exception as exc:
+        if not optimizer_required:
+            raise
+        optimizer_error = exc
+    if optimizer_required:
+        check_rank_error(optimizer_error, "SFT optimizer warm-start failed")
     if optimizer_data is not None:
         base_lrs = [group["lr"] for group in optimizer.param_groups]
         optimizer.load_state_dict(optimizer_data)
@@ -190,12 +284,15 @@ for group in optimizer.param_groups:
     group["initial_lr"] = group["lr"]
 
 # SFT data mixture and DataLoader
-if train_view is None:
-    train_dataset, val_dataset, mixture_desc = build_sft_mixture(args.mixture)
+if selected_data is not None:
+    train_dataset, val_dataset, mixture_desc = selected_data
+elif train_view is None:
+    train_dataset, val_dataset, mixture_desc = build_sft_mixture(args.mixture, data_seed=data_seed)
 else:
     train_dataset, val_dataset, mixture_desc = build_sft_view(train_view)
-    if len(train_dataset) < ddp_world_size:
-        raise ValueError("Viewed SFT train must have at least one row per rank")
+if len(train_dataset) < ddp_world_size:
+    roster = "Native" if train_view is None else "Viewed"
+    raise ValueError(f"{roster} SFT train must have at least one row per rank")
 print0(f"Training mixture: {len(train_dataset):,} rows: {mixture_desc}")
 val_dataset, val_source_rows, no_holdout_rows = match_validation(
     train_dataset, val_dataset, view=train_view, world_size=ddp_world_size,
@@ -216,6 +313,7 @@ if args.val_every != -1:
     if val_items:
         GreedySolver = load_solver_class("solvers/default.py")
 packing_state = SFTPackingState()
+exposure = SFTExposure(train_dataset, seq_len=args.max_seq_len, microbatch=args.device_batch_size) if exposure_path else None
 
 
 def build_loader(split, dataset, stage_batch=None):
@@ -240,6 +338,18 @@ def get_lr_multiplier(progress):
         decay = (progress - (1.0 - args.warmdown_ratio)) / args.warmdown_ratio
         return (1 - decay) * 1.0 + decay * args.final_lr_frac
 
+if terminal_weights is not None:
+    schedule_error = None
+    try:
+        initial_lrs = [group["initial_lr"] for group in optimizer.param_groups]
+        if any(not math.isfinite(lr) or lr < 0 for lr in initial_lrs):
+            raise ValueError("SFT terminal weighting requires finite, nonnegative optimizer learning rates")
+        max_initial_lr = max(initial_lrs)
+        terminal_weights.require_positive_schedule(lambda progress: max_initial_lr * get_lr_multiplier(progress))
+    except ValueError as exc:
+        schedule_error = exc
+    check_rank_error(schedule_error, "SFT terminal weighting schedule failed verification")
+
 # Momentum scheduler for Muon optimizer
 def get_muon_momentum(it):
     frac = min(it / 300, 1)
@@ -257,7 +367,8 @@ telemetry = open_training_telemetry(
     args, stage="sft", start_index=step, optimizer=optimizer, model=orig_model, device=device,
     rank=ddp_rank, world_size=ddp_world_size, dtype=COMPUTE_DTYPE,
     checkpoint_tag=args.output_tag or args.model_tag or f"d{depth}",
-    loss_contract="cross_entropy_ignore_minus_one" if type(orig_model) is GPT else None,
+    # Weighted losses use the original denominator, not the mean over surviving targets.
+    loss_contract="cross_entropy_ignore_minus_one" if type(orig_model) is GPT and terminal_weights is None else None,
 )
 consumed = None
 if args.consumed_receipts is not None:
@@ -266,21 +377,25 @@ if args.consumed_receipts is not None:
     consumed = open_consumed_writer(args, stage="sft", rank=ddp_rank, world_size=ddp_world_size,
                                     accumulation=grad_accum_steps, start_step=step, resolved_mixture=args.mixture,
                                     train_view=train_view)
-train_loader = build_loader("train", train_dataset,
-                            consumed.stage_batch if consumed is not None and train_view is not None else None)
-x, y = next(train_loader)  # initial native prefetch
+if exact_steps:
+    train_loader = ExactSFTStream(
+        train_dataset, tokenizer, seq_len=args.max_seq_len, microbatch=args.device_batch_size,
+        rank=ddp_rank, world_size=ddp_world_size, accumulation=grad_accum_steps,
+        num_iterations=args.num_iterations, device=device, state=packing_state, exposure=exposure,
+        target_transform=terminal_weights.transform if terminal_weights is not None else None,
+    )
+else:
+    train_loader = build_loader("train", train_dataset,
+                                consumed.stage_batch if consumed is not None and train_view is not None else None)
+    x, y = next(train_loader)  # initial stock prefetch
 while True:
     flops_so_far = num_flops_per_token * total_batch_size * step
     measured = telemetry is not None and telemetry.begin(step)
 
-    # The stop flag includes the prefetched batch. This can undershoot an
-    # explicit cap by one update at accumulation 1, or finish an accumulation
-    # window after nominal roster exhaustion. The runner requires accumulation
-    # >= 2 and the exact saved endpoint. Changing this boundary or the LR
-    # progress below requires requalifying emitted and consumed exposure.
-
-    # Synchronize last_step across all ranks to avoid hangs in the distributed setting
-    if ddp:
+    # In legacy mode, the stop flag includes the prefetched batch and is rank-specific.
+    if exact_steps:
+        packing_state.last_step = step == args.num_iterations
+    elif ddp:
         if measured:
             telemetry.phase_start("stop_flag_reduce_host")
         last_step_tensor = torch.tensor(packing_state.last_step, dtype=torch.int32, device=device)
@@ -345,10 +460,14 @@ while True:
         coordinated_save = consumed is not None and consumed.covers(step)
         checkpoint_save_error = None
         try:
+            sft_fingerprints = (train_dataset.source_fingerprints if explicit_roster
+                                else fingerprints(mixture_sources(args.mixture), "sft"))
             ledger = ledger_add_stage(ledger_from_meta({"compute_ledger": parent_ledger}), "sft", flops_so_far,
                                       run=args.run, model_tag=output_dirname, step=step, tokens=total_batch_size * step,
                                       mixture=args.mixture, parent=f"{args.source}:{args.model_tag}:{args.model_step}",
-                                      data={"sft": fingerprints(mixture_sources(args.mixture), "sft")})
+                                      data={"sft": sft_fingerprints})
+            if terminal_weights is not None:
+                ledger["stages"][-1]["sft_terminal_weights_sha256"] = terminal_weights.digest
             save_checkpoint(
                 checkpoint_dir,
                 step,
@@ -368,15 +487,40 @@ while True:
                 rank=ddp_rank,
             )
         except Exception as exc:
-            if not coordinated_save:
+            if not coordinated_save and not exact_steps:
                 raise
             checkpoint_save_error = exc
         if measured:
             telemetry.phase_end("checkpoint_host")
         if coordinated_save:
             consumed.seal(checkpoint_dir, step, checkpoint_save_error=checkpoint_save_error)
+        if exact_steps:
+            check_rank_error(checkpoint_save_error, "SFT checkpoint save failed")
 
     if packing_state.last_step:
+        if exposure is not None:
+            rank_summary = exposure.rank_summary()
+            if ddp:
+                rank_summaries = [None] * ddp_world_size if master_process else None
+                dist.gather_object(rank_summary, rank_summaries, dst=0)
+            else:
+                rank_summaries = [rank_summary]
+            report_error = None
+            if master_process:
+                try:
+                    layout = dict(seq_len=args.max_seq_len, microbatch=args.device_batch_size, batch_size=args.batch_size,
+                                  world_size=ddp_world_size, accumulation=grad_accum_steps)
+                    report = exposure.report(rank_summaries, mode="training", mixture=args.mixture, data_seed=data_seed,
+                                             layout=layout, requested_steps=args.num_iterations, completed_steps=step,
+                                             source_fingerprints=sft_fingerprints)
+                    if terminal_weights is not None:
+                        report["terminal_weighting"] = terminal_weights.exposure_summary(
+                            report["consumed"]["assistant_targets"])
+                    report["checkpoint_meta_sha256"] = sha256_file(os.path.join(checkpoint_dir, f"meta_{step:06d}.json"))
+                    write_exposure(exposure_path, report)
+                except Exception as exc:
+                    report_error = exc
+            check_rank_error(report_error, "SFT exposure receipt failed")
         if measured:
             telemetry.finish_terminal()
         break
@@ -390,12 +534,32 @@ while True:
     if measured:
         telemetry.phase_end("pre_step_synchronize_host")
     t0 = time.perf_counter()
+    if exact_steps:
+        if measured:
+            telemetry.phase_start("input_prefetch_host")
+        load_error = None
+        try:
+            exact_batches = train_loader.read_update(step)
+        except Exception as exc:
+            load_error = exc
+        check_rank_error(load_error, "SFT paid update unavailable")
+        if measured:
+            telemetry.phase_end("input_prefetch_host")
+    loss_normalizers = train_loader.loss_normalizers if terminal_weights is not None else None
     for micro_step in range(grad_accum_steps):
+        if exact_steps:
+            x, y = exact_batches[micro_step]
         if consumed is not None:
             consumed.observe(x, y)
+        if exposure is not None:
+            exposure.pay_batch()
         if measured:
             telemetry.phase_start("forward_backward_host", event=True)
-        loss = model(x, y)
+        original_targets = loss_normalizers.get(micro_step) if loss_normalizers else None
+        if original_targets is None:
+            loss = model(x, y)
+        else:
+            loss = terminal_weighted_loss(model, x, y, original_targets)
         train_loss = loss.detach() # for logging
         loss = loss / grad_accum_steps # each .backward() is a grad sum => normalize loss here
         if scaler is not None:
@@ -405,11 +569,15 @@ while True:
         if measured:
             telemetry.phase_end("forward_backward_host", event=True)
             telemetry.loss(train_loss, y)
-            telemetry.phase_start("input_prefetch_host")
-        x, y = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
-        if measured:
-            telemetry.phase_end("input_prefetch_host")
+        if not exact_steps:
+            if measured:
+                telemetry.phase_start("input_prefetch_host")
+            x, y = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
+            if measured:
+                telemetry.phase_end("input_prefetch_host")
         progress = min(max(progress, packing_state.approx_progress), 1.0) # only increase progress monotonically (the loader prefetches, so clamp at 1)
+    if exact_steps:
+        del exact_batches
     # step the optimizer
     if measured:
         telemetry.phase_start("optimizer_host", event=True)

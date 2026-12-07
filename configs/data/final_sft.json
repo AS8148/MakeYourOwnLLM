@@ -1,0 +1,11 @@
+{
+  "comment": "Deterministic 0-FLOP SFT candidate pools prior to Qwen4-35B-A3B pre-packing selection. Scarce native pools (final_gsm8k, final_mbpp) keep val_fraction=0.0; oversupplied pools use val_fraction=0.003 so distributed validation splits retain every source cleanly. For Qwen-scored SFT builds with metered C_data and per-lane deterministic fallback, generate via reviewed_sft_clean.emit_qwen_sft_data_config().",
+  "sft": {
+    "final_gsm8k": {"registry": "gsm8k", "filter": "scripts.data_audit.reviewed_sft:keep_gsm8k", "val_fraction": 0.0},
+    "final_mbpp": {"registry": "mbpp", "filter": "scripts.data_audit.reviewed_sft:keep_mbpp", "val_fraction": 0.0},
+    "final_tinygsm_clean": {"registry": "tinygsm", "filter": "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_clean_pool", "val_fraction": 0.003},
+    "final_smoltalk_py_clean": {"registry": "smoltalk", "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_python_synth", "val_fraction": 0.003},
+    "final_magicoder_py_clean": {"registry": "magicoder", "filter": "scripts.data_audit.reviewed_sft_clean:keep_magicoder_python_synth", "val_fraction": 0.003},
+    "final_metamath_arith": {"registry": "metamathqa", "filter": "scripts.data_audit.reviewed_sft_clean:keep_metamath_parent_clean_arith", "val_fraction": 0.003}
+  }
+}

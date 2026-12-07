@@ -1,0 +1,9 @@
+{
+  "comment": "Pretraining data pools with deterministic 0-FLOP text/code hygiene filters across FineMath (checked + complement) and CodeParrot. For Qwen4-35B-A3B pre-packing allowlist selection on FineMath with metered C_data and automatic deterministic fallback, generate via reviewed_pretrain.emit_qwen_pt_data_config(). Tokenizer continues to use the separate 4-shard FineWeb pool.",
+  "pretrain": {
+    "fineweb_pt15": {"registry": "fineweb", "num_shards": 15},
+    "final_finemath_complement": {"registry": "finemath", "num_shards": 64, "filter": "scripts.data_audit.reviewed_pretrain:keep_finemath_complement_clean"},
+    "final_finemath_checked": {"registry": "finemath", "num_shards": 64, "filter": "scripts.data_audit.reviewed_pretrain:keep_finemath_checked_clean"},
+    "final_codeparrot_clean": {"registry": "codeparrot", "num_shards": 10, "filter": "scripts.data_audit.reviewed_pretrain:keep_codeparrot_clean_python"}
+  }
+}

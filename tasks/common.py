@@ -129,7 +129,7 @@ class TaskMixture(Task):
     Fun trick: if you wish to oversample any task, just pass it in multiple times in the list.
     """
 
-    def __init__(self, tasks, **kwargs):
+    def __init__(self, tasks, *, seed=42, **kwargs):
         super().__init__(**kwargs)
         # tasks is a list of Task objects
         self.tasks = tasks
@@ -138,21 +138,26 @@ class TaskMixture(Task):
         self.starts = np.cumsum([0] + self.lengths) # conversation i of the concatenated tasks is in task searchsorted(starts, i)
         # Deterministically shuffle to mix tasks throughout training (kept as a compact array)
         order = list(range(self.num_conversations))
-        random.Random(42).shuffle(order)
+        random.Random(seed).shuffle(order)
         self.order = np.array(order, dtype=np.int64)
 
     def num_examples(self):
         return self.num_conversations
+
+    def locate(self, index):
+        """Return the component and its local index for a shuffled occurrence."""
+        assert 0 <= index < self.num_conversations, f"Index {index} out of range for mixture with {self.num_conversations} conversations"
+        position = int(self.order[index])
+        task_idx = int(np.searchsorted(self.starts, position, side="right")) - 1
+        return self.tasks[task_idx], position - int(self.starts[task_idx])
 
     def get_example(self, index):
         """
         Access conversations according to a deterministic shuffle of all examples.
         This ensures tasks are mixed throughout training, regardless of dataset size.
         """
-        assert 0 <= index < self.num_conversations, f"Index {index} out of range for mixture with {self.num_conversations} conversations"
-        position = int(self.order[index])
-        task_idx = int(np.searchsorted(self.starts, position, side="right")) - 1
-        return self.tasks[task_idx][position - int(self.starts[task_idx])]
+        task, local_index = self.locate(index)
+        return task[local_index]
 
 
 class TaskSequence(Task):
