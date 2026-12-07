@@ -282,10 +282,11 @@ sync_dir_to_base() {
     local dst_dir="$2"
     [[ -d "$src_dir" ]] || return 0
     mkdir -p "$dst_dir"
+    # Avoid preserving owner/group/mode (-a/-p), which fails with EPERM on NFSv4 root-squashed PVCs.
     if command -v rsync >/dev/null 2>&1; then
-        rsync -a "${src_dir%/}/" "${dst_dir%/}/"
+        rsync -rlt --no-perms --no-owner --no-group "${src_dir%/}/" "${dst_dir%/}/"
     else
-        cp -a "${src_dir%/}/." "${dst_dir%/}/"
+        cp -r "${src_dir%/}/." "${dst_dir%/}/"
     fi
 }
 
