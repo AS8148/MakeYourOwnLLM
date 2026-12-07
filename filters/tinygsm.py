@@ -1,14 +1,15 @@
 """
 Filters of the TinyGSM SFT sources `tinygsm_train`, `tinygsm_linear`, `tinygsm_short_linear` and
-`tinygsm_dev` (configs/data/math_code.json).
+`tinygsm_dev` (configs/data/math_code.json), and `tinygsm_agree` (configs/data/qwen_pilot.json).
 
 A conversation (tasks/tinygsm.py) is a question in the `python_math` format and an assistant message
 holding one ```python block with a function `solution()` that returns the answer.
 - tinygsm_dev: a fixed share of the problems, held out to measure dev accuracy and dev loss;
 - tinygsm_train: every other problem;
 - tinygsm_linear: the problems of tinygsm_train whose program is linear (below);
-- tinygsm_short_linear: the linear problems with at most MAX_SHORT_OPERATIONS binary operations.
-All four drop the problems of the course exclusion list (filters/common.py) and the problems whose
+- tinygsm_short_linear: the linear problems with at most MAX_SHORT_OPERATIONS binary operations;
+- tinygsm_agree: the problems of tinygsm_train that an open-weight model did not judge wrong.
+All five drop the problems of the course exclusion list (filters/common.py) and the problems whose
 program does not parse (rule (a) below): a reference answer that is not valid Python teaches
 nothing and cannot be scored. Every other problem is in exactly one of tinygsm_train and
 tinygsm_dev.
@@ -32,14 +33,25 @@ form of a grade-school solution: no loops, branches, calls (`round()`, `int()`),
 A program that is not linear gets one reason name of REJECTION_REASONS: the first rule it breaks,
 with the function checked before its statements and the statements in order. The reasons are data
 for the audit of a build, which counts documents per reason without reading them.
+
+The judgment of the model is no rule that code can state, so tinygsm_agree reads the keys of the
+problems judged wrong from a committed list, JUDGED_WRONG_LIST, which scripts/review_tinygsm_qwen.py
+writes with a record of the model, the question, the counts and the data_flops of the selection
+(scripts/label_tinygsm_qwen.py made the labels). The team decided to select TinyGSM this way, as the
+course rules allow a selection by an open-weight model run locally, and made this list the one
+exception to our coding rule against lookup tables of specific problems.
 """
 
 import ast
+import gzip
 import math
 import operator
+import os
 from fractions import Fraction
+from functools import cache
 
 from filters.common import in_course_exclusion_list, in_dev_split, parse_python
+from nanochat.datapipe import doc_key
 from nanochat.rl import message_text
 from tasks.eval_suite import extract_program
 
@@ -59,6 +71,10 @@ OPERATORS = {
     ast.Mult: operator.mul,
     ast.Div: operator.truediv,
 }
+# The keys (doc_key) of the problems judged wrong, one per line, at a path relative to the package.
+JUDGED_WRONG_LIST = os.path.join("lists", "tinygsm_qwen_no.txt.gz")
+# The folder of this package, where the filter finds JUDGED_WRONG_LIST.
+FILTERS_DIR = os.path.dirname(os.path.abspath(__file__))
 # Why a program is not linear, one name per broken rule of the module docstring.
 REJECTION_REASONS = (
     "syntax error",  # (a)
@@ -215,6 +231,12 @@ def linear_rejection_reason(document):
     return reason
 
 
+def linear_operations(document):
+    """The number of binary operations of a linear program, None when the program is not linear."""
+    _, operations = _linear_check(assistant_program(document))
+    return operations
+
+
 # -----------------------------------------------------------------------------
 # Filters
 
@@ -245,8 +267,26 @@ def keep_short_linear(document, record):
     """True for a training problem with a linear program of at most MAX_SHORT_OPERATIONS steps."""
     if not _in_train_split(document):
         return False
-    reason, operations = _linear_check(assistant_program(document))
-    return reason is None and operations <= MAX_SHORT_OPERATIONS
+    operations = linear_operations(document)
+    return operations is not None and operations <= MAX_SHORT_OPERATIONS
+
+
+@cache
+def _judged_wrong_keys(path):
+    """The keys of the list at `path`, read once per process."""
+    assert os.path.exists(path), (
+        f"{path} is missing: write it with python -m scripts.review_tinygsm_qwen write-list, "
+        "after the labels of scripts/label_tinygsm_qwen.py"
+    )
+    with gzip.open(path, "rt", encoding="utf-8") as f:
+        return frozenset(f.read().split())
+
+
+def keep_agree(document, record):
+    """True for a problem that keep_train keeps and that the model did not judge wrong."""
+    if not keep_train(document, record):
+        return False
+    return doc_key(document) not in _judged_wrong_keys(os.path.join(FILTERS_DIR, JUDGED_WRONG_LIST))
 
 
 def keep_dev(document, record):

@@ -1,9 +1,13 @@
 """Behaviour of the TinyGSM filters (filters/tinygsm.py) on small hand-written programs."""
 
+import gzip
+import os
+
 import pytest
 
 import filters.common
 from filters import tinygsm
+from nanochat.datapipe import doc_key
 from nanochat.rl import excluded_problems
 from tasks.eval_suite import render_python_math_question
 
@@ -269,3 +273,43 @@ def test_tinygsm_filters_drop_problem_on_course_exclusion_list(monkeypatch):
     assert not tinygsm.keep_linear(conversation, None)
     assert not tinygsm.keep_short_linear(conversation, None)
     assert not tinygsm.keep_dev(conversation, None)
+
+
+# -----------------------------------------------------------------------------
+# tinygsm_agree
+
+
+@pytest.fixture
+def judged_wrong(tmp_path, monkeypatch):
+    """Point the filter at a list in tmp_path; returns a function that writes keys to it."""
+    monkeypatch.setattr(tinygsm, "FILTERS_DIR", str(tmp_path))
+
+    def write(keys):
+        path = tmp_path / tinygsm.JUDGED_WRONG_LIST
+        os.makedirs(path.parent, exist_ok=True)
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            f.write("".join(f"{key}\n" for key in keys))
+
+    return write
+
+
+def test_tinygsm_agree_drops_a_listed_problem_and_keeps_an_unlisted_one(judged_wrong):
+    listed = training_problem(LINEAR_PROGRAM)
+    unlisted = training_problem("def solution():\n    return 4 * 1.5")
+    judged_wrong([doc_key(listed)])
+    assert not tinygsm.keep_agree(listed, None)
+    assert tinygsm.keep_agree(unlisted, None)
+
+
+def test_tinygsm_agree_drops_dev_and_excluded_problems_as_train_does(judged_wrong, monkeypatch):
+    judged_wrong([])
+    assert not tinygsm.keep_agree(dev_problem(LINEAR_PROGRAM), None)
+    excluded_key = min(excluded_problems("tinygsm"))
+    monkeypatch.setattr(filters.common, "doc_key", lambda document: excluded_key)
+    assert not tinygsm.keep_agree(training_problem(LINEAR_PROGRAM), None)
+
+
+def test_tinygsm_agree_stops_when_the_list_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(tinygsm, "FILTERS_DIR", str(tmp_path / "no list here"))
+    with pytest.raises(AssertionError, match="write-list"):
+        tinygsm.keep_agree(training_problem(LINEAR_PROGRAM), None)

@@ -440,6 +440,43 @@ GSM8K problems become math items, split into `gsm8k_dev_short` (at most 2 calcul
 `gsm8k_dev_long`; TinyGSM problems become `python_math_dev` code items whose test compares `solution()` with
 the value of the reference program, run once in the course sandbox (problems whose reference fails are dropped).
 
+#### TinyGSM selected by an open-weight model: `configs/data/qwen_pilot.json`
+
+The source `tinygsm_agree` keeps the `tinygsm_train` problems that an open-weight model, `Qwen/Qwen4-35B-A3B` at
+revision `849378c8db0d4537b7c6731738147378729d8920` run locally with vLLM, did not judge wrong. For each problem
+the model reads the problem, its program and what the program does when run with the limits of the official
+evaluation (the value it returns, the error, or the timeout), and ends its reply with `Verdict: Yes` or
+`Verdict: No`; a reply without that line gets a second call that reads the more likely of the two after
+`Verdict:`. The question and the reading of the verdict are in the docstring of
+[`scripts/label_tinygsm_qwen.py`](scripts/label_tinygsm_qwen.py). vLLM is not in our venv: the steps that call
+the model run in the vLLM image (1 GPU each), the others in the venv.
+
+```bash
+python -m scripts.label_tinygsm_qwen execute --part 0 --parts 4      # CPU: run the programs, one job per part
+python -m scripts.label_tinygsm_qwen label --part 0 --parts 4 --model <Qwen4 folder> --trust-remote-code
+python -m scripts.label_tinygsm_qwen calibrate --model <Qwen4 folder> --trust-remote-code  # GSM8K solutions
+python -m scripts.label_tinygsm_qwen repeat --model <Qwen4 folder> --trust-remote-code     # 5,000 judged again
+python -m scripts.review_tinygsm_qwen summarize                       # counts only, summary.json
+python -m scripts.review_tinygsm_qwen write-list --image-digest sha256:<digest of the vLLM image>
+python -m scripts.prepare_data --config configs/data/qwen_pilot.json
+python -m scripts.review_tinygsm_qwen hand-check                      # a blind sample for a person
+```
+
+The labels, the texts of the model and the runs of the programs stay in `$NANOCHAT_BASE_DIR/tinygsm_qwen`;
+every step resumes after an interruption. `write-list` writes the keys (`doc_key`) of the problems judged
+`No` to [`filters/lists/tinygsm_qwen_no.txt.gz`](filters/lists/), a record next to it (model, revision, image
+digest, question, settings, counts, tokens, `data_flops`) and `configs/data/qwen_pilot.json`, whose
+`data_flops` are 2 × 5e9 active parameters × every token the model read and wrote (labels, second calls,
+calibration, repeat). `--trust-remote-code` runs the tokenizer code of the model repository, which we read
+first: it only turns text into tokens.
+
+**Why.** TinyGSM is the largest source of the `solution()` format of `python_math`, but its programs were
+written by GPT-3.5 and some do not answer their problem; training on them teaches wrong programs in exactly the
+format that is scored. Whether a program answers its problem is no rule that code can state, so a model judges
+it; it only decides what to keep (§8), its text is never training data, and its FLOPs count in C_data. The
+calibration on the GSM8K solutions, which are all correct, measures the false alarms; the repeat, in other
+batches, measures how stable the verdicts are; a person checks a blind sample of `No` and `Yes`.
+
 ### 5.2 Tokenizer (fixed)
 
 Every team uses the same tokenizer: the baseline's BPE tokenizer with 32,768 tokens, trained on 2B characters of the
@@ -986,6 +1023,7 @@ for SFT and RL arms.
 ├── configs/
 │   ├── data/*.json                      # data configs: which sources to build (baseline, example, smoke)
 │   ├── data/math_code.json              # our data config: sources and their filters (§5.1)
+│   ├── data/qwen_pilot.json             # tinygsm_agree, written by review_tinygsm_qwen write-list (§5.1)
 │   ├── plans/example.json               # an experiment design for scripts/plan_budget.py
 │   ├── mixtures/*.json                  # pretraining data mixtures (token proportions of built sources)
 │   └── mixtures/math_code.json          # our pretraining mixture (§9)
@@ -994,8 +1032,9 @@ for SFT and RL arms.
 │   ├── common.py                        # Python parsing, dev split, course exclusion list
 │   ├── codeparrot.py                    # keep_parsable_python
 │   ├── gsm8k.py                         # keep_train, keep_short, keep_one_call, keep_dev
-│   ├── tinygsm.py                       # keep_train, keep_linear, keep_short_linear, keep_dev
-│   └── mbpp.py                          # keep_train
+│   ├── tinygsm.py                       # keep_train, keep_linear, keep_short_linear, keep_dev, keep_agree
+│   ├── mbpp.py                          # keep_train
+│   └── lists/tinygsm_qwen_no.txt.gz     # TinyGSM problems judged wrong by the model, and their record (.json)
 ├── nanochat/
 │   ├── compute.py                       # budget + FLOP accounting + ledger                   [do not modify]
 │   ├── inference.py                     # MeteredLM, metered model access of the solver       [do not modify]
@@ -1029,6 +1068,8 @@ for SFT and RL arms.
 │   ├── evaluate_dev_loss.py             # masked bpb on the dev sets: the mixture metric (§5.7)
 │   ├── fit_mixture_regression.py        # quadratic model of the metric over mixtures (§5.7)
 │   ├── build_dev_suite.py               # our dev suite from gsm8k_dev and tinygsm_dev (§5.1)
+│   ├── label_tinygsm_qwen.py            # TinyGSM judged by an open-weight model: runs, labels (§5.1)
+│   ├── review_tinygsm_qwen.py           # counts of the labels, the list, the hand check (§5.1)
 │   ├── delivered_token_shares.py        # fetched vs delivered token shares of a mixture, crop vs split (§5.3)
 │   ├── check_flops.py                   # verify FLOP estimates of your architecture
 │   ├── plan_budget.py                   # plan C_total of an experiment design before running it
@@ -1042,8 +1083,9 @@ for SFT and RL arms.
 │   └── customjson.py, common.py
 └── tests/                               # behavioural tests: filters, data config, scripts, seeds, loader,
                                          #   runner, run records, error types, answer texts,
-                                         #   validation halves, dev loss, mixture regression
-                                         #   (pytest)
+                                         #   validation halves, dev loss, mixture regression,
+                                         #   TinyGSM labels and their review (pytest; fixtures of
+                                         #   the TinyGSM labels in conftest.py)
 ```
 
 ---
