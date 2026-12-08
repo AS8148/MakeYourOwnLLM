@@ -24,6 +24,7 @@ import shlex
 import shutil
 import sys
 from concurrent.futures import Future, ProcessPoolExecutor
+from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -52,6 +53,7 @@ from scripts.data_audit.reviewed_pretrain import (
 CLI_SCHEMA = "qwen-prepack-cli-v1"
 ALL_LANES = ("tinygsm", "python_synth", "finemath_checked", "finemath_complement", "metamath")
 _BPE_BATCH_SIZE = 512
+_REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Pure-stdlib / zero-torch canonical constants (keep module import zero-torch so
 # `python -m scripts.data_audit.qwen_prepack_cli emit-queues --workers N` spawns
@@ -316,14 +318,23 @@ def build_canonical_metamath_check_benchmark(
 
 def _write_jsonl_rows(path: Path, rows: list[dict[str, Any]]) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
     h = sha256()
     n_bytes = 0
-    with path.open("wb") as fh:
-        for row in rows:
-            line = (_json_canonical(row) + "\n").encode("utf-8")
-            fh.write(line)
-            h.update(line)
-            n_bytes += len(line)
+    try:
+        with tmp_path.open("wb") as fh:
+            for row in rows:
+                line = (_json_canonical(row) + "\n").encode("utf-8")
+                fh.write(line)
+                h.update(line)
+                n_bytes += len(line)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return {"path": str(path), "count": len(rows), "sha256": h.hexdigest(), "bytes": n_bytes}
 
 
@@ -361,7 +372,7 @@ def build_canonical_tinygsm_check_benchmark(
             for chunk in raw_chunks:
                 prescanned_tg.extend(_prescan_raw_tinygsm_chunk(chunk))
         else:
-            with mp.Pool(n_procs) as pool:
+            with mp.get_context("spawn").Pool(n_procs) as pool:
                 for part in pool.map(_prescan_raw_tinygsm_chunk, raw_chunks):
                     prescanned_tg.extend(part)
 
@@ -454,7 +465,7 @@ def emit_tinygsm_candidates_jsonl(
                 if val_str is not None:
                     exec_return_map[dk] = Fraction(val_str)
         else:
-            with mp.Pool(n_procs) as pool:
+            with mp.get_context("spawn").Pool(n_procs) as pool:
                 for dk, val_str in pool.map(_exec_tinygsm_worker, nonstatic_exec_jobs):
                     if val_str is not None:
                         exec_return_map[dk] = Fraction(val_str)
@@ -562,7 +573,7 @@ def build_canonical_python_synth_benchmark_and_candidates(
     try:
         tokenizer = _resolve_tokenizer(Path(base_str))
         n_procs = max(1, min(int(workers), os.cpu_count() or 1))
-        val_code_items = load_suite("data/val", families=("code",))
+        val_code_items = load_suite(str(_REPO_ROOT / "data" / "val"), families=("code",))
         val_code_idx = build_index(val_code_items, 13, 8)
 
         mbpp_raw = MBPP(splits=("train", "prompt", "validation"))
@@ -652,97 +663,102 @@ def build_canonical_python_synth_benchmark_and_candidates(
                 if p_ext is not None and p_ext[1] >= 2 and has_diverse_test_harness(p_ext[0]):
                     smol_prompt_assert_jobs.append((rid, user_txt, code, p_ext[0]))
 
-        def _run_pool(fn: Any, items: list[Any]) -> dict[str, Any]:
-            if not items:
-                return {}
-            if n_procs == 1:
-                return dict(fn(it) for it in items)
-            with mp.Pool(n_procs) as pool:
-                return dict(pool.map(fn, items))
+        with ExitStack() as pool_stack:
+            shared_pool: Any = None
 
-        smol_ut_res = _run_pool(_exec_snippet_worker, [(r, raw_c) for r, _, raw_c, _, _ in smol_exec_ut_jobs])
-        smol_tc_res = _run_pool(_exec_snippet_worker, [(r, c) for r, _, c in smol_top_call_jobs])
-        smol_tc_fail_jobs = [(r, c) for r, _, c in smol_top_call_jobs if not smol_tc_res.get(r)]
-        smol_tc_bugs = _run_pool(_detect_bug_worker, smol_tc_fail_jobs)
-        smol_pa_res = _run_pool(_exec_prompt_harness_worker, [(r, c, h) for r, _, c, h in smol_prompt_assert_jobs])
+            def _run_pool(fn: Any, items: list[Any]) -> dict[str, Any]:
+                nonlocal shared_pool
+                if not items:
+                    return {}
+                if n_procs == 1:
+                    return dict(fn(it) for it in items)
+                if shared_pool is None:
+                    shared_pool = pool_stack.enter_context(mp.get_context("spawn").Pool(n_procs))
+                return dict(shared_pool.map(fn, items))
 
-        smol_ut_pass_ids = {rid for rid, ok in smol_ut_res.items() if ok}
-        smol_ut_fail_ids = {rid for rid, ok in smol_ut_res.items() if not ok}
-        smol_tc_fail_ids = {rid for rid, ok in smol_tc_res.items() if not ok}
+            smol_ut_res = _run_pool(_exec_snippet_worker, [(r, raw_c) for r, _, raw_c, _, _ in smol_exec_ut_jobs])
+            smol_tc_res = _run_pool(_exec_snippet_worker, [(r, c) for r, _, c in smol_top_call_jobs])
+            smol_tc_fail_jobs = [(r, c) for r, _, c in smol_top_call_jobs if not smol_tc_res.get(r)]
+            smol_tc_bugs = _run_pool(_detect_bug_worker, smol_tc_fail_jobs)
+            smol_pa_res = _run_pool(_exec_prompt_harness_worker, [(r, c, h) for r, _, c, h in smol_prompt_assert_jobs])
 
-        extra_clean_positives: list[dict[str, Any]] = []
-        for rid, prob, code, _harness in smol_prompt_assert_jobs:
-            if smol_pa_res.get(rid):
-                extra_clean_positives.append({
-                    "id": rid,
-                    "source": "smoltalk",
-                    "problem": prob,
-                    "code": code,
-                    "subtype": "smoltalk_prompt_assert_verified",
-                })
-        for rid, prob, raw_code in smol_top_call_jobs:
-            if rid in smol_tc_fail_ids and _is_clean_in_fn_bug(raw_code, prob, smol_tc_bugs.get(rid)):
-                natural_unit_test_fail_negs.append({
-                    "id": rid,
-                    "source": "smoltalk",
-                    "problem": prob,
-                    "code": raw_code,
-                    "subtype": "smoltalk_in_fn_runtime_bug",
-                    "channel": "natural_unit_test_fail",
-                    "verified_fails_tests": True,
-                })
+            smol_ut_pass_ids = {rid for rid, ok in smol_ut_res.items() if ok}
+            smol_ut_fail_ids = {rid for rid, ok in smol_ut_res.items() if not ok}
+            smol_tc_fail_ids = {rid for rid, ok in smol_tc_res.items() if not ok}
 
-        mag_ds = Magicoder()
-        mag_all_clean: list[tuple[str, dict[str, Any]]] = []
-        mag_exec_ut_jobs: list[tuple[str, str, str, str, str]] = []
-        mag_top_call_jobs: list[tuple[str, str, str]] = []
-        mag_prompt_assert_jobs: list[tuple[str, str, str, str]] = []
-        for i in range(len(mag_ds)):
-            doc = mag_ds[i]
-            if sft_partition(doc) != "train":
-                continue
-            user_txt, asst = doc["messages"][0]["content"], doc["messages"][1]["content"]
-            if "```python" not in asst:
-                continue
-            if is_unit_test_writing_prompt(user_txt) or is_docstring_only_prompt(user_txt):
-                continue
-            code = extract_program(asst)
-            if is_trivial_constant_return_stub(code) or has_comment_annotated_placeholder_stub(code):
-                continue
-            info = analyze_python_synth_code(code)
-            if info is None:
-                continue
-            if not assistant_python_conciseness_ok(asst, tokenizer=tokenizer):
-                continue
-            ids, _ = tokenizer.render_conversation(doc, max_tokens=None)
-            if len(ids) > MAX_SFT_BPE_TOKENS:
-                continue
-            if doc_hits(user_txt + "\n" + asst, val_code_idx, 13, 8):
-                continue
-            rid = f"mag_{i}"
-            mag_all_clean.append((rid, doc))
-            if info["has_executable_assert"]:
-                ext = extract_python_unit_test_harness(code)
-                if ext is not None:
-                    mag_exec_ut_jobs.append((rid, user_txt, code, ext[0], ext[1]))
-                else:
+            extra_clean_positives: list[dict[str, Any]] = []
+            for rid, prob, code, _harness in smol_prompt_assert_jobs:
+                if smol_pa_res.get(rid):
+                    extra_clean_positives.append({
+                        "id": rid,
+                        "source": "smoltalk",
+                        "problem": prob,
+                        "code": code,
+                        "subtype": "smoltalk_prompt_assert_verified",
+                    })
+            for rid, prob, raw_code in smol_top_call_jobs:
+                if rid in smol_tc_fail_ids and _is_clean_in_fn_bug(raw_code, prob, smol_tc_bugs.get(rid)):
+                    natural_unit_test_fail_negs.append({
+                        "id": rid,
+                        "source": "smoltalk",
+                        "problem": prob,
+                        "code": raw_code,
+                        "subtype": "smoltalk_in_fn_runtime_bug",
+                        "channel": "natural_unit_test_fail",
+                        "verified_fails_tests": True,
+                    })
+
+            mag_ds = Magicoder()
+            mag_all_clean: list[tuple[str, dict[str, Any]]] = []
+            mag_exec_ut_jobs: list[tuple[str, str, str, str, str]] = []
+            mag_top_call_jobs: list[tuple[str, str, str]] = []
+            mag_prompt_assert_jobs: list[tuple[str, str, str, str]] = []
+            for i in range(len(mag_ds)):
+                doc = mag_ds[i]
+                if sft_partition(doc) != "train":
+                    continue
+                user_txt, asst = doc["messages"][0]["content"], doc["messages"][1]["content"]
+                if "```python" not in asst:
+                    continue
+                if is_unit_test_writing_prompt(user_txt) or is_docstring_only_prompt(user_txt):
+                    continue
+                code = extract_program(asst)
+                if is_trivial_constant_return_stub(code) or has_comment_annotated_placeholder_stub(code):
+                    continue
+                info = analyze_python_synth_code(code)
+                if info is None:
+                    continue
+                if not assistant_python_conciseness_ok(asst, tokenizer=tokenizer):
+                    continue
+                ids, _ = tokenizer.render_conversation(doc, max_tokens=None)
+                if len(ids) > MAX_SFT_BPE_TOKENS:
+                    continue
+                if doc_hits(user_txt + "\n" + asst, val_code_idx, 13, 8):
+                    continue
+                rid = f"mag_{i}"
+                mag_all_clean.append((rid, doc))
+                if info["has_executable_assert"]:
+                    ext = extract_python_unit_test_harness(code)
+                    if ext is not None:
+                        mag_exec_ut_jobs.append((rid, user_txt, code, ext[0], ext[1]))
+                    else:
+                        mag_top_call_jobs.append((rid, user_txt, code))
+                elif info["has_top_level_call"]:
                     mag_top_call_jobs.append((rid, user_txt, code))
-            elif info["has_top_level_call"]:
-                mag_top_call_jobs.append((rid, user_txt, code))
-            if (
-                i in V5_AUDITED_MAGICODER_CLEAN_POS_INDICES
-                and not info["has_top_level_call"]
-                and not _has_pass_stub_def(code)
-            ):
-                p_ext = extract_prompt_example_harness(user_txt, code)
-                if p_ext is not None and p_ext[1] >= 2 and has_diverse_test_harness(p_ext[0]):
-                    mag_prompt_assert_jobs.append((rid, user_txt, code, p_ext[0]))
+                if (
+                    i in V5_AUDITED_MAGICODER_CLEAN_POS_INDICES
+                    and not info["has_top_level_call"]
+                    and not _has_pass_stub_def(code)
+                ):
+                    p_ext = extract_prompt_example_harness(user_txt, code)
+                    if p_ext is not None and p_ext[1] >= 2 and has_diverse_test_harness(p_ext[0]):
+                        mag_prompt_assert_jobs.append((rid, user_txt, code, p_ext[0]))
 
-        mag_ut_res = _run_pool(_exec_snippet_worker, [(r, raw_c) for r, _, raw_c, _, _ in mag_exec_ut_jobs])
-        mag_tc_res = _run_pool(_exec_snippet_worker, [(r, c) for r, _, c in mag_top_call_jobs])
-        mag_tc_fail_jobs = [(r, c) for r, _, c in mag_top_call_jobs if not mag_tc_res.get(r)]
-        mag_tc_bugs = _run_pool(_detect_bug_worker, mag_tc_fail_jobs)
-        mag_pa_res = _run_pool(_exec_prompt_harness_worker, [(r, c, h) for r, _, c, h in mag_prompt_assert_jobs])
+            mag_ut_res = _run_pool(_exec_snippet_worker, [(r, raw_c) for r, _, raw_c, _, _ in mag_exec_ut_jobs])
+            mag_tc_res = _run_pool(_exec_snippet_worker, [(r, c) for r, _, c in mag_top_call_jobs])
+            mag_tc_fail_jobs = [(r, c) for r, _, c in mag_top_call_jobs if not mag_tc_res.get(r)]
+            mag_tc_bugs = _run_pool(_detect_bug_worker, mag_tc_fail_jobs)
+            mag_pa_res = _run_pool(_exec_prompt_harness_worker, [(r, c, h) for r, _, c, h in mag_prompt_assert_jobs])
 
         mag_ut_pass_ids = {rid for rid, ok in mag_ut_res.items() if ok}
         mag_ut_fail_ids = {rid for rid, ok in mag_ut_res.items() if not ok}
@@ -850,7 +866,16 @@ def _parse_bool(value: str) -> bool:
 def _write_json(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    path.write_bytes(raw)
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp_path.write_bytes(raw)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return {"path": str(path), "sha256": sha256(raw).hexdigest(), "bytes": len(raw)}
 
 
@@ -1764,6 +1789,12 @@ def emit_metamath_production_queue(
 # ---------------------------------------------------------------------------
 
 def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
+    out_cands_arg = getattr(args, "out_candidates_jsonl", None)
+    if out_cands_arg is not None:
+        if args.lane != "python_synth":
+            raise ValueError("--out-candidates-jsonl in emit-check is only supported with --lane python_synth")
+        if getattr(args, "python_synth_benchmark", None) or getattr(args, "benchmark", None):
+            raise ValueError("--out-candidates-jsonl cannot be combined with a prebuilt benchmark in emit-check")
     lanes = list(ALL_LANES) if args.lane == "all" else [args.lane]
     base_dir = Path(args.base_dir).expanduser()
     out_dir = Path(args.out_dir)
@@ -1949,6 +1980,17 @@ def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def cmd_emit_queues(args: argparse.Namespace) -> dict[str, Any]:
+    out_cands_arg = getattr(args, "out_candidates_jsonl", None)
+    if out_cands_arg is not None:
+        if args.lane not in ("tinygsm", "python_synth"):
+            raise ValueError("--out-candidates-jsonl in emit-queues is only supported with --lane tinygsm or --lane python_synth")
+        pre_cands = (
+            getattr(args, "tinygsm_candidates_jsonl", None)
+            if args.lane == "tinygsm"
+            else getattr(args, "python_synth_candidates_jsonl", None)
+        ) or getattr(args, "candidates_jsonl", None)
+        if pre_cands is not None:
+            raise ValueError("--out-candidates-jsonl cannot be combined with pre-extracted candidates input in emit-queues")
     lanes = list(ALL_LANES) if args.lane == "all" else [args.lane]
     base_dir = Path(args.base_dir).expanduser()
     out_dir = Path(args.out_dir)

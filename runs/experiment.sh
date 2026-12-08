@@ -294,9 +294,9 @@ sync_dir_to_base() {
     local dst_dir="$2"
     [[ -d "$src_dir" ]] || return 0
     mkdir -p "$dst_dir"
-    # Avoid preserving owner/group/mode (-a/-p), which fails with EPERM on NFSv4 root-squashed PVCs.
+    # Avoid preserving owner/group/mode/times (-a/-p/-t), which fail with EPERM on NFSv4 root-squashed PVCs.
     if command -v rsync >/dev/null 2>&1; then
-        rsync -rlt --no-perms --no-owner --no-group "${src_dir%/}/" "${dst_dir%/}/"
+        rsync -rl --no-perms --no-owner --no-group --no-times "${src_dir%/}/" "${dst_dir%/}/"
     else
         cp -r "${src_dir%/}/." "${dst_dir%/}/"
     fi
@@ -310,6 +310,12 @@ sync_source_atomic() {
         return 1
     fi
     mkdir -p "$(dirname "$dst_dir")"
+    local _orphan
+    shopt -s nullglob
+    for _orphan in "${dst_dir}".syncing.* "${dst_dir}".stale.*; do
+        rm -rf "$_orphan"
+    done
+    shopt -u nullglob
     local stage_dst="${dst_dir}.syncing.$$"
     local stale_dst="${dst_dir}.stale.$$"
     rm -rf "$stage_dst" "$stale_dst"
@@ -358,7 +364,7 @@ for root, dirs, files in os.walk(src, followlinks=False):
     # Write manifest.json LAST in each directory so a crash mid-sync never exposes a half-copied cache.
     ordered = sorted(files, key=lambda n: (n == "manifest.json", n))
     for fname in ordered:
-        if fname.endswith(".lock") or fname.endswith(".tmp"):
+        if fname.endswith(".lock") or fname.endswith(".tmp") or ".tmp." in fname or ".link." in fname:
             continue
         src_file = Path(root) / fname
         if src_file.is_symlink() or not src_file.is_file():
@@ -376,6 +382,11 @@ for root, dirs, files in os.walk(src, followlinks=False):
             except OSError:
                 pass
             raise
+        for orphan in target_dir.glob(f".{fname}.tmp.*"):
+            try:
+                orphan.unlink(missing_ok=True)
+            except OSError:
+                pass
         # Replace staged real file with symlink to persistent copy so /tmp space is reclaimed immediately.
         tmp_link = src_file.with_name(f".{fname}.link.{pid}")
         try:
@@ -447,7 +458,10 @@ else:
 if spec is None:
     sys.exit(1)
 
-old = read_manifest(name, kind)
+try:
+    old = read_manifest(name, kind)
+except (OSError, json.JSONDecodeError, ValueError):
+    sys.exit(1)
 if not isinstance(old, dict):
     sys.exit(1)
 if old.get("spec") != spec:
@@ -738,7 +752,7 @@ if src_dir.resolve() != dst_dir.resolve():
     dst_dir.mkdir(parents=True, exist_ok=True)
     for name in (model_name, meta_name):
         tmp = dst_dir / f".{name}.tmp"
-        shutil.copy2(src_dir / name, tmp)
+        shutil.copyfile(src_dir / name, tmp)
         tmp.replace(dst_dir / name)
     for p in dst_dir.iterdir():
         if p.name not in (model_name, meta_name):
@@ -823,6 +837,9 @@ if [[ -n "$LOCAL_STAGE_DIR" ]]; then
                 fi
                 ln -sfn "$REAL_RAW_PHYS" "${BUILD_BASE_DIR}/raw"
             else
+                if [[ -L "${BUILD_BASE_DIR}/raw" ]]; then
+                    rm -f "${BUILD_BASE_DIR}/raw"
+                fi
                 stage_readonly_tree "${REAL_BASE_DIR}/raw" "${BUILD_BASE_DIR}/raw"
                 stage_readonly_tree "$SHARED_RAW_DIR" "${BUILD_BASE_DIR}/raw"
             fi
@@ -854,7 +871,8 @@ elif [[ -n "$COMPILED_DIR" ]]; then
     log "WARNING: ${ALLOWLISTS_ENV} not found; assuming allowlist env vars are set or deterministic fallback applies."
 fi
 
-if [[ ! -f "${REAL_BASE_DIR}/tokenizer/tokenizer.pkl" && ! -f "${BUILD_BASE_DIR}/tokenizer/tokenizer.pkl" ]]; then
+if [[ ! ( -f "${REAL_BASE_DIR}/tokenizer/tokenizer.pkl" && -f "${REAL_BASE_DIR}/tokenizer/token_bytes.pt" ) \
+      && ! ( -f "${BUILD_BASE_DIR}/tokenizer/tokenizer.pkl" && -f "${BUILD_BASE_DIR}/tokenizer/token_bytes.pt" ) ]]; then
     if [[ "$USING_LOCAL_STAGE" -eq 1 && "$DRY_RUN" -eq 0 ]]; then
         if source_is_up_to_date "$REAL_BASE_DIR" "pretrain" "fineweb" "configs/data/baseline.json"; then
             log "[pretrain:fineweb] already built in ${REAL_BASE_DIR}/data/fineweb; staging read-only for tok_train."
@@ -871,6 +889,9 @@ if [[ ! -f "${REAL_BASE_DIR}/tokenizer/tokenizer.pkl" && ! -f "${BUILD_BASE_DIR}
         NANOCHAT_BASE_DIR="$BUILD_BASE_DIR" run_cmd "$PYTHON_BIN" -m scripts.tok_train --mixture fineweb
     fi
 else
+    if [[ "$USING_LOCAL_STAGE" -eq 1 && "$DRY_RUN" -eq 0 && ! ( -f "${REAL_BASE_DIR}/tokenizer/tokenizer.pkl" && -f "${REAL_BASE_DIR}/tokenizer/token_bytes.pt" ) ]]; then
+        sync_dir_to_base "${BUILD_BASE_DIR}/tokenizer" "${REAL_BASE_DIR}/tokenizer"
+    fi
     log "Tokenizer already present at ${REAL_BASE_DIR}/tokenizer/tokenizer.pkl; skipping tok_train."
 fi
 

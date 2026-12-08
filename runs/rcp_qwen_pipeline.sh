@@ -383,6 +383,7 @@ PY
             --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
             --workers "$WORKERS"
     fi
+    local py_meta_fresh=0
     if [[ -n "$PYTHON_SYNTH_BENCHMARK" ]]; then
         if [[ ! "$PYTHON_SYNTH_BENCHMARK" -ef "${WORK_DIR}/checks/python_synth_check.json" ]]; then
             cp -f "$PYTHON_SYNTH_BENCHMARK" "${WORK_DIR}/checks/python_synth_check.json"
@@ -400,6 +401,9 @@ PY
             --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
             --workers "$WORKERS" \
             "${py_chk_extra[@]+"${py_chk_extra[@]}"}"
+        if [[ -z "$PYTHON_SYNTH_CANDIDATES_JSONL" ]]; then
+            py_meta_fresh=1
+        fi
     fi
 
     # 4. Emit all production queues into strictly isolated per-arm directories
@@ -481,7 +485,7 @@ PY
             --python-synth-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl" \
             --enable-thinking true
     elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
-        if [[ ! -f "${WORK_DIR}/queues/python_synth_metadata.jsonl" ]]; then
+        if [[ "$py_meta_fresh" -ne 1 || ! -s "${WORK_DIR}/queues/python_synth_metadata.jsonl" ]]; then
             log "Auto-extracting Lane 2 Python-Synth candidates & emitting python_synth_think_false/ (--workers ${WORKERS})..."
             "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-queues \
                 --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" \

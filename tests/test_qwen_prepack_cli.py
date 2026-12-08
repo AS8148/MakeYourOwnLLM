@@ -1432,13 +1432,68 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             q_rows = [json.loads(ln) for ln in (q_out / "python_synth_prod.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual([r["id"] for r in q_rows], ["smol_0", "mag_1"])
 
+            # Validation guards: --out-candidates-jsonl must fail fast when ambiguous or unsupported
+            rc_bad_chk_lane = cli.main([
+                "emit-check", "--lane", "tinygsm",
+                "--out-dir", str(chk_out),
+                "--tinygsm-benchmark", str(tg_bench),
+                "--out-candidates-jsonl", str(root / "should_not_exist_1.jsonl"),
+            ])
+            self.assertEqual(rc_bad_chk_lane, 1)
+            self.assertFalse((root / "should_not_exist_1.jsonl").exists())
+
+            rc_bad_chk_combo = cli.main([
+                "emit-check", "--lane", "python_synth",
+                "--out-dir", str(chk_out),
+                "--python-synth-benchmark", str(py_bench),
+                "--out-candidates-jsonl", str(root / "should_not_exist_2.jsonl"),
+            ])
+            self.assertEqual(rc_bad_chk_combo, 1)
+            self.assertFalse((root / "should_not_exist_2.jsonl").exists())
+
+            rc_bad_q_all = cli.main([
+                "emit-queues", "--lane", "all",
+                "--out-dir", str(root / "all_q"),
+                "--out-candidates-jsonl", str(root / "should_not_exist_3.jsonl"),
+            ])
+            self.assertEqual(rc_bad_q_all, 1)
+            self.assertFalse((root / "should_not_exist_3.jsonl").exists())
+
+            rc_bad_q_combo = cli.main([
+                "emit-queues", "--lane", "python_synth",
+                "--out-dir", str(root / "combo_q"),
+                "--python-synth-candidates-jsonl", str(py_meta),
+                "--out-candidates-jsonl", str(root / "should_not_exist_4.jsonl"),
+            ])
+            self.assertEqual(rc_bad_q_combo, 1)
+            self.assertFalse((root / "should_not_exist_4.jsonl").exists())
+
+            # Atomic writes leave zero .tmp.* leftovers
+            atom_jsonl = root / "atomic_rows.jsonl"
+            cli._write_jsonl_rows(atom_jsonl, [{"a": 1}, {"b": 2}])
+            self.assertEqual(len(list(root.glob(".*.tmp.*"))), 0)
+            self.assertEqual(len(atom_jsonl.read_text(encoding="utf-8").splitlines()), 2)
+
         import os as _os
         import subprocess as _subprocess
+        from tasks.eval_suite import load_suite
+
+        prev_cwd = Path.cwd()
+        try:
+            _os.chdir(tempfile.gettempdir())
+            val_items = load_suite(str(cli._REPO_ROOT / "data" / "val"), families=("code",))
+            self.assertGreater(len(val_items), 0)
+        finally:
+            _os.chdir(prev_cwd)
+        cli_src = (Path(__file__).resolve().parents[1] / "scripts" / "data_audit" / "qwen_prepack_cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("mp.Pool(", cli_src)
+        self.assertNotIn('load_suite("data/val"', cli_src)
 
         rcp_script = Path(__file__).resolve().parents[1] / "runs" / "rcp_qwen_pipeline.sh"
         help_res = _subprocess.run(["bash", str(rcp_script), "--help"], capture_output=True, text=True, check=False)
         self.assertEqual(help_res.returncode, 0, help_res.stderr)
         self.assertIn("--skip-sft-lanes-1-2", help_res.stdout)
+        self.assertIn("py_meta_fresh", rcp_script.read_text(encoding="utf-8"))
 
         bad_env = dict(_os.environ, INCLUDE_SFT_LANES_1_2="2")
         bad_res = _subprocess.run(["bash", str(rcp_script), "phase-a"], env=bad_env, capture_output=True, text=True, check=False)

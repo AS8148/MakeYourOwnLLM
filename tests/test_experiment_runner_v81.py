@@ -619,8 +619,16 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         (stage_td / "task_b" / "manifest.json").write_text('["00000.parquet"]', encoding="utf-8")
         (stage_td / "task_b" / "manifest.json.lock").write_text("", encoding="utf-8")
         (stage_td / "task_b" / "00001.parquet.tmp").write_bytes(b"partial")
+        (stage_td / "task_b" / ".00000.parquet.tmp.99999").write_bytes(b"stale-stage-tmp")
+        (stage_td / "task_b" / ".00000.parquet.link.99999").write_bytes(b"stale-stage-link")
 
         real_td = real_base / "task_data"
+        (real_td / "task_b").mkdir(parents=True, exist_ok=True)
+        (real_td / "task_b" / ".00000.parquet.tmp.88888").write_bytes(b"orphan-pvc-tmp")
+        # Plant orphaned .syncing.<OLD_PID> and .stale.<OLD_PID> dirs from a simulated evicted pod
+        (real_base / "data" / "fineweb_pt15.syncing.42424").mkdir(parents=True, exist_ok=True)
+        (real_base / "data" / "fineweb_pt15.syncing.42424" / "partial.parquet").write_bytes(b"orphan-15gb")
+        (real_base / "data" / "fineweb_pt15.stale.42424").mkdir(parents=True, exist_ok=True)
 
         # 4. Simulate cleanup_stage with symlinked raw -> real_base/raw
         stage_dir = self.root / "ephemeral_stage"
@@ -675,15 +683,31 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         self.assertEqual(res2.returncode, 0, res2.stderr)
         self.assertIn("UPTODATE2=NO", res2.stdout)
 
-        # sync_new_real_files persisted task_b real files (excluding .lock/.tmp), did not duplicate shared symlink task_a,
-        # and replaced staged real files with symlinks to persistent copy!
+        # Corrupt/truncated manifest.json -> source_is_up_to_date MUST return non-zero cleanly with no Python traceback!
+        (real_base / "data" / "fineweb_pt15" / "manifest.json").write_text("{corrupt-json", encoding="utf-8")
+        res3 = subprocess.run(["bash", str(harness2)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res3.returncode, 0, res3.stderr)
+        self.assertIn("UPTODATE2=NO", res3.stdout)
+        self.assertNotIn("Traceback", res3.stderr)
+
+        # sync_new_real_files persisted task_b real files (excluding .lock/.tmp/.tmp.*/.link.*), cleaned stale PVC tmp,
+        # did not duplicate shared symlink task_a, and replaced staged real files with symlinks to persistent copy!
         self.assertFalse((real_td / "task_a" / "00000.parquet").exists())
         self.assertEqual((real_td / "task_b" / "00000.parquet").read_bytes(), b"new-task-b-data")
         self.assertEqual((real_td / "task_b" / "manifest.json").read_text(encoding="utf-8"), '["00000.parquet"]')
         self.assertFalse((real_td / "task_b" / "manifest.json.lock").exists())
         self.assertFalse((real_td / "task_b" / "00001.parquet.tmp").exists())
+        self.assertFalse((real_td / "task_b" / ".00000.parquet.tmp.99999").exists())
+        self.assertFalse((real_td / "task_b" / ".00000.parquet.link.99999").exists())
+        self.assertFalse((real_td / "task_b" / ".00000.parquet.tmp.88888").exists())
         self.assertTrue((stage_td / "task_b" / "00000.parquet").is_symlink())
         self.assertEqual((stage_td / "task_b" / "00000.parquet").resolve(), (real_td / "task_b" / "00000.parquet").resolve())
+
+        # NFSv4 safety: no rsync -t and no shutil.copy2 in runs/experiment.sh
+        script_txt = EXPERIMENT_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("rsync -rl --no-perms --no-owner --no-group --no-times", script_txt)
+        self.assertNotIn("rsync -rlt", script_txt)
+        self.assertNotIn("shutil.copy2(", script_txt)
 
     def test_live_end_to_end_staged_data_only_build_and_resume_skip(self) -> None:
         # Real end-to-end DATA_ONLY=1 test against cached MBPP (when local task_data exists) proving:
@@ -696,6 +720,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         real_base = self.root / "e2e_base"
         (real_base / "tokenizer").mkdir(parents=True)
         (real_base / "tokenizer" / "tokenizer.pkl").write_bytes(b"fake-tok")
+        (real_base / "tokenizer" / "token_bytes.pt").write_bytes(b"fake-bytes")
 
         compiled = self.root / "e2e_compiled"
         compiled.mkdir()
@@ -753,6 +778,32 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         self.assertIn("[sft:final_mbpp] already built and verified", res2.stdout)
         self.assertNotIn("scripts.prepare_data --config", res2.stdout.split("final_mbpp", 1)[1])
         self.assertFalse(stage2.exists())
+
+        # PERSIST_RAW_CACHE=0 MUST unlink a stale stage/raw -> real_base/raw symlink instead of writing into real_base/raw!
+        shared_raw = self.root / "shared_raw_only"
+        (shared_raw / "ds_y").mkdir(parents=True)
+        (shared_raw / "ds_y" / "00000.parquet").write_bytes(b"shared-y")
+        (real_base / "raw").mkdir(parents=True, exist_ok=True)
+        stage3 = self.root / "e2e_stage_3"
+        stage3.mkdir()
+        os.symlink((real_base / "raw").resolve(), stage3 / "raw")
+        env3 = dict(env)
+        env3.update({
+            "LOCAL_STAGE_DIR": str(stage3),
+            "PERSIST_RAW_CACHE": "0",
+            "SHARED_RAW_DIR": str(shared_raw),
+        })
+        res3 = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env3,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res3.returncode, 0, f"STDOUT:\n{res3.stdout}\nSTDERR:\n{res3.stderr}")
+        self.assertFalse((real_base / "raw" / "ds_y").exists())
+        self.assertFalse(stage3.exists())
 
 
 if __name__ == "__main__":
