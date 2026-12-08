@@ -584,9 +584,10 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
             SPECIFIC_UNIT_FACTORS,
         )
 
-        # 1. BLIND_RUBRIC avoids literal `"unit":null` anchoring and enforces ASCII unit notation
+        # 1. BLIND_RUBRIC avoids literal `"unit":null` anchoring, requires explicit units/currency/percent, and enforces ASCII unit notation
         self.assertNotIn('"unit":null', BLIND_RUBRIC)
         self.assertIn('"unit":"<exact requested unit phrase or null>"', BLIND_RUBRIC)
+        self.assertIn("percentage from the question", BLIND_RUBRIC)
         self.assertIn("plain ASCII unit notation", BLIND_RUBRIC)
         self.assertIn("never Unicode superscripts", BLIND_RUBRIC)
 
