@@ -45,6 +45,26 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "FINAL_MIXTURE",
             "FINAL_MIXTURE_START",
             "SFT_MIXTURE",
+            "ASPECT_RATIO",
+            "HEAD_DIM",
+            "N_KV_HEAD",
+            "MLP_TYPE",
+            "DEPTH_READ_GATE",
+            "LAPLACIAN_HEADS",
+            "WEIGHT_DECAY",
+            "WINDOW_PATTERN",
+            "PT_PACKING",
+            "WARMDOWN_RATIO",
+            "FINAL_LR_FRAC",
+            "SFT_INIT_LR_FRAC",
+            "SFT_LOAD_OPTIMIZER",
+            "SFT_WARMUP_RATIO",
+            "SFT_SOURCE",
+            "SFT_PARENT_TAG",
+            "SFT_PARENT_STEP",
+            "SFT_ROSTER",
+            "SFT_ROSTER_SHA256",
+            "KEEP_CKPT_STEPS",
             "PRETRAIN_STEPS",
             "SFT_DEVICE_BATCH",
             "SKIP_RL",
@@ -857,6 +877,179 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         self.assertEqual(res3.returncode, 0, f"STDOUT:\n{res3.stdout}\nSTDERR:\n{res3.stderr}")
         self.assertFalse((real_base / "raw" / "ds_y").exists())
         self.assertFalse(stage3.exists())
+
+    def test_arch_sft_env_knobs_and_packing_overrides(self) -> None:
+        # 1. Architecture, WSD schedule, bos_bestfit packing, and fresh-optimizer low-LR SFT
+        env = self._base_env()
+        env.update({
+            "NPROC": "4",
+            "DEPTH": "16",
+            "ASPECT_RATIO": "40",
+            "HEAD_DIM": "64",
+            "N_KV_HEAD": "2",
+            "MLP_TYPE": "swiglu",
+            "DEPTH_READ_GATE": "1",
+            "LAPLACIAN_HEADS": "0",
+            "WEIGHT_DECAY": "0.457688",
+            "WINDOW_PATTERN": "SSSL",
+            "PT_PACKING": "bos_bestfit",
+            "WARMDOWN_RATIO": "0.25",
+            "FINAL_LR_FRAC": "0.0",
+            "KEEP_CKPT_STEPS": "6000,6500",
+            "SFT_BATCH": "512",
+            "SFT_STEPS": "286",
+            "SFT_INIT_LR_FRAC": "0.2",
+            "SFT_LOAD_OPTIMIZER": "0",
+            "SFT_WARMUP_RATIO": "0.05",
+            "SFT_MIXTURE": "final_gsm8k:8,final_mbpp:8,final_tinygsm_clean:1",
+            "SKIP_RL": "1",
+        })
+        res = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        out = res.stdout
+        stage3 = out.split("=== Stage 3: Pretraining", 1)[1].split("=== Stage 4: SFT", 1)[0]
+        stage4 = out.split("=== Stage 4: SFT", 1)[1].split("=== Stage 5:", 1)[0]
+
+        self.assertNotIn("--lossless-packing", stage3)
+        for flag in (
+            "--depth=16",
+            "--aspect-ratio=40",
+            "--head-dim=64",
+            "--n-kv-head=2",
+            "--mlp-type=swiglu",
+            "--mid-depth-read",
+            "--laplacian-heads=0",
+            "--weight-decay=0.457688",
+            "--window-pattern=SSSL",
+            "--warmdown-ratio=0.25",
+            "--final-lr-frac=0.0",
+            "keep_steps=6000,6500",
+        ):
+            self.assertIn(flag, stage3)
+
+        self.assertNotIn("--require-optimizer-state", stage4)
+        for flag in (
+            "--source=base",
+            "--batch-size=512",
+            "--num-iterations=286",
+            "--load-optimizer=0",
+            "--init-lr-frac=0.2",
+            "--warmup-ratio=0.05",
+            "--mixture=final_gsm8k:8,final_mbpp:8,final_tinygsm_clean:1",
+        ):
+            self.assertIn(flag, stage4.replace("\\,", ","))
+
+        # 2. Stage-2 SFT polish (--source=sft) with explicit parent tag/step and without step
+        env_s2 = self._base_env()
+        env_s2.update({
+            "SKIP_PRETRAIN": "1",
+            "SKIP_RL": "1",
+            "TAG": "d12_polish_s42",
+            "SFT_SOURCE": "sft",
+            "SFT_PARENT_TAG": "d12_stage1_s42",
+            "SFT_PARENT_STEP": "286",
+            "SFT_STEPS": "48",
+            "SFT_BATCH": "512",
+            "SFT_INIT_LR_FRAC": "0.1",
+            "SFT_LOAD_OPTIMIZER": "0",
+            "SFT_WARMUP_RATIO": "0.05",
+        })
+        res_s2 = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_s2,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_s2.returncode, 0, f"STDOUT:\n{res_s2.stdout}\nSTDERR:\n{res_s2.stderr}")
+        s4_s2 = res_s2.stdout.split("=== Stage 4: SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        self.assertIn("--source=sft", s4_s2)
+        self.assertIn("--model-tag=d12_stage1_s42", s4_s2)
+        self.assertIn("--model-step=286", s4_s2)
+        self.assertIn("--output-tag=d12_polish_s42", s4_s2)
+
+        env_s2_nostep = dict(env_s2)
+        env_s2_nostep.pop("SFT_PARENT_STEP")
+        res_s2_ns = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_s2_nostep,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_s2_ns.returncode, 0, res_s2_ns.stderr)
+        s4_ns = res_s2_ns.stdout.split("=== Stage 4: SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        self.assertIn("--source=sft", s4_ns)
+        self.assertNotIn("--model-step=", s4_ns)
+
+    def test_invalid_arch_sft_knobs_rejected(self) -> None:
+        bad_cases = [
+            ({"PT_PACKING": "greedy"}, "PT_PACKING"),
+            ({"MLP_TYPE": "gelu"}, "MLP_TYPE"),
+            ({"HEAD_DIM": "63"}, "HEAD_DIM"),
+            ({"WINDOW_PATTERN": "XYZ"}, "WINDOW_PATTERN"),
+            ({"SFT_SOURCE": "rl"}, "SFT_SOURCE"),
+            ({"SFT_INIT_LR_FRAC": "0"}, "SFT_INIT_LR_FRAC"),
+            ({"SFT_WARMUP_RATIO": "1.5"}, "SFT_WARMUP_RATIO"),
+            ({"WEIGHT_DECAY": "-0.1"}, "WEIGHT_DECAY"),
+            ({"KEEP_CKPT_STEPS": "6000,bad"}, "KEEP_CKPT_STEPS"),
+            ({"SFT_ROSTER": "foo.json"}, "SFT_ROSTER"),
+        ]
+        for overrides, token in bad_cases:
+            env = self._base_env()
+            env.update(overrides)
+            res = subprocess.run(
+                ["bash", str(EXPERIMENT_SCRIPT)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 2, f"Expected rc=2 for {overrides}, got {res.returncode}")
+            self.assertIn(token, res.stderr, f"Expected {token} in stderr for {overrides}: {res.stderr}")
+
+    def test_prune_base_checkpoints_preserves_keep_ckpt_steps(self) -> None:
+        base_ckpt = self.root / "keep_steps_ckpts"
+        base_ckpt.mkdir()
+        for step in (500, 5500, 6000, 6500, 7000, 7146):
+            (base_ckpt / f"meta_{step:06d}.json").write_text(json.dumps({"step": step, "world_size": 2}), encoding="utf-8")
+            _write_fake_pt(base_ckpt / f"model_{step:06d}.pt")
+            for r in range(2):
+                _write_fake_pt(base_ckpt / f"optim_{step:06d}_rank{r}.pt")
+
+        helper_src = self._extract_shell_functions()
+        harness = self.root / "keep_steps_harness.sh"
+        harness.write_text(
+            helper_src
+            + '\nDRY_RUN=0\n'
+            + f'prune_base_checkpoints "{base_ckpt}" 2 7146 "6000,6500"\n',
+            encoding="utf-8",
+        )
+        env = self._base_env()
+        env["DRY_RUN"] = "0"
+        res = subprocess.run(["bash", str(harness)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+        # 500 and 5500 pruned; 6000 & 6500 preserved by KEEP_CKPT_STEPS; 7000 & 7146 preserved by keep_last=2 + final!
+        for deleted in (500, 5500):
+            self.assertFalse((base_ckpt / f"model_{deleted:06d}.pt").exists())
+            self.assertFalse((base_ckpt / f"meta_{deleted:06d}.json").exists())
+            self.assertFalse((base_ckpt / f"optim_{deleted:06d}_rank0.pt").exists())
+        for kept in (6000, 6500, 7000, 7146):
+            self.assertTrue((base_ckpt / f"model_{kept:06d}.pt").exists())
+            self.assertTrue((base_ckpt / f"meta_{kept:06d}.json").exists())
+            self.assertTrue((base_ckpt / f"optim_{kept:06d}_rank0.pt").exists())
+            self.assertTrue((base_ckpt / f"optim_{kept:06d}_rank1.pt").exists())
 
 
 if __name__ == "__main__":

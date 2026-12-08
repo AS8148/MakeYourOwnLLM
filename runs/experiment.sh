@@ -35,15 +35,35 @@ esac
 
 SEED="${SEED:-42}"
 DEPTH="${DEPTH:-12}"
+ASPECT_RATIO="${ASPECT_RATIO:-}"
+HEAD_DIM="${HEAD_DIM:-}"
+N_KV_HEAD="${N_KV_HEAD:-}"
+MLP_TYPE="${MLP_TYPE:-}"
+DEPTH_READ_GATE="${DEPTH_READ_GATE:-0}"
+LAPLACIAN_HEADS="${LAPLACIAN_HEADS:-}"
+WEIGHT_DECAY="${WEIGHT_DECAY:-}"
+WINDOW_PATTERN="${WINDOW_PATTERN:-}"
+PT_PACKING="${PT_PACKING:-lossless}"
+WARMDOWN_RATIO="${WARMDOWN_RATIO:-}"
+FINAL_LR_FRAC="${FINAL_LR_FRAC:-}"
 PT_BATCH="${PT_BATCH:-512}"
 PT_DEVICE_BATCH="${PT_DEVICE_BATCH:-32}"
 SFT_BATCH="${SFT_BATCH:-128}"
+SFT_INIT_LR_FRAC="${SFT_INIT_LR_FRAC:-0.8}"
+SFT_LOAD_OPTIMIZER="${SFT_LOAD_OPTIMIZER:-1}"
+SFT_WARMUP_RATIO="${SFT_WARMUP_RATIO:-0.0}"
+SFT_SOURCE="${SFT_SOURCE:-base}"
+SFT_PARENT_TAG="${SFT_PARENT_TAG:-}"
+SFT_PARENT_STEP="${SFT_PARENT_STEP:-}"
+SFT_ROSTER="${SFT_ROSTER:-}"
+SFT_ROSTER_SHA256="${SFT_ROSTER_SHA256:-}"
 RL_MATH_TOKENS="${RL_MATH_TOKENS:-10000000}"
 RL_CODE_TOKENS="${RL_CODE_TOKENS:-10000000}"
 SKIP_RL="${SKIP_RL:-0}"
 SFT_STEPS="${SFT_STEPS:-192}"
 PRETRAIN_SAVE_EVERY="${PRETRAIN_SAVE_EVERY:-500}"
 KEEP_LAST_CKPTS="${KEEP_LAST_CKPTS:-2}"
+KEEP_CKPT_STEPS="${KEEP_CKPT_STEPS:-}"
 PRETRAIN_RESUME_FROM_STEP="${PRETRAIN_RESUME_FROM_STEP:-auto}"
 PT_MIXTURE="${PT_MIXTURE:-configs/mixtures/final_pt.json}"
 FINAL_MIXTURE="${FINAL_MIXTURE:-}"
@@ -119,6 +139,57 @@ require_nonneg_int "RL_CODE_TOKENS" "$RL_CODE_TOKENS"
 require_pos_int "SFT_STEPS" "$SFT_STEPS"
 require_int "PRETRAIN_SAVE_EVERY" "$PRETRAIN_SAVE_EVERY"
 require_nonneg_int "KEEP_LAST_CKPTS" "$KEEP_LAST_CKPTS"
+require_flag "DEPTH_READ_GATE" "$DEPTH_READ_GATE"
+require_flag "SFT_LOAD_OPTIMIZER" "$SFT_LOAD_OPTIMIZER"
+if [[ -n "$ASPECT_RATIO" ]]; then
+    require_pos_int "ASPECT_RATIO" "$ASPECT_RATIO"
+fi
+if [[ -n "$HEAD_DIM" ]]; then
+    require_pos_int "HEAD_DIM" "$HEAD_DIM"
+    if (( HEAD_DIM % 2 != 0 )); then
+        echo "ERROR: HEAD_DIM must be an even positive integer (got '${HEAD_DIM}')." >&2
+        exit 2
+    fi
+fi
+if [[ -n "$N_KV_HEAD" ]]; then
+    require_pos_int "N_KV_HEAD" "$N_KV_HEAD"
+fi
+if [[ -n "$MLP_TYPE" ]]; then
+    case "$MLP_TYPE" in
+        relu2|swiglu) ;;
+        *) echo "ERROR: MLP_TYPE must be relu2 or swiglu (got '${MLP_TYPE}')." >&2; exit 2 ;;
+    esac
+fi
+if [[ -n "$LAPLACIAN_HEADS" ]]; then
+    require_nonneg_int "LAPLACIAN_HEADS" "$LAPLACIAN_HEADS"
+fi
+if [[ -n "$WINDOW_PATTERN" ]]; then
+    if [[ ! "$WINDOW_PATTERN" =~ ^[SLsl]+$ ]]; then
+        echo "ERROR: WINDOW_PATTERN must contain only S/L characters (got '${WINDOW_PATTERN}')." >&2
+        exit 2
+    fi
+fi
+case "$PT_PACKING" in
+    lossless|bos_bestfit) ;;
+    *) echo "ERROR: PT_PACKING must be lossless or bos_bestfit (got '${PT_PACKING}')." >&2; exit 2 ;;
+esac
+case "$SFT_SOURCE" in
+    base|sft) ;;
+    *) echo "ERROR: SFT_SOURCE must be base or sft (got '${SFT_SOURCE}')." >&2; exit 2 ;;
+esac
+if [[ -n "$SFT_PARENT_STEP" ]]; then
+    require_pos_int "SFT_PARENT_STEP" "$SFT_PARENT_STEP"
+fi
+if [[ ( -n "$SFT_ROSTER" && -z "$SFT_ROSTER_SHA256" ) || ( -z "$SFT_ROSTER" && -n "$SFT_ROSTER_SHA256" ) ]]; then
+    echo "ERROR: SFT_ROSTER and SFT_ROSTER_SHA256 must either both be set or both be unset." >&2
+    exit 2
+fi
+if [[ -n "$KEEP_CKPT_STEPS" ]]; then
+    if [[ ! "$KEEP_CKPT_STEPS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+        echo "ERROR: KEEP_CKPT_STEPS must be comma-separated non-negative integers (got '${KEEP_CKPT_STEPS}')." >&2
+        exit 2
+    fi
+fi
 require_flag "SKIP_RL" "$SKIP_RL"
 require_flag "DATA_ONLY" "$DATA_ONLY"
 require_flag "SKIP_PRETRAIN" "$SKIP_PRETRAIN"
@@ -201,6 +272,33 @@ if not math.isfinite(v) or not (0.0 < v < 1.0):
     raise SystemExit(f"ERROR: FINAL_MIXTURE_START must be a float in (0, 1) (got {sys.argv[1]!r})")
 PY
 fi
+
+"$PYTHON_BIN" - "$WEIGHT_DECAY" "$WARMDOWN_RATIO" "$FINAL_LR_FRAC" "$SFT_INIT_LR_FRAC" "$SFT_WARMUP_RATIO" <<'PY' || exit 2
+import math, sys
+
+checks = [
+    ("WEIGHT_DECAY", sys.argv[1], 0.0, None, False, True),
+    ("WARMDOWN_RATIO", sys.argv[2], 0.0, 1.0, False, True),
+    ("FINAL_LR_FRAC", sys.argv[3], 0.0, 1.0, False, True),
+    ("SFT_INIT_LR_FRAC", sys.argv[4], 0.0, None, True, False),
+    ("SFT_WARMUP_RATIO", sys.argv[5], 0.0, 1.0, False, False),
+]
+for name, raw, lo, hi, strict_lo, optional in checks:
+    if optional and raw == "":
+        continue
+    try:
+        v = float(raw)
+    except ValueError:
+        raise SystemExit(f"ERROR: {name} must be a finite float (got {raw!r})")
+    if not math.isfinite(v):
+        raise SystemExit(f"ERROR: {name} must be finite (got {raw!r})")
+    if strict_lo and not (v > lo):
+        raise SystemExit(f"ERROR: {name} must be > {lo} (got {raw!r})")
+    if not strict_lo and v < lo:
+        raise SystemExit(f"ERROR: {name} must be >= {lo} (got {raw!r})")
+    if hi is not None and v > hi:
+        raise SystemExit(f"ERROR: {name} must be <= {hi} (got {raw!r})")
+PY
 
 TORCHRUN_BIN="$(dirname "$PYTHON_BIN")/torchrun"
 if [[ ! -x "$TORCHRUN_BIN" ]]; then
@@ -601,11 +699,12 @@ prune_base_checkpoints() {
     local ckpt_dir="$1"
     local keep_last="$2"
     local final_step="$3"
+    local keep_steps="${4:-}"
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        log "[DRY_RUN] prune intermediate base checkpoints in ${ckpt_dir} (keep_last=${keep_last}, preserve final=${final_step} with optimizer)"
+        log "[DRY_RUN] prune intermediate base checkpoints in ${ckpt_dir} (keep_last=${keep_last}, preserve final=${final_step}, keep_steps=${keep_steps:-none} with optimizer)"
         return 0
     fi
-    "$PYTHON_BIN" - "$ckpt_dir" "$keep_last" "$final_step" <<'PY'
+    "$PYTHON_BIN" - "$ckpt_dir" "$keep_last" "$final_step" "$keep_steps" <<'PY'
 import re
 import sys
 from pathlib import Path
@@ -613,6 +712,7 @@ from pathlib import Path
 ckpt_dir = Path(sys.argv[1])
 keep_last = int(sys.argv[2])
 final_step = int(sys.argv[3])
+keep_steps_raw = sys.argv[4] if len(sys.argv) > 4 else ""
 if not ckpt_dir.is_dir():
     sys.exit(0)
 
@@ -625,6 +725,10 @@ for p in ckpt_dir.iterdir():
 ordered = sorted(steps, reverse=True)
 keep = set(ordered[:keep_last])
 keep.add(final_step)
+for tok in keep_steps_raw.split(","):
+    tok = tok.strip()
+    if tok:
+        keep.add(int(tok))
 
 for p in ckpt_dir.iterdir():
     m = re.match(r"^(?:meta|model|optim)_(\d+)(?:_rank\d+)?\.(?:json|pt)$", p.name)
@@ -1039,10 +1143,42 @@ else
             "--device-batch-size=${PT_DEVICE_BATCH}"
             "--seed=${SEED}"
             "--data-seed=${SEED}"
-            "--lossless-packing"
             "--save-every=${PRETRAIN_SAVE_EVERY}"
             "--run=${WANDB_RUN}"
         )
+        if [[ "$PT_PACKING" == "lossless" ]]; then
+            PT_ARGS+=("--lossless-packing")
+        fi
+        if [[ -n "$ASPECT_RATIO" ]]; then
+            PT_ARGS+=("--aspect-ratio=${ASPECT_RATIO}")
+        fi
+        if [[ -n "$HEAD_DIM" ]]; then
+            PT_ARGS+=("--head-dim=${HEAD_DIM}")
+        fi
+        if [[ -n "$N_KV_HEAD" ]]; then
+            PT_ARGS+=("--n-kv-head=${N_KV_HEAD}")
+        fi
+        if [[ -n "$MLP_TYPE" ]]; then
+            PT_ARGS+=("--mlp-type=${MLP_TYPE}")
+        fi
+        if [[ "$DEPTH_READ_GATE" -eq 1 ]]; then
+            PT_ARGS+=("--mid-depth-read")
+        fi
+        if [[ -n "$LAPLACIAN_HEADS" ]]; then
+            PT_ARGS+=("--laplacian-heads=${LAPLACIAN_HEADS}")
+        fi
+        if [[ -n "$WEIGHT_DECAY" ]]; then
+            PT_ARGS+=("--weight-decay=${WEIGHT_DECAY}")
+        fi
+        if [[ -n "$WINDOW_PATTERN" ]]; then
+            PT_ARGS+=("--window-pattern=${WINDOW_PATTERN}")
+        fi
+        if [[ -n "$WARMDOWN_RATIO" ]]; then
+            PT_ARGS+=("--warmdown-ratio=${WARMDOWN_RATIO}")
+        fi
+        if [[ -n "$FINAL_LR_FRAC" ]]; then
+            PT_ARGS+=("--final-lr-frac=${FINAL_LR_FRAC}")
+        fi
         if [[ -n "$FINAL_MIXTURE" ]]; then
             PT_ARGS+=("--final-mixture=${FINAL_MIXTURE}")
         fi
@@ -1054,7 +1190,7 @@ else
             PT_ARGS+=("--resume-from-step=${RESOLVED_RESUME_STEP}")
         fi
         run_train_module scripts.base_train "${PT_ARGS[@]}"
-        prune_base_checkpoints "$BASE_CKPT_DIR" "$KEEP_LAST_CKPTS" "$PRETRAIN_STEPS"
+        prune_base_checkpoints "$BASE_CKPT_DIR" "$KEEP_LAST_CKPTS" "$PRETRAIN_STEPS" "$KEEP_CKPT_STEPS"
     fi
 fi
 
@@ -1065,8 +1201,9 @@ SFT_CKPT_DIR="${NANOCHAT_BASE_DIR}/chatsft_checkpoints/${TAG}"
 if [[ "$SKIP_SFT" -eq 1 ]]; then
     log "=== Stage 4: SFT skipped (SKIP_SFT=1) ==="
 else
-    log "=== Stage 4: SFT (TAG=${TAG}, steps=${SFT_STEPS}, batch=${SFT_BATCH}, device_batch=${SFT_DEVICE_BATCH}) ==="
-    if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT_CKPT_DIR" "$SFT_STEPS"; then
+    SFT_MODEL_TAG="${SFT_PARENT_TAG:-$TAG}"
+    log "=== Stage 4: SFT (source=${SFT_SOURCE}, parent=${SFT_MODEL_TAG}, TAG=${TAG}, steps=${SFT_STEPS}, batch=${SFT_BATCH}, device_batch=${SFT_DEVICE_BATCH}, init_lr_frac=${SFT_INIT_LR_FRAC}, load_opt=${SFT_LOAD_OPTIMIZER}) ==="
+    if [[ "$DRY_RUN" -eq 0 && ( "$SFT_SOURCE" != "sft" || "$SFT_MODEL_TAG" != "$TAG" ) ]] && is_valid_sft_ckpt "$SFT_CKPT_DIR" "$SFT_STEPS"; then
         log "Valid terminal SFT checkpoint at step ${SFT_STEPS} found in ${SFT_CKPT_DIR}; skipping SFT."
     else
         if [[ -n "$SFT_MIXTURE" ]]; then
@@ -1076,8 +1213,8 @@ else
         fi
         log "Resolved SFT mixture: ${RESOLVED_SFT_MIXTURE}"
         SFT_ARGS=(
-            "--model-tag=${TAG}"
-            "--model-step=${PRETRAIN_STEPS}"
+            "--source=${SFT_SOURCE}"
+            "--model-tag=${SFT_MODEL_TAG}"
             "--output-tag=${TAG}"
             "--mixture=${RESOLVED_SFT_MIXTURE}"
             "--data-seed=${SEED}"
@@ -1085,12 +1222,24 @@ else
             "--device-batch-size=${SFT_DEVICE_BATCH}"
             "--num-iterations=${SFT_STEPS}"
             "--require-exact-steps"
-            "--load-optimizer=1"
-            "--require-optimizer-state"
+            "--load-optimizer=${SFT_LOAD_OPTIMIZER}"
+            "--init-lr-frac=${SFT_INIT_LR_FRAC}"
+            "--warmup-ratio=${SFT_WARMUP_RATIO}"
             "--val-every=-1"
             "--save-every=48"
             "--run=${WANDB_RUN}"
         )
+        if [[ "$SFT_SOURCE" == "base" ]]; then
+            SFT_ARGS+=("--model-step=${SFT_PARENT_STEP:-$PRETRAIN_STEPS}")
+        elif [[ -n "$SFT_PARENT_STEP" ]]; then
+            SFT_ARGS+=("--model-step=${SFT_PARENT_STEP}")
+        fi
+        if [[ "$SFT_LOAD_OPTIMIZER" -eq 1 ]]; then
+            SFT_ARGS+=("--require-optimizer-state")
+        fi
+        if [[ -n "$SFT_ROSTER" ]]; then
+            SFT_ARGS+=("--sft-roster=${SFT_ROSTER}" "--sft-roster-sha256=${SFT_ROSTER_SHA256}")
+        fi
         run_train_module scripts.chat_sft "${SFT_ARGS[@]}"
     fi
 fi
