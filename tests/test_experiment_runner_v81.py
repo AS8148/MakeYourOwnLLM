@@ -991,6 +991,28 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         self.assertIn("--source=sft", s4_ns)
         self.assertNotIn("--model-step=", s4_ns)
 
+        # 3. Explicit SFT_ROSTER + SFT_ROSTER_SHA256 forwarding
+        env_roster = self._base_env()
+        roster_sha = "a" * 64
+        env_roster.update({
+            "SKIP_PRETRAIN": "1",
+            "SKIP_RL": "1",
+            "SFT_ROSTER": "configs/sft/example_roster.json",
+            "SFT_ROSTER_SHA256": roster_sha,
+        })
+        res_roster = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_roster,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_roster.returncode, 0, f"STDOUT:\n{res_roster.stdout}\nSTDERR:\n{res_roster.stderr}")
+        s4_r = res_roster.stdout.split("=== Stage 4: SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        self.assertIn("--sft-roster=configs/sft/example_roster.json", s4_r)
+        self.assertIn(f"--sft-roster-sha256={roster_sha}", s4_r)
+
     def test_invalid_arch_sft_knobs_rejected(self) -> None:
         bad_cases = [
             ({"PT_PACKING": "greedy"}, "PT_PACKING"),
@@ -998,6 +1020,8 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             ({"HEAD_DIM": "63"}, "HEAD_DIM"),
             ({"WINDOW_PATTERN": "XYZ"}, "WINDOW_PATTERN"),
             ({"SFT_SOURCE": "rl"}, "SFT_SOURCE"),
+            ({"SFT_SOURCE": "sft"}, "SFT_PARENT_TAG"),
+            ({"SFT_SOURCE": "sft", "TAG": "same_tag", "SFT_PARENT_TAG": "same_tag"}, "SFT_PARENT_TAG"),
             ({"SFT_INIT_LR_FRAC": "0"}, "SFT_INIT_LR_FRAC"),
             ({"SFT_WARMUP_RATIO": "1.5"}, "SFT_WARMUP_RATIO"),
             ({"WEIGHT_DECAY": "-0.1"}, "WEIGHT_DECAY"),

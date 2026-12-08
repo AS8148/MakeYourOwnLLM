@@ -194,6 +194,12 @@ require_flag "SKIP_RL" "$SKIP_RL"
 require_flag "DATA_ONLY" "$DATA_ONLY"
 require_flag "SKIP_PRETRAIN" "$SKIP_PRETRAIN"
 require_flag "SKIP_SFT" "$SKIP_SFT"
+if [[ "$DATA_ONLY" -eq 0 && "$SKIP_SFT" -eq 0 && "$SFT_SOURCE" == "sft" ]]; then
+    if [[ -z "$SFT_PARENT_TAG" || "$SFT_PARENT_TAG" == "$TAG" ]]; then
+        echo "ERROR: SFT_SOURCE=sft requires SFT_PARENT_TAG to be set and distinct from TAG ('${TAG}') so Stage-2 checkpoints cannot be shadowed by higher-step Stage-1 checkpoints." >&2
+        exit 2
+    fi
+fi
 require_flag "SKIP_EVAL" "$SKIP_EVAL"
 require_flag "SKIP_SUBMISSION" "$SKIP_SUBMISSION"
 require_flag "DRY_RUN" "$DRY_RUN"
@@ -1203,7 +1209,7 @@ if [[ "$SKIP_SFT" -eq 1 ]]; then
 else
     SFT_MODEL_TAG="${SFT_PARENT_TAG:-$TAG}"
     log "=== Stage 4: SFT (source=${SFT_SOURCE}, parent=${SFT_MODEL_TAG}, TAG=${TAG}, steps=${SFT_STEPS}, batch=${SFT_BATCH}, device_batch=${SFT_DEVICE_BATCH}, init_lr_frac=${SFT_INIT_LR_FRAC}, load_opt=${SFT_LOAD_OPTIMIZER}) ==="
-    if [[ "$DRY_RUN" -eq 0 && ( "$SFT_SOURCE" != "sft" || "$SFT_MODEL_TAG" != "$TAG" ) ]] && is_valid_sft_ckpt "$SFT_CKPT_DIR" "$SFT_STEPS"; then
+    if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT_CKPT_DIR" "$SFT_STEPS"; then
         log "Valid terminal SFT checkpoint at step ${SFT_STEPS} found in ${SFT_CKPT_DIR}; skipping SFT."
     else
         if [[ -n "$SFT_MIXTURE" ]]; then
