@@ -4,10 +4,12 @@
 # scratch.
 #
 #   data (configs/data/math_code.json) + the fixed RL problems  ->  tokenizer (fixed)
-#   ->  pretrain d12 on fineweb 0.5 / finemath 0.3 / codeparrot_parsable 0.2
+#   ->  pretrain d12 on fineweb 0.2 / finemath 0.6 / codeparrot_parsable 0.2
 #       (6,285 steps, 85% of the budget)
-#   ->  SFT on GSM8K x16 + MBPP x8 + 13.4% of TinyGSM (one pass)
+#   ->  SFT on GSM8K x128 + MBPP x8 + TinyGSM, at 0.2 of pretraining's learning rates
+#       (one pass, about 8% of the budget)
 #   ->  evaluation on the validation suite + run record  ->  submission
+# No RL stage: about 93% of the budget in all (scripts/plan_budget.py, README §9).
 #
 # Run it from the root of the repository:
 #   bash runs/experiment.sh                                          # 1 GPU
@@ -68,8 +70,8 @@ if [ -n "$DATA_ONLY" ]; then
 fi
 
 # -----------------------------------------------------------------------------
-# Pretraining: context 1024, the course's example mixture on our sources. Long documents are
-# cropped as in the starter (--long-documents crop, the default)
+# Pretraining: context 1024, the math-heavy mixture chosen by the mixture regression (README §9).
+# Long documents are cropped as in the starter (--long-documents crop, the default)
 if [ -z "$SKIP_PRETRAIN" ]; then
 $LAUNCH scripts.base_train $SEP \
     --depth=$DEPTH --max-seq-len=1024 --window-pattern=L \
@@ -82,12 +84,16 @@ $LAUNCH scripts.base_train $SEP \
 fi
 
 # -----------------------------------------------------------------------------
-# SFT, one pass, about 42M tokens like the baseline's SFT: half in the math format (GSM8K with
-# calculator calls, 16 epochs), half in the code format (13.4% of TinyGSM's solution() programs,
-# MBPP 8 times). --val-every=0 scores 400 validation problems once, at the end, for the log only
+# SFT, one pass over the mixture: TinyGSM's solution() programs and MBPP 8 times in the code
+# format; GSM8K with calculator calls 128 times, about half of the tokens, because the many
+# TinyGSM programs pull `arithmetic` down unless GSM8K grows with them (README §9).
+# The learning rates start at 0.2 of pretraining's (default 0.8): the score rose at every lower
+# level down to 0.2, mostly on `arithmetic`, and fell below it (README §9).
+# --val-every=0 scores 400 validation problems once, at the end, for the log only
 $LAUNCH scripts.chat_sft $SEP \
     --model-tag=$TAG \
-    --mixture="gsm8k_train:16,mbpp_train:8,tinygsm_train:0.134" \
+    --mixture="gsm8k_train:128,mbpp_train:8,tinygsm_train:1" \
+    --init-lr-frac=0.2 \
     --device-batch-size=32 \
     --val-every=0 --save-every=25 \
     --seed=$SEED \

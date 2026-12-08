@@ -974,10 +974,14 @@ Checklist:
 [`runs/experiment.sh`](runs/experiment.sh) rebuilds our model from scratch, from the repository root: the data
 of [`configs/data/math_code.json`](configs/data/math_code.json) and the fixed RL problems, the tokenizer,
 pretraining of a d12 for 6,285 steps (85% of the budget) on the mixture
-[`configs/mixtures/math_code.json`](configs/mixtures/math_code.json) (`fineweb` 0.5, `finemath` 0.3,
-`codeparrot_parsable` 0.2: the course's example weights on our sources), one pass of SFT on
-`gsm8k_train:16,mbpp_train:8,tinygsm_train:0.134` (about 42M tokens, like the baseline's SFT), the
-evaluation on the validation suite, the run record (§5.7) and the submission.
+[`configs/mixtures/math_code.json`](configs/mixtures/math_code.json) (`fineweb` 0.2, `finemath` 0.6,
+`codeparrot_parsable` 0.2), one pass of SFT (622 steps, 8.41% of the budget) on the mixture
+`gsm8k_train:128,mbpp_train:8,tinygsm_train:1`
+with the learning rates at 0.2 of pretraining's (`--init-lr-frac=0.2`, default 0.8), the evaluation
+on the validation suite, the run record (§5.7) and the submission. There is no RL stage: the plan
+totals 93.41% of the budget
+(`python -m scripts.plan_budget --depth 12 --pretrain-tokens 3295150080 --sft-steps 622`, i.e.
+6,285 pretraining steps of 512 × 1024 tokens).
 
 ```bash
 NPROC=4 bash runs/experiment.sh                                  # the recipe, on 4 GPUs
@@ -1013,10 +1017,40 @@ Its environment variables (the defaults are the recipe):
   has finished. SFT is short and is simply rerun.
 - Long documents are cropped (`--long-documents crop`, the starter's packing).
 
-**Why.** This is the initial recipe, the reference for our data experiments: the course's untuned example
-mixture, and an SFT of the baseline's size whose tokens are half in the math format and half in the code
-format, because each family is half of the score. Pretraining takes 85% of the budget at d12 and leaves room
-for SFT and RL arms.
+**Why.** Each family is half of the score, so about half of the SFT tokens are in each format (the
+math format is about 48% of them). The SFT data and the mixture were screened at d12 with 2,520
+pretraining steps (a third of the budget), where `metamathqa` lowered the score and `magicoder`
+and the filtered aliases of GSM8K and TinyGSM (§5.1) did not raise it beyond the noise; then every
+choice was checked on d12 bases pretrained for 6,285 steps. Scores are on the selection half of the
+validation suite (§5.7), mean ± sample std over 15 runs (5 pretrained bases × 3 SFT seeds) unless
+stated; a difference is the mean of the 5 per-base differences, with its standard error:
+
+- **SFT data** (learning rate 0.8): 32.08 ± 2.24, against 23.95 ± 3.14 for the initial
+  `gsm8k_train:16,mbpp_train:8,tinygsm_train:0.134`, about the size of the baseline's SFT (+8.13,
+  standard error 1.01, ahead on every base). `gsm8k_train:64` and `:256` are not better.
+- **SFT learning rate**: `--init-lr-frac=0.2` scores 36.09 ± 2.65 against 32.08 ± 2.24 at the
+  default 0.8 (+4.00, standard error 1.11, ahead on every base); `arithmetic` rises from 31.4% to
+  50.7%, `python_math` falls from 76.5% to 72.4%. The score rises at every level from 0.8 down to
+  0.2 and falls below it: 34.47 ± 2.52 at 0.15 (inside the noise), 31.79 ± 2.67 at 0.1 and
+  28.53 ± 2.44 at 0.05 (behind on every base).
+- **Pretraining mixture**: a regression over 16 mixtures × 3 seeds at a third of the budget
+  (`scripts/fit_mixture_regression.py`, on the dev loss of `scripts/evaluate_dev_loss.py`, §5.7) put
+  0.2/0.6/0.2 first on both the dev loss and the score. With this SFT at full budget it scores
+  36.09 ± 2.65 against 29.25 ± 1.97 for the course's example weights 0.5/0.3/0.2 (+6.83, standard
+  error 1.08, ahead on every base); with 2,520 pretraining steps the gain is +1.51, inside the
+  noise.
+- **Pretraining length**: with this SFT, 6,285 steps against 2,520 score 36.09 ± 2.65 against
+  31.58 ± 4.17 (+4.50, standard error 1.58, ahead on every base), mostly on `arithmetic`; with the
+  SFT at 0.8 the gain was +1.00, inside the noise, and with 0.5/0.3/0.2 the length gives nothing
+  (−0.81). The three choices pay together: on bases of 2,520 steps the SFT learning rate 0.2 gains
+  only +0.50 over 0.8.
+- **Size**: at the same total compute, d10 scores 31.05 ± 5.08 (−5.04, standard error 1.97, behind
+  on 4 bases of 5) and d14 34.44 ± 3.19 (−1.65, standard error 1.53, inside the noise), against
+  36.09 ± 2.65 for d12, which stays. The SFT learning rate was chosen at d12.
+- **RL**: the fixed RL stage at 2e6 and 4e6 tokens per family (84 and 167 steps) on the final SFT
+  scored −0.72 and −0.44 (inside the noise, one run per base) and lowered `python_math` by 3 to 4
+  points; at 1e7 per family, on an earlier SFT, it lowered the score by 4 points. The runner has no
+  RL stage.
 
 ---
 
