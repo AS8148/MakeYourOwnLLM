@@ -763,11 +763,10 @@ def keep_finemath_checked_qwen_selected(document: str, record: dict) -> bool:
 
     Falls back automatically to `keep_finemath_checked_clean` iff `CS433_FINEMATH_CHECKED_FALLBACK=1`.
     Otherwise requires `CS433_FINEMATH_CHECKED_ALLOWLIST` + `CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256`.
+    Checks the O(1) allowlist membership before running the deterministic text/BPE classifier for speed.
     """
-    if not keep_finemath_checked_clean(document, record):
-        return False
     if os.environ.get("CS433_FINEMATH_CHECKED_FALLBACK") == "1":
-        return True
+        return keep_finemath_checked_clean(document, record)
     path_str = os.environ.get("CS433_FINEMATH_CHECKED_ALLOWLIST")
     sha_str = os.environ.get("CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256", "")
     if not path_str or not sha_str:
@@ -776,7 +775,9 @@ def keep_finemath_checked_qwen_selected(document: str, record: dict) -> bool:
             "CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256 (or CS433_FINEMATH_CHECKED_FALLBACK=1)"
         )
     from nanochat.datapipe import doc_key
-    return doc_key(document) in _load_pt_allowlist(path_str, sha_str)
+    if doc_key(document) not in _load_pt_allowlist(path_str, sha_str):
+        return False
+    return keep_finemath_checked_clean(document, record)
 
 
 def keep_finemath_complement_qwen_selected(document: str, record: dict) -> bool:
@@ -785,11 +786,10 @@ def keep_finemath_complement_qwen_selected(document: str, record: dict) -> bool:
     Falls back automatically to `keep_finemath_complement_clean` iff `CS433_FINEMATH_COMPLEMENT_FALLBACK=1`.
     Otherwise requires `CS433_FINEMATH_COMPLEMENT_ALLOWLIST_PATH` (or `CS433_FINEMATH_COMPLEMENT_ALLOWLIST`)
     + `CS433_FINEMATH_COMPLEMENT_ALLOWLIST_SHA256`.
+    Checks the O(1) allowlist membership before running the deterministic text/BPE classifier for speed.
     """
-    if not keep_finemath_complement_clean(document, record):
-        return False
     if os.environ.get("CS433_FINEMATH_COMPLEMENT_FALLBACK") == "1":
-        return True
+        return keep_finemath_complement_clean(document, record)
     path_str = os.environ.get("CS433_FINEMATH_COMPLEMENT_ALLOWLIST_PATH") or os.environ.get(
         "CS433_FINEMATH_COMPLEMENT_ALLOWLIST"
     )
@@ -800,7 +800,9 @@ def keep_finemath_complement_qwen_selected(document: str, record: dict) -> bool:
             "CS433_FINEMATH_COMPLEMENT_ALLOWLIST_SHA256 (or CS433_FINEMATH_COMPLEMENT_FALLBACK=1)"
         )
     from nanochat.datapipe import doc_key
-    return doc_key(document) in _load_pt_allowlist(path_str, sha_str)
+    if doc_key(document) not in _load_pt_allowlist(path_str, sha_str):
+        return False
+    return keep_finemath_complement_clean(document, record)
 
 
 def emit_qwen_pt_data_config(

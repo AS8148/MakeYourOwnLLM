@@ -531,6 +531,71 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
                 2 * ap * (b4["combined_prompt_tokens"] + b4["combined_conservative_completion_tokens"]),
             )
 
+    def test_pt_qwen_filters_short_circuit_allowlist_before_clean_classifier(self):
+        from unittest import mock
+        from scripts.data_audit import reviewed_pretrain as rp
+
+        admitted_doc = "Theorem: For every prime p, p >= 2. Proof: By definition, primes exceed 1. Therefore p >= 2."
+        rejected_doc = "Unrelated non-allowlisted document that must never trigger expensive clean classification."
+        admitted_key = doc_key(admitted_doc)
+
+        specs = [
+            (
+                rp.keep_finemath_checked_qwen_selected,
+                "keep_finemath_checked_clean",
+                "CS433_FINEMATH_CHECKED_ALLOWLIST",
+                "CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256",
+                "CS433_FINEMATH_CHECKED_FALLBACK",
+            ),
+            (
+                rp.keep_finemath_complement_qwen_selected,
+                "keep_finemath_complement_clean",
+                "CS433_FINEMATH_COMPLEMENT_ALLOWLIST_PATH",
+                "CS433_FINEMATH_COMPLEMENT_ALLOWLIST_SHA256",
+                "CS433_FINEMATH_COMPLEMENT_FALLBACK",
+            ),
+        ]
+        for fn, clean_attr, path_var, sha_var, fb_var in specs:
+            env_keys = (path_var, "CS433_FINEMATH_COMPLEMENT_ALLOWLIST", sha_var, fb_var)
+            prev = {k: os.environ.get(k) for k in env_keys}
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    ap = Path(tmp) / "allow.json"
+                    meta = write_pt_allowlist(ap, [admitted_key])
+                    for k in env_keys:
+                        os.environ.pop(k, None)
+                    os.environ[path_var] = str(ap)
+                    os.environ[sha_var] = meta["sha256"]
+
+                    with mock.patch.object(rp, clean_attr, return_value=True) as mocked_clean:
+                        # Non-allowlisted doc MUST short-circuit without calling clean classifier
+                        self.assertFalse(fn(rejected_doc, {"text": rejected_doc}))
+                        self.assertEqual(mocked_clean.call_count, 0)
+                        # Allowlisted doc MUST still verify deterministic clean predicate
+                        self.assertTrue(fn(admitted_doc, {"text": admitted_doc}))
+                        self.assertEqual(mocked_clean.call_count, 1)
+
+                    with mock.patch.object(rp, clean_attr, return_value=False) as mocked_clean:
+                        self.assertFalse(fn(admitted_doc, {"text": admitted_doc}))
+                        self.assertEqual(mocked_clean.call_count, 1)
+
+                    # Missing allowlist env vars must fail fast even on non-allowlisted docs
+                    os.environ.pop(path_var, None)
+                    with self.assertRaises(RuntimeError):
+                        fn(rejected_doc, {"text": rejected_doc})
+
+                    # Fallback mode delegates directly to clean classifier
+                    os.environ[fb_var] = "1"
+                    with mock.patch.object(rp, clean_attr, return_value=True) as mocked_clean:
+                        self.assertTrue(fn(rejected_doc, {"text": rejected_doc}))
+                        self.assertEqual(mocked_clean.call_count, 1)
+            finally:
+                for k, v in prev.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()
