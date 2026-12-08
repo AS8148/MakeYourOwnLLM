@@ -58,6 +58,8 @@ SERVER_READY_TIMEOUT="${SERVER_READY_TIMEOUT:-900}"
 LOCAL_CACHE_ROOT="${LOCAL_CACHE_ROOT:-/tmp/qwen4_cache_$(id -u)}"
 SERVE_SCRIPT="${SERVE_SCRIPT:-${REPO_ROOT}/runs/qwen_h100_serve.sh}"
 SFT_THINKING_BUDGET="${SFT_THINKING_BUDGET:-512}"
+TINYGSM_THINKING_BUDGET="${TINYGSM_THINKING_BUDGET:-768}"
+PYTHON_SYNTH_THINKING_BUDGET="${PYTHON_SYNTH_THINKING_BUDGET:-1024}"
 PT_THINKING_BUDGET="${PT_THINKING_BUDGET:-128}"
 PREFER_PT_CAPPED_THINKING="${PREFER_PT_CAPPED_THINKING:-0}"
 THINKING_BUDGET_MODE="${THINKING_BUDGET_MODE:-native}"
@@ -115,7 +117,9 @@ Options:
   --python-synth-benchmark PATH  Optional prebuilt Lane 2 Python-Synth benchmark JSON
   --python-synth-candidates-jsonl PATH Optional pre-extracted Lane 2 Python-Synth candidates JSONL
   --skip-sft-lanes-1-2           Skip auto-emitting Lanes 1 & 2 when prebuilt paths are not supplied
-  --sft-thinking-budget N        SFT think_true reasoning budget K (0 = uncapped, default: 512)
+  --sft-thinking-budget N        Default SFT think_true reasoning budget K (0 = uncapped, default: 512)
+  --tinygsm-thinking-budget N    Lane 1 TinyGSM think_true reasoning budget K (0 = uncapped, default: 768)
+  --python-synth-thinking-budget N Lane 2 Python-Synth think_true reasoning budget K (0 = uncapped, default: 1024)
   --pt-thinking-budget N         PT capped-thinking A/B budget K (0 = skip PT capped arm, default: 128)
   --prefer-pt-capped-thinking    Promote PT capped thinking whenever it passes <=22h without regression
   --thinking-budget-mode MODE    auto|native|vllm-xargs|sglang-custom|off (default: native)
@@ -169,6 +173,8 @@ while [[ $# -gt 0 ]]; do
         --python-synth-candidates-jsonl) PYTHON_SYNTH_CANDIDATES_JSONL="${2:?missing value for --python-synth-candidates-jsonl}"; shift 2 ;;
         --skip-sft-lanes-1-2) INCLUDE_SFT_LANES_1_2=0; shift ;;
         --sft-thinking-budget) SFT_THINKING_BUDGET="${2:?missing value for --sft-thinking-budget}"; shift 2 ;;
+        --tinygsm-thinking-budget) TINYGSM_THINKING_BUDGET="${2:?missing value for --tinygsm-thinking-budget}"; shift 2 ;;
+        --python-synth-thinking-budget) PYTHON_SYNTH_THINKING_BUDGET="${2:?missing value for --python-synth-thinking-budget}"; shift 2 ;;
         --pt-thinking-budget) PT_THINKING_BUDGET="${2:?missing value for --pt-thinking-budget}"; shift 2 ;;
         --prefer-pt-capped-thinking) PREFER_PT_CAPPED_THINKING=1; shift ;;
         --thinking-budget-mode) THINKING_BUDGET_MODE="${2:?missing value for --thinking-budget-mode}"; shift 2 ;;
@@ -186,6 +192,14 @@ HF_HOME="${HF_HOME:-${WORK_DIR}/hf_cache}"
 
 if [[ ! "$SFT_THINKING_BUDGET" =~ ^[0-9]+$ ]] || { [[ "$SFT_THINKING_BUDGET" -gt 0 ]] && [[ "$SFT_THINKING_BUDGET" -lt 16 ]]; }; then
     echo "ERROR: SFT_THINKING_BUDGET must be 0 or an integer >= 16 (got '${SFT_THINKING_BUDGET}')." >&2
+    exit 2
+fi
+if [[ ! "$TINYGSM_THINKING_BUDGET" =~ ^[0-9]+$ ]] || { [[ "$TINYGSM_THINKING_BUDGET" -gt 0 ]] && [[ "$TINYGSM_THINKING_BUDGET" -lt 16 ]]; }; then
+    echo "ERROR: TINYGSM_THINKING_BUDGET must be 0 or an integer >= 16 (got '${TINYGSM_THINKING_BUDGET}')." >&2
+    exit 2
+fi
+if [[ ! "$PYTHON_SYNTH_THINKING_BUDGET" =~ ^[0-9]+$ ]] || { [[ "$PYTHON_SYNTH_THINKING_BUDGET" -gt 0 ]] && [[ "$PYTHON_SYNTH_THINKING_BUDGET" -lt 16 ]]; }; then
+    echo "ERROR: PYTHON_SYNTH_THINKING_BUDGET must be 0 or an integer >= 16 (got '${PYTHON_SYNTH_THINKING_BUDGET}')." >&2
     exit 2
 fi
 if [[ ! "$PT_THINKING_BUDGET" =~ ^[0-9]+$ ]] || { [[ "$PT_THINKING_BUDGET" -gt 0 ]] && [[ "$PT_THINKING_BUDGET" -lt 16 ]]; }; then
@@ -812,6 +826,14 @@ run_phase_b() {
     if [[ "$resolved_budget_mode" != "off" && "$SFT_THINKING_BUDGET" -gt 0 ]]; then
         sft_budget_flags=(--thinking-budget "$SFT_THINKING_BUDGET" --thinking-budget-mode "$resolved_budget_mode")
     fi
+    local tinygsm_budget_flags=()
+    if [[ "$resolved_budget_mode" != "off" && "$TINYGSM_THINKING_BUDGET" -gt 0 ]]; then
+        tinygsm_budget_flags=(--thinking-budget "$TINYGSM_THINKING_BUDGET" --thinking-budget-mode "$resolved_budget_mode")
+    fi
+    local python_synth_budget_flags=()
+    if [[ "$resolved_budget_mode" != "off" && "$PYTHON_SYNTH_THINKING_BUDGET" -gt 0 ]]; then
+        python_synth_budget_flags=(--thinking-budget "$PYTHON_SYNTH_THINKING_BUDGET" --thinking-budget-mode "$resolved_budget_mode")
+    fi
     local pt_budget_flags=()
     if [[ "$resolved_budget_mode" != "off" && "$PT_THINKING_BUDGET" -gt 0 ]]; then
         pt_budget_flags=(--thinking-budget "$PT_THINKING_BUDGET" --thinking-budget-mode "$resolved_budget_mode")
@@ -870,7 +892,7 @@ run_phase_b() {
         run_scoring_stage "b1_tinygsm_check_think_true" \
             "${WORK_DIR}/checks/tinygsm_check_think_true.jsonl" \
             "${WORK_DIR}/receipts/tinygsm_check_think_true.jsonl" \
-            "${sft_budget_flags[@]+"${sft_budget_flags[@]}"}"
+            "${tinygsm_budget_flags[@]+"${tinygsm_budget_flags[@]}"}"
         if [[ ! -f "${WORK_DIR}/sentinels/b1_tinygsm_ab_gate.done" ]]; then
             CUDA_VISIBLE_DEVICES="" "$CLI_PYTHON" -m scripts.data_audit.qwen_h100_benchmark sft-ab-gate \
                 --lane tinygsm \
@@ -891,7 +913,7 @@ run_phase_b() {
         run_scoring_stage "b1_python_synth_check_think_true" \
             "${WORK_DIR}/checks/python_synth_check_think_true.jsonl" \
             "${WORK_DIR}/receipts/python_synth_check_think_true.jsonl" \
-            "${sft_budget_flags[@]+"${sft_budget_flags[@]}"}"
+            "${python_synth_budget_flags[@]+"${python_synth_budget_flags[@]}"}"
         if [[ ! -f "${WORK_DIR}/sentinels/b1_python_synth_ab_gate.done" ]]; then
             CUDA_VISIBLE_DEVICES="" "$CLI_PYTHON" -m scripts.data_audit.qwen_h100_benchmark sft-ab-gate \
                 --lane python_synth \
@@ -1201,8 +1223,8 @@ PY
         tg_arm="$(read_ab_gate_arm "$RUNNER_PYTHON" "${WORK_DIR}/reports/tinygsm_ab_gate.json" "skip")"
         if [[ "$tg_arm" != "skip" && -f "${WORK_DIR}/queues/tinygsm_think_${tg_arm}/tinygsm_prod.jsonl" ]]; then
             local tg_flags=()
-            if [[ "$tg_arm" == "true" && "${#sft_budget_flags[@]}" -gt 0 ]]; then
-                tg_flags=("${sft_budget_flags[@]}")
+            if [[ "$tg_arm" == "true" && "${#tinygsm_budget_flags[@]}" -gt 0 ]]; then
+                tg_flags=("${tinygsm_budget_flags[@]}")
             fi
             run_scoring_stage "b4_tinygsm_prod" \
                 "${WORK_DIR}/queues/tinygsm_think_${tg_arm}/tinygsm_prod.jsonl" \
@@ -1216,8 +1238,8 @@ PY
         py_arm="$(read_ab_gate_arm "$RUNNER_PYTHON" "${WORK_DIR}/reports/python_synth_ab_gate.json" "skip")"
         if [[ "$py_arm" != "skip" && -f "${WORK_DIR}/queues/python_synth_think_${py_arm}/python_synth_prod.jsonl" ]]; then
             local py_flags=()
-            if [[ "$py_arm" == "true" && "${#sft_budget_flags[@]}" -gt 0 ]]; then
-                py_flags=("${sft_budget_flags[@]}")
+            if [[ "$py_arm" == "true" && "${#python_synth_budget_flags[@]}" -gt 0 ]]; then
+                py_flags=("${python_synth_budget_flags[@]}")
             fi
             run_scoring_stage "b4_python_synth_prod" \
                 "${WORK_DIR}/queues/python_synth_think_${py_arm}/python_synth_prod.jsonl" \

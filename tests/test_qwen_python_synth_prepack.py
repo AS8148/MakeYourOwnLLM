@@ -718,6 +718,134 @@ class TestQwenPythonSynth(unittest.TestCase):
                 else:
                     os.environ["NANOCHAT_BASE_DIR"] = prev_base
 
+    def test_l2_rescue_rubric_gross_vs_corner_case_split_and_tight_fpr_gates(self):
+        from scripts.data_audit.qwen_python_synth_check import (
+            PYTHON_SYNTH_RUBRIC,
+            classify_mbpp_rule_family,
+            classify_static_proof_case,
+        )
+
+        # 1. Rubric includes concise valid-input clarification
+        self.assertIn("explicitly stated requirements and standard valid inputs", PYTHON_SYNTH_RUBRIC)
+        self.assertIn("unstated defensive type-checking or empty-input guards", PYTHON_SYNTH_RUBRIC)
+
+        # 2. Deterministic rule-family & legacy prompt-fallback classification
+        self.assertEqual(classify_mbpp_rule_family("prime_predicate"), "prime_predicate")
+        self.assertEqual(classify_mbpp_rule_family("visible_reversed_trend"), "fixture_invariant")
+        self.assertEqual(classify_mbpp_rule_family("ipv4_address"), "edge_probe")
+        self.assertEqual(classify_mbpp_rule_family("singleton_run_frequency"), "fault")
+        self.assertEqual(classify_mbpp_rule_family("signed_gcd"), "passive")
+
+        # Prompt fallback works identically on legacy cases without mbpp_rule_family metadata
+        self.assertEqual(
+            classify_static_proof_case({
+                "problem": "Write a python function to check whether a given number is prime or not.",
+                "subtype": "mbpp_static_proof_defect",
+            })[:2],
+            ("gross_spec_defect", "prime_predicate"),
+        )
+        self.assertEqual(
+            classify_static_proof_case({
+                "problem": "Write a python function to check whether the given sequence of numbers has a decreasing trend or not.",
+                "subtype": "mbpp_static_proof_defect",
+            })[:2],
+            ("gross_spec_defect", "fixture_invariant"),
+        )
+        self.assertEqual(
+            classify_static_proof_case({
+                "problem": "Write a function to check whether the given ip address is valid or not using regex.",
+                "subtype": "mbpp_static_proof_defect",
+            })[:2],
+            ("static_corner_case", "edge_probe"),
+        )
+
+        # 3. Realistic 391-case scale gate check: 100 planted, 31 UT fail, 8 gross MBPP, 52 corner MBPP, 200 positives (100 MBPP + 50 SmolTalk + 50 Magicoder)
+        cases = []
+        replies = {}
+        admit = {"status": "scored", "matches_spec": "yes", "logic_correct": "correct", "mbpp_relevance": "high"}
+        reject = {"status": "scored", "matches_spec": "no", "logic_correct": "buggy", "mbpp_relevance": "medium"}
+        for cls in PYTHON_SYNTH_PLANTED_CLASSES:
+            for j in range(25):
+                cid = f"p:{cls}:{j}"
+                cases.append({"case_id": cid, "channel": "planted_defect", "subtype": cls, "source_dataset": "mbpp", "length_bucket": "short"})
+                replies[cid] = reject
+        for j in range(31):
+            cid = f"ut:{j}"
+            cases.append({"case_id": cid, "channel": "natural_unit_test_fail", "subtype": "magicoder_in_fn_runtime_bug", "source_dataset": "magicoder", "length_bucket": "short"})
+            replies[cid] = reject
+        for j in range(8):
+            cid = f"sp_gross:{j}"
+            cases.append({
+                "case_id": cid,
+                "channel": "natural_static_proof_defect",
+                "subtype": "mbpp_static_proof_defect",
+                "source_dataset": "mbpp",
+                "problem": "Write a python function to check whether a given number is prime or not.",
+                "mbpp_rule_family": "prime_predicate" if j == 0 else "visible_reversed_trend",
+                "mbpp_rule_category": "prime_predicate" if j == 0 else "fixture_invariant",
+                "length_bucket": "short",
+            })
+            replies[cid] = reject
+        for j in range(52):
+            cid = f"sp_corner:{j}"
+            cases.append({
+                "case_id": cid,
+                "channel": "natural_static_proof_defect",
+                "subtype": "mbpp_static_proof_defect",
+                "source_dataset": "mbpp",
+                "problem": "Write a function to check whether the given ip address is valid or not using regex.",
+                "mbpp_rule_family": "ipv4_address",
+                "mbpp_rule_category": "edge_probe",
+                "length_bucket": "short",
+            })
+            # 26/52 = 50% on subtle static corner-case probes (>= 0.45 bounded channel)
+            replies[cid] = reject if j < 26 else admit
+        for src, n_pos, n_fp in (("mbpp", 100, 14), ("smoltalk", 50, 4), ("magicoder", 50, 4)):
+            for j in range(n_pos):
+                cid = f"pos:{src}:{j}"
+                cases.append({"case_id": cid, "channel": "clean_positive", "subtype": f"{src}_pos", "source_dataset": src, "length_bucket": "short" if j % 2 == 0 else "long"})
+                replies[cid] = reject if j < n_fp else admit
+
+        bench = {"schema": PYTHON_SYNTH_CHECK_SCHEMA, "benchmark_sha256": "0" * 64, "cases": cases}
+        rep = evaluate_python_synth_check(bench, replies)
+        self.assertTrue(rep["passed"], rep["failures"])
+        self.assertEqual(rep["metrics"]["natural_unit_test_fail_tpr"]["total"], 31)
+        self.assertEqual(rep["metrics"]["gross_functional_bug_tpr"]["total"], 39)
+        self.assertEqual(rep["metrics"]["natural_static_corner_case_tpr"]["total"], 52)
+        self.assertEqual(rep["metrics"]["natural_static_corner_case_tpr"]["rate"], 0.5)
+        self.assertNotIn("natural_negative_tpr", rep["metrics"])
+        self.assertIn("natural_negative_tpr", rep["diagnostics"])
+
+        # Tight smoltalk_positive_fpr <= 0.08: 5/50 (0.10) MUST FAIL!
+        bad_smol = dict(replies)
+        bad_smol["pos:smoltalk:4"] = reject
+        rep_bad_smol = evaluate_python_synth_check(bench, bad_smol)
+        self.assertFalse(rep_bad_smol["passed"])
+        self.assertTrue(any("smoltalk_positive_fpr" in f for f in rep_bad_smol["failures"]))
+
+        # Tight magicoder_positive_fpr <= 0.08: 5/50 (0.10) MUST FAIL!
+        bad_mag = dict(replies)
+        bad_mag["pos:magicoder:4"] = reject
+        rep_bad_mag = evaluate_python_synth_check(bench, bad_mag)
+        self.assertFalse(rep_bad_mag["passed"])
+        self.assertTrue(any("magicoder_positive_fpr" in f for f in rep_bad_mag["failures"]))
+
+        # Gross functional bug hard gate (39 total): dropping 6/39 (33/39 = 0.8462 < 0.85) MUST FAIL!
+        bad_gross = dict(replies)
+        for j in range(6):
+            bad_gross[f"sp_gross:{j}"] = admit
+        rep_bad_gross = evaluate_python_synth_check(bench, bad_gross)
+        self.assertFalse(rep_bad_gross["passed"])
+        self.assertTrue(any("gross_functional_bug_tpr" in f for f in rep_bad_gross["failures"]))
+
+        # Subtle static corner-case bounded channel: 23/52 = 0.4423 < 0.45 MUST FAIL!
+        bad_corner = dict(replies)
+        for j in range(23, 26):
+            bad_corner[f"sp_corner:{j}"] = admit
+        rep_bad_corner = evaluate_python_synth_check(bench, bad_corner)
+        self.assertFalse(rep_bad_corner["passed"])
+        self.assertTrue(any("natural_static_corner_case_tpr" in f for f in rep_bad_corner["failures"]))
+
 
 if __name__ == "__main__":
     unittest.main()

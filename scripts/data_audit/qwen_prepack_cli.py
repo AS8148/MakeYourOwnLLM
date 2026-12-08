@@ -533,8 +533,13 @@ def build_canonical_python_synth_benchmark_and_candidates(
     import random
 
     from scripts.data_audit import reviewed_pretrain
-    from scripts.data_audit.qwen_python_synth_check import build_python_synth_check_benchmark
-    from scripts.data_audit.qwen_python_synth_prepack import extract_python_synth_candidate
+    from scripts.data_audit.qwen_python_synth_check import (
+        build_python_synth_check_benchmark,
+        classify_mbpp_rule_family,
+    )
+    from scripts.data_audit.qwen_python_synth_prepack import (
+        extract_python_synth_candidate,
+    )
     from scripts.data_audit.reviewed_sft import mbpp_reason
     from scripts.data_audit.reviewed_sft_clean import (
         MAX_SFT_BPE_TOKENS,
@@ -596,6 +601,8 @@ def build_canonical_python_synth_benchmark_and_candidates(
                     "subtype": "mbpp_static_proof_defect",
                     "channel": "natural_static_proof_defect",
                     "verified_fails_tests": False,
+                    "mbpp_rule_family": reason,
+                    "mbpp_rule_category": classify_mbpp_rule_family(reason),
                 })
             elif sft_partition(doc) == "train":
                 tests = "\n".join(row["test_list"])
@@ -1937,11 +1944,12 @@ def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
                 )
 
                 items = [(c["case_id"], c["question"]) for c in bench["cases"]]
+                tg_think_comp = getattr(args, "max_completion_tokens", None) or 1024
                 q_false = write_tinygsm_worker_queue(
                     items, out_dir / "tinygsm_check_think_false.jsonl", enable_thinking=False, max_completion_tokens=96
                 )
                 q_true = write_tinygsm_worker_queue(
-                    items, out_dir / "tinygsm_check_think_true.jsonl", enable_thinking=True, max_completion_tokens=2048
+                    items, out_dir / "tinygsm_check_think_true.jsonl", enable_thinking=True, max_completion_tokens=tg_think_comp
                 )
             else:
                 from scripts.data_audit.qwen_python_synth_check import (
@@ -1952,11 +1960,12 @@ def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
                     (c["case_id"], c["problem"], c["python_code"] if "python_code" in c else c["code"])
                     for c in bench["cases"]
                 ]
+                py_think_comp = getattr(args, "max_completion_tokens", None) or 1536
                 q_false = write_python_synth_worker_queue(
                     items, out_dir / "python_synth_check_think_false.jsonl", enable_thinking=False, max_completion_tokens=96
                 )
                 q_true = write_python_synth_worker_queue(
-                    items, out_dir / "python_synth_check_think_true.jsonl", enable_thinking=True, max_completion_tokens=1536
+                    items, out_dir / "python_synth_check_think_true.jsonl", enable_thinking=True, max_completion_tokens=py_think_comp
                 )
             lane_rec: dict[str, Any] = {
                 "benchmark_sha256": bench.get("benchmark_sha256"),
@@ -2069,11 +2078,12 @@ def cmd_emit_queues(args: argparse.Namespace) -> dict[str, Any]:
                 )
 
                 items = [(r["row_id"], r["question"]) for r in rows]
+                tg_comp = getattr(args, "max_completion_tokens", None) or (1024 if args.enable_thinking else 96)
                 q = write_tinygsm_worker_queue(
                     items,
                     out_dir / "tinygsm_prod.jsonl",
                     enable_thinking=args.enable_thinking,
-                    max_completion_tokens=2048 if args.enable_thinking else 96,
+                    max_completion_tokens=tg_comp,
                 )
             else:
                 from scripts.data_audit.qwen_python_synth_check import (
@@ -2084,11 +2094,12 @@ def cmd_emit_queues(args: argparse.Namespace) -> dict[str, Any]:
                     (r["row_id"], r["problem"], r["code"] if "code" in r else r["python_code"])
                     for r in rows
                 ]
+                py_comp = getattr(args, "max_completion_tokens", None) or (1536 if args.enable_thinking else 96)
                 q = write_python_synth_worker_queue(
                     items,
                     out_dir / "python_synth_prod.jsonl",
                     enable_thinking=args.enable_thinking,
-                    max_completion_tokens=1536 if args.enable_thinking else 96,
+                    max_completion_tokens=py_comp,
                 )
             emitted[lane] = q
 
@@ -3000,6 +3011,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("--python-synth-benchmark", type=Path, help="Prebuilt Python-Synth benchmark JSON (for --lane all/python_synth)")
     p_chk.add_argument("--out-candidates-jsonl", type=Path, help="Optional path to also write extracted candidate metadata JSONL (python_synth)")
     p_chk.add_argument("--workers", type=_positive_int_arg, default=8, help="Parallel CPU workers for sandbox-verified check emission (default: 8)")
+    p_chk.add_argument("--max-completion-tokens", type=_positive_int_arg, default=None, help="Optional think_true max_completion_tokens override (tinygsm default: 1024, python_synth default: 1536)")
     p_chk.add_argument("--seed", type=int, default=42)
 
     # 2. emit-queues
@@ -3013,6 +3025,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--max-candidates", type=int, default=DEFAULT_METAMATH_CANDIDATES_NOTHINK, help="Lane 5 MetaMathQA cap (40000 or 20000)")
     p_q.add_argument("--max-finemath-checked-docs", type=int, help="Optional cap on Lane 3 CHECKED docs")
     p_q.add_argument("--enable-thinking", type=_parse_bool, default=False)
+    p_q.add_argument("--max-completion-tokens", type=_positive_int_arg, default=None, help="Optional per-row max_completion_tokens override (tinygsm think_true default: 1024, python_synth think_true default: 1536)")
     p_q.add_argument("--candidates-jsonl", type=Path, help="Pre-extracted candidates JSONL (for tinygsm/python_synth)")
     p_q.add_argument("--tinygsm-candidates-jsonl", type=Path, help="Pre-extracted TinyGSM candidates JSONL (for --lane all/tinygsm)")
     p_q.add_argument("--python-synth-candidates-jsonl", type=Path, help="Pre-extracted Python-Synth candidates JSONL (for --lane all/python_synth)")

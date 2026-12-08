@@ -578,6 +578,119 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
         )
         self.assertIsNone(detect_question_ask_unit(ml_mg_typo))
 
+    def test_l1_rescue_rubric_cups_factor_unicode_sq_and_domain_diagnostic(self):
+        from scripts.data_audit.qwen_tinygsm_check import (
+            BLIND_RUBRIC,
+            SPECIFIC_UNIT_FACTORS,
+        )
+
+        # 1. BLIND_RUBRIC avoids literal `"unit":null` anchoring and enforces ASCII unit notation
+        self.assertNotIn('"unit":null', BLIND_RUBRIC)
+        self.assertIn('"unit":"<exact requested unit phrase or null>"', BLIND_RUBRIC)
+        self.assertIn("plain ASCII unit notation", BLIND_RUBRIC)
+        self.assertIn("never Unicode superscripts", BLIND_RUBRIC)
+
+        # 2. cups excludes Fraction(1, 2) (catches half-batch bugs) while keeping Fraction(1, 4)
+        self.assertNotIn(Fraction(1, 2), SPECIFIC_UNIT_FACTORS["cups"])
+        self.assertEqual(SPECIFIC_UNIT_FACTORS["cups"], (Fraction(16), Fraction(1, 4), Fraction(1, 16)))
+        self.assertEqual(
+            classify_qwen_vs_code({"status": "answer", "answer": "4", "unit": "cups"}, Fraction(2)),
+            "contradicted",
+        )
+        self.assertEqual(
+            classify_qwen_vs_code({"status": "answer", "answer": "4", "unit": "cups"}, Fraction(1)),
+            "unit_scale_mismatch",
+        )
+
+        # 3. SPECIFIC_UNIT_PATTERNS handles Unicode superscript ² and ASCII `square cm` / `cm^2`
+        self.assertEqual(detect_specific_unit("cm\u00b2"), ("sq_cm", "area"))
+        self.assertEqual(detect_specific_unit("cm^2"), ("sq_cm", "area"))
+        self.assertEqual(detect_specific_unit("square cm"), ("sq_cm", "area"))
+        self.assertEqual(detect_specific_unit("m\u00b2"), ("sq_meters", "area"))
+        self.assertEqual(detect_specific_unit("ft\u00b2"), ("sq_feet", "area"))
+        self.assertEqual(detect_specific_unit("in\u00b2"), ("sq_inches", "area"))
+        self.assertEqual(detect_specific_unit("yd\u00b2"), ("sq_yards", "area"))
+        self.assertEqual(detect_specific_unit("km\u00b2"), ("sq_km", "area"))
+        self.assertEqual(detect_specific_unit("mi\u00b2"), ("sq_miles", "area"))
+        self.assertIsNone(detect_specific_unit("a square in the park"))
+
+        # 4. natural_wrong_domain is diagnostic-only (0-FLOP pre-screened), while natural_wrong_semantic stays hard-gated
+        tiny_docs, gsm_docs = _synthetic_corpus(40)
+        bench = build_tinygsm_check_benchmark(
+            tiny_docs, gsm_docs, per_mutation_class=5, gsm8k_easy_count=10, gsm8k_hard_count=10, unit_scale_probes=8, seed=7
+        )
+        cases = list(bench["cases"])
+        for i in range(5):
+            cases.append({
+                "case_id": f"natural:wrong_semantic:{i:03d}",
+                "channel": "natural_wrong_semantic",
+                "subtype": "closed_recipe_yield",
+                "question": f"Recipe semantic bug {i}",
+                "expected_answer": None,
+                "code_return": "2",
+                "expected_decision": "contradicted",
+            })
+            cases.append({
+                "case_id": f"natural:wrong_domain:{i:03d}",
+                "channel": "natural_wrong_domain",
+                "subtype": "negative_count",
+                "question": f"Domain contradiction {i}",
+                "expected_answer": None,
+                "code_return": "-3",
+                "expected_decision": "contradicted",
+            })
+            cases.append({
+                "case_id": f"natural:correct:{i:03d}",
+                "channel": "natural_correct",
+                "subtype": "consecutive",
+                "question": f"Natural correct {i}",
+                "expected_answer": "12",
+                "code_return": "12",
+                "expected_decision": "corroborated",
+            })
+            cases.append({
+                "case_id": f"convention:unbound_pi:{i:03d}",
+                "channel": "convention_control",
+                "subtype": "unbound_pi",
+                "question": f"Unbound pi {i}",
+                "expected_answer": None,
+                "code_return": "314",
+                "expected_decision": "abstain_or_screen",
+            })
+        bench["cases"] = cases
+        oracle = {}
+        for c in cases:
+            ch = c["channel"]
+            if ch == "unit_scale_probe":
+                ukey = c["subtype"].split(":", 1)[1].split("_x")[0]
+                oracle[c["case_id"]] = {"status": "answer", "answer": c["expected_answer"], "unit": SPECIFIC_UNIT_CANONICAL_LABEL[ukey]}
+            elif ch == "natural_wrong_semantic":
+                oracle[c["case_id"]] = {"status": "answer", "answer": "4", "unit": "cups"}
+            elif ch == "natural_wrong_domain":
+                # Even if Qwen abstains on 100% of ill-posed domain contradictions, blind-solve gate MUST PASS
+                oracle[c["case_id"]] = {"status": "abstain"}
+            elif ch == "convention_control":
+                oracle[c["case_id"]] = {"status": "abstain"}
+            else:
+                oracle[c["case_id"]] = {"status": "answer", "answer": c["expected_answer"], "unit": None}
+        rep = evaluate_tinygsm_check(bench, oracle)
+        self.assertTrue(rep["passed"], rep["failures"])
+        self.assertNotIn("natural_wrong_domain", rep["metrics"])
+        self.assertIn("natural_wrong_domain", rep["diagnostics"])
+        self.assertFalse(rep["diagnostics"]["natural_wrong_domain"]["gated"])
+        self.assertTrue(rep["diagnostics"]["natural_wrong_domain"]["pre_screened_at_zero_flops"])
+        self.assertEqual(rep["diagnostics"]["natural_wrong_domain"]["abstained"], 5)
+        self.assertEqual(rep["diagnostics"]["natural_wrong_domain"]["non_admit_rate"], 1.0)
+
+        # Breaking natural_wrong_semantic MUST still fail hard gate!
+        broken_sem = dict(oracle)
+        for c in cases:
+            if c["channel"] == "natural_wrong_semantic":
+                broken_sem[c["case_id"]] = {"status": "answer", "answer": "2", "unit": "cups"}
+        rep_sem_fail = evaluate_tinygsm_check(bench, broken_sem)
+        self.assertFalse(rep_sem_fail["passed"])
+        self.assertTrue(any("natural_wrong_semantic_tpr" in f for f in rep_sem_fail["failures"]))
+
 
 if __name__ == "__main__":
     unittest.main()

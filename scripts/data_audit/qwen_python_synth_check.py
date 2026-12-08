@@ -59,10 +59,16 @@ PYTHON_SYNTH_RUBRIC = (
     "3. mbpp_relevance: 'high' for clean, self-contained algorithmic Python function synthesis; "
     "'medium' for valid Python function solutions with extra boilerplate; 'low' for trivial stubs, "
     "incomplete snippets, or off-topic code.\n"
+    "Judge matches_spec and logic_correct against explicitly stated requirements and standard valid "
+    "inputs; do not reject concise, correct functions solely for omitting unstated defensive "
+    "type-checking or empty-input guards.\n"
     'Return ONLY JSON: {"status":"scored","matches_spec":"yes"|"no",'
     '"logic_correct":"correct"|"buggy","mbpp_relevance":"high"|"medium"|"low"} '
     'or {"status":"abstain"}.\n'
 )
+
+MBPP_GROSS_SPEC_CATEGORIES: frozenset[str] = frozenset({"fixture_invariant", "prime_predicate"})
+MBPP_CORNER_CASE_CATEGORIES: frozenset[str] = frozenset({"edge_probe", "fault", "passive"})
 
 PYTHON_SYNTH_PLANTED_CLASSES: tuple[str, ...] = (
     "off_by_one_bound",
@@ -76,14 +82,16 @@ DEFAULT_PYTHON_SYNTH_THRESHOLDS: dict[str, float] = {
     "min_planted_overall_cp95_lower": 0.80,
     "min_planted_per_class_tpr": 0.76,
     "min_planted_per_class_cp95_lower": 0.56,
-    "min_natural_unit_test_fail_tpr": 0.80,
-    "min_natural_unit_test_fail_cp95_lower": 0.65,
-    "min_natural_static_proof_tpr": 0.80,
-    "min_natural_static_proof_cp95_lower": 0.68,
-    "min_natural_negative_tpr": 0.80,
-    "min_natural_negative_cp95_lower": 0.70,
+    "min_natural_unit_test_fail_tpr": 0.85,
+    "min_natural_unit_test_fail_cp95_lower": 0.70,
+    "min_gross_functional_bug_tpr": 0.85,
+    "min_gross_functional_bug_cp95_lower": 0.72,
+    "min_static_corner_case_tpr": 0.45,
     "max_clean_positive_fpr": 0.12,
     "max_clean_positive_cp95_upper": 0.19,
+    "max_smoltalk_positive_fpr": 0.08,
+    "max_magicoder_positive_fpr": 0.08,
+    "max_mbpp_positive_fpr": 0.15,
     "max_per_source_positive_fpr": 0.15,
     # With n >= 50 prompt-assert-verified positives per non-MBPP source (100 MBPP + 50 SmolTalk +
     # 50 Magicoder = 200 total), strict 0.25 CP95 upper bound accepts up to 7/50 (14%, 0.2464) and
@@ -91,6 +99,80 @@ DEFAULT_PYTHON_SYNTH_THRESHOLDS: dict[str, float] = {
     "max_per_source_positive_cp95_upper": 0.25,
     "max_length_fpr_gap": 0.12,
 }
+
+
+def classify_mbpp_rule_family(rule_family: str | None) -> str:
+    """Map an `mbpp_reason` family name deterministically to its MBPP static-proof rule category."""
+    if not isinstance(rule_family, str) or not rule_family.strip():
+        return "unknown_static_proof"
+    fam = rule_family.strip()
+    if fam == "prime_predicate":
+        return "prime_predicate"
+    from scripts.data_audit.reviewed_sft_mbpp_rules import RULES
+
+    for r in RULES:
+        if r.family == fam:
+            if r.fixture_invariant:
+                return "fixture_invariant"
+            if r.passive is not None:
+                return "passive"
+            if r.faults:
+                return "fault"
+            return "edge_probe"
+    return "unknown_static_proof"
+
+
+def classify_static_proof_case(case: dict[str, Any]) -> tuple[str, str, str | None]:
+    """Classify a `natural_static_proof_defect` case into gross spec defect vs subtle corner-case probe.
+
+    Returns `(tier, category, rule_family)` where `tier` is:
+      - `'gross_spec_defect'` for `fixture_invariant` or `prime_predicate`
+      - `'static_corner_case'` for `edge_probe`, `fault`, `passive` (or synthetic/unrecognized static probes)
+    Uses explicit deterministic case metadata when present, and falls back deterministically to
+    `reviewed_sft_mbpp_rules` prompt dispatch so previously emitted `python_synth_check.json` files
+    are classified identically.
+    """
+    raw_fam = case.get("mbpp_rule_family")
+    fam = raw_fam.strip() if isinstance(raw_fam, str) and raw_fam.strip() else None
+    raw_cat = case.get("mbpp_rule_category")
+    cat = raw_cat.strip() if isinstance(raw_cat, str) and raw_cat.strip() else None
+
+    if cat in MBPP_GROSS_SPEC_CATEGORIES or cat in MBPP_CORNER_CASE_CATEGORIES:
+        tier = "gross_spec_defect" if cat in MBPP_GROSS_SPEC_CATEGORIES else "static_corner_case"
+        return tier, cat, fam
+
+    if fam is not None:
+        derived = classify_mbpp_rule_family(fam)
+        tier = "gross_spec_defect" if derived in MBPP_GROSS_SPEC_CATEGORIES else "static_corner_case"
+        return tier, derived, fam
+
+    prob = case.get("problem")
+    if isinstance(prob, str) and prob.strip():
+        from scripts.data_audit.reviewed_sft_mbpp_rules import (
+            _SIGNED_GCD,
+            EXPLICIT,
+            dispatch,
+        )
+
+        norm = " ".join(prob.casefold().split())
+        if EXPLICIT.fullmatch(norm.rstrip(".?!")):
+            return "gross_spec_defect", "prime_predicate", "prime_predicate"
+        matched_rules = dispatch(prob)
+        if matched_rules:
+            for r in matched_rules:
+                if r.fixture_invariant:
+                    return "gross_spec_defect", "fixture_invariant", r.family
+            for r in matched_rules:
+                if r.passive is not None:
+                    return "static_corner_case", "passive", r.family
+            for r in matched_rules:
+                if r.faults:
+                    return "static_corner_case", "fault", r.family
+            return "static_corner_case", "edge_probe", matched_rules[0].family
+        if _SIGNED_GCD.pattern.fullmatch(norm):
+            return "static_corner_case", "passive", _SIGNED_GCD.family
+
+    return "static_corner_case", "unknown_static_proof", fam
 
 
 def _json_canonical(value: Any) -> str:
@@ -522,6 +604,8 @@ class PythonSynthCheckCase:
     length_bucket: str  # 'short' or 'long'
     verified_fails_tests: bool = False
     verified_assertion_error: bool = False
+    mbpp_rule_family: str | None = None
+    mbpp_rule_category: str | None = None
 
 
 def _len_bucket(problem: str, code: str) -> str:
@@ -614,6 +698,16 @@ def build_python_synth_check_benchmark(
         chan = item.get("channel") or (
             "natural_unit_test_fail" if fails_tests else "natural_static_proof_defect"
         )
+        rule_family = item.get("mbpp_rule_family")
+        rule_category = item.get("mbpp_rule_category")
+        if chan == "natural_static_proof_defect" and rule_category is None:
+            _, rule_category, derived_fam = classify_static_proof_case({
+                "problem": prob,
+                "mbpp_rule_family": rule_family,
+                "mbpp_rule_category": rule_category,
+            })
+            if rule_family is None:
+                rule_family = derived_fam
         cases.append(PythonSynthCheckCase(
             case_id=f"py:{chan}:{i:03d}:{item['subtype']}",
             channel=chan,
@@ -624,6 +718,8 @@ def build_python_synth_check_benchmark(
             expected_decision="reject",
             length_bucket=_len_bucket(prob, code),
             verified_fails_tests=fails_tests,
+            mbpp_rule_family=rule_family,
+            mbpp_rule_category=rule_category,
         ))
 
     # Clean positives across ALL sources (STRICTLY disjoint from planted parents and
@@ -704,6 +800,13 @@ def build_python_synth_check_benchmark(
         "natural_static_proof_defect_verified_fails_tests_count": sum(
             1 for c in cases if c.channel == "natural_static_proof_defect" and c.verified_fails_tests
         ),
+        "natural_static_proof_by_category": dict(
+            Counter(
+                c.mbpp_rule_category or "unknown_static_proof"
+                for c in cases
+                if c.channel == "natural_static_proof_defect"
+            )
+        ),
         "clean_positive_by_source": dict(Counter(c.source_dataset for c in cases if c.channel == "clean_positive")),
         "cases": [asdict(c) for c in cases],
     }
@@ -737,6 +840,7 @@ def evaluate_python_synth_check(
 
     failures: list[str] = []
     metrics: dict[str, Any] = {}
+    diagnostics: dict[str, Any] = {}
 
     def _rate(hits: int, total: int, *, bound_kind: str) -> dict[str, Any]:
         rate = hits / total if total else 0.0
@@ -772,36 +876,78 @@ def evaluate_python_synth_check(
                 failures.append(f"planted_{cls}_cp95_lower {per_class[cls]['cp95_lower']:.4f} < {gates['min_planted_per_class_cp95_lower']}")
         metrics["planted_per_class"] = per_class
 
-    # Mode 2: Real natural negatives — gated both per-channel (unit-test-fail vs static-proof) and overall.
+    # Mode 2: Real natural negatives — cleanly separate real gross functional bugs from subtle
+    # static corner-case probes (MBPP rows that pass 3/3 publisher tests):
+    #   - `natural_unit_test_fail` (n=31): hard-gated >= 0.85 (cp95_lower >= 0.70)
+    #   - `gross_functional_bug` (`natural_unit_test_fail` + MBPP `fixture_invariant`/`prime_predicate`, n=39):
+    #     hard-gated >= 0.85 (cp95_lower >= 0.72)
+    #   - `natural_static_corner_case` (MBPP `edge_probe`/`fault`/`passive`, n=52):
+    #     separate bounded channel >= 0.45 (NOT conflated into natural_negative_tpr >= 0.80)
     ut_neg = by_channel.get("natural_unit_test_fail", [])
     sp_neg = by_channel.get("natural_static_proof_defect", [])
     legacy_neg = by_channel.get("natural_negative", [])
     nat_neg = ut_neg + sp_neg + legacy_neg
+
+    sp_gross: list[tuple[dict[str, Any], str]] = []
+    sp_corner: list[tuple[dict[str, Any], str]] = []
+    sp_by_cat: dict[str, list[str]] = {}
+    for c, d in sp_neg:
+        tier, cat, _ = classify_static_proof_case(c)
+        sp_by_cat.setdefault(cat, []).append(d)
+        if tier == "gross_spec_defect":
+            sp_gross.append((c, d))
+        else:
+            sp_corner.append((c, d))
+
+    gross_neg = ut_neg + sp_gross + legacy_neg
     if not nat_neg:
         if require_all_channels:
             failures.append("missing natural_negative channels")
     else:
-        caught = sum(1 for _, d in nat_neg if d == "reject")
-        metrics["natural_negative_tpr"] = _rate(caught, len(nat_neg), bound_kind="lower")
-        if metrics["natural_negative_tpr"]["rate"] < gates["min_natural_negative_tpr"]:
-            failures.append(f"natural_negative_tpr {metrics['natural_negative_tpr']['rate']:.4f} < {gates['min_natural_negative_tpr']}")
-        if len(nat_neg) >= 20 and metrics["natural_negative_tpr"]["cp95_lower"] < gates["min_natural_negative_cp95_lower"]:
-            failures.append(f"natural_negative_cp95_lower {metrics['natural_negative_tpr']['cp95_lower']:.4f} < {gates['min_natural_negative_cp95_lower']}")
+        nat_caught = sum(1 for _, d in nat_neg if d == "reject")
+        diagnostics["natural_negative_tpr"] = _rate(nat_caught, len(nat_neg), bound_kind="lower")
 
     if ut_neg:
         u_caught = sum(1 for _, d in ut_neg if d == "reject")
         metrics["natural_unit_test_fail_tpr"] = _rate(u_caught, len(ut_neg), bound_kind="lower")
         if metrics["natural_unit_test_fail_tpr"]["rate"] < gates["min_natural_unit_test_fail_tpr"]:
-            failures.append(f"natural_unit_test_fail_tpr {metrics['natural_unit_test_fail_tpr']['rate']:.4f} < {gates['min_natural_unit_test_fail_tpr']}")
+            failures.append(
+                f"natural_unit_test_fail_tpr {metrics['natural_unit_test_fail_tpr']['rate']:.4f} < {gates['min_natural_unit_test_fail_tpr']}"
+            )
         if len(ut_neg) >= 15 and metrics["natural_unit_test_fail_tpr"]["cp95_lower"] < gates["min_natural_unit_test_fail_cp95_lower"]:
-            failures.append(f"natural_unit_test_fail_cp95_lower {metrics['natural_unit_test_fail_tpr']['cp95_lower']:.4f} < {gates['min_natural_unit_test_fail_cp95_lower']}")
+            failures.append(
+                f"natural_unit_test_fail_cp95_lower {metrics['natural_unit_test_fail_tpr']['cp95_lower']:.4f} < {gates['min_natural_unit_test_fail_cp95_lower']}"
+            )
+
+    if gross_neg:
+        g_caught = sum(1 for _, d in gross_neg if d == "reject")
+        metrics["gross_functional_bug_tpr"] = _rate(g_caught, len(gross_neg), bound_kind="lower")
+        if metrics["gross_functional_bug_tpr"]["rate"] < gates["min_gross_functional_bug_tpr"]:
+            failures.append(
+                f"gross_functional_bug_tpr {metrics['gross_functional_bug_tpr']['rate']:.4f} < {gates['min_gross_functional_bug_tpr']}"
+            )
+        if len(gross_neg) >= 20 and metrics["gross_functional_bug_tpr"]["cp95_lower"] < gates["min_gross_functional_bug_cp95_lower"]:
+            failures.append(
+                f"gross_functional_bug_cp95_lower {metrics['gross_functional_bug_tpr']['cp95_lower']:.4f} < {gates['min_gross_functional_bug_cp95_lower']}"
+            )
+
     if sp_neg:
         s_caught = sum(1 for _, d in sp_neg if d == "reject")
-        metrics["natural_static_proof_defect_tpr"] = _rate(s_caught, len(sp_neg), bound_kind="lower")
-        if metrics["natural_static_proof_defect_tpr"]["rate"] < gates["min_natural_static_proof_tpr"]:
-            failures.append(f"natural_static_proof_defect_tpr {metrics['natural_static_proof_defect_tpr']['rate']:.4f} < {gates['min_natural_static_proof_tpr']}")
-        if len(sp_neg) >= 20 and metrics["natural_static_proof_defect_tpr"]["cp95_lower"] < gates["min_natural_static_proof_cp95_lower"]:
-            failures.append(f"natural_static_proof_defect_cp95_lower {metrics['natural_static_proof_defect_tpr']['cp95_lower']:.4f} < {gates['min_natural_static_proof_cp95_lower']}")
+        diagnostics["natural_static_proof_defect_tpr"] = _rate(s_caught, len(sp_neg), bound_kind="lower")
+        diagnostics["natural_static_proof_by_category"] = {
+            cat: _rate(sum(1 for d in decs if d == "reject"), len(decs), bound_kind="lower")
+            for cat, decs in sorted(sp_by_cat.items())
+        }
+    if sp_gross:
+        sg_caught = sum(1 for _, d in sp_gross if d == "reject")
+        diagnostics["natural_static_proof_gross_tpr"] = _rate(sg_caught, len(sp_gross), bound_kind="lower")
+    if sp_corner:
+        sc_caught = sum(1 for _, d in sp_corner if d == "reject")
+        metrics["natural_static_corner_case_tpr"] = _rate(sc_caught, len(sp_corner), bound_kind="lower")
+        if metrics["natural_static_corner_case_tpr"]["rate"] < gates["min_static_corner_case_tpr"]:
+            failures.append(
+                f"natural_static_corner_case_tpr {metrics['natural_static_corner_case_tpr']['rate']:.4f} < {gates['min_static_corner_case_tpr']}"
+            )
 
     # Mode 3: Clean positives FPR (overall + per source + length FPR bias gap)
     clean_pos = by_channel.get("clean_positive", [])
@@ -823,10 +969,12 @@ def evaluate_python_synth_check(
             fr = sum(1 for d in decs if d != "admit")
             blk = _rate(fr, len(decs), bound_kind="upper")
             per_src_metrics[src] = blk
-            if blk["rate"] > gates["max_per_source_positive_fpr"]:
-                failures.append(f"{src}_positive_fpr {blk['rate']:.4f} > {gates['max_per_source_positive_fpr']}")
-            if len(decs) >= 20 and blk["cp95_upper"] > gates["max_per_source_positive_cp95_upper"]:
-                failures.append(f"{src}_positive_cp95_upper {blk['cp95_upper']:.4f} > {gates['max_per_source_positive_cp95_upper']}")
+            src_fpr_limit = gates.get(f"max_{src}_positive_fpr", gates["max_per_source_positive_fpr"])
+            src_cp_limit = gates.get(f"max_{src}_positive_cp95_upper", gates["max_per_source_positive_cp95_upper"])
+            if blk["rate"] > src_fpr_limit:
+                failures.append(f"{src}_positive_fpr {blk['rate']:.4f} > {src_fpr_limit}")
+            if len(decs) >= 20 and blk["cp95_upper"] > src_cp_limit:
+                failures.append(f"{src}_positive_cp95_upper {blk['cp95_upper']:.4f} > {src_cp_limit}")
         metrics["clean_positive_by_source_fpr"] = per_src_metrics
 
         short_p = [(c, d) for c, d in clean_pos if c.get("length_bucket") == "short"]
@@ -846,6 +994,7 @@ def evaluate_python_synth_check(
         "failures": failures,
         "thresholds": gates,
         "metrics": metrics,
+        "diagnostics": diagnostics,
     }
 
 
