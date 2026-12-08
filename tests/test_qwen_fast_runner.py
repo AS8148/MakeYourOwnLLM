@@ -4173,6 +4173,16 @@ class LiveQwen4CompatTests(unittest.TestCase):
             "def f(reasoning_effort='off'): pass\n", encoding="utf-8"
         )
         self.assertEqual(runner._resolve_thinking_kwarg_mode("auto", effort_only_dir), "reasoning_effort")
+
+        qwen4_efforts_dir = self.root / "qwen4_efforts"
+        qwen4_efforts_dir.mkdir()
+        (qwen4_efforts_dir / "encoding_qwen4.py").write_text(
+            "SUPPORTED_REASONING_EFFORTS = ('off', 'low', 'high', 'xhigh')\n"
+            "THINKING_MAPPING = {(True, None): 'high', (False, None): 'off'}\n"
+            "def normalize_thinking_controls(enable_thinking=None, reasoning_effort='high'): pass\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(runner._resolve_thinking_kwarg_mode("auto", qwen4_efforts_dir), "reasoning_effort")
         self.assertEqual(runner._build_thinking_kwargs(True, "reasoning_effort", "low", "off"), {"reasoning_effort": "low"})
         self.assertEqual(runner._build_thinking_kwargs(False, "reasoning_effort", "low", "off"), {"reasoning_effort": "off"})
 

@@ -896,7 +896,10 @@ def _resolve_thinking_kwarg_mode(
                         chunks.append(path.read_text(encoding="utf-8", errors="ignore"))
             if chunks:
                 combined = "\n".join(chunks)
-                if "reasoning_effort" in combined and "enable_thinking" not in combined:
+                if "reasoning_effort" in combined and (
+                    "enable_thinking" not in combined
+                    or "SUPPORTED_REASONING_EFFORTS" in combined
+                ):
                     return "reasoning_effort"
     return "enable_thinking"
 
