@@ -13,6 +13,7 @@ parent where both are admitted, admitting zero `reject` rows, and preserving 100
 
 from __future__ import annotations
 
+import math
 import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -50,6 +51,11 @@ DEFAULT_METAMATH_CANDIDATES_THINK_H100 = 20_000  # <= 3/parent auto-cap on 4xH10
 DEFAULT_METAMATH_CANDIDATES_THINK_H200 = 40_000  # <= 6/parent on 4xH200
 DEFAULT_METAMATH_CHECK_CASES = 200
 DEFAULT_METAMATH_AVG_PROMPT_TOKENS = 605  # measured 4,000-cand mean 599.9 (incl. +77.9 original_question on Rephrased) + 5 margin
+# Real GSM8K/MetaMathQA contains ~1.2% parent-correlated defective parents (all 1..6 augmentations
+# unanimously rejected by Qwen; final_gsm8k still covers 100% of clean GSM8K parents x8 in SFT).
+# A 0.97 floor catches catastrophic scorer collapse (>3% parent loss) without rejecting genuine
+# parent-level defect filtering under the zero-reject invariant.
+DEFAULT_MIN_METAMATH_PARENT_COVERAGE = 0.97
 
 
 @dataclass(frozen=True)
@@ -242,6 +248,7 @@ def select_metamath_prepack(
     check_report: dict[str, Any],
     max_per_parent: int = MAX_METAMATH_PER_PARENT,
     val_buffer_count: int = 0,
+    min_parent_coverage: float = DEFAULT_MIN_METAMATH_PARENT_COVERAGE,
     seed: int = 42,
 ) -> dict[str, Any]:
     """Select an exact per-parent-capped (`cap <= 2`) MetaMathQA roster using Lane 5 Qwen verdicts.
@@ -253,6 +260,8 @@ def select_metamath_prepack(
       - Per-parent cap `<= max_per_parent` (default `2`), preferring `admit` (`high` > `medium`),
         preserving `1 GSM_AnsAug + 1 GSM_Rephrased` where both admitted, else top `2` admitted,
         and backfilling `abstain` only when `< max_per_parent` admitted candidates exist for a parent.
+      - `parent_coverage >= min_parent_coverage` (default `0.97`, allowing ~1–2% parent-correlated
+        GSM8K/MetaMathQA defects to be purged cleanly while still blocking scorer collapse).
     """
     if not isinstance(check_report, dict) or check_report.get("schema") != METAMATH_CHECK_SCHEMA:
         raise ValueError("missing or invalid MetaMathQA check report schema")
@@ -262,6 +271,14 @@ def select_metamath_prepack(
         raise ValueError("max_per_parent must be positive")
     if val_buffer_count < 0:
         raise ValueError(f"val_buffer_count must be non-negative (got {val_buffer_count})")
+    if (
+        isinstance(min_parent_coverage, bool)
+        or not isinstance(min_parent_coverage, (int, float))
+        or not math.isfinite(float(min_parent_coverage))
+        or not (0.0 < float(min_parent_coverage) <= 1.0)
+    ):
+        raise ValueError(f"min_parent_coverage must be finite in (0, 1] (got {min_parent_coverage!r})")
+    min_parent_coverage = float(min_parent_coverage)
 
     # Deduplicate by stock doc_key deterministically
     unique_cands: list[MetaMathCandidate] = []
@@ -413,8 +430,8 @@ def select_metamath_prepack(
         guard_failures.append(f"admitted {sel_verdict_counts['reject']} rejected rows")
     if max_obs_per_parent > max_per_parent:
         guard_failures.append(f"max_obs_per_parent {max_obs_per_parent} > {max_per_parent}")
-    if parent_coverage < 0.99:
-        guard_failures.append(f"parent_coverage {parent_coverage:.4f} < 0.9900")
+    if parent_coverage < min_parent_coverage:
+        guard_failures.append(f"parent_coverage {parent_coverage:.4f} < {min_parent_coverage:.4f}")
 
     return {
         "schema": METAMATH_PREPACK_SCHEMA,
@@ -422,6 +439,7 @@ def select_metamath_prepack(
         "distinct_pool_parents": len(all_parents),
         "distinct_selected_parents": len(sel_parents),
         "parent_coverage": round(parent_coverage, 5),
+        "min_parent_coverage": min_parent_coverage,
         "max_per_parent_cap": max_per_parent,
         "max_observed_per_parent": max_obs_per_parent,
         "baseline_selected_count": len(baseline),
@@ -689,6 +707,7 @@ __all__ = [
     "DEFAULT_METAMATH_CANDIDATES_THINK_H100",
     "DEFAULT_METAMATH_CANDIDATES_THINK_H200",
     "DEFAULT_METAMATH_CHECK_CASES",
+    "DEFAULT_MIN_METAMATH_PARENT_COVERAGE",
     "METAMATH_PREPACK_SCHEMA",
     "MetaMathCandidate",
     "build_metamath_candidate_pool",

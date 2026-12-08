@@ -706,6 +706,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             )
             for lane_name in ("tinygsm", "python_synth", "metamath", "finemath_checked", "finemath_complement"):
                 self.assertTrue(res["lanes"][lane_name]["passed"], f"lane {lane_name} failed: {res['lanes'][lane_name]}")
+                self.assertEqual(res["lanes"][lane_name]["guard_failures"], [])
                 self.assertGreater(res["lanes"][lane_name]["data_flops"], 0)
             for sft_lane in ("tinygsm", "python_synth", "metamath"):
                 self.assertGreater(res["lanes"][sft_lane]["ab_check_data_flops"], 0)
@@ -1513,6 +1514,72 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             self.assertGreater(len(p.read_text(encoding="utf-8").splitlines()), 2)
             loaded = cli._load_jsonl(p)
             self.assertEqual(loaded, rows)
+
+    def test_compile_surfaces_guard_failures_in_summary(self):
+        """Guard failures from selectors MUST be surfaced explicitly in compile_summary.json."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Build minimal valid MetaMath check suite + passing check receipt
+            src_rows = [_synth_mm_row(i, rtype="GSM_Rephrased") for i in range(1, 120)]
+            nat_negs = (
+                [{**_synth_mm_row(200 + i, rtype="GSM_Rephrased"), "label": f"omitted_given_unsolvable_{i:02d}"} for i in range(18)]
+                + [{**_synth_mm_row(218, rtype="GSM_Rephrased"), "label": "logical_drift_reph_00"}]
+                + [{**_synth_mm_row(219 + i, rtype="GSM_AnsAug"), "label": f"logical_drift_ansaug_{i:02d}"} for i in range(11)]
+            )
+            reph_wk = [_synth_mm_row(300 + i, rtype="GSM_Rephrased", drop_num=True) for i in range(20)]
+            reph_std = [_synth_mm_row(400 + i, rtype="GSM_Rephrased") for i in range(25)]
+            ansaug = [_synth_mm_row(500 + i, rtype="GSM_AnsAug") for i in range(45)]
+            bench = build_metamath_check_benchmark(
+                clean_source_rows=src_rows,
+                natural_negatives=nat_negs,
+                rephrased_wk_positives=reph_wk,
+                rephrased_std_positives=reph_std,
+                ansaug_positives=ansaug,
+                per_planted_class=20,
+                seed=42,
+            )
+            bench_p = root / "mm_bench.json"
+            bench_p.write_text(json.dumps(bench), encoding="utf-8")
+
+            admit_sc = {"answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+            rej_sc = {"answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+            chk_rec = root / "mm_chk.jsonl"
+            with chk_rec.open("w", encoding="utf-8") as fh:
+                for c in bench["cases"]:
+                    sc = admit_sc if c["expected_decision"] == "admit" else rej_sc
+                    fh.write(json.dumps({"event": "complete", "type": "finemath_audit", "id": c["case_id"], "status": "scored", "score": sc, "usage": {"prompt_tokens": 50, "completion_tokens": 20}}) + "\n")
+
+            # Production pool: 10 parents, 2 completely rejected -> 80% coverage < 97%
+            meta_p = root / "mm_meta.jsonl"
+            prod_rec = root / "mm_prod.jsonl"
+            meta_rows = []
+            with prod_rec.open("w", encoding="utf-8") as fh:
+                for pid in range(10):
+                    rid = f"mm:prod:{pid}"
+                    meta_rows.append({
+                        "row_id": rid,
+                        "doc_key": f"{pid:040x}",
+                        "rtype": "GSM_AnsAug",
+                        "parent_question": f"Parent {pid}",
+                        "is_gpt3_arith": True,
+                    })
+                    sc = rej_sc if pid < 2 else admit_sc
+                    fh.write(json.dumps({"event": "complete", "type": "finemath_audit", "id": rid, "status": "scored", "score": sc, "usage": {"prompt_tokens": 50, "completion_tokens": 20}}) + "\n")
+            cli._write_jsonl_rows(meta_p, meta_rows)
+
+            out = cli.compile_prepack_artifacts(
+                out_dir=root / "compiled",
+                metamath_check_benchmark=bench_p,
+                metamath_check_receipt=chk_rec,
+                metamath_prod_receipt=prod_rec,
+                metamath_metadata=meta_p,
+            )
+            mm_st = out["lanes"]["metamath"]
+            self.assertFalse(mm_st["passed"])
+            self.assertTrue(mm_st["check_passed"])
+            self.assertFalse(mm_st["guards_passed"])
+            self.assertTrue(any("parent_coverage 0.8000 < 0.9700" in f for f in mm_st["guard_failures"]), mm_st)
+            self.assertEqual(mm_st["parent_coverage"], 0.8)
 
 
 if __name__ == "__main__":

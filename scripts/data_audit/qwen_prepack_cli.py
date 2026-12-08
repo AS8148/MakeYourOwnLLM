@@ -2481,6 +2481,7 @@ def compile_prepack_artifacts(
                 "passed": tg_passed,
                 "check_passed": True,
                 "guards_passed": sel["guards_passed"],
+                "guard_failures": list(sel.get("guard_failures") or []),
                 "data_flops": tg_flops,
                 "ab_check_data_flops": tg_ab_flops,
             }
@@ -2558,6 +2559,7 @@ def compile_prepack_artifacts(
                 "passed": py_passed,
                 "check_passed": True,
                 "guards_passed": sel["guards_passed"],
+                "guard_failures": list(sel.get("guard_failures") or []),
                 "data_flops": smol_flops + mag_flops,
                 "ab_check_data_flops": py_ab_flops,
             }
@@ -2632,6 +2634,9 @@ def compile_prepack_artifacts(
                 "passed": mm_passed,
                 "check_passed": True,
                 "guards_passed": sel["guards_passed"],
+                "guard_failures": list(sel.get("guard_failures") or []),
+                "parent_coverage": sel["parent_coverage"],
+                "selected_count": sel["selected_count"],
                 "data_flops": mm_flops,
                 "ab_check_data_flops": mm_ab_flops,
             }
@@ -2692,6 +2697,7 @@ def compile_prepack_artifacts(
                 "passed": fm_chk_passed,
                 "check_passed": True,
                 "guards_passed": sel["guards_passed"],
+                "guard_failures": list(sel.get("guard_failures") or []),
                 "target_tokens": resolved_fm_checked_target,
                 "thinking_budget": fm_chk_thinking_budget,
                 "ab_check_data_flops": fm_chk_ab_flops,
@@ -2800,6 +2806,7 @@ def compile_prepack_artifacts(
                 "passed": fm_comp_passed,
                 "check_passed": True,
                 "guards_passed": sel["guards_passed"],
+                "guard_failures": list(sel.get("guard_failures") or []),
                 "target_tokens": resolved_fm_comp_target,
                 "thinking_budget": fm_comp_thinking_budget,
                 "ab_check_data_flops": fm_comp_ab_flops,

@@ -492,6 +492,7 @@ class TestQwenMetaMathLane5(unittest.TestCase):
         check_ok = {"schema": METAMATH_CHECK_SCHEMA, "passed": True, "failures": []}
         res = select_metamath_prepack(cands, replies, check_report=check_ok, max_per_parent=2, val_buffer_count=5)
         self.assertTrue(res["guards_passed"], res["guard_failures"])
+        self.assertEqual(res["min_parent_coverage"], 0.97)
         self.assertEqual(res["selected_count"], 80)
         self.assertEqual(res["distinct_selected_parents"], 40)
         self.assertEqual(res["parent_coverage"], 1.0)
@@ -500,6 +501,28 @@ class TestQwenMetaMathLane5(unittest.TestCase):
         self.assertEqual(res["selected_substance_breakdown"]["high"], 80)  # preferred high over medium!
         self.assertEqual(len(res["val_buffer_row_ids"]), 5)
         self.assertTrue(set(res["selected_row_ids"]).isdisjoint(res["val_buffer_row_ids"]))
+
+        # Parent-correlated unanimous rejections: 1/40 parents (97.5% >= 97.0%) passes with 0 rejects;
+        # 2/40 parents (95.0% < 97.0%) fails guard explicitly.
+        rej_reply = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+        replies_1drop = dict(replies)
+        for k in range(6):
+            replies_1drop[f"mm:prod:0_{k}"] = rej_reply
+        res_1drop = select_metamath_prepack(cands, replies_1drop, check_report=check_ok, max_per_parent=2)
+        self.assertTrue(res_1drop["guards_passed"], res_1drop["guard_failures"])
+        self.assertEqual(res_1drop["parent_coverage"], 0.975)
+        self.assertEqual(res_1drop["selected_verdict_breakdown"].get("reject", 0), 0)
+
+        replies_2drop = dict(replies_1drop)
+        for k in range(6):
+            replies_2drop[f"mm:prod:1_{k}"] = rej_reply
+        res_2drop = select_metamath_prepack(cands, replies_2drop, check_report=check_ok, max_per_parent=2)
+        self.assertFalse(res_2drop["guards_passed"])
+        self.assertTrue(any("parent_coverage 0.9500 < 0.9700" in f for f in res_2drop["guard_failures"]))
+
+        for bad_cov in (0.0, -0.5, 1.01, float("nan"), True, False):
+            with self.assertRaises(ValueError):
+                select_metamath_prepack(cands, replies, check_report=check_ok, min_parent_coverage=bad_cov)
 
         # Verify 5-lane C_data exact integer parity + emit_qwen_sft_data_config Lane 5 wiring
         tg_p = price_tinygsm_scoring(60_000, 625, enable_thinking=True)
