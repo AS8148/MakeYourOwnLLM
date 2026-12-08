@@ -619,6 +619,20 @@ def select_finemath_checked_prepack(
         raise ValueError(
             f"build_headroom_multiplier must be a finite number >= 1.25 (got {build_headroom_multiplier!r})"
         )
+    for param_name, param_val in (
+        ("min_unique_host_retention", min_unique_host_retention),
+        ("min_absolute_host_retention", min_absolute_host_retention),
+    ):
+        if (
+            isinstance(param_val, bool)
+            or not isinstance(param_val, (int, float))
+            or not math.isfinite(float(param_val))
+            or not (0.0 <= float(param_val) <= 1.0)
+        ):
+            raise ValueError(f"{param_name} must be finite in [0, 1] (got {param_val!r})")
+    min_unique_host_retention = float(min_unique_host_retention)
+    min_absolute_host_retention = float(min_absolute_host_retention)
+    effective_abs_host_retention = min(min_absolute_host_retention, min_unique_host_retention)
 
     rng = random.Random(seed)
     shuffled = list(candidates)
@@ -818,8 +832,7 @@ def select_finemath_checked_prepack(
     base_max_host_share = max((v / max(1, base_toks)) for v in base_host_toks.values()) if base_host_toks else 0.0
     admitted_pool_unique_hosts = len({
         c.host
-        for b_map in (high_by_bucket, med_by_bucket)
-        for pool in b_map.values()
+        for pool in (*high_by_bucket.values(), *med_by_bucket.values(), unscored_oversize)
         for c in pool
     })
     unique_host_retention = len(sel_host_toks) / max(1, len(base_host_toks))
@@ -835,9 +848,9 @@ def select_finemath_checked_prepack(
         guard_failures.append(
             f"attainable_unique_host_retention {attainable_unique_host_retention:.4f} < {min_unique_host_retention}"
         )
-    if unique_host_retention < min_absolute_host_retention:
+    if unique_host_retention < effective_abs_host_retention:
         guard_failures.append(
-            f"unique_host_retention {unique_host_retention:.4f} < {min_absolute_host_retention}"
+            f"unique_host_retention {unique_host_retention:.4f} < {effective_abs_host_retention}"
         )
 
     entered = [c for c in selected if c.doc_id not in baseline_ids]
@@ -1070,6 +1083,7 @@ def select_finemath_checked_prepack(
 
     build_max_host_share = max((v / max(1, build_toks)) for v in build_host_toks.values()) if build_host_toks else 0.0
     build_unique_host_retention = len(build_host_toks) / max(1, len(base_host_toks))
+    build_attainable_unique_host_retention = len(build_host_toks) / attainable_host_denom
     build_headroom = build_toks / max(1, target_tokens)
     build_meets_1p25x = build_headroom >= 1.25
     build_high_share = sum(c.token_count for c in build_docs if c.doc_id in high_ids) / max(1, build_toks)
@@ -1141,6 +1155,7 @@ def select_finemath_checked_prepack(
             "high_substance_token_share": round(build_high_share, 4),
             "unique_hosts": len(build_host_toks),
             "unique_host_retention": round(build_unique_host_retention, 4),
+            "attainable_unique_host_retention": round(build_attainable_unique_host_retention, 4),
             "max_host_share": round(build_max_host_share, 4),
             "length_tvd_vs_baseline": round(build_len_tvd, 5),
             "reject_tokens": build_reject_toks,

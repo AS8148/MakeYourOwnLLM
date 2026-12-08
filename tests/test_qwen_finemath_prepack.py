@@ -1017,7 +1017,62 @@ class TestQwenFineMathPrepack(unittest.TestCase):
             idx2 += 1
         res_bad = select_finemath_checked_prepack(cands_bad, replies_bad, target_tokens=100_000, check_report=passed, seed=42)
         self.assertFalse(res_bad["guards_passed"])
-        self.assertTrue(any("unique_host_retention" in f for f in res_bad["guard_failures"]), res_bad["guard_failures"])
+        self.assertTrue(any(f.startswith("unique_host_retention ") for f in res_bad["guard_failures"]), res_bad["guard_failures"])
+        self.assertFalse(any(f.startswith("attainable_unique_host_retention ") for f in res_bad["guard_failures"]))
+
+        # 3) Explicit caller relaxation: setting min_unique_host_retention=0.25 without overriding
+        # min_absolute_host_retention MUST NOT be silently blocked by the default 0.50 floor.
+        res_relaxed = select_finemath_checked_prepack(
+            cands_bad, replies_bad, target_tokens=100_000, check_report=passed, min_unique_host_retention=0.25, seed=42
+        )
+        self.assertTrue(res_relaxed["guards_passed"], res_relaxed["guard_failures"])
+        self.assertGreaterEqual(res_relaxed["build_allowlist"]["attainable_unique_host_retention"], 0.85)
+
+        # 4) Attainable retention failure while raw retention >= 0.50:
+        # 25 "high" hosts (4k tok each, <= 8% host cap at 100k) + 50 "medium" hosts (2.1k tok each) in same bucket.
+        # Baseline mixes ~37-39 unique hosts to reach 100k; selector prefers high before medium and fills 100k using
+        # only the 25 high hosts while all 75 hosts are admitted -> raw ~0.64-0.68 >= 0.50, attainable < 0.85 -> FAIL!
+        med_r = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "medium"}
+        cands_att = []
+        replies_att = {}
+        idx3 = 0
+        for h in range(25):
+            for k in range(2):
+                did = f"hi_{h}_{k}"
+                cands_att.append(FineMathCandidate(did, f"hi_{h}.edu", 4_000, length_bucket(4_000), 4, doc_key=f"{50000 + idx3:040x}"))
+                replies_att[did] = admit_r
+                idx3 += 1
+        for h in range(50):
+            for k in range(2):
+                did = f"md_{h}_{k}"
+                cands_att.append(FineMathCandidate(did, f"md_{h}.edu", 2_100, length_bucket(2_100), 4, doc_key=f"{50000 + idx3:040x}"))
+                replies_att[did] = med_r
+                idx3 += 1
+        res_att = select_finemath_checked_prepack(
+            cands_att, replies_att, target_tokens=100_000, check_report=passed, min_unique_host_retention=0.85, seed=42
+        )
+        self.assertFalse(res_att["guards_passed"])
+        self.assertGreaterEqual(res_att["unique_host_retention"], 0.50)
+        self.assertLess(res_att["attainable_unique_host_retention"], 0.85)
+        self.assertTrue(
+            any(f.startswith("attainable_unique_host_retention ") for f in res_att["guard_failures"]),
+            res_att["guard_failures"],
+        )
+        self.assertFalse(
+            any(f.startswith("unique_host_retention ") for f in res_att["guard_failures"]),
+            res_att["guard_failures"],
+        )
+
+        # 5) Invalid host-retention thresholds (NaN, out-of-range, bool) MUST raise ValueError.
+        for bad_val in (-0.1, 1.01, float("nan"), float("inf"), True, False):
+            with self.assertRaises(ValueError):
+                select_finemath_checked_prepack(
+                    cands, replies, target_tokens=100_000, check_report=passed, min_unique_host_retention=bad_val
+                )
+            with self.assertRaises(ValueError):
+                select_finemath_checked_prepack(
+                    cands, replies, target_tokens=100_000, check_report=passed, min_absolute_host_retention=bad_val
+                )
 
 
 if __name__ == "__main__":
