@@ -464,7 +464,12 @@ except (OSError, json.JSONDecodeError, ValueError):
     sys.exit(1)
 if not isinstance(old, dict):
     sys.exit(1)
-if old.get("spec") != spec:
+def _norm_spec(d):
+    if not isinstance(d, dict):
+        return d
+    return {k: v for k, v in d.items() if not (k == "data_flops" and v == 0)}
+
+if _norm_spec(old.get("spec")) != _norm_spec(spec):
     sys.exit(1)
 if old.get("pipeline_version") != PIPELINE_VERSION:
     sys.exit(1)
