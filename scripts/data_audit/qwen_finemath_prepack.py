@@ -588,6 +588,7 @@ def select_finemath_checked_prepack(
     max_host_share_ceiling: float = 0.20,
     max_length_tvd: float = 0.05,
     min_unique_host_retention: float = 0.85,
+    min_absolute_host_retention: float = 0.50,
     build_headroom_multiplier: float = 1.35,
     _expected_check_schema: str = FINEMATH_CHECK_SCHEMA,
     _output_schema: str = FINEMATH_PREPACK_SCHEMA,
@@ -815,15 +816,29 @@ def select_finemath_checked_prepack(
     len_tvd = _total_variation_distance(base_len_toks, sel_len_toks)
     max_host_share = max((v / max(1, sel_toks)) for v in sel_host_toks.values()) if sel_host_toks else 0.0
     base_max_host_share = max((v / max(1, base_toks)) for v in base_host_toks.values()) if base_host_toks else 0.0
+    admitted_pool_unique_hosts = len({
+        c.host
+        for b_map in (high_by_bucket, med_by_bucket)
+        for pool in b_map.values()
+        for c in pool
+    })
     unique_host_retention = len(sel_host_toks) / max(1, len(base_host_toks))
+    attainable_host_denom = max(1, min(len(base_host_toks), admitted_pool_unique_hosts))
+    attainable_unique_host_retention = len(sel_host_toks) / attainable_host_denom
     guard_failures: list[str] = []
     if len_tvd > max_length_tvd:
         guard_failures.append(f"length_tvd {len_tvd:.4f} > {max_length_tvd}")
     host_share_limit = max(max_host_share_floor, min(max_host_share_ceiling, base_max_host_share * max_host_multiplier)) if base_max_host_share < max_host_share_ceiling else base_max_host_share + 0.02
     if max_host_share > host_share_limit + 0.01:
         guard_failures.append(f"selected_max_host_share {max_host_share:.4f} > {host_share_limit + 0.01:.4f}")
-    if unique_host_retention < min_unique_host_retention:
-        guard_failures.append(f"unique_host_retention {unique_host_retention:.4f} < {min_unique_host_retention}")
+    if attainable_unique_host_retention < min_unique_host_retention:
+        guard_failures.append(
+            f"attainable_unique_host_retention {attainable_unique_host_retention:.4f} < {min_unique_host_retention}"
+        )
+    if unique_host_retention < min_absolute_host_retention:
+        guard_failures.append(
+            f"unique_host_retention {unique_host_retention:.4f} < {min_absolute_host_retention}"
+        )
 
     entered = [c for c in selected if c.doc_id not in baseline_ids]
     left = [c for c in baseline if c.doc_id not in selected_ids]
@@ -1091,8 +1106,10 @@ def select_finemath_checked_prepack(
         "length_tvd": round(len_tvd, 5),
         "selected_high_substance_token_share": round(selected_high_share, 4),
         "baseline_unique_hosts": len(base_host_toks),
+        "admitted_pool_unique_hosts": admitted_pool_unique_hosts,
         "selected_unique_hosts": len(sel_host_toks),
         "unique_host_retention": round(unique_host_retention, 4),
+        "attainable_unique_host_retention": round(attainable_unique_host_retention, 4),
         "baseline_max_host_share": round(base_max_host_share, 4),
         "selected_max_host_share": round(max_host_share, 4),
         "oversize_windowed_scored_docs": sum(1 for c in shuffled if c.windowed_excerpt),
@@ -1149,6 +1166,7 @@ def select_finemath_complement_prepack(
     max_host_share_ceiling: float = 0.20,
     max_length_tvd: float = 0.05,
     min_unique_host_retention: float = 0.85,
+    min_absolute_host_retention: float = 0.50,
     build_headroom_multiplier: float = 1.35,
 ) -> dict[str, Any]:
     """Select an exact fixed-token-budget Lane 4 FineMath COMPLEMENT tier and stratified zero-wrap allowlist.
@@ -1168,6 +1186,7 @@ def select_finemath_complement_prepack(
         max_host_share_ceiling=max_host_share_ceiling,
         max_length_tvd=max_length_tvd,
         min_unique_host_retention=min_unique_host_retention,
+        min_absolute_host_retention=min_absolute_host_retention,
         build_headroom_multiplier=build_headroom_multiplier,
         _expected_check_schema=FINEMATH_COMPLEMENT_CHECK_SCHEMA,
         _output_schema=FINEMATH_COMPLEMENT_PREPACK_SCHEMA,

@@ -969,6 +969,56 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         self.assertEqual(res_ex["build_allowlist"]["abstain_tokens"], 0)
         self.assertIn("ex_long_0", res_ex["selected_doc_ids"])
 
+    def test_attainable_and_absolute_host_retention_guards_with_single_doc_hosts(self):
+        """Long-tail single-doc hosts rejected by Qwen cap attainable hosts; selector passes when retaining >=85% of attainable and >=50% raw, and fails on catastrophic host collapse."""
+        passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
+        admit_r = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+        rej_r = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+
+        # 1) 40 admitted multi-doc hosts (4 docs each = 160 docs, 160K tok) + 30 rejected single-doc junk hosts
+        # Baseline picks ~50-60 hosts, admitted pool has exactly 40 hosts -> raw retention ~0.67-0.78 >= 0.50,
+        # attainable retention = 40/40 = 1.00 >= 0.85 -> guards_passed MUST be True!
+        cands = []
+        replies = {}
+        idx = 0
+        for h in range(40):
+            for k in range(4):
+                did = f"good_{h}_{k}"
+                cands.append(FineMathCandidate(did, f"good_{h}.edu", 1000, length_bucket(1000), 4, doc_key=f"{30000 + idx:040x}"))
+                replies[did] = admit_r
+                idx += 1
+        for h in range(30):
+            did = f"junk_{h}"
+            cands.append(FineMathCandidate(did, f"junk_{h}.spam", 1000, length_bucket(1000), 4, doc_key=f"{30000 + idx:040x}"))
+            replies[did] = rej_r
+            idx += 1
+
+        res_ok = select_finemath_checked_prepack(cands, replies, target_tokens=100_000, check_report=passed, seed=42)
+        self.assertTrue(res_ok["guards_passed"], res_ok["guard_failures"])
+        self.assertEqual(res_ok["admitted_pool_unique_hosts"], 40)
+        self.assertGreaterEqual(res_ok["attainable_unique_host_retention"], 0.85)
+        self.assertGreaterEqual(res_ok["unique_host_retention"], 0.50)
+        self.assertLess(res_ok["unique_host_retention"], 0.85)
+
+        # 2) Catastrophic host collapse: 20 admitted hosts vs 80 rejected single-doc hosts -> raw retention < 0.50 MUST FAIL!
+        cands_bad = []
+        replies_bad = {}
+        idx2 = 0
+        for h in range(20):
+            for k in range(8):
+                did = f"surv_{h}_{k}"
+                cands_bad.append(FineMathCandidate(did, f"surv_{h}.edu", 1000, length_bucket(1000), 4, doc_key=f"{40000 + idx2:040x}"))
+                replies_bad[did] = admit_r
+                idx2 += 1
+        for h in range(80):
+            did = f"drop_{h}"
+            cands_bad.append(FineMathCandidate(did, f"drop_{h}.spam", 1000, length_bucket(1000), 4, doc_key=f"{40000 + idx2:040x}"))
+            replies_bad[did] = rej_r
+            idx2 += 1
+        res_bad = select_finemath_checked_prepack(cands_bad, replies_bad, target_tokens=100_000, check_report=passed, seed=42)
+        self.assertFalse(res_bad["guards_passed"])
+        self.assertTrue(any("unique_host_retention" in f for f in res_bad["guard_failures"]), res_bad["guard_failures"])
+
 
 if __name__ == "__main__":
     unittest.main()
