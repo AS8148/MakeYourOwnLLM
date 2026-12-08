@@ -422,11 +422,11 @@ select, never rewrite (§8). The dev sets (`gsm8k_dev`, `tinygsm_dev`) are chose
 document key (`nanochat.datapipe.doc_key`) alone, so every alias of a dataset holds out the same problems and no
 training alias contains a dev problem; they give a signal for data decisions that is independent of the
 validation suite. TinyGSM problems whose reference program does not parse are dropped from every alias: they
-cannot be scored and teach invalid Python. Every GSM8K, TinyGSM and MBPP alias also drops the documents of the course's exclusion list
-(`nanochat/rl_exclude.json`), which the pipeline applies only to the RL problems: they overlap the evaluation
-pools whether they are used in RL or in SFT. CodeParrot files that do not parse (Python 2, syntax errors) teach
-syntax that the Python 3 of the evaluation rejects; the decision depends on the Python minor version, which
-`.python-version` fixes.
+cannot be scored and teach invalid Python. Every GSM8K, TinyGSM and MBPP alias also drops the documents of the
+course's exclusion list (`nanochat/rl_exclude.json`), which the pipeline applies only to the RL problems: they
+overlap the evaluation pools whether they are used in RL or in SFT. CodeParrot files that do not parse (Python 2,
+syntax errors) teach syntax that the Python 3 of the evaluation rejects; the decision depends on the Python minor
+version, which `.python-version` fixes.
 
 **Dev suite.** [`scripts/build_dev_suite.py`](scripts/build_dev_suite.py) turns the built `gsm8k_dev` and
 `tinygsm_dev` into an evaluation suite in the format of `data/val`, scored by the official evaluation:
@@ -441,6 +441,10 @@ GSM8K problems become math items, split into `gsm8k_dev_short` (at most 2 calcul
 the value of the reference program, run once in the course sandbox (problems whose reference fails are dropped).
 
 #### TinyGSM selected by an open-weight model: `configs/data/qwen_pilot.json`
+
+This section describes an SFT arm that we measured and that the final recipe does not use: `runs/experiment.sh`
+trains on `tinygsm_train`, and §9 gives the scores of this arm. The `data_flops` of the selection belong only to
+the sources `tinygsm_agree` and `tinygsm_matched`; they are not in the lineage of the submitted model.
 
 The source `tinygsm_agree` keeps the `tinygsm_train` problems that an open-weight model, `Qwen/Qwen4-35B-A3B` at
 revision `849378c8db0d4537b7c6731738147378729d8920` run locally with vLLM, did not judge wrong. For each problem
@@ -1033,6 +1037,11 @@ stated; a difference is the mean of the 5 per-base differences, with its standar
   50.7%, `python_math` falls from 76.5% to 72.4%. The score rises at every level from 0.8 down to
   0.2 and falls below it: 34.47 ± 2.52 at 0.15 (inside the noise), 31.79 ± 2.67 at 0.1 and
   28.53 ± 2.44 at 0.05 (behind on every base).
+- **TinyGSM selected by an open-weight model** (§5.1): with `tinygsm_agree` in place of
+  `tinygsm_train`, the SFT scores 34.13 ± 2.81 against 36.09 ± 2.65 (−1.96, standard error 0.90,
+  ahead on 1 base of 5), and `python_math` falls by 6.7 points; the control at equal length,
+  `tinygsm_matched`, scores 35.67 ± 3.63 (−0.42, standard error 0.89, inside the noise). The
+  recipe keeps `tinygsm_train`.
 - **Pretraining mixture**: a regression over 16 mixtures × 3 seeds at a third of the budget
   (`scripts/fit_mixture_regression.py`, on the dev loss of `scripts/evaluate_dev_loss.py`, §5.7) put
   0.2/0.6/0.2 first on both the dev loss and the score. With this SFT at full budget it scores

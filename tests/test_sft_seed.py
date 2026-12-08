@@ -30,12 +30,14 @@ def write_source(name, num_train, num_val):
 
 @pytest.fixture(autouse=True)
 def sources(tmp_path, monkeypatch):
+    """The sources alpha and beta in a temporary NANOCHAT_BASE_DIR."""
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     write_source("alpha", num_train=5, num_val=2)
     write_source("beta", num_train=7, num_val=3)
 
 
 def questions(task):
+    """The first message of every conversation of the task, in task order."""
     return [task[i]["messages"][0]["content"] for i in range(len(task))]
 
 

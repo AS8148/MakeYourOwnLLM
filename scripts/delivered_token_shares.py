@@ -94,7 +94,7 @@ def print_phase(long_documents, phase):
         )
 
 
-def parse_args():
+def parse_args(argv=None):
     """The command-line options of the tool."""
     parser = argparse.ArgumentParser(description="Token shares a mixture delivers, crop vs split")
     parser.add_argument("--mixture", type=str, required=True, help="as in base_train")
@@ -124,7 +124,7 @@ def parse_args():
         "--seed", type=int, default=STARTER_SEED, help="data order, as in base_train"
     )
     parser.add_argument("--output", type=str, required=True, help="JSON file of the results")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def replay_num_batches(args):
@@ -209,9 +209,9 @@ def replay_phases(args, mixture, final_mixture, final_mixture_start_batch, long_
     return phases
 
 
-def main():
+def main(argv=None):
     """Replay the train loader with crop and with split, print the shares and write the report."""
-    args = parse_args()
+    args = parse_args(argv)
 
     # Length of the replay
     args.num_batches = replay_num_batches(args)

@@ -36,13 +36,15 @@ A program that is not linear gets one reason name of REJECTION_REASONS: the firs
 with the function checked before its statements and the statements in order. The reasons are data
 for the audit of a build, which counts documents per reason without reading them.
 
-The judgment of the model is no rule that code can state, so tinygsm_agree reads the keys of the
-problems judged wrong from a committed list, JUDGED_WRONG_LIST, which scripts/review_tinygsm_qwen.py
-writes with a record of the model, the question, the counts and the data_flops of the selection
-(scripts/label_tinygsm_qwen.py made the labels). The team decided to select TinyGSM this way, as the
-course rules allow a selection by an open-weight model run locally, and made this list the one
-exception to our coding rule against lookup tables of specific problems. The control
-tinygsm_matched reads MATCHED_DROP_LIST, which the same script draws from those labels.
+tinygsm_agree and tinygsm_matched are the sources of configs/data/qwen_pilot.json. They are
+measured as SFT arms and are not part of the final recipe (runs/experiment.sh), which trains on
+tinygsm_train. The judgment of the model is no rule that code can state, so keep_agree reads the
+keys of the problems judged wrong from a committed list, JUDGED_WRONG_LIST, which
+scripts/review_tinygsm_qwen.py writes with a record of the model, the question, the counts and
+the data_flops of the selection (scripts/label_tinygsm_qwen.py made the labels). This list is the
+one exception to our coding rule against lookup tables of specific problems, allowed because the
+course rules allow a selection by an open-weight model run locally. The control tinygsm_matched
+reads MATCHED_DROP_LIST, which the same script draws from those labels.
 """
 
 import ast

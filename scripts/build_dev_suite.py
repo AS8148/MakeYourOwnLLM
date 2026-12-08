@@ -133,6 +133,7 @@ def write_items(items, path):
 
 
 def main(argv=None):
+    """Read the two built sources, write math_dev.jsonl and code_dev.jsonl, print the counts."""
     parser = argparse.ArgumentParser(
         description="Build the dev suite from gsm8k_dev and tinygsm_dev"
     )

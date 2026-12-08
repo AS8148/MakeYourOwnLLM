@@ -45,10 +45,9 @@ import torch
 from nanochat.checkpoint_manager import load_model_spec
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
 from nanochat.inference import MeteredLM, load_solver_class
+from scripts.count_error_types import TEXTS_SUFFIX  # count_error_types finds texts by this ending
 from scripts.evaluate import OFFICIAL_CONFIG, SOLVER
 from tasks.eval_suite import load_suite, public_view
-
-TEXTS_SUFFIX = "texts.jsonl"  # found by scripts/count_error_types.py next to the outputs file
 
 
 def recording_solver_class(solver_class):

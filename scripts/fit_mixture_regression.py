@@ -213,7 +213,7 @@ def run_value(record, metric, half, halves):
     return metrics[metric]
 
 
-def load_runs(paths, sources, metric, half="all", halves=None):
+def load_runs(paths, sources, metric, half=EVERY_PROBLEM, halves=None):
     """(runs, skipped): one {path, seed, weights, sft, value} per record; skipped lack a file."""
     runs, skipped = [], []
     for record in load_records(find_files(paths, RECORD_SUFFIX)):

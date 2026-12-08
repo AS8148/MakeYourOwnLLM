@@ -45,6 +45,7 @@ class ConversationPacker:
         buffer_size=100,
         one_pass=False,
     ):
+        """Store the settings and start with an empty buffer at the rank's first conversation."""
         assert len(dataset) > 0, "Cannot pack an empty dataset"
         self.dataset = dataset
         self.tokenizer = tokenizer

@@ -1,13 +1,10 @@
 """Behaviour of scripts/build_dev_suite.py on tiny hand-written dev sources in a temporary dir."""
 
-import json
-import os
-
 import pytest
 
-from nanochat.datapipe import source_root
+from conftest import tinygsm_conversation, write_sft_source_as_is
 from scripts import build_dev_suite
-from tasks.eval_suite import load_suite, render_python_math_question, score_item
+from tasks.eval_suite import load_suite, score_item
 
 
 def gsm8k_conversation(question, steps, answer):
@@ -23,16 +20,6 @@ def gsm8k_conversation(question, steps, answer):
     parts.append({"type": "text", "text": f"#### {answer}"})
     return {
         "messages": [{"role": "user", "content": question}, {"role": "assistant", "content": parts}]
-    }
-
-
-def tinygsm_conversation(question, program):
-    """A conversation in the format of tasks/tinygsm.py."""
-    return {
-        "messages": [
-            {"role": "user", "content": render_python_math_question(question)},
-            {"role": "assistant", "content": f"```python\n{program}\n```"},
-        ]
     }
 
 
@@ -54,24 +41,12 @@ CODE_RAISES = tinygsm_conversation(
 )
 
 
-def write_source(name, train, val):
-    """Write a built SFT source: train.jsonl, val.jsonl and a minimal manifest."""
-    directory = source_root(name, "sft")
-    os.makedirs(directory, exist_ok=True)
-    for split, conversations in (("train", train), ("val", val)):
-        with open(os.path.join(directory, f"{split}.jsonl"), "w", encoding="utf-8") as f:
-            for conversation in conversations:
-                f.write(json.dumps(conversation) + "\n")
-    with open(os.path.join(directory, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump({"name": name, "kind": "sft", "fingerprint": "hand-written"}, f)
-
-
 @pytest.fixture
 def dev_suite(tmp_path, monkeypatch):
     """The dev suite built from two math and two code problems, as (items by subset, out dir)."""
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path / "base"))
-    write_source("gsm8k_dev", [MATH_SHORT], [MATH_LONG])
-    write_source("tinygsm_dev", [CODE_RUNS], [CODE_RAISES])
+    write_sft_source_as_is("gsm8k_dev", [MATH_SHORT], [MATH_LONG])
+    write_sft_source_as_is("tinygsm_dev", [CODE_RUNS], [CODE_RAISES])
     out = tmp_path / "dev_suite"
     build_dev_suite.main(["--out", str(out), "--num-workers", "2"])
     items = {}

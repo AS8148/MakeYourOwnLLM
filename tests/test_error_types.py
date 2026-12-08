@@ -97,6 +97,7 @@ def write_run(directory, answers, recipe=None, seed=None, texts=None):
 
 @pytest.fixture
 def suite(tmp_path):
+    """The directory of the hand-written suite of MATH_ITEMS and CODE_ITEMS, in tmp_path."""
     return write_suite(tmp_path / "suite")
 
 

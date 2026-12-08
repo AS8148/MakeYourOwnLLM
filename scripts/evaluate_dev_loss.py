@@ -45,6 +45,9 @@ from tasks.common import TaskMixture
 from tasks.registry import build_task
 
 DEV_LOSS_SUFFIX = "dev_loss.json"  # found next to the run record by fit_mixture_regression
+# Rows per batch when neither --device-batch-size nor the checkpoint gives them: the fallback of
+# scripts/chat_sft.py, whose --device-batch-size defaults to the checkpoint's, else 32
+DEFAULT_DEVICE_BATCH_SIZE = 32
 # (name, built SFT source, files read): see the module docstring for why these files
 DEV_SETS = (
     ("gsm8k_dev", "gsm8k_dev", ("train", "val")),
@@ -145,7 +148,7 @@ def main(argv=None):
     assert not ddp, "Run one process: every conversation is scored once, by this process"
     model, tokenizer, meta = load_model_spec(args.model, device, phase="eval")
     max_seq_len = args.max_seq_len or meta.get("max_seq_len", model.config.sequence_len)
-    batch_size = args.device_batch_size or meta.get("device_batch_size", 32)
+    batch_size = args.device_batch_size or meta.get("device_batch_size", DEFAULT_DEVICE_BATCH_SIZE)
     token_bytes = get_token_bytes(device=device)
 
     # Score and save

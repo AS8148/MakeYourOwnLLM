@@ -4,15 +4,13 @@ scripts/evaluate_dev_loss.py, with a stand-in tokenizer and model whose loss is 
 tiny hand-written SFT sources in a temporary NANOCHAT_BASE_DIR.
 """
 
-import json
 import math
-import os
 from collections import Counter
 
 import pytest
 import torch
 
-from nanochat.datapipe import source_root
+from conftest import write_sft_source_as_is
 from nanochat.gpt import GPT, GPTConfig
 from nanochat.sft_dataloader import ConversationPacker, sft_batch
 from scripts import evaluate_dev_loss
@@ -108,24 +106,12 @@ SOURCES = {
 EXPECTED_MEAN_LOSS = {"gsm8k_dev": 2.0, "tinygsm_dev": 20 / 3, "mbpp_train_val": 4.0}
 
 
-def write_source(name, train, val):
-    """Write a built SFT source: train.jsonl, val.jsonl and a minimal manifest."""
-    directory = source_root(name, "sft")
-    os.makedirs(directory, exist_ok=True)
-    for split, conversations in (("train", train), ("val", val)):
-        with open(os.path.join(directory, f"{split}.jsonl"), "w", encoding="utf-8") as f:
-            for row in conversations:
-                f.write(json.dumps(row) + "\n")
-    with open(os.path.join(directory, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump({"name": name, "kind": "sft", "fingerprint": "hand-written"}, f)
-
-
 @pytest.fixture(autouse=True)
 def sources(tmp_path, monkeypatch):
     """The three built sources of SOURCES in a temporary NANOCHAT_BASE_DIR."""
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     for name, (train, val) in SOURCES.items():
-        write_source(name, train, val)
+        write_sft_source_as_is(name, train, val)
 
 
 def test_each_set_reads_its_files_and_counts_every_conversation_once():

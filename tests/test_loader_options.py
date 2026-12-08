@@ -39,6 +39,7 @@ def write_source(name, row_groups, split="train"):
 
 
 def parse_doc(text):
+    """(k, n) of the document text "k:n"."""
     k, n = text.split(":")
     return int(k), int(n)
 
@@ -87,11 +88,13 @@ class UniqueTokenizer:
 
 @pytest.fixture
 def base_dir(tmp_path, monkeypatch):
+    """An empty temporary NANOCHAT_BASE_DIR."""
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     return tmp_path
 
 
 def make_loader(tokenizer, mixture, B, T, **options):
+    """The loader on the CPU; by default: train split, tokenizer batches and packing buffer of 1."""
     options.setdefault("tokenizer_batch_size", 1)
     options.setdefault("buffer_size", 1)
     return tokenizing_distributed_data_loader_with_state_bos_bestfit(
@@ -111,6 +114,7 @@ def read_batches(loader, num_batches):
 
 
 def token_stream(batches):
+    """Every token of the batches, in order, as one list."""
     return [token for rows in batches for row in rows for token in row]
 
 
@@ -333,6 +337,7 @@ def window_shares(states, first_batch, end_batch, rows_per_window, B):
 
 
 def assert_windows_near(windows, mixture, tolerance):
+    """Assert that each window delivers every source within `tolerance` of its weight."""
     for shares in windows:
         for name, weight in mixture:
             assert shares[name] == pytest.approx(weight, abs=tolerance), (name, shares)
@@ -500,6 +505,7 @@ SWITCH, NUM_BATCHES = 40, 80
 
 
 def schedule_loader(tokenizer, resume_state_dict=None, **options):
+    """A loader of 2 rows of T_ONE_ROW tokens: FIRST_MIXTURE, then FINAL_MIXTURE from SWITCH on."""
     return make_loader(
         tokenizer,
         FIRST_MIXTURE,
@@ -513,6 +519,7 @@ def schedule_loader(tokenizer, resume_state_dict=None, **options):
 
 
 def assert_shares(shares, mixture, tolerance=0.03):
+    """Assert that every source of the mixture has a share within `tolerance` of its weight."""
     for name, weight in mixture:
         assert shares[name] == pytest.approx(weight, abs=tolerance), (name, shares)
 
@@ -581,6 +588,7 @@ def test_schedule_with_seed_and_split(base_dir):
 
 
 def test_delivered_token_shares_tool_reports_both_modes_and_phases(base_dir, monkeypatch):
+    # Three sources and a command line with a switch to the final mixture at 3/4 of the run
     write_source("web", [[(1, 4), (2, 4), (3, 4)], [(4, 4), (5, 4)]])
     write_source("code", [[(21, 20), (22, 20)], [(23, 20)]])
     write_source("math", [[(31, 6), (32, 7)], [(33, 5)]])
@@ -606,10 +614,12 @@ def test_delivered_token_shares_tool_reports_both_modes_and_phases(base_dir, mon
         "--output",
         str(output),
     ]
+    # Run the tool with a tokenizer that needs no trained vocabulary
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(delivered_token_shares, "get_tokenizer", UniqueTokenizer)
     delivered_token_shares.main()
 
+    # Layout of the report: switch batch, fingerprints, both modes, three phases, row fields
     report = json.loads(output.read_text())
     assert report["final_mixture_start_batch"] == 300
     assert report["fingerprints"] == {
@@ -633,6 +643,7 @@ def test_delivered_token_shares_tool_reports_both_modes_and_phases(base_dir, mon
                     "delivered_share",
                     "epoch",
                 }
+    # Weights and shares of the phases
     first, final, whole = report["results"]["split"]
     assert first["sources"]["math"]["fetched_tokens"] == 0
     # each phase is reported against the weights of its own mixture

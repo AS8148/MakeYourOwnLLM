@@ -11,6 +11,13 @@ The standard deviation is the sample one (n - 1): runs with different seeds are 
 recipe. With one run there is none. Families and subsets are those found in the records' summaries
 (tasks/eval_suite.aggregate_scores), so a new subset needs no change here. The saved table has one
 row per recipe and one per run, in the same columns, for plotting scripts.
+
+Other scripts in scripts/ import helpers from this module: find_files and save_table
+(count_error_types, fit_mixture_regression, score_validation_halves), RECORD_SUFFIX and seed_label
+(count_error_types, fit_mixture_regression), group_by_recipe (count_error_types,
+score_validation_halves), mean_and_std and summary_metrics (fit_mixture_regression,
+score_validation_halves), load_records (fit_mixture_regression) and format_metrics
+(score_validation_halves).
 """
 
 import argparse

@@ -31,6 +31,7 @@ NUM_DOCS = NUM_ROW_GROUPS * ROWS_PER_ROW_GROUP
 
 
 def doc_name(source, file_idx, rg_idx, row):
+    """The text of a test document: its source, file, row group and row."""
     return f"{source}/f{file_idx}/g{rg_idx}/r{row}"
 
 
@@ -41,6 +42,7 @@ def row_group_of(doc):
 
 
 def row_group_docs(source, file_idx, rg_idx):
+    """The documents of one row group of a test source, in row order."""
     return [doc_name(source, file_idx, rg_idx, row) for row in range(ROWS_PER_ROW_GROUP)]
 
 
@@ -76,6 +78,7 @@ class StubTokenizer:
 
 @pytest.fixture
 def base_dir(tmp_path, monkeypatch):
+    """A temporary NANOCHAT_BASE_DIR with the train sources alpha and beta."""
     monkeypatch.setenv("NANOCHAT_BASE_DIR", str(tmp_path))
     write_source("alpha")
     write_source("beta")
@@ -286,6 +289,7 @@ def initial_weights(seed):
 
 
 def same_weights(a, b):
+    """Whether two state dicts have the same names and equal tensors."""
     return a.keys() == b.keys() and all(torch.equal(a[name], b[name]) for name in a)
 
 

@@ -1,7 +1,15 @@
 """
-Fixtures of the tests of scripts/label_tinygsm_qwen.py and scripts/review_tinygsm_qwen.py:
-hand-written problems, tiny built sources in a temporary NANOCHAT_BASE_DIR, and a judge written by
-hand in place of the model (no vLLM, no GPU).
+Helpers shared by several test modules, and the fixtures of the tests of
+scripts/label_tinygsm_qwen.py and scripts/review_tinygsm_qwen.py.
+
+Test modules import the shared helpers with `from conftest import ...`: pytest puts tests/ on the
+import path to load this file, so the import works in a full run and for one file alone, also at
+import time, where module constants are built. tinygsm_conversation is used by
+test_build_dev_suite.py and by the fixtures below; write_sft_source_as_is by
+test_build_dev_suite.py and test_dev_loss.py.
+
+The fixtures give hand-written problems, tiny built sources in a temporary NANOCHAT_BASE_DIR, and
+a judge written by hand in place of the model (no vLLM, no GPU).
 """
 
 import json
@@ -68,12 +76,24 @@ def write_source(name, train, val):
         json.dump({"name": name, "kind": "sft", "fingerprint": "hand-written"}, f)
 
 
+def write_sft_source_as_is(name, train, val):
+    """A built SFT source whose lines are the given conversations as they are; minimal manifest."""
+    directory = source_root(name, "sft")
+    os.makedirs(directory, exist_ok=True)
+    for split, conversations in (("train", train), ("val", val)):
+        with open(os.path.join(directory, f"{split}.jsonl"), "w", encoding="utf-8") as f:
+            for conversation in conversations:
+                f.write(json.dumps(conversation) + "\n")
+    with open(os.path.join(directory, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump({"name": name, "kind": "sft", "fingerprint": "hand-written"}, f)
+
+
 class FakeJudge:
     """
     Says Yes to a number that the problem asks for, No to a program that fails or returns a
     negative count, and no verdict to a program that returns None, which the second call then
-    judges No. With
-    `first_calls_before_interruption`, it raises Interrupted, as a job stopped in the middle.
+    judges No. With `first_calls_before_interruption`, it raises Interrupted, as a job stopped in
+    the middle.
     """
 
     class Interrupted(Exception):

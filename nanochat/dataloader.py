@@ -10,55 +10,64 @@ Mixture sampling:
      Watch the per-source epoch counters in the training logs to see how often you repeat data!
 
 Data order (--seed of scripts/base_train.py, train split only):
-   - With the starter's seed (42), every source is read file by file, row group by row group.
+   - With the starter's seed (42, the default), every source is read file by file, row group by
+     row group.
    - With any other seed, every epoch of a source visits its (file, row group) pairs in a
      permutation that depends only on (seed, source name, epoch), so runs with different seeds see
      the same data in different orders. The validation split always uses the starter's order.
 
-Mixture schedule (--final-mixture of scripts/base_train.py, train split only):
+Mixture schedule (--final-mixture of scripts/base_train.py, train split only; without it, a single
+mixture, as in the starter):
    - From a given micro-batch on, the sources are balanced towards a second mixture, which may
      contain other sources. "Most behind its target share" then counts only the tokens fetched
      since the switch, so the final phase gets the final weights whatever the first phase fetched.
    - The switch changes which source is fetched next, from the first row of that micro-batch.
      Rows after it first drain the entries already in the buffer (fetched under the first
-     mixture). With "split", delivery is balanced too, from the switch on, on the tokens delivered
+     mixture).
+   - With "split" (below), delivery is balanced too, from the switch on, on the tokens delivered
      since the switch, so the delivered shares follow the final mixture within a few dozen rows.
-     With "crop", the delivered tokens change over within the content of the buffer, which fills
+   - With "crop", the delivered tokens change over within the content of the buffer, which fills
      up with documents longer than a row.
 
-BOS-aligned bestfit packing (nanochat's):
-   - Every row starts with BOS token (with "crop", the default; see "split" below)
+BOS-aligned bestfit packing (nanochat's; --long-documents crop, the default):
+   - Every row starts with BOS token
    - Documents packed using best-fit algorithm to minimize cropping
    - When no document fits remaining space, cuts the shortest document to fill exactly
    - 100% utilization (no padding)
-   - Long documents (--long-documents of scripts/base_train.py). "crop" (nanochat's) discards the
-     rest of a cut document. A document longer than a row never fits, so it waits in the buffer
-     until it is the shortest entry, and then most of it is lost: sources of long documents (code)
-     deliver fewer tokens than their weight. "split" (train split only) delivers every fetched
-     token once, and every source at its weight over every few dozen rows:
-       - when fetched, a document longer than a row is cut into consecutive pieces of one row
-         (T + 1 tokens) and a last, shorter piece, which enter the buffer in document order, so
-         every entry fits a row;
-       - every pick balances what is delivered: among the sources with an entry that fits the
-         space left in the row, the one most behind its target share of delivered tokens (the
-         deficit of the fetch balance, on delivered tokens; after a switch, the final mixture on
-         the tokens delivered since the switch), and its largest entry that fits, oldest first
-         among equals. A source with nothing that fits is skipped, so no space is left empty;
-       - a refill brings tokenizer_batch_size documents of one source, possibly hundreds of
-         pieces, so the buffer can hold too little of the others: before every pick, the loader
-         also fetches until the source most behind its delivered share has an entry. What it
-         fetches is still chosen by the fetch balance (that source, having nothing buffered, is
-         behind on fetched tokens too);
-       - when nothing fits, the shortest entry is cut and its rest goes back to the buffer.
-     Only the first piece of a document keeps its BOS (BOS marks the start of a real document), so
-     a row may start with a continuation piece, and a piece may follow another document in a row
-     without a BOS between them. Order: the tokens of a piece stay in order, and the full-row
-     pieces of a document that are delivered whole (as one row each) come out in document order;
-     the last piece, and the parts of an entry cut at the end of a row, may come earlier or later.
-     Each pick scans the buffer once, as nanochat's best-fit does.
+   - The rest of a cut document is discarded. A document longer than a row never fits, so it
+     waits in the buffer until it is the shortest entry, and then most of it is lost: sources of
+     long documents (code) deliver fewer tokens than their weight.
+
+Long documents in pieces (--long-documents split of scripts/base_train.py, train split only):
+   - Every fetched token is delivered once, and every source at its weight over every few dozen
+     rows.
+   - When fetched, a document longer than a row is cut into consecutive pieces of one row
+     (T + 1 tokens) and a last, shorter piece. The pieces enter the buffer in document order, so
+     every entry fits a row.
+   - Every pick balances what is delivered. Among the sources with an entry that fits the space
+     left in the row, it takes the one most behind its target share of delivered tokens, and that
+     source's largest entry that fits, oldest first among equals.
+   - "Most behind" is the deficit of the fetch balance, on delivered tokens. After a switch, it is
+     measured against the final mixture, on the tokens delivered since the switch.
+   - A source with nothing that fits is skipped, so no space is left empty.
+   - A refill brings tokenizer_batch_size documents of one source, possibly hundreds of pieces, so
+     the buffer can hold too little of the others. So before every pick, the loader also fetches
+     until the source most behind its delivered share has an entry.
+   - What it fetches is still chosen by the fetch balance: that source, having nothing buffered,
+     is behind on fetched tokens too.
+   - When nothing fits, the shortest entry is cut and its rest goes back to the buffer.
+   - Only the first piece of a document keeps its BOS, because BOS marks the start of a real
+     document. So a row may start with a continuation piece, and a piece may follow another
+     document in a row without a BOS between them.
+   - Order: the tokens of a piece stay in order, and the full-row pieces of a document that are
+     delivered whole (as one row each) come out in document order. The last piece, and the parts
+     of an entry cut at the end of a row, may come earlier or later.
+   - Each pick scans the buffer once, as nanochat's best-fit does.
+
+Buffer and loader state:
    - buffer_size counts buffer entries (documents, or pieces with "split"). A refill can add more
-     entries than buffer_size (a long document adds many pieces); the buffer is refilled when it
-     is below, and with "split" also as said above.
+     entries than buffer_size (a long document adds many pieces). The buffer is refilled when it
+     is below buffer_size, and with "split" also before a pick, as said above.
    - The loader state counts, per source, the tokens fetched (what the mixture balances) and the
      tokens delivered into rows (what the model trains on); see token_shares.
 """

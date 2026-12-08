@@ -61,6 +61,10 @@ subset, category) with count, size and percent (kind "error_type"), and with tex
 math subset of kind "calculator_use": answers_with_call and calculator_calls (percent = 100 × count
 / size, so calculator_calls / size is the mean number of calls per answer). Only counts: no problem
 text and no answer is ever printed or saved.
+
+Other scripts in scripts/ import helpers from this module: OUTPUTS_SUFFIX and read_json_lines
+(fit_mixture_regression, score_validation_halves), file_next_to (fit_mixture_regression),
+run_identity (score_validation_halves) and TEXTS_SUFFIX (save_answer_texts).
 """
 
 import argparse
