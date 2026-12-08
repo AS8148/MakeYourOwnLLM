@@ -240,6 +240,122 @@ All 8 arms ran across `4` parallel single-GPU workers (`1× NVIDIA H100 80GB HBM
 
 ---
 
+## 4b. Phase 3b: Stage A Round 1.5a/b — SFT Calibration (`cal1..cal8`), Fair-Chance `C5`/`C9`/`C8` PT, & Diagnostics
+
+Before executing an 11-base balanced SFT re-probe (Phase C), Round 1.5 executed three parallel workstreams on `1× NVIDIA H100 80GB HBM3` workers: **(i)** fair-chance `5.0e17` PT admission of the three previously-pruned architectures (`C5`, `C9`, `C8`) under exact neutral Muon weight decay, **(ii)** mechanistic diagnostics (`C6` `mid_depth_read` gate saturation, `C5`/`C9` post-PT `loop-probe`, and 8-arm R1 `number_not_final` forensic audit), and **(iii)** two rounds of `C0` SFT balance calibration (`cal1..cal4` in R1.5a, `cal5..cal8` in R1.5b) with native `--sft-exposure` accounting.
+
+### 4b.1 Fair-Chance Extra Candidates (`C5`, `C9`, `C8`) — D01 Precheck, PT Results, & `loop-probe`
+
+#### Table 4b.1a — D01 Precheck Record (`d01_precheck_extra.json`, `3/3` Passed, `NVIDIA H100 80GB HBM3`)
+All 3 extra candidates passed `scripts/check_flops.py`, D01 `runtime` (`strict_reload_max_diff = 0.0`, `ordinary_kv_parity_all_ok = true`, `ragged_kv_parity_all_ok = true`, `engine_parity_all_ok = true`, `kv_slots_ok = true`, `diagnostics_runtime_status = "ok"`), and tied-parameter optimizer ownership verification (`one_owner_per_tensor_ok = true`, `duplicate_tensor_owners = 0`, `missing_model_tensors = 0`, `extra_optimizer_tensors = 0`).
+
+Because `scripts/base_train.py` scales initial Muon decay by `S_ref / S_model` (`S_ref = 110,100,912` for `d12` `aspect_ratio=64`), passing `--weight-decay 0.28` would silently overheat weight decay on weight-tied `C5`/`C9` and smaller-matrix `C8`. Applying exact `0.28 × (S_model / S_ref)` CLI flags (`0.208000`, `0.172000`, `0.178333`) held effective initial Muon WD strictly neutral at `0.280000` (`0.280000` / `0.279999` / `0.279999` logged in `d01_precheck_extra.json` and `r15_phaseAB_summary.json`):
+
+| Arm | Geometry (`L×d; Q:KV×h; Feat`) | Phys. Blocks (`sources`) | `F` / tok | Stored Matrix (`S_model` / Exec. Uses) | Total Model Params | R1 Steps | Exact R1 PT FLOPs | `wd` CLI → Eff. Muon WD | `check_flops` Rel. Err (`train/prefill/decode`) | `cache_shape_len16` |
+|---|---|---|---:|---|---:|---:|---:|---|---|---|
+| `C5` | `12×768; 6:6×128; --shared-depth` | `8` (`0..5,2..5,10,11`) | `773,851,824` | `81,789,384` (`81,789,360` / `110,100,936`) | `257,950,178` | `1,232` | `499,848,549,324,816,384` | `0.208000` → `0.280000` | `0.00%` / `-0.13%` / `0.00%` | `[12, 1, 16, 6, 128]` |
+| `C9` | `12×768; 6:6×128; --full-depth-cycle` | `6` (`0..5,0..5`) | `773,851,824` | `67,633,608` (`67,633,584` / `110,100,936`) | `243,794,402` | `1,232` | `499,848,549,324,816,384` | `0.172000` → `0.279999` | `0.00%` / `-0.13%` / `0.00%` | `[12, 1, 16, 6, 128]` |
+| `C8` | `10×640; 5:5×128; ReLU²` | `10` (`0..9`) | `499,386,264` | `70,123,844` (`70,123,820` / `70,123,844`) | `195,952,986` | `1,909` | `499,818,628,632,281,088` | `0.178333` → `0.279999` | `0.00%` / `-0.14%` / `0.00%` | `[10, 1, 16, 5, 128]` |
+
+#### Table 4b.1b — All 11 `5.0e17` PT Bases Ranked by `pt_val_bpb` (`r15_phaseAB_summary.json`)
+`C5`, `C9`, and `C8` trained under the exact matched Stage A R1 PT protocol (`w_0` `32/28.5/7.5/32`, `lossless` packing, `bs=512`, `--seed 42 --data-seed 42`, `1× H100 80GB HBM3`). **`C8` claimed #1/11 on `pt_val_bpb` (`1.1849`)**, beating #2 `C1` (`1.1897`) by `-0.0048` bpb and `C0` (`1.1938`) by `-0.0089` bpb by converting its lower per-token FLOP cost (`499.4M` vs `773.9M`) into `1.001B` PT tokens (`+55.0%` tokens vs `C0`) at `700.7k` wall `tok/s` and the lowest peak memory (`11,682 MiB`):
+
+| Rank | Arm | Round | `wd` CLI → Eff. | PT Steps | PT Tokens | PT FLOPs | PT Time (`s`) | Wall `tok/s` (Steady Med / MFU) | Peak Mem (`MiB`) | `pt_val_bpb` (Exact) |
+|---:|---|---|---|---:|---:|---:|---:|---|---:|---:|
+| **1** | **`C8`** | **R1.5** | `0.178333` → `0.279999` | **`1,909`** | **`1,000,865,792`** | `4.9982e17` | `1,428.45` | **`700,666`** (`701,565` / `35.42%`) | **`11,681.7`** | **`1.1849`** (`1.184867`) |
+| 2 | `C1` | R1 | `0.511538` → `0.280000` | `1,318` | `691,011,584` | `4.9996e17` | `1,429.34` | `483,448` (`480,182` / `35.13%`) | `17,009.0` | `1.1897` (`1.189692`) |
+| 3 | `C6` | R1 | `0.280000` → `0.280000` | `1,232` | `645,922,816` | `4.9985e17` | `1,298.57` | `497,411` (`494,391` / `38.68%`) | `16,032.1` | `1.1929` (`1.192928`) |
+| 4 | `C11` | R1 | `0.280000` → `0.280000` | `1,232` | `645,922,816` | `4.9985e17` | `1,316.57` | `490,610` (`488,144` / `38.20%`) | `16,510.6` | `1.1933` (`1.193267`) |
+| 5 | `C0` | R1 | `0.280000` → `0.280000` | `1,232` | `645,922,816` | `4.9985e17` | `1,324.60` | `487,636` (`497,929` / `38.96%`) | `15,941.8` | `1.1938` (`1.193784`) |
+| 6 | `C2` | R1 | `0.089866` → `0.280001` | `1,312` | `687,865,856` | `4.9985e17` | `1,277.86` | `538,295` (`546,056` / `40.12%`) | `13,314.7` | `1.1939` (`1.193852`) |
+| 7 | `Alt-hd64` | R1 | `0.280000` → `0.280000` | `1,232` | `645,922,816` | `4.9985e17` | `1,309.79` | `493,150` (`489,966` / `38.34%`) | `15,960.8` | `1.1940` (`1.193950`) |
+| 8 | `C4` | R1 | `0.280000` → `0.280000` | `1,232` | `645,922,816` | `4.9985e17` | `1,335.39` | `483,696` (`480,048` / `37.56%`) | `15,933.0` | `1.1948` (`1.194802`) |
+| 9 | `C3` | R1 | `0.255999` → `0.280000` | `1,329` | `696,778,752` | `4.9975e17` | `1,304.32` | `534,208` (`531,588` / `38.55%`) | `13,684.3` | `1.1985` (`1.198458`) |
+| **10** | **`C5`** | **R1.5** | `0.208000` → `0.280000` | `1,232` | `645,922,816` | `4.9985e17` | `1,261.22` | `512,141` (`508,636` / `39.80%`) | `15,547.5` | `1.2032` (`1.203216`) |
+| **11** | **`C9`** | **R1.5** | `0.172000` → `0.279999` | `1,232` | `645,922,816` | `4.9985e17` | `1,262.40` | `511,663` (`507,952` / `39.75%`) | `15,352.8` | `1.2133` (`1.213268`) |
+
+- **Post-PT `loop-probe` (`c5_pt_loop_probe.json`, `c9_pt_loop_probe.json`, `8` frozen `dev_holdout` examples, `796` valid targets):** Both weight-tied bases passed `two_pass_stock_parity = true` (`max_abs_logit_error = 0.0`, `status = "ok"`) and demonstrated genuine second-pass NLL improvement on all 8 examples (`second_pass_effect = "improved_frozen_target_nll"`):
+  - **`C5` (`stageA_r1_C5_5e17_lossless_s42:1232`):** **`ΔNLL = -0.892`** (`-0.891867`, per-example range `[-1.186, -0.483]`), `wrong → correct = 161` vs `correct → wrong = 27` (`+134` net top-1 gains), `293` argmax flips, `second_pass_delta_rms = 9.879` mean (`[9.502, 10.366]`), `max_abs_log_prob_change = 15.702`.
+  - **`C9` (`stageA_r1_C9_5e17_lossless_s42:1232`):** **`ΔNLL = -2.604`** (`-2.603826`, per-example range `[-4.002, -1.661]`), `wrong → correct = 264` vs `correct → wrong = 23` (`+241` net top-1 gains), `454` argmax flips, `second_pass_delta_rms = 11.282` mean (`[10.831, 11.785]`), `max_abs_log_prob_change = 21.391`.
+  - Despite active second-pass refinement, reduced unique matrix capacity (`81.8M` / `67.6M` vs `110.1M`) placed `C5` and `C9` #10/#11 on `pt_val_bpb` (`+0.0094` / `+0.0195` worse than `C0`).
+
+### 4b.2 Mechanistic Diagnostics — `C6` Gate Saturation & R1 `number_not_final` Audit
+
+- **`C6` `mid_depth_read` Complete Negative Saturation (`c6_gate_summary.json`):**
+  - On real `dev_holdout` text (`8` examples from `loop_probe_examples.json`, **`1,447` tokens**), `C6`'s slot-10 `mid_depth_read` gate is **100% pinned at `tanh(score) == -1.000000`** (`signed_tanh_mean = -1.0`, `signed_tanh_std = 0.0`, `signed_tanh_frac_positive = 0.0`, `abs_tanh_mean = 1.0`, `abs_tanh_std = 0.0`, `abs_tanh_frac_ge_0_95 = 1.0`) in both PT and SFT checkpoints:
+    - **`C6` PT** (`base:stageA_r1_C6_5e17_lossless_s42:1232`): gate weight (`[1, 768]`, `mid_depth_gate_scale = 0.036084`) **L2 norm `35.93`** (`35.928650`, `abs_max = 6.049`); real-text `score_mean = -95.285` (`std = 20.131`, `rms = 97.388`); synthetic frozen probe `[8, 128]` `frac_ge_0_95 = 1.0000` (`min = 1.0`).
+    - **`C6` SFT** (`sft:stageA_r1_C6_5e17_lossless_s42_s13_150m_cal_clean_nomm:286`): gate weight **L2 norm `36.07`** (`36.069439`, `abs_max = 6.086`); real-text `score_mean = -61.214` (`std = 17.137`, `rms = 63.568`); synthetic frozen probe `[8, 128]` `frac_ge_0_95 = 0.999023` (`min = 0.94048`, `mean = 0.999914`).
+    - Across all 4 D01 `runtime` phases (`train`, `prefill`, `decode`, `ragged_decode`), `coefficient_rms` locked at constant BF16 `0.2001953125` (`|0.2 × (-1.0)|`) with `saturated_fraction_at_abs_tanh_0_95 = 1.0` (`normalized_score_rms`: `58.50–66.51` PT, `34.99–38.75` SFT). Thus `C6` collapsed into a static `-0.2` residual subtraction rather than a token-adaptive gate. *(Separately, D01 `runtime` exited with `runtime_status = "failed"`, `rc = 1` on both trained checkpoints; full parity/check receipts are stored in `c6_{pt,sft}_runtime.json` on RCP.)*
+- **R1 `number_not_final` Aggregate Breakdown (`r1_number_not_final_audit.json`, `dev_panel_480` across all 8 R1 arms):**
+  - Total `number_not_final` errors across the 8 R1 arms: **`352`** (`170` `math/arithmetic` + `182` `math/gsm8k_easy`; per-arm totals: `C3=76` [`57/19`], `C6=50` [`22/28`], `C4=44` [`23/21`], `C0=42` [`18/24`], `C1=42` [`14/28`], `C11=41` [`23/18`], `C2=32` [`9/23`], `Alt-hd64=25` [`4/21`]).
+  - **Multi-label tags:** **`237 / 352` (`67.3%`)** already had the **exact reference answer computed by the calculator** (`ref_computed_by_calculator = 237`; `115` `ref_only_in_prose_not_calc_output`), yet **`307 / 352` (`87.2%`)** emitted a `####` delimiter with a **different final number** (`hash_has_different_number_than_earlier_ref = 307`); only **`45 / 352` (`12.8%`)** lacked `####` (`missing_hash_delimiter = 45`; `50` `extracted_echoes_prompt_number`, `20` `repetitive_loop_after_answer`, `11` `no_hash_trailing_prose_or_units`).
+  - **Primary mutually-exclusive patterns:** `hash_present_wrong_final_num_after_correct_intermediate = 273` (`77.6%`: `112` arith / `161` gsm8k), `hash_present_echoed_prompt_num = 34` (`9.7%`: `20/14`), `missing_hash_trailing_prose_or_extra_num = 23` (`6.5%`: `18/5`), `missing_hash_repetitive_loop = 17` (`4.8%`: `17/0`), `missing_hash_echoed_prompt_num = 5` (`1.4%`: `3/2`).
+
+### 4b.3 `C0` SFT Balance Calibration Round 1 (`cal1..cal4`, `c0_cal_summary.json`, `0/4` Lock-Gate Pass)
+
+To eliminate the R1 arithmetic `code_block` / `no_calculator_call` artifact before re-probing all bases, R1.5a swept `final_gsm8k` upsampling (`24×`, `48×`, `64×`) and a 2-stage polish (`cal4`) on `C0`'s R1 base (`stageA_r1_C0_5e17_lossless_s42:1232`, `bs=512`, `--load-optimizer 0 --warmup-ratio 0.05`, `--sft-exposure` enabled). **Lock-gate thresholds (`0/4` passed):** `arith_calc >= 70.0%`, `arith (cb + nc) < 40/150`, `math/arithmetic >= 30.0%`, `math/gsm8k_easy >= 6.0%`, `code/python_math >= 48.0%`, `code/mbpp_easy >= 4.0%`, `dev_loss[gsm8k] <= 0.90`.
+
+#### Table 4b.3a — `cal1..cal4` Recipes & Exact `--sft-exposure` Shares / Realized Epochs
+
+| Arm ID | Src (`Parent@Step`) | Steps (`Tok`) / `lr` | Mixture (`weights`) | `gsm8k` (`tok%` / `tgt%` / `ep`) | `tinygsm` (`tok%` / `tgt%` / `ep`) | `smoltalk_py` (`tok%` / `tgt%` / `ep`) | `magicoder_py` (`tok%` / `tgt%` / `ep`) | `mbpp` (`tok%` / `tgt%` / `ep`) |
+|---|---|---:|---|---|---|---|---|---|
+| `cal1_g24_m12_150m` | `base` (`R1 C0@1232`) | `286` (`149.9M`) / `0.20` | `gsm8k:24,mbpp:12,tinygsm_clean:1,smoltalk:4,magicoder:6` | `12.73%` / `11.76%` / `15.12` | `62.04%` / `69.23%` / `0.63` | `12.88%` / `12.58%` / `2.53` | `9.27%` / `6.14%` / `3.79` | `0.30%` / `0.28%` / `7.60` |
+| `cal2_g48_m16_150m` | `base` (`R1 C0@1232`) | `286` (`149.9M`) / `0.20` | `gsm8k:48,mbpp:16,tinygsm_clean:1,smoltalk:4,magicoder:6` | `22.60%` / `21.09%` / `26.84` | `54.87%` / `61.85%` / `0.56` | `11.39%` / `11.22%` / `2.24` | `8.22%` / `5.51%` / `3.36` | `0.36%` / `0.34%` / `9.10` |
+| `cal3_g64_m16_150m` | `base` (`R1 C0@1232`) | `286` (`149.9M`) / `0.20` | `gsm8k:64,mbpp:16,tinygsm_clean:1,smoltalk:4,magicoder:6` | `27.94%` / `26.23%` / `33.17` | `50.94%` / `57.78%` / `0.52` | `10.62%` / `10.54%` / `2.09` | `7.61%` / `5.12%` / `3.10` | `0.33%` / `0.32%` / `8.37` |
+| `cal4_s13_25m_pol_lr012` | `sft` (`R1 C0 s13@286`) | `48` (`25.2M`) / `0.12` | `gsm8k:16,mbpp:6,tinygsm_qwen:1.5,smoltalk:1.5,magicoder:1.5` | `43.16%` / `43.49%` / `8.59` | `17.60%` / `21.43%` / `0.81` *(23K)* | `24.13%` / `25.83%` / `0.80` | `11.76%` / `8.48%` / `0.81` | `0.75%` / `0.77%` / `3.23` |
+
+*(Padding positions accounted for `2.55%–2.78%` of charged positions across `cal1..cal4`: `4.17M`, `3.84M`, `3.83M`, `0.65M`.)*
+
+#### Table 4b.3b — `cal1..cal4` Evaluation, `dev_loss`, & `math/arithmetic` Error Breakdown (`0/4` Lock-Gate Pass)
+
+| Arm ID | `dev480` | `Δ vs R1 C0 s13` `[95% CI]` | `arith` | `gsm8k` | `py_math` | `mbpp` (`syn err`) | `dev_suite` | `dev_loss` (`gsm8k`) | `arith` `cb` / `nc` / `nnf` / `wc` / `cor` | Arith Calc% (calls) | GSM8K Calc% | Lock Gate |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| *R1 `C0 s13` (ref)* | *17.97%* | *ref* | *10.00%* | *6.31%* | *52.67%* | *2.90%* *(1)* | *12.23%* | *0.3887* *(0.5203)* | *39 / 65 / 18 / 11 / 15* *(+2 no_num)* | *28.00%* *(1.293)* | *100.00%* | *ref* |
+| `cal4_s13_25m_pol_lr012` | **19.87%** | `+1.90` `[-1.58, +5.38]` | `15.33%` | `9.91%` | `51.33%` | `2.90%` (`9`) | `14.44%` | `0.5001` (`0.7195`) | `62 / 40 / 16 / 7 / 23` *(+2 no_num)* | `30.67%` (`0.580`) | `98.20%` | **FAIL** (`3/7`) |
+| `cal3_g64_m16_150m` | **18.51%** | `+0.54` `[-2.63, +3.75]` | `8.00%` | `8.11%` | `50.67%` | `7.25%` (`8`) | `12.65%` | `0.6151` (`0.9410`) | `67 / 42 / 13 / 15 / 12` *(+1 no_num)* | `24.00%` (`0.473`) | `100.00%` | **FAIL** (`3/7`) |
+| `cal2_g48_m16_150m` | **17.17%** | `-0.79` `[-4.08, +2.39]` | `8.00%` | `9.91%` | `49.33%` | `1.45%` (`5`) | `12.43%` | `0.6034` (`0.9105`) | `90 / 29 / 5 / 13 / 12` *(+1 no_num)* | `20.00%` (`0.340`) | `99.10%` | **FAIL** (`2/7`) |
+| `cal1_g24_m12_150m` | **16.67%** | `-1.30` `[-4.60, +2.03]` | `4.67%` | `8.11%` | `46.67%` | `7.25%` (`6`) | `11.29%` | `0.5551` (`0.8303`) | `84 / 51 / 4 / 4 / 7` | `10.67%` (`0.153`) | `98.20%` | **FAIL** (`3/7`) |
+
+- **Forensic Discovery (`SmolTalk-Py` vs `Magicoder-Py` Format Asymmetry):** Even with `final_gsm8k` raised to `33.17` epochs (`cal3`) or `43.16%` polish token share (`cal4`), `math/arithmetic` remained crippled by **`62–90/150` `code_block` emissions** (`arith_calc` stuck at `10.67%–30.67%`). Direct inspection of the two synthetic Python pools exposed the mechanism: **`SmolTalk-Py` (`final_smoltalk_py_qwen_full`) contains `92.2%` conversational pre-code prose** leading into fenced Python code blocks, whereas **`Magicoder-Py` (`final_magicoder_py_qwen_full`) is `99.5%` bare Python**. Because `SmolTalk-Py` trains the model to answer natural-language prompts with conversational lead-ins followed by fenced Python code blocks, its presence in SFT actively hijacked short natural-language `math/arithmetic` prompts away from calculator tool calls.
+
+### 4b.4 `C0` SFT Balance Calibration Round 2 (`cal5..cal8`, `c0_cal_v2_summary.json`, `0/3` R1 Lock-Gate Pass)
+
+R1.5b directly tested the `SmolTalk-Py` forensic hypothesis by removing `SmolTalk-Py` (`0` weight) across four arms (`bs=512`, `lr=0.2`, `--load-optimizer 0 --warmup-ratio 0.05`, `--sft-exposure` enabled): three R1-eligible candidates on `stageA_r1_C0_5e17_lossless_s42:1232` (`cal5` `150M` 3-lane clean, `cal6` `100M` 3-lane clean with `mbpp:24`, `cal7` `100M` with bare-Python `magicoder_py:8`) plus one **excluded PT-horizon benchmark** (`cal8`, same `150M` 3-lane recipe as `cal5` on Stage 0's `2,520`-step `1.022e18` `stage0_c0_anchor_lossless_s42` base; `eligible_for_s_bal = false`). **Revised lock-gate thresholds (`0/3` R1 passed; `cal8` also `false`):** `arith_calc >= 70.0%`, `arith (cb + nc < 40 AND cb <= 15)`, `math/arithmetic >= 30.0%`, `math/gsm8k_easy >= 6.0%`, `code/python_math >= 44.0%`, `code/mbpp_easy >= 2/69` (`2.90%`), `dev480_overall >= 23.0%`, `dev_loss[gsm8k] <= 1.15`.
+
+#### Table 4b.4a — `cal5..cal8` Recipes & Exact `--sft-exposure` Shares / Realized Epochs
+
+| Arm ID | Eligibility / Base (`@Step`) | Steps (`Tok`) / SFT FLOPs | Mixture (`weights`) | `gsm8k` (`tok%` / `tgt%` / `ep`) | `tinygsm_clean` (`tok%` / `tgt%` / `ep`) | `magicoder_py` (`tok%` / `tgt%` / `ep`) | `mbpp` (`tok%` / `tgt%` / `ep`) |
+|---|---|---:|---|---|---|---|---|
+| `cal5_dv1_clean_150m` | **R1 Elig.** (`R1 C0@1232`) | `286` (`149.9M`) / `1.160e17` | `gsm8k:128,mbpp:16,tinygsm_clean:1` | `50.80%` / `47.44%` / `60.26` | `46.31%` / `52.27%` / `0.47` | — | `0.29%` / `0.28%` / `7.47` |
+| `cal6_dv1_clean_100m` | **R1 Elig.** (`R1 C0@1232`) | `191` (`100.1M`) / `7.749e16` | `gsm8k:128,mbpp:24,tinygsm_clean:1` | `50.76%` / `47.40%` / `40.20` | `46.21%` / `52.17%` / `0.31` | — | `0.44%` / `0.43%` / `7.41` |
+| `cal7_dv1_mg8_100m` | **R1 Elig.** (`R1 C0@1232`) | `191` (`100.1M`) / `7.749e16` | `gsm8k:128,mbpp:24,tinygsm_clean:1,magicoder:8` | `46.34%` / `44.60%` / `36.71` | `42.28%` / `49.19%` / `0.29` | `8.40%` / `5.82%` / `2.30` | `0.40%` / `0.40%` / `6.79` |
+| `cal8_s0_c0_dv1_clean_150m` | **Excl. S0 Bench** (`S0 C0@2520`) | `286` (`149.9M`) / `1.160e17` | `gsm8k:128,mbpp:16,tinygsm_clean:1` | `50.80%` / `47.44%` / `60.26` | `46.31%` / `52.27%` / `0.47` | — | `0.29%` / `0.28%` / `7.47` |
+
+*(Padding positions accounted for `2.57%–2.60%` of charged positions across `cal5..cal8`: `3.89M`, `2.59M`, `2.58M`, `3.89M`. Cumulative PT+SFT lineage FLOPs: `cal5 = 6.159e17`, `cal6/cal7 = 5.773e17`, `cal8 = 1.138e18`.)*
+
+#### Table 4b.4b — `cal5..cal8` Evaluation, `dev_loss`, & Newly Exposed Error Breakdown (`0/3` R1 Lock-Gate Pass)
+
+| Arm ID | `dev480` | `Δ vs R1 C0 s13` `[95% CI]` | `arith` | `gsm8k` | `py_math` | `mbpp` (`syn err`) | `dev_suite` | `dev_loss` (`gsm8k` / `py_syn`) | `arith` `cb` / `nc` / `nnf` / `wc` / `cor` | Arith Calc% (calls) | GSM8K Calc% | Lock Gate |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| *R1 `C0 s13` (ref)* | *17.97%* | *ref* | *10.00%* | *6.31%* | *52.67%* | *2.90%* *(1)* | *12.23%* | *0.3887* *(0.520 / 0.294)* | *39 / 65 / 18 / 11 / 15* *(+2 no_num)* | *28.00%* *(1.293)* | *100.00%* | *ref* |
+| `cal5_dv1_clean_150m` | **21.08%** | `+3.11` `[-0.38, +6.54]` | `28.67%` | `6.31%` | `49.33%` | `0.00%` (`14`) | `11.96%` | `0.7696` (`1.036` / `0.940`) | **`0`** / `38` / **`54`** / `15` / `43` | `72.67%` (`1.273`) | `99.10%` | **FAIL** (`5/8`) |
+| `cal6_dv1_clean_100m` | **20.31%** | `+2.34` `[-1.31, +5.85]` | `30.67%` | `9.01%` | `38.67%` | `2.90%` (`13`) | `9.50%` | `0.7219` (`0.960` / `0.919`) | **`0`** / `38` / **`50`** / `14` / `46` *(+1 inv, +1 no_num)* | `70.67%` (`1.327`) | `100.00%` | **FAIL** (`6/8`) |
+| `cal7_dv1_mg8_100m` | **18.06%** | `+0.09` `[-3.57, +3.73]` | `27.33%` | `8.11%` | `35.33%` | `1.45%` (`12`) | `10.47%` | `0.6473` (`0.948` / `0.493`) | **`0`** / `25` / **`45`** / `38` / `41` *(+1 inv)* | `82.67%` (`1.673`) | `96.40%` | **FAIL** (`4/8`) |
+| `cal8_s0_c0_dv1_clean_150m` *(S0 `2,520`-step)* | **21.53%** | `+3.56` `[-0.18, +7.35]` *(vs S0 `s15`: `-0.15` `[-4.29, +3.89]`)* | `28.67%` | `7.21%` | `47.33%` | `2.90%` (`14`) | `13.31%` | `0.7926` (`1.088` / `0.925`) | **`0`** / `14` / **`50`** / `43` / `43` | **`89.33%`** (`1.353`) | `96.40%` | **FAIL** (`6/8`, excl.) |
+
+- **Key Findings from `cal5..cal8`:**
+  1. **`code_block` Hijacking 100% Confirmed & Eliminated (`62–90 → 0/150`):** Removing `SmolTalk-Py` drove `arith code_block` to **`0/150` on all 4 arms** — including `cal7` with `Magicoder-Py:8` (`8.40%` tok share) — surging `arith_calc` from `10.67%–30.67%` to **`70.67%–89.33%`** and lifting `math/arithmetic` by `+17.33–20.67 pp` over R1 `C0 s13` (`mcnemar_p` `3e-6` to `2.22e-4`).
+  2. **Newly Exposed `number_not_final` Overwrite Ceiling (`45–54/150`):** With `code_block` eliminated, `math/arithmetic` stalled at `27.33%–30.67%` (`41–46/150`) because **`45–54/150` (`30%–36%`)** failed as `number_not_final` (`cal5: 54`, `cal6: 50`, `cal7: 45`, `cal8: 50`). Inspection revealed **`89%–96%`** of these failures had **already computed the exact answer in the calculator** before emitting extra fabricated multi-step reasoning that overwrote the final `####` value — directly linked to extreme `final_gsm8k` over-repetition (`36.71–60.26` realized epochs, `46.34%–50.80%` tok share).
+  3. **`code/mbpp_easy` Collapse (`0.00%–2.90%`, `12–14` Syntax Errors) & `100M` `python_math` Drop:** Without synthetic Python (`cal5`/`cal6`/`cal8`), `dev_loss[python_synth]` jumped from `0.294` (`R1 C0 s13`) to `0.919–0.940` and `mbpp_easy` collapsed to `0.00%–2.90%` (`0–2/69`, with `12–14` syntax errors across `cal5..cal8` vs `5–9` in `cal1..cal4` and `1` in `R1 C0 s13`). Cutting SFT tokens to `100M` (`cal6`/`cal7`) also depressed `code/python_math` to `35.33%–38.67%` (`-14.00` to `-17.33 pp` vs `s13`, `mcnemar_p = 0.0019` / `0.0003`), and adding `Magicoder-Py:8` at `100M` (`cal7`) improved `dev_loss[python_synth]` (`0.493`) without rescuing `mbpp_easy` (`1.45%`, `1/69`).
+  4. **PT-Horizon Control (`cal8`, `2,520`-step `lossless` → `21.53%`):** Doubling PT compute from `5.0e17` (`cal5`, `21.08%`) to `1.022e18` (`cal8`, `21.53%`) yielded only `+0.45 pp` (`-0.15 pp` vs Stage 0 `C0 lossless s15` `21.68%`, and far below Stage 0 `bestfit s15` `27.76%` and historical `data_v1` `31.58%`) while hitting the exact same `50/150` `number_not_final` overwrite and `14`-syntax-error `mbpp_easy` (`2.90%`) failure modes — proving the bottleneck is **SFT data/exposure balance**, not PT horizon.
+
+### 4b.5 Current Program Status (`phase_c_reprobe_status = held_zero_cal_arms_passed_lock_gate`)
+- **All 11 `5.0e17` PT bases preserved on disk** on RCP (`C0`, `C1`, `C2`, `C3`, `C4`, `C6`, `C11`, `Alt-hd64` from R1 + `C5`, `C9`, `C8` from R1.5; **`76G / 150G`** workspace storage used).
+- **Zero architectures eliminated yet** (`r2_launch_status = "held"`).
+- **Phase C (`11`-base SFT re-probe) held cleanly** (`auto_proceed_phase_c = false`, `selected_s_bal = null`) pending independent root-cause and strategy review to resolve both (1) `number_not_final` calculator-answer overwriting under heavy `final_gsm8k` repetition and (2) `code/mbpp_easy` + `code/python_math` preservation without re-introducing `SmolTalk-Py`'s conversational `code_block` hijacking.
+
+---
+
 ## 5. Running Code & Infrastructure Fixes Log
 
 ### 5.1 Repository Commits (`df75439`..`907e48e`, all `2026-12-08`)
@@ -258,3 +374,6 @@ All 8 arms ran across `4` parallel single-GPU workers (`1× NVIDIA H100 80GB HBM
 ### 5.2 RCP Cluster Runner Fixes (`$MAIN_ARM/jobs/`)
 - **Preemption-Safe R1 Worker (`cs433-main-stageA-r1-worker.sh`):** Enabled periodic `--save-every=500` PT checkpoints, added `find_resumable_pt_step()` validation across all `NPROC` optimizer shards before passing `--resume-from-step`, and added per-arm completion sentinels so preempted workers skip already-finished arms cleanly.
 - **Resumed-Run Telemetry & Aggregation Fixes (`cs433-main-stageA-r1-worker.sh`, `cs433-main-stageA-r1-aggregate.py`):** Switched `pt_training_seconds` / `pt_wall_tok_per_sec` to checkpoint cumulative `loop_state.total_training_time` (preserving `pt_last_segment_wall_seconds` separately), skipped the first 10 process-local steps for steady-state `tok/s` and MFU (excluding cold-compile resume steps), logged `pt_resumed_from_step`, and computed paired stratified bootstrap `Δ vs C0` (seed `8128`, `10,000` draws) plus per-subset error breakdowns directly into `r1_summary.json`.
+- **R1.5 Fair-Chance D01 & Neutral Muon `--weight-decay` Fixes (`stageA_r15` jobs):** Extended D01 precheck (`d01_precheck_extra.json`) to validate single-owner tied-parameter optimizer accounting (`one_owner_per_tensor_ok = true`, `duplicate_tensor_owners = 0`) and KV-slot parity for `C5`/`C9`/`C8`, and passed exact `S_model / S_ref`-normalized CLI `--weight-decay` (`C5: 0.208000`, `C9: 0.172000`, `C8: 0.178333` → logged effective `0.280000`/`0.279999`) so every R1/R1.5 PT base trains at identical effective initial Muon decay.
+- **R1.5a/b SFT Calibration & Automated Hold-Gate Harness (`stageA_r15` / `stageA_r15b`):** Wired native `chat_sft --sft-exposure` (with `--require-exact-steps`) into `cal1..cal8` to record exact per-lane token/target shares, realized epochs, unique conversations, and padding into `c0_cal_summary.json` / `c0_cal_v2_summary.json`; added automated lock-gate evaluation (`auto_proceed_phase_c = false` hold guard), paired stratified bootstrap (`seed 8128`, `10,000` draws) against both R1 `C0 s13` and Stage 0 `C0 lossless s15`, and explicit `eligible_for_s_bal` separation excluding Stage 0 horizon control `cal8` from R1 `S_bal` selection.
+- **R1.5 Mechanistic Diagnostics Pipeline (`stageA_r15/diagnostics/`):** Added automated real-text `dev_holdout` `C6` `mid_depth_read` gate telemetry (`c6_gate_summary.json`), `C5`/`C9` post-PT `loop-probe` runs (`c5_pt_loop_probe.json`, `c9_pt_loop_probe.json`), 8-arm `dev_panel_480` `number_not_final` forensic auditing (`r1_number_not_final_audit.json`), and unified 11-base PT + diagnostic aggregation (`r15_phaseAB_summary.json`).
