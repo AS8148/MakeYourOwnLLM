@@ -195,18 +195,18 @@ def export_holdout_slices(
     if gsm8k_docs is None:
         from tasks.gsm8k import GSM8K
 
-        task = GSM8K(subset="main", split="train")
-        gsm8k_docs = (task[i] for i in range(len(task)))
+        gsm8k_task = GSM8K(subset="main", split="train")
+        gsm8k_docs = (gsm8k_task[i] for i in range(len(gsm8k_task)))
     if mbpp_items is None:
         from tasks.mbpp import MBPP
 
-        task = MBPP(splits=("train", "prompt", "validation"))
-        mbpp_items = ((task.get_example(i), task.rows[i]) for i in range(len(task)))
+        mbpp_task = MBPP(splits=("train", "prompt", "validation"))
+        mbpp_items = ((mbpp_task.get_example(i), mbpp_task.rows[i]) for i in range(len(mbpp_task)))
     if tinygsm_docs is None:
         from tasks.tinygsm import TinyGSM
 
-        task = TinyGSM()
-        tinygsm_docs = (task[i] for i in range(len(task)))
+        tinygsm_task = TinyGSM()
+        tinygsm_docs = (tinygsm_task[i] for i in range(len(tinygsm_task)))
     if python_synth_docs is None:
         from tasks.magicoder import Magicoder
         from tasks.smoltalk import SmolTalk

@@ -286,6 +286,174 @@ class DevLossTests(unittest.TestCase):
                     python_synth_docs=[],
                 )
 
+    def test_export_holdout_slices_lazy_task_loading_no_late_binding_bug(self):
+        """Regression test for late-binding `task` closure bug when default lazy loaders are used."""
+        from unittest.mock import patch
+
+        def _alpha_tag(i: int) -> str:
+            return f"tok{chr(97 + (i % 26))}{chr(97 + ((i // 26) % 26))}"
+
+        def make_gsm(i: int) -> dict:
+            tag = _alpha_tag(i)
+            return {
+                "messages": [
+                    {"role": "user", "content": f"Lazy GSM8K unique problem {tag}: compute {i + 5} plus 3."},
+                    {"role": "assistant", "content": [{"type": "text", "text": f"The sum is {i + 8}.\n#### {i + 8}"}]},
+                ]
+            }
+
+        def make_mbpp(i: int) -> tuple[dict, dict]:
+            tag = _alpha_tag(i)
+            doc = {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": f"Write a function add_const_{tag}(x) that returns x + {i + 1}.\nYour code should pass this test:\nassert add_const_{tag}(2) == {i + 3}",
+                    },
+                    {
+                        "role": "assistant",
+                        "content": f"```python\ndef add_const_{tag}(x):\n    return x + {i + 1}\n```",
+                    },
+                ]
+            }
+            raw_row = {
+                "text": f"Write a function add_const_{tag}(x) that returns x + {i + 1}.",
+                "code": f"def add_const_{tag}(x):\n    return x + {i + 1}\n",
+                "test_list": [f"assert add_const_{tag}(2) == {i + 3}"],
+            }
+            return doc, raw_row
+
+        def make_tinygsm(i: int) -> dict:
+            tag = _alpha_tag(i)
+            return {
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Write a Python function `solution()` that computes and returns the numerical answer "
+                            f"to this problem.\nAlice collects {i + 4} {tag}marbles and buys 6 more {tag}marbles. How many {tag}marbles does she have?"
+                        ),
+                    },
+                    {
+                        "role": "assistant",
+                        "content": f"```python\ndef solution():\n    a = {i + 4}\n    b = 6\n    return a + b\n```",
+                    },
+                ]
+            }
+
+        def make_py(i: int) -> dict:
+            tag = _alpha_tag(i)
+            return {
+                "messages": [
+                    {"role": "user", "content": f"Write a Python function sq_sum_{tag}(xs) that sums squares for case_{tag}."},
+                    {"role": "assistant", "content": f"```python\ndef sq_sum_{tag}(xs):\n    return sum(v * v for v in xs)\n```"},
+                ]
+            }
+
+        gsm_hold = _find_doc_with_partition(make_gsm, "holdout")
+        mbpp_doc, mbpp_row = None, None
+        for idx in range(500):
+            cand_doc, cand_row = make_mbpp(idx)
+            if sft_partition(cand_doc) == "holdout":
+                mbpp_doc, mbpp_row = cand_doc, cand_row
+                break
+        assert mbpp_doc is not None and mbpp_row is not None
+        tiny_hold = _find_doc_with_partition(make_tinygsm, "holdout")
+        smol_hold = _find_doc_with_partition(make_py, "holdout")
+        mag_hold = _find_doc_with_partition(lambda j: make_py(300 + j), "holdout")
+
+        class FakeGSM8K:
+            def __init__(self, subset="main", split="train"):
+                self._items = [gsm_hold]
+
+            def __len__(self):
+                return len(self._items)
+
+            def __getitem__(self, idx):
+                return self._items[idx]
+
+        class FakeMBPP:
+            def __init__(self, splits=("train", "prompt", "validation")):
+                self._docs = [mbpp_doc]
+                self.rows = [mbpp_row]
+
+            def __len__(self):
+                return len(self._docs)
+
+            def get_example(self, idx):
+                return self._docs[idx]
+
+        class FakeTinyGSM:
+            def __init__(self):
+                self._items = [tiny_hold]
+
+            def __len__(self):
+                return len(self._items)
+
+            def __getitem__(self, idx):
+                return self._items[idx]
+
+        class FakeSmolTalk:
+            def __init__(self, split="train"):
+                self._items = [smol_hold]
+
+            def __len__(self):
+                return len(self._items)
+
+            def __getitem__(self, idx):
+                return self._items[idx]
+
+        class FakeMagicoder:
+            def __init__(self):
+                self._items = [mag_hold]
+
+            def __len__(self):
+                return len(self._items)
+
+            def __getitem__(self, idx):
+                return self._items[idx]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            suite_dir = root / "suite"
+            suite_dir.mkdir()
+            (suite_dir / "math_val.jsonl").write_text(
+                json.dumps({"id": "gsm8k_easy/0", "family": "math", "subset": "gsm8k_easy", "question": "unrelated z", "answer": "999"}) + "\n"
+            )
+            (suite_dir / "code_val.jsonl").write_text(
+                json.dumps({
+                    "id": "mbpp_easy/0", "family": "code", "subset": "mbpp_easy",
+                    "question": "unrelated code", "prompt": "unrelated code", "entry_point": "unrelated_fn",
+                    "visible_tests": [], "test": "assert unrelated_fn() == 0", "imports": "",
+                }) + "\n"
+            )
+            out_dir = root / "holdout"
+            with patch("tasks.gsm8k.GSM8K", FakeGSM8K), \
+                 patch("tasks.mbpp.MBPP", FakeMBPP), \
+                 patch("tasks.tinygsm.TinyGSM", FakeTinyGSM), \
+                 patch("tasks.smoltalk.SmolTalk", FakeSmolTalk), \
+                 patch("tasks.magicoder.Magicoder", FakeMagicoder), \
+                 patch("scripts.evaluate_dev_loss.reference_reason", return_value=None), \
+                 patch("scripts.data_audit.reviewed_sft_clean.rendered_sft_token_length", return_value=64), \
+                 patch("scripts.data_audit.reviewed_sft_clean.assistant_python_conciseness_ok", return_value=True):
+                manifest = export_holdout_slices(
+                    out_dir,
+                    suite_dir=str(suite_dir),
+                    check_tinygsm_token_length=False,
+                )
+
+            self.assertEqual(manifest["slices"]["gsm8k"]["rows"], 1)
+            self.assertEqual(manifest["slices"]["mbpp"]["rows"], 1)
+            self.assertEqual(manifest["slices"]["tinygsm"]["rows"], 1)
+            self.assertEqual(manifest["slices"]["python_synth"]["rows"], 2)
+
+            exported_gsm = json.loads((out_dir / "gsm8k.jsonl").read_text().strip())
+            exported_mbpp = json.loads((out_dir / "mbpp.jsonl").read_text().strip())
+            exported_tiny = json.loads((out_dir / "tinygsm.jsonl").read_text().strip())
+            self.assertIn("Lazy GSM8K unique problem", exported_gsm["messages"][0]["content"])
+            self.assertIn("def add_const_", exported_mbpp["messages"][1]["content"])
+            self.assertIn("def solution():", exported_tiny["messages"][1]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()
