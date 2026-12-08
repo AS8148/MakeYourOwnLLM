@@ -610,9 +610,12 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
         self.assertEqual(detect_specific_unit("m\u00b2"), ("sq_meters", "area"))
         self.assertEqual(detect_specific_unit("ft\u00b2"), ("sq_feet", "area"))
         self.assertEqual(detect_specific_unit("in\u00b2"), ("sq_inches", "area"))
+        self.assertEqual(detect_specific_unit("square in."), ("sq_inches", "area"))
+        self.assertEqual(detect_specific_unit("square in. "), ("sq_inches", "area"))
         self.assertEqual(detect_specific_unit("yd\u00b2"), ("sq_yards", "area"))
         self.assertEqual(detect_specific_unit("km\u00b2"), ("sq_km", "area"))
         self.assertEqual(detect_specific_unit("mi\u00b2"), ("sq_miles", "area"))
+        self.assertIsNone(detect_specific_unit("square in"))
         self.assertIsNone(detect_specific_unit("a square in the park"))
 
         # 4. natural_wrong_domain is diagnostic-only (0-FLOP pre-screened), while natural_wrong_semantic stays hard-gated

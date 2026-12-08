@@ -690,6 +690,59 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         self.assertIn("UPTODATE2=NO", res3.stdout)
         self.assertNotIn("Traceback", res3.stderr)
 
+        # Relocated allowlist_path in spec.notes: identical SHA-256 -> UP-TO-DATE; different SHA-256 -> STALE!
+        allow_a = self.root / "compiled_l345" / "allowlists" / "metamath_allowlist.json"
+        allow_b = self.root / "compiled_all" / "allowlists" / "metamath_allowlist.json"
+        allow_c = self.root / "compiled_bad" / "allowlists" / "metamath_allowlist.json"
+        for p in (allow_a, allow_b, allow_c):
+            p.parent.mkdir(parents=True, exist_ok=True)
+        allow_a.write_text('{"keys":["k1","k2"]}\n', encoding="utf-8")
+        allow_b.write_text('{"keys":["k1","k2"]}\n', encoding="utf-8")
+        allow_c.write_text('{"keys":["k1","k3"]}\n', encoding="utf-8")
+        mm_dir = real_base / "data" / "sft" / "final_metamath_qwen"
+        mm_dir.mkdir(parents=True, exist_ok=True)
+        mm_payload = b'{"messages":[]}\n'
+        (mm_dir / "train.jsonl").write_bytes(mm_payload)
+        mm_spec_old = {
+            "registry": "metamathqa",
+            "filter": "scripts.data_audit.reviewed_sft_clean:keep_metamath_qwen_selected",
+            "val_fraction": 0.003,
+            "data_flops": 148661503794216960,
+            "notes": f"Lane 5 Qwen (allowlist_path={allow_a}) (+696 FLOPs)",
+        }
+        (mm_dir / "manifest.json").write_text(
+            json.dumps({
+                "name": "final_metamath_qwen",
+                "kind": "sft",
+                "pipeline_version": PIPELINE_VERSION,
+                "spec": mm_spec_old,
+                "decontamination": {"suites": suite_signature(["data/val"])},
+                "outputs": [{"file": "train.jsonl", "bytes": len(mm_payload)}],
+            }),
+            encoding="utf-8",
+        )
+        cfg_same = self.root / "sft_same_allow.json"
+        cfg_same.write_text(
+            json.dumps({"sft": {"final_metamath_qwen": dict(mm_spec_old, notes=f"Lane 5 Qwen (allowlist_path={allow_b}) (+696 FLOPs)")}}),
+            encoding="utf-8",
+        )
+        cfg_diff = self.root / "sft_diff_allow.json"
+        cfg_diff.write_text(
+            json.dumps({"sft": {"final_metamath_qwen": dict(mm_spec_old, notes=f"Lane 5 Qwen (allowlist_path={allow_c}) (+696 FLOPs)")}}),
+            encoding="utf-8",
+        )
+        harness3 = self.root / "staged_helpers_harness3.sh"
+        harness3.write_text(
+            helper_src
+            + f'\nif source_is_up_to_date "{real_base}" "sft" "final_metamath_qwen" "{cfg_same}"; then echo "ALLOW_SAME=YES"; else echo "ALLOW_SAME=NO"; fi\n'
+            + f'if source_is_up_to_date "{real_base}" "sft" "final_metamath_qwen" "{cfg_diff}"; then echo "ALLOW_DIFF=YES"; else echo "ALLOW_DIFF=NO"; fi\n',
+            encoding="utf-8",
+        )
+        res4 = subprocess.run(["bash", str(harness3)], cwd=str(REPO_ROOT), env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(res4.returncode, 0, res4.stderr)
+        self.assertIn("ALLOW_SAME=YES", res4.stdout)
+        self.assertIn("ALLOW_DIFF=NO", res4.stdout)
+
         # sync_new_real_files persisted task_b real files (excluding .lock/.tmp/.tmp.*/.link.*), cleaned stale PVC tmp,
         # did not duplicate shared symlink task_a, and replaced staged real files with symlinks to persistent copy!
         self.assertFalse((real_td / "task_a" / "00000.parquet").exists())

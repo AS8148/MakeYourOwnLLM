@@ -231,7 +231,7 @@ SPECIFIC_UNIT_CANONICAL_LABEL: dict[str, str] = {
 # English ordinal "second" NEVER collides with time units).
 SPECIFIC_UNIT_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("sq_feet", "area", re.compile(r"(?i)(?:\bsq\.?\s*(?:ft\.?|feet|foot)\b|\bsquare\s+(?:ft\.?|feet|foot)\b|\bft(?:\^2\b|\u00b2(?!\w)))")),
-    ("sq_inches", "area", re.compile(r"(?i)(?:\bsq\.?\s*(?:in\.?|inch(?:es)?)\b|\bsquare\s+(?:in\.|inch(?:es)?)\b|\bin(?:\^2\b|\u00b2(?!\w)))")),
+    ("sq_inches", "area", re.compile(r"(?i)(?:\bsq\.?\s*(?:in\.?|inch(?:es)?)\b|\bsquare\s+(?:in\.(?!\w)|inch(?:es)?\b)|\bin(?:\^2\b|\u00b2(?!\w)))")),
     ("sq_yards", "area", re.compile(r"(?i)(?:\bsq\.?\s*(?:yd\.?|yards?)\b|\bsquare\s+(?:yd\.?|yards?)\b|\byd(?:\^2\b|\u00b2(?!\w)))")),
     ("sq_meters", "area", re.compile(r"(?i)(?:\bsq\.?\s*(?:m\.?|met(?:er|re)s?)\b|\bsquare\s+(?:m\.?|met(?:er|re)s?)\b|\bm(?:\^2\b|\u00b2(?!\w)))")),
     ("sq_cm", "area", re.compile(r"(?i)(?:\bsq\.?\s*(?:cm\.?|centimet(?:er|re)s?)\b|\bsquare\s+(?:cm\.?|centimet(?:er|re)s?)\b|\bcm(?:\^2\b|\u00b2(?!\w)))")),

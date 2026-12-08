@@ -469,7 +469,38 @@ def _norm_spec(d):
         return d
     return {k: v for k, v in d.items() if not (k == "data_flops" and v == 0)}
 
-if _norm_spec(old.get("spec")) != _norm_spec(spec):
+def _specs_equivalent(old_spec, new_spec):
+    a = _norm_spec(old_spec)
+    b = _norm_spec(new_spec)
+    if a == b:
+        return True
+    if not (isinstance(a, dict) and isinstance(b, dict)):
+        return False
+    a_rest = {k: v for k, v in a.items() if k != "notes"}
+    b_rest = {k: v for k, v in b.items() if k != "notes"}
+    if a_rest != b_rest:
+        return False
+    na, nb = a.get("notes"), b.get("notes")
+    if not (isinstance(na, str) and isinstance(nb, str)):
+        return False
+    import hashlib, re
+    rx = re.compile(r"\(allowlist_path=([^)]+)\)")
+    ma, mb = rx.search(na), rx.search(nb)
+    if not (ma and mb):
+        return False
+    if rx.sub("(allowlist_path=<ALLOWLIST>)", na) != rx.sub("(allowlist_path=<ALLOWLIST>)", nb):
+        return False
+    pa, pb = Path(ma.group(1)), Path(mb.group(1))
+    try:
+        if not (pa.is_file() and pb.is_file()):
+            return False
+        ha = hashlib.sha256(pa.read_bytes()).hexdigest()
+        hb = hashlib.sha256(pb.read_bytes()).hexdigest()
+        return ha == hb
+    except OSError:
+        return False
+
+if not _specs_equivalent(old.get("spec"), spec):
     sys.exit(1)
 if old.get("pipeline_version") != PIPELINE_VERSION:
     sys.exit(1)

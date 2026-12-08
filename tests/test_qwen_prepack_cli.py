@@ -1404,6 +1404,10 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             self.assertEqual(rc_py, 0)
             self.assertTrue((chk_out / "python_synth_check_think_false.jsonl").is_file())
             self.assertTrue((chk_out / "python_synth_check_think_true.jsonl").is_file())
+            py_chk_f = json.loads((chk_out / "python_synth_check_think_false.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            py_chk_t = json.loads((chk_out / "python_synth_check_think_true.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(py_chk_f["max_completion_tokens"], 96)
+            self.assertEqual(py_chk_t["max_completion_tokens"], 1536)
 
             rc_tg = cli.main([
                 "emit-check", "--lane", "tinygsm",
@@ -1413,6 +1417,22 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             self.assertEqual(rc_tg, 0)
             self.assertTrue((chk_out / "tinygsm_check_think_false.jsonl").is_file())
             self.assertTrue((chk_out / "tinygsm_check_think_true.jsonl").is_file())
+            tg_chk_f = json.loads((chk_out / "tinygsm_check_think_false.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            tg_chk_t = json.loads((chk_out / "tinygsm_check_think_true.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(tg_chk_f["max_completion_tokens"], 96)
+            self.assertEqual(tg_chk_t["max_completion_tokens"], 1024)
+
+            # Explicit --max-completion-tokens override on emit-check affects think_true only
+            chk_ov = root / "checks_ov"
+            rc_tg_ov = cli.main([
+                "emit-check", "--lane", "tinygsm",
+                "--out-dir", str(chk_ov),
+                "--tinygsm-benchmark", str(tg_bench),
+                "--max-completion-tokens", "1280",
+            ])
+            self.assertEqual(rc_tg_ov, 0)
+            self.assertEqual(json.loads((chk_ov / "tinygsm_check_think_false.jsonl").read_text(encoding="utf-8").splitlines()[0])["max_completion_tokens"], 96)
+            self.assertEqual(json.loads((chk_ov / "tinygsm_check_think_true.jsonl").read_text(encoding="utf-8").splitlines()[0])["max_completion_tokens"], 1280)
 
             py_meta = root / "py_meta.jsonl"
             py_meta.write_text(
@@ -1428,10 +1448,12 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 "--out-dir", str(q_out),
                 "--python-synth-candidates-jsonl", str(py_meta),
                 "--enable-thinking", "true",
+                "--max-completion-tokens", "1792",
             ])
             self.assertEqual(rc_q, 0)
             q_rows = [json.loads(ln) for ln in (q_out / "python_synth_prod.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
             self.assertEqual([r["id"] for r in q_rows], ["smol_0", "mag_1"])
+            self.assertTrue(all(r["max_completion_tokens"] == 1792 for r in q_rows))
 
             # Validation guards: --out-candidates-jsonl must fail fast when ambiguous or unsupported
             rc_bad_chk_lane = cli.main([
@@ -1477,6 +1499,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
 
         import os as _os
         import subprocess as _subprocess
+
         from tasks.eval_suite import load_suite
 
         prev_cwd = Path.cwd()
@@ -1494,7 +1517,19 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
         help_res = _subprocess.run(["bash", str(rcp_script), "--help"], capture_output=True, text=True, check=False)
         self.assertEqual(help_res.returncode, 0, help_res.stderr)
         self.assertIn("--skip-sft-lanes-1-2", help_res.stdout)
-        self.assertIn("py_meta_fresh", rcp_script.read_text(encoding="utf-8"))
+        self.assertIn("--tinygsm-thinking-budget", help_res.stdout)
+        self.assertIn("--python-synth-thinking-budget", help_res.stdout)
+        rcp_txt = rcp_script.read_text(encoding="utf-8")
+        self.assertIn("py_meta_fresh", rcp_txt)
+        self.assertIn('--max-completion-tokens "$tg_max_comp"', rcp_txt)
+        self.assertIn('--max-completion-tokens "$py_max_comp"', rcp_txt)
+
+        bad_tg_budget = _subprocess.run(
+            ["bash", str(rcp_script), "phase-a", "--tinygsm-thinking-budget", "8"],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_tg_budget.returncode, 2)
+        self.assertIn("TINYGSM_THINKING_BUDGET", bad_tg_budget.stderr)
 
         bad_env = dict(_os.environ, INCLUDE_SFT_LANES_1_2="2")
         bad_res = _subprocess.run(["bash", str(rcp_script), "phase-a"], env=bad_env, capture_output=True, text=True, check=False)

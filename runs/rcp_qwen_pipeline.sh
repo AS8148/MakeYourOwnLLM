@@ -384,18 +384,33 @@ PY
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
             --lane "$lane" --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks"
     done
+    local tg_max_comp=1024
+    if [[ "$TINYGSM_THINKING_BUDGET" -eq 0 ]]; then
+        tg_max_comp=2048
+    elif (( TINYGSM_THINKING_BUDGET + 256 > tg_max_comp )); then
+        tg_max_comp=$((TINYGSM_THINKING_BUDGET + 256))
+    fi
+    local py_max_comp=1536
+    if [[ "$PYTHON_SYNTH_THINKING_BUDGET" -eq 0 ]]; then
+        py_max_comp=2048
+    elif (( PYTHON_SYNTH_THINKING_BUDGET + 256 > py_max_comp )); then
+        py_max_comp=$((PYTHON_SYNTH_THINKING_BUDGET + 256))
+    fi
+
     if [[ -n "$TINYGSM_BENCHMARK" ]]; then
         if [[ ! "$TINYGSM_BENCHMARK" -ef "${WORK_DIR}/checks/tinygsm_check.json" ]]; then
             cp -f "$TINYGSM_BENCHMARK" "${WORK_DIR}/checks/tinygsm_check.json"
         fi
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
             --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
-            --tinygsm-benchmark "${WORK_DIR}/checks/tinygsm_check.json"
+            --tinygsm-benchmark "${WORK_DIR}/checks/tinygsm_check.json" \
+            --max-completion-tokens "$tg_max_comp"
     elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
-        log "Auto-emitting canonical Lane 1 TinyGSM check suite (--workers ${WORKERS})..."
+        log "Auto-emitting canonical Lane 1 TinyGSM check suite (--workers ${WORKERS}, --max-completion-tokens ${tg_max_comp})..."
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
             --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
-            --workers "$WORKERS"
+            --workers "$WORKERS" \
+            --max-completion-tokens "$tg_max_comp"
     fi
     local py_meta_fresh=0
     if [[ -n "$PYTHON_SYNTH_BENCHMARK" ]]; then
@@ -404,9 +419,10 @@ PY
         fi
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
             --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
-            --python-synth-benchmark "${WORK_DIR}/checks/python_synth_check.json"
+            --python-synth-benchmark "${WORK_DIR}/checks/python_synth_check.json" \
+            --max-completion-tokens "$py_max_comp"
     elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
-        log "Auto-emitting canonical Lane 2 Python-Synth check suite + candidates (--workers ${WORKERS})..."
+        log "Auto-emitting canonical Lane 2 Python-Synth check suite + candidates (--workers ${WORKERS}, --max-completion-tokens ${py_max_comp})..."
         local py_chk_extra=()
         if [[ -z "$PYTHON_SYNTH_CANDIDATES_JSONL" ]]; then
             py_chk_extra=(--out-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl")
@@ -414,6 +430,7 @@ PY
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-check \
             --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" --out-dir "${WORK_DIR}/checks" \
             --workers "$WORKERS" \
+            --max-completion-tokens "$py_max_comp" \
             "${py_chk_extra[@]+"${py_chk_extra[@]}"}"
         if [[ -z "$PYTHON_SYNTH_CANDIDATES_JSONL" ]]; then
             py_meta_fresh=1
@@ -467,7 +484,8 @@ PY
             --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" \
             --out-dir "${WORK_DIR}/queues/tinygsm_think_true" \
             --tinygsm-candidates-jsonl "${WORK_DIR}/queues/tinygsm_metadata.jsonl" \
-            --enable-thinking true
+            --enable-thinking true \
+            --max-completion-tokens "$tg_max_comp"
     elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
         log "Auto-extracting Lane 1 TinyGSM candidates & emitting tinygsm_think_{false,true}/ (--workers ${WORKERS})..."
         "$CLI_PYTHON" -m scripts.data_audit.qwen_prepack_cli emit-queues \
@@ -480,7 +498,8 @@ PY
             --lane tinygsm --base-dir "$NANOCHAT_BASE_DIR" \
             --out-dir "${WORK_DIR}/queues/tinygsm_think_true" \
             --tinygsm-candidates-jsonl "${WORK_DIR}/queues/tinygsm_metadata.jsonl" \
-            --enable-thinking true
+            --enable-thinking true \
+            --max-completion-tokens "$tg_max_comp"
     fi
 
     if [[ -n "$PYTHON_SYNTH_CANDIDATES_JSONL" ]]; then
@@ -497,7 +516,8 @@ PY
             --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" \
             --out-dir "${WORK_DIR}/queues/python_synth_think_true" \
             --python-synth-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl" \
-            --enable-thinking true
+            --enable-thinking true \
+            --max-completion-tokens "$py_max_comp"
     elif [[ "$INCLUDE_SFT_LANES_1_2" -eq 1 ]]; then
         if [[ "$py_meta_fresh" -ne 1 || ! -s "${WORK_DIR}/queues/python_synth_metadata.jsonl" ]]; then
             log "Auto-extracting Lane 2 Python-Synth candidates & emitting python_synth_think_false/ (--workers ${WORKERS})..."
@@ -519,7 +539,8 @@ PY
             --lane python_synth --base-dir "$NANOCHAT_BASE_DIR" \
             --out-dir "${WORK_DIR}/queues/python_synth_think_true" \
             --python-synth-candidates-jsonl "${WORK_DIR}/queues/python_synth_metadata.jsonl" \
-            --enable-thinking true
+            --enable-thinking true \
+            --max-completion-tokens "$py_max_comp"
     fi
 
     atomic_write_sentinel "${WORK_DIR}/sentinels/phase_a.done" "ok $(date -u +%Y-%m-%dT%H:%M:%SZ)"
