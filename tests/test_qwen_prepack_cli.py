@@ -1500,6 +1500,20 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
         self.assertEqual(bad_res.returncode, 2)
         self.assertIn("INCLUDE_SFT_LANES_1_2", bad_res.stderr)
 
+    def test_load_jsonl_preserves_unicode_line_separators(self):
+        """Regression test: _load_jsonl must split strictly on LF, never on U+2028/U+2029/U+0085."""
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "unicode_sep.jsonl"
+            rows = [
+                {"row_id": "mm:1", "parent_question": "Line one\u2028Line two\u2029Next\x85end"},
+                {"row_id": "mm:2", "parent_question": "Normal question"},
+            ]
+            cli._write_jsonl_rows(p, rows)
+            # Confirm raw text splitlines() would have shredded the JSONL into >2 broken lines
+            self.assertGreater(len(p.read_text(encoding="utf-8").splitlines()), 2)
+            loaded = cli._load_jsonl(p)
+            self.assertEqual(loaded, rows)
+
 
 if __name__ == "__main__":
     unittest.main()

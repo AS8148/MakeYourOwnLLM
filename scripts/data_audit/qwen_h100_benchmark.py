@@ -14,7 +14,9 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import re
+import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -1568,6 +1570,7 @@ def run_sweep_point(
     reasoning_effort_false: str = fast_runner.DEFAULT_REASONING_EFFORT_FALSE,
     thinking_budget_mode: str = "native",
     allow_model_dir_root: bool = False,
+    runner_python: str | None = None,
 ) -> dict[str, Any]:
     """Execute one sweep point via qwen_fast_runner and return telemetry + parsed replies + check report."""
     q_sha, max_p, max_c = _queue_token_caps(queue_path, expected_lane=lane)
@@ -1576,46 +1579,101 @@ def run_sweep_point(
     if receipt_path.exists():
         receipt_path.unlink()
 
-    ns = argparse.Namespace(
-        queue=queue_path,
-        queue_sha256=q_sha,
-        receipt=receipt_path,
-        schema=fast_runner.SCHEMA,
-        checkpoint=checkpoint,
-        revision=revision,
-        endpoint=list(point.endpoints),
-        endpoints=None,
-        backend="http",
-        concurrency=point.concurrency,
-        max_prompt_tokens=max_p,
-        max_completion_tokens=max_c,
-        wall_seconds=wall_seconds,
-        request_timeout_seconds=request_timeout_seconds,
-        fsync_batch_size=fsync_batch_size,
-        chunk_size=fast_runner.DEFAULT_CHUNK_SIZE,
-        sort_order="desc",
-        priority_count=0,
-        no_preserve_check_prefix=False,
-        local_tokenizer=point.local_tokenizer,
-        tokenizer_path=None,
-        require_local_tokenizer=False,
-        max_model_len=None,
-        structured_json=point.structured_json,
-        thinking_budget=point.thinking_budget,
-        thinking_budget_mode=thinking_budget_mode,
-        skip_thinking_budget_probe=False,
-        max_retries=fast_runner.DEFAULT_MAX_RETRIES,
-        progress_interval_seconds=0.0,
-        telemetry_out=None,
-        snapshot_config=snapshot_config_path,
-        active_params=active_params,
-        trust_remote_code=trust_remote_code,
-        thinking_kwarg_mode=thinking_kwarg_mode,
-        reasoning_effort_true=reasoning_effort_true,
-        reasoning_effort_false=reasoning_effort_false,
-        allow_model_dir_root=allow_model_dir_root,
-    )
-    telemetry = fast_runner.run(ns, tokenizer_obj=tokenizer_obj)
+    if runner_python is not None and tokenizer_obj is None:
+        telemetry_path = work_dir / f"{lane}__{sweep_index:02d}_{safe_name}.telemetry.json"
+        if telemetry_path.exists():
+            telemetry_path.unlink()
+        cmd = [
+            str(runner_python),
+            "-m",
+            "scripts.data_audit.qwen_fast_runner",
+            "--queue", str(queue_path),
+            "--queue-sha256", q_sha,
+            "--receipt", str(receipt_path),
+            "--schema", fast_runner.SCHEMA,
+            "--checkpoint", checkpoint,
+            "--revision", revision,
+            "--backend", "http",
+            "--concurrency", str(point.concurrency),
+            "--max-prompt-tokens", str(max_p),
+            "--max-completion-tokens", str(max_c),
+            "--wall-seconds", str(wall_seconds),
+            "--request-timeout-seconds", str(request_timeout_seconds),
+            "--fsync-batch-size", str(fsync_batch_size),
+            "--chunk-size", str(fast_runner.DEFAULT_CHUNK_SIZE),
+            "--sort-order", "desc",
+            "--priority-count", "0",
+            "--max-retries", str(fast_runner.DEFAULT_MAX_RETRIES),
+            "--progress-interval-seconds", "0.0",
+            "--telemetry-out", str(telemetry_path),
+            "--thinking-kwarg-mode", thinking_kwarg_mode,
+            "--reasoning-effort-true", reasoning_effort_true,
+            "--reasoning-effort-false", reasoning_effort_false,
+        ]
+        for ep in point.endpoints:
+            cmd.extend(["--endpoint", ep])
+        if point.local_tokenizer:
+            cmd.append("--local-tokenizer")
+        if point.structured_json:
+            cmd.append("--structured-json")
+        if point.thinking_budget is not None:
+            cmd.extend(["--thinking-budget", str(point.thinking_budget), "--thinking-budget-mode", thinking_budget_mode])
+        if snapshot_config_path is not None:
+            cmd.extend(["--snapshot-config", str(snapshot_config_path)])
+        if active_params is not None:
+            cmd.extend(["--active-params", str(active_params)])
+        if trust_remote_code:
+            cmd.append("--trust-remote-code")
+        if allow_model_dir_root:
+            cmd.append("--allow-model-dir-root")
+        repo_root = str(Path(__file__).resolve().parents[2])
+        env = dict(os.environ)
+        existing_pp = env.get("PYTHONPATH", "")
+        if repo_root not in existing_pp.split(os.pathsep):
+            env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pp}" if existing_pp else repo_root
+        subprocess.run(cmd, env=env, check=True)
+        telemetry = json.loads(telemetry_path.read_text(encoding="utf-8"))
+    else:
+        ns = argparse.Namespace(
+            queue=queue_path,
+            queue_sha256=q_sha,
+            receipt=receipt_path,
+            schema=fast_runner.SCHEMA,
+            checkpoint=checkpoint,
+            revision=revision,
+            endpoint=list(point.endpoints),
+            endpoints=None,
+            backend="http",
+            concurrency=point.concurrency,
+            max_prompt_tokens=max_p,
+            max_completion_tokens=max_c,
+            wall_seconds=wall_seconds,
+            request_timeout_seconds=request_timeout_seconds,
+            fsync_batch_size=fsync_batch_size,
+            chunk_size=fast_runner.DEFAULT_CHUNK_SIZE,
+            sort_order="desc",
+            priority_count=0,
+            no_preserve_check_prefix=False,
+            local_tokenizer=point.local_tokenizer,
+            tokenizer_path=None,
+            require_local_tokenizer=False,
+            max_model_len=None,
+            structured_json=point.structured_json,
+            thinking_budget=point.thinking_budget,
+            thinking_budget_mode=thinking_budget_mode,
+            skip_thinking_budget_probe=False,
+            max_retries=fast_runner.DEFAULT_MAX_RETRIES,
+            progress_interval_seconds=0.0,
+            telemetry_out=None,
+            snapshot_config=snapshot_config_path,
+            active_params=active_params,
+            trust_remote_code=trust_remote_code,
+            thinking_kwarg_mode=thinking_kwarg_mode,
+            reasoning_effort_true=reasoning_effort_true,
+            reasoning_effort_false=reasoning_effort_false,
+            allow_model_dir_root=allow_model_dir_root,
+        )
+        telemetry = fast_runner.run(ns, tokenizer_obj=tokenizer_obj)
     replies, usage, report = _load_replies_and_evaluate(
         lane,
         receipt_path,
@@ -1665,6 +1723,7 @@ def run_micro_benchmark(
     reasoning_effort_false: str = fast_runner.DEFAULT_REASONING_EFFORT_FALSE,
     thinking_budget_mode: str = "native",
     allow_model_dir_root: bool = False,
+    runner_python: str | None = None,
 ) -> dict[str, Any]:
     """Run all sweep points for a check queue, verify 100% parity vs baseline, and project 469,225 calls."""
     if not sweep_points:
@@ -1706,6 +1765,7 @@ def run_micro_benchmark(
                 reasoning_effort_false=reasoning_effort_false,
                 thinking_budget_mode=thinking_budget_mode,
                 allow_model_dir_root=allow_model_dir_root,
+                runner_python=runner_python,
             )
             for idx, pt in enumerate(sweep_points)
         ]
@@ -1910,6 +1970,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Minimum verdict agreement rate vs baseline sweep point (default: 1.0; use 0.95 for non-batch-invariant FP8 GDN)",
     )
     p_sweep.add_argument("--allow-model-dir-root", action="store_true")
+    p_sweep.add_argument(
+        "--runner-python",
+        type=str,
+        default=None,
+        help="Optional Python executable with transformers installed to execute qwen_fast_runner sweep points via subprocess",
+    )
     p_sweep.add_argument("--work-dir", type=Path)
     p_sweep.add_argument("--out", type=Path, help="Write structured JSON report to this path")
 
@@ -2044,6 +2110,7 @@ def main(argv: list[str] | None = None) -> int:
                 reasoning_effort_false=str(args.reasoning_effort_false),
                 thinking_budget_mode=str(args.thinking_budget_mode),
                 allow_model_dir_root=bool(args.allow_model_dir_root),
+                runner_python=args.runner_python,
             )
         elif args.command == "sft-ab-gate":
             bench = json.loads(args.benchmark.read_text(encoding="utf-8"))

@@ -986,6 +986,7 @@ PY
             --checkpoint "$CHECKPOINT" --revision "$REVISION" \
             --endpoint "http://${HOST}:${PORT}" \
             --snapshot-config "${SNAPSHOT_DIR}/config.json" \
+            --runner-python "$RUNNER_PYTHON" \
             "${sweep_extra[@]}" \
             --sweep "c${sweep_c1}:concurrency=${sweep_c1},kv=auto,mtp=${eff_mtp},structured=0,local_tok=1${sweep_budget_kv}" \
             --sweep "c${sweep_c2}:concurrency=${sweep_c2},kv=auto,mtp=${eff_mtp},structured=0,local_tok=1${sweep_budget_kv}" \

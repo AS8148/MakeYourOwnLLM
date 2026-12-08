@@ -2062,11 +2062,7 @@ def cmd_emit_queues(args: argparse.Namespace) -> dict[str, Any]:
                     )
                     _write_jsonl_rows(auto_meta, cand_rows)
                 lane_cands = auto_meta
-            rows = [
-                json.loads(ln)
-                for ln in Path(lane_cands).read_text(encoding="utf-8").splitlines()
-                if ln.strip()
-            ]
+            rows = _load_jsonl(Path(lane_cands))
             if lane == "tinygsm":
                 from scripts.data_audit.qwen_tinygsm_check import (
                     write_tinygsm_worker_queue,
@@ -2276,7 +2272,12 @@ def cmd_rearm_queue(args: argparse.Namespace) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows: list[dict[str, Any]] = []
+    with path.open("rb") as fh:
+        for raw_line in fh:
+            if raw_line.strip():
+                rows.append(json.loads(raw_line.decode("utf-8")))
+    return rows
 
 
 def _read_receipt_thinking_budget(receipt_path: Path | None) -> int | None:

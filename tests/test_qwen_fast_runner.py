@@ -4667,12 +4667,39 @@ class LiveQwen4CompatTests(unittest.TestCase):
             "--endpoint", "http://127.0.0.1:8000",
             "--thinking-budget-mode", "native",
             "--min-verdict-agreement", "0.95",
+            "--runner-python", sys.executable,
             "--sweep", "c32:concurrency=32,kv=auto,mtp=3,structured=0,local_tok=1,thinking_budget=128",
         ])
         self.assertEqual(ns.thinking_budget_mode, "native")
         self.assertAlmostEqual(ns.min_verdict_agreement, 0.95)
+        self.assertEqual(ns.runner_python, sys.executable)
         pts = [bench.parse_sweep_spec(s, ["http://127.0.0.1:8000"]) for s in ns.sweep]
         self.assertEqual(pts[0].thinking_budget, 128)
+
+        # Verify subprocess runner_python dispatch works end-to-end against mock HTTP server
+        q_path = self.root / "fm_sweep_subproc.jsonl"
+        row = make_row("fm:subproc:0", kind="finemath_audit", enable_thinking=False)
+        q_path.write_text(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
+        with mock_vllm_servers(
+            1,
+            generate=lambda _idx, body: make_reply(body["request_id"], FM_AUDIT_REPLY),
+        ) as (endpoints, _obs, _srvs):
+            report = bench.run_micro_benchmark(
+                lane="finemath_audit",
+                queue_path=q_path,
+                sweep_points=[bench.SweepPoint("subproc_c4", tuple(endpoints), concurrency=4, local_tokenizer=False)],
+                checkpoint=CHECKPOINT,
+                revision=REVISION,
+                runner_python=sys.executable,
+                wall_seconds=30,
+                request_timeout_seconds=10,
+            )
+        self.assertTrue(report["all_parity_passed"])
+        self.assertTrue(report["best_eligible"])
+        self.assertEqual(report["best_telemetry"]["scored"], 1)
+
+        rcp_src = (Path(__file__).resolve().parents[1] / "runs" / "rcp_qwen_pipeline.sh").read_text(encoding="utf-8")
+        self.assertIn('--runner-python "$RUNNER_PYTHON"', rcp_src)
 
 
 if __name__ == "__main__":
