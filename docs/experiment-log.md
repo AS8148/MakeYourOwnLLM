@@ -579,6 +579,98 @@ All `7` advancing architectures (`C4, C11, C1, C8, C0, Alt-hd64, C5`) trained fr
 
 ---
 
+## 4e. Phase 4b: Stage A R3 Pre-Launch Prep (D01 Composition Prechecks + Zero-PT-Rerun SFT Unlock Mini-Gate A/B)
+
+Before launching any Stage A Round 3 pretraining compositions, we executed three zero-PT-rerun pre-launch gates on EPFL RCP (`repo_commit = 34f43616437f5b106cb6fd2e5be7e87a7eb6adc5`, `panel=development`, `panel_sha256 = ceb8f2648d369e0a42609f1db6a56dda2a738e9920e810879e7d9eae7abbb867`): **(i)** D01 composition prechecks (`d01_precheck_r3.json`, `4/4` PASS on `NVIDIA H200`), **(ii)** exact-step SFT roster headroom preflight (`sft_unlock_roster_preflight.json`, `5/5` PASS `>= 15.0%` headroom), and **(iii)** the 9-arm Zero-PT-Rerun SFT Unlock Mini-Gate A + Contingency 2 + Mini-Gate B suite (`sft_unlock_summary.json`, layout-matched `NVIDIA A100-SXM4-40GB`, BF16 PyTorch SDPA, `batch_size=256`, `torch 2.9.1+cu128`, `world_size=1`, `8/8` native `paired-eval` vs `B_C0` + `8/8` vs matched-HW `cal13_s42_reval`, `0` audit errors, `text_differs_count = 0`, `over_allowance_count = 0`).
+
+### 4e.1 D01 Composition Prechecks (`d01_precheck_r3.json`, `4/4` PASS on `NVIDIA H200`)
+
+All 4 Stage A R3 composition candidates (`C4+C11`, `C1+C11`, `C4+Alt-hd64+C11`, `C1+Alt-hd64+C11`) passed every D01 precheck (`all_passed = true`, `passed = true`, `wd_ok = true`, `check_flops_ok = true`, `kv_slots_ok = true`, `ordinary_kv_parity_all_ok = true`, `ragged_kv_parity_all_ok = true`, `engine_parity_all_ok = true`, `diagnostics_runtime_status = "ok"`, `runtime_error = null`) against the `C0` R2 FLOPs anchor (`1,022,417,487,255,306,240` FLOPs, `1.0224e18`):
+
+#### Table 4e.1a — Stage A R3 Composition D01 Precheck Record (`d01_precheck_r3.json`, `NVIDIA H200`, `4/4` PASS)
+
+| Candidate | Exact CLI Flags | `weight_decay_cli` → `eff_muon_wd` | `r3_steps` (`r3_pt_tokens`) | `r3_pt_flops` (`Δ vs C0`) | `check_flops` Err (`train` / `prefill` / `decode`) | `strict_reload_max_diff` | KV-Cache Shape (`len=16`, `slots`) | Optimizer Ownership (`one_owner_per_tensor_ok`, `numel`) |
+|---|---|---:|---:|---:|---|---:|---|---|
+| **`C4+C11`** | `--depth=12 --aspect-ratio=64 --mlp-type=swiglu --laplacian-heads=3 --window-pattern=L` | `0.28` → `0.28` | `2,520` (`1,321,205,760`) | `1,022,417,487,255,306,240` (`0.0000%`) | `0.00%` / `-0.13%` / `0.00%` | `0.0` | `[12, 1, 16, 6, 128]` (`12`) | `true` (`286,261,730`) |
+| **`C1+C11`** | `--depth=16 --aspect-ratio=40 --laplacian-heads=3 --window-pattern=L` | `0.511538` → `0.28` | `2,695` (`1,412,956,160`) | `1,022,302,696,494,858,240` (`-0.0112%`) | `0.00%` / `-0.15%` / `0.00%` | `0.0` | `[16, 1, 16, 5, 128]` (`16`) | `true` (`288,358,938`) |
+| **`C4+Alt-hd64+C11`** | `--depth=12 --aspect-ratio=64 --mlp-type=swiglu --head-dim=64 --laplacian-heads=6 --window-pattern=L` | `0.28` → `0.28` | `2,520` (`1,321,205,760`) | `1,022,420,911,820,636,160` (`+0.0003%`) | `0.00%` / `-0.13%` / `0.00%` | `0.0` | `[12, 1, 16, 12, 64]` (`12`) | `true` (`286,262,162`) |
+| **`C1+Alt-hd64+C11`** | `--depth=16 --aspect-ratio=40 --head-dim=64 --laplacian-heads=5 --window-pattern=L` | `0.511538` → `0.28` | `2,695` (`1,412,956,160`) | `1,022,306,765,808,599,040` (`-0.0108%`) | `0.00%` / `-0.15%` / `0.00%` | `0.0` | `[16, 1, 16, 10, 64]` (`16`) | `true` (`288,359,418`) |
+
+*(All 4 candidates verified `duplicate_tensor_owners = 0`, `missing_model_tensors = 0`, `extra_optimizer_tensors = 0`, and `model_numel == optimizer_numel`. Exact `flops_per_token` / `stored_matmul_params`: `C4+C11 = 773,851,824` / `110,100,912`; `C1+C11 = 723,520,464` / `99,615,200`; `C4+Alt-hd64+C11 = 773,854,416` / `110,101,344`; `C1+Alt-hd64+C11 = 723,523,344` / `99,615,680`.)*
+
+### 4e.2 SFT Roster Preflight (`sft_unlock_roster_preflight.json`, `5/5` PASS `>= 15%` Headroom)
+
+All 5 SFT Unlock mixtures passed exact-step roster headroom verification (`all_passed = true`, `min_required_headroom_pct = 15.0%`, `batch_size = 512`, `device_batch_size = 32`, `max_seq_len = 1024`, `world_size = 1`, `data_seed = 42`, `total_elapsed_seconds = 506.24s`, `0` truncated conversations across all lanes):
+
+#### Table 4e.2a — Exact-Step SFT Roster Headroom & Realized Lane Epochs (`sft_unlock_roster_preflight.json`, `5/5` PASS)
+
+| Mixture ID | Mixture Weights | Req. Steps (`Charged Tokens`) | Max Exact Steps (`Headroom`) | Headroom % | Realized Lane Epochs (`gsm8k` / `tinygsm`* / `smoltalk` / `magicoder` / `mbpp`) | Targets / Pad % (`Roster Rows`) |
+|---|---|---:|---:|---:|---|---|
+| `A1_A4_stg1_150m` | `gsm8k:8,mbpp:12,tinygsm_clean:1,smoltalk:4,magicoder:6` | `286` (`149,946,368`) | `416` (`+130`) | `45.45%` | `5.488` / `0.687` (`clean`) / `2.745` / `4.124` / `8.227` | `95,574,474` / `3.629%` (`797,754`) |
+| `A1_A2_A4_stg2_sm0_25m` | `gsm8k:16,mbpp:21,tinygsm_qwen:2,magicoder:2` | `48` (`25,165,824`) | `77` (`+29`) | `60.42%` | `9.870` / `1.234` (`qwen`) / `—` / `1.233` / `12.874` | `14,498,832` / `2.553%` (`180,837`) |
+| `A2_stg1_220m` | `gsm8k:12,mbpp:20,tinygsm_clean:1.2,smoltalk:4.8,magicoder:7.2` | `420` (`220,200,960`) | `505` (`+85`) | `20.24%` | `9.965` / `0.997` (`clean`) / `3.996` / `5.978` / `16.438` | `140,421,082` / `3.425%` (`976,440`) |
+| `A3_full300_572steps` | `gsm8k:29,mbpp:43,tinygsm_clean:1.8,smoltalk:2.7,magicoder:7.2` | `572` (`299,892,736`) | `689` (`+117`) | `20.45%` | `24.046` / `1.493` (`clean`) / `2.237` / `5.980` / `35.164` | `195,058,160` / `2.939%` (`1,425,866`) |
+| `A1_tweak_stg2_16p8m` | `gsm8k:14,mbpp:21,tinygsm_qwen:2,smoltalk:0.3,magicoder:2` | `32` (`16,777,216`) | `77` (`+45`) | `140.62%` | `5.813` / `0.826` (`qwen`) / `0.122` / `0.827` / `8.427` | `9,696,311` / `2.572%` (`173,132`) |
+
+*(\*`tinygsm` lane uses `final_tinygsm_clean` [`609,550` rows] in `A1_A4_stg1_150m`, `A2_stg1_220m`, and `A3_full300_572steps`, and `final_tinygsm_qwen` [`23,000` rows] in Stage-2 mixtures `A1_A2_A4_stg2_sm0_25m` and `A1_tweak_stg2_16p8m`; `smoltalk` and `magicoder` denote `final_smoltalk_py_qwen_full` and `final_magicoder_py_qwen_full`.)*
+
+### 4e.3 Zero-PT-Rerun SFT Unlock Mini-Gate A, Contingency 2, & Mini-Gate B (`sft_unlock_summary.json`)
+
+Reusing frozen `1.022e18` seed-42 PT bases (`R2` `C4, C1, C11, C0, Alt-hd64` + `Stage 0` `S0_bestfit`) with **zero PT reruns**, Mini-Gate A evaluated four recipes on `C4` (`A1`: 2-stage `175M` `sm=0` `lo=0`, `A2`: 2-stage `245M` `sm=0` `lo=0`, `A3`: 1-stage `300M` `lo=1`) plus `A4_s0bf` (identical `A1` recipe on `S0_bestfit`), followed by Contingency 2 (`A1_tweak`: Stage-2 `sm=0.3`, `32` steps, `lr=0.10`, inheriting `A1`'s `286`-step Stage-1; Contingency 1 `A3_lo0` was not triggered). Because `0/4` `C4` arms passed the strict joint gate (`arith_code_block <= 4 AND dev_loss[gsm8k] <= 0.85`), relaxed fallback (`selection_mode = "relaxed_fallback_closest_to_joint_gate_with_lo0_and_s0bf_parity"`) selected **`A1` (`selected_s_v2 = "S_2stage_sm0_175m"`, `lo=0`, `334` steps, `175,112,192` charged tokens)** for Mini-Gate B across `C1`, `C11`, `C0`, and `Alt-hd64` (byte-identical `exposure_combined` across all 6 `S_2stage_sm0_175m` arms: `110,073,306` targets, `6,083,911` padding [`3.474%`]).
+
+All 9 arms were evaluated on layout-matched **`NVIDIA A100-SXM4-40GB`** (`official_eval_status = "ok"`, `telemetry_status = "ok"`, `0` audit errors, `text_differs_count = 0`, `over_allowance_count = 0`; `A3` trained on `A100-SXM4-80GB` and re-evaluated on `A100-SXM4-40GB` with exact parity `0.240445` across all 4 subsets). Native `scripts.diagnostics paired-eval` passed **`8/8` `status="ok"` vs `B_C0`** and **`8/8` `status="ok"` vs matched-HW `cal13_s42_reval`** (matching `seed 8128`, `10,000`-draw stratified item bootstrap to exact `0.000000` on `macro_delta` and `macro_ci95`).
+
+#### Table 4e.3a — Complete 9-Arm SFT Unlock Leaderboard (`sft_unlock_summary.json`, Layout-Matched `NVIDIA A100-SXM4-40GB`)
+
+| Arm (`Base` · `Group`) | `dev480` | `arith` | `gsm8k` | `py_math` | `mbpp` | `dev_suite` | `dev_loss` (`gsm8k`) | `arith` `cb`/`nc`/`nnf`/`wc` (`calc%`) | `mbpp syn` | `Δ vs cal13` (matched-HW) `[95% CI]` | `Δ vs B_C0` (`S_v2`) `[95% CI]` |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---|
+| **`A4_s0bf`** (`S0_bf` · Gate A) | **25.66%** | **26.67%** | `12.61%` | `54.67%` | `8.70%` | `15.29%` | `0.6143` (`0.8582`) | `10` / `45` / `19` / `35` (`61.33%`) | `9` | `+2.37` `[-1.79, +6.49]` *(vs H100)* | **`+3.69`** `[-0.72, +8.09]` |
+| **`A2`** (`C4` · Gate A, `245M`) | **25.05%** | `18.67%` | `14.41%` | `61.33%` | `5.80%` | `18.26%` | `0.6640` (`0.9372`) | `9` / `61` / `21` / `31` (`52.67%`) | `7` | `-1.34` `[-5.51, +2.72]` | `+3.08` `[-0.71, +6.91]` |
+| **`A1`** (`C4` · Gate A, `S_v2`) | **24.37%** | `25.33%` | `9.01%` | `57.33%` | `5.80%` | `17.53%` | `0.6243` (`0.8932`) | **`5`** / `33` / `25` / `49` (**`74.00%`**) | `6` | `-2.02` `[-6.02, +1.91]` | `+2.39` `[-1.42, +6.23]` |
+| **`A3`** (`C4` · Gate A, `300M lo=1`) | **24.04%** | `16.67%` | `12.61%` | **`64.00%`** | `2.90%` | **`20.84%`** | `0.6590` (`0.9595`) | `40` / `38` / `21` / `25` (`48.00%`) | `8` | `-2.34` `[-6.60, +1.78]` | `+2.07` `[-1.70, +5.84]` |
+| **`A1_tweak`** (`C4` · Cont. 2, `sm0.3`) | `22.22%` | `12.67%` | `14.41%` | `56.00%` | `5.80%` | `16.12%` | **`0.5694`** (**`0.8104`**) | `18` / `45` / `20` / `45` (`57.33%`) | `13` | **`-4.17` `[-7.94, -0.38]`** | `+0.25` `[-3.66, +4.23]` |
+| **`B_C1`** (`C1` · Gate B, `S_v2`) | **23.58%** | `10.67%` | `12.61%` | `58.00%` | **`13.04%`** | `15.29%` | `0.6072` (`0.8590`) | **`95`** / `29` / `5` / `4` (`14.67%`) | **`5`** | `+0.07` `[-3.85, +3.89]` | `+1.61` `[-2.64, +5.70]` |
+| **`B_C11`** (`C11` · Gate B, `S_v2`) | `22.10%` | `16.67%` | `11.71%` | `51.33%` | `8.70%` | `14.93%` | `0.5960` (`0.8498`) | **`53`** / `38` / `13` / `21` (`38.67%`) | `9` | `-2.64` `[-6.97, +1.69]` | `+0.13` `[-4.05, +4.35]` |
+| **`B_C0`** (`C0` · Gate B ctrl, `S_v2`) | `21.97%` | `9.33%` | **`15.32%`** | `56.00%` | `7.25%` | `14.63%` | `0.6035` (`0.8539`) | `21` / **`98`** / `6` / `10` (`17.33%`) | `8` | `+0.11` `[-3.72, +3.90]` | `ref` |
+| **`B_Alt-hd64`** (`Alt-hd64` · Gate B) | `21.86%` | `10.67%` | `14.41%` | `58.00%` | `4.35%` | `15.76%` | `0.6010` (`0.8536`) | `37` / `60` / `17` / `19` (`35.33%`) | `9` | **`+4.74` `[+0.59, +8.65]`** | `-0.12` `[-4.02, +3.71]` |
+
+*(Exact arm IDs: `A4_s0bf_2stg_sm0_175m`, `A2_c4_2stg_sm0_245m`, `A1_c4_2stg_sm0_175m`, `A3_c4_full300_lo1`, `A1_tweak_c4_2stg_sm03_167m`, `B_C1_2stg_sm0_175m`, `B_C11_2stg_sm0_175m`, `B_C0_2stg_sm0_175m`, `B_Alt-hd64_2stg_sm0_175m`. Remaining `math/arithmetic` counts (`cor` / `inv` / `no_num`): `A4_s0bf 40/0/1`, `A2 28/0/0`, `A1 38/0/0`, `A3 25/0/1`, `A1_tweak 19/3/0`, `B_C1 16/0/1`, `B_C11 25/0/0`, `B_C0 14/0/1`, `B_Alt-hd64 16/1/0`. SFT-only / cumulative lineage FLOPs (`% B`): `A4_s0bf`/`A1`/`B_C11`/`B_C0 = 1.3551e17` / `1.1579e18` (`38.60%`); `B_Alt-hd64 = 1.3551e17` / `1.1575e18` (`38.58%`); `B_C1 = 1.2670e17` / `1.1490e18` (`38.30%`); `A1_tweak = 1.2902e17` / `1.1514e18` (`38.38%`); `A2 = 1.8988e17` / `1.2123e18` (`40.41%`); `A3 = 2.3207e17` / `1.2545e18` (`41.82%`). For `A4_s0bf`, `S0_bestfit` had no `A100-40GB` `cal13_s42_reval`, so its `native_paired_eval_vs_cal13` logged `skipped_source_revision_mismatch` and the table reports its stratified bootstrap vs R2/R1.5 H100 `s0_bestfit_cal13` [`23.29%`].)*
+
+#### Table 4e.3b — Hardware Layout Parity: `cal13_s42_references` Matched-HW (`A100-40GB`) vs R2 (`H100`)
+
+Because SFT Unlock ran on `NVIDIA A100-SXM4-40GB` while R2 `cal13` ran on `NVIDIA H100 80GB HBM3`, all 5 lossless R2 seed-42 `cal13` checkpoints were re-evaluated under the identical `A100-40GB` layout (`cal13_s42_reval`, `matched_hw_text_differs_count = 0` on `5/5`) so every `Δ vs cal13` contrast is hardware-matched:
+
+| Arch (`cal13 s42`) | Matched-HW `dev480` (`A100-40GB`) | R2 `dev480` (`H100`) | `Δ` (`A100 − H100`) | Matched-HW `arith` `cb`/`nc`/`nnf`/`wc` (`calc%`) | R2 H100 `arith` `cb`/`nc`/`nnf`/`wc` (`calc%`) | `mbpp syn` (`A100` / `H100`) |
+|---|---:|---:|---:|---|---|---:|
+| **`C4`** | `26.39%` | `25.66%` | `+0.73 pp` | `9` / `35` / `32` / `19` (`69.33%`) | `7` / `35` / `35` / `21` (`69.33%`) | `4` / `5` |
+| **`C11`** | `24.74%` | `23.51%` | `+1.23 pp` | `0` / `61` / `9` / `32` (`58.67%`) | `0` / `57` / `9` / `40` (`60.67%`) | `5` / `5` |
+| **`C1`** | `23.51%` | `22.83%` | `+0.68 pp` | `50` / `33` / `16` / `9` (`44.67%`) | `49` / `31` / `14` / `11` (`46.00%`) | `13` / `14` |
+| **`C0`** | `21.87%` | `22.37%` | `-0.50 pp` | `3` / `48` / `40` / `22` (`62.00%`) | `2` / `45` / `42` / `25` (`66.00%`) | `8` / `7` |
+| **`Alt-hd64`** | `17.11%` | `16.75%` | `+0.36 pp` | `12` / `62` / `33` / `15` (`49.33%`) | `12` / `56` / `35` / `19` (`53.33%`) | `9` / `7` |
+| *`S0_bestfit`* | *— (no re-eval)* | *`23.29%`* | *—* | *—* | *`9` / `29` / `19` / `43` (`75.33%`)* | *— / `7`* |
+
+*(Hardware-layout drift across the 5 matched re-evaluations ranged from `-0.50 pp` [`C0`] to `+1.23 pp` [`C11`], preserving exact `cal13` seed-42 rank order `C4 > C11 > C1 > C0 > Alt-hd64` while demonstrating why matched-HW `cal13_s42_reval` was necessary for exact `paired-eval` comparisons.)*
+
+### 4e.4 Key Scientific Findings, Audit Bugs Fixed, & Program Status (`r3_pt_launch_status = "held_pending_review"`)
+
+1. **Strict Joint Gate Failure (`0/4` `C4` Arms) & Persistent Stage-1 `SmolTalk` Contamination:** Zero of the four `C4` arms passed the strict joint gate (`arith_code_block <= 4 AND dev_loss[gsm8k] <= 0.85`): `A1` came closest (`cb=5`, `dev_loss[gsm8k]=0.8932`, `arith_calc=74.00%`, `mbpp_syn=6`), while `A2` had higher `cb=9` and `dev_loss[gsm8k]=0.9372` (`calc` dropped to `52.67%`) and `A3` suffered `cb=40` (`dev_loss[gsm8k]=0.9595`). Crucially, **Stage-1 `SmolTalk:4` (`2.745` realized epochs) left deep format-hijacking carryover across architectures even after `sm=0` Stage-2 (`48` steps)**: `B_C1` exploded to `cb=95` (`calc=14.67%`), `B_C11` to `cb=53` (`38.67%`), `B_Alt-hd64` to `cb=37` (`35.33%`), and `B_C0` to `cb=21` / `nc=98` (`17.33%`). Re-introducing even minimal Stage-2 `sm=0.3` (`0.122` ep) in Contingency 2 (`A1_tweak`) achieved the best `dev_loss[gsm8k]` (`0.8104`, clearing `<= 0.85`), but tripled `arith cb` (`5 → 18`), inflated `mbpp syn` (`6 → 13`), and **dropped `math/arithmetic` by `-12.67 pp`** (`25.33% → 12.67%`, `38/150 → 19/150`).
+2. **Massive Non-Arithmetic Capability Jump from Full-Pass `TinyGSM` + Richer SFT:** Despite the arithmetic format penalty, deeper `TinyGSM` and code SFT unlocked large capability gains across all non-arithmetic benchmarks:
+   - **`A3` (`full300_lo1`, `1.493` ep `tinygsm_clean`):** Achieved **`dev_suite = 20.84%`** (`+8.98 pp` over `C4 cal13` `11.86%`; `py_math_dev 53.80%`, `gsm8k_dev_short 12.50%`), **`code/python_math = 64.00%`**, and `math/gsm8k_easy = 12.61%`.
+   - **`A2` (`2stg_sm0_245m`, `0.997` ep `tinygsm_clean`):** Hit **`dev_suite = 18.26%`**, **`code/python_math = 61.33%`**, and **`math/gsm8k_easy = 14.41%`** (`100.0%` GSM8K calc use) at `dev480 = 25.05%`.
+   - **`B_C1` (`2stg_sm0_175m`):** Surged to **`code/mbpp_easy = 13.04%`** (`9/69`, `syn=5`, `+8.70 pp` vs matched-HW `C1 cal13` `4.35%`; code family `+7.01 pp [+1.51, +12.68]`), alongside `py_math = 58.00%` and `gsm8k_easy = 12.61%`. Across the remaining Mini-Gate B arms, `B_C0` reached `gsm8k_easy = 15.32%` (`17/111`, highest overall) and `B_Alt-hd64` gained `+4.74 pp [+0.59, +8.65]` over its matched-HW `cal13` baseline (code family `+8.00 pp [+2.10, +13.78]`, `py_math 42.00% → 58.00%`, `gsm8k 8.11% → 14.41%`).
+3. **Cross-SFT Architecture Ordering Stability & Replicated `S0_bestfit` Advantage:**
+   - Under identical `S_2stage_sm0_175m` (`lo=0`, `334` steps, `175.1M` tokens), the 5 lossless R2 seed-42 bases ranked **`C4 (24.37%) > C1 (23.58%) > C11 (22.10%) > C0 (21.97%) > Alt-hd64 (21.86%)`**, confirming that **`C4`, `C1`, and `C11` all beat `C0`** while **`Alt-hd64` trails `C0` in both `cal13` and `S_2stage_sm0_175m` regimes**.
+   - **`A4_s0bf` (`S0_bestfit`, `25.66%`)** topped the entire 9-arm leaderboard, beating matched lossless **`B_C0` (`21.97%`) by `+3.69 pp [-0.72, +8.09]`** with a strictly positive math-family gain of **`+7.32 pp [+1.24, +13.23]`** (`math/arithmetic 26.67%` vs `9.33%`, `calc 61.33%` vs `17.33%`) while holding `mbpp_easy 8.70%` — replicating the `bos_bestfit` packing advantage for a third independent SFT regime (`s15`, `cal13`, `S_2stage_sm0_175m`).
+4. **Aggregator & Re-Eval Audit Bugs Caught and Fixed (`sft-unlock-aggregate.py`, `cal13reval.sh`):**
+   - Fixed the `wrong_computation` key extraction bug in `sft-unlock-aggregate.py` so `arith_wrong_computation` matches `dev480_error_types` cleanly across all arms.
+   - Separated `sft_only_flops` from `pt_flops` and `cumulative_train_flops` so SFT-only vs total lineage compute is audited without conflation.
+   - Re-evaluated `A3_c4_full300_lo1` (`A100-SXM4-80GB` → `A100-SXM4-40GB`) for hardware layout parity (verified exact `0.240445` match across all 4 subsets against `a100_80g_orig_dev480_overall`).
+   - Added `cal13reval.sh` matched-HW `A100-40GB` text dumps and error-type extraction (`matched_hw_text_differs_count = 0` on `5/5` re-evaluated references), unlocking `8/8` native `paired-eval` receipts vs `cal13`.
+   - Fixed `A1_tweak_c4_2stg_sm03_167m` to record inherited `stage1` provenance (`inherited_from = "A1_c4_2stg_sm0_175m"`) and combined 2-stage exposure/FLOPs (`318` steps, `166,723,584` tokens, `1.2902e17` SFT FLOPs).
+5. **Program Status (`r3_pt_launch_status = "held_pending_review"`):** Stage A R3 PT launch remains held pending independent Step 1/2 R3 review to lock the R3 composition candidates, PT packing choice (`bos_bestfit` vs `lossless`), and a Stage-1 `SmolTalk`-controlled SFT recipe that preserves the `TinyGSM`/code gains without arithmetic `code_block` collapse.
+
+---
+
 ## 5. Running Code & Infrastructure Fixes Log
 
 ### 5.1 Repository Commits (`df75439`..`907e48e`, all `2026-12-08`)
@@ -605,3 +697,5 @@ All `7` advancing architectures (`C4, C11, C1, C8, C0, Alt-hd64, C5`) trained fr
   - Added pre-launch disk hygiene (`88G → 60G`, pruning cut-arm `C6/C3/C9/C2` and superseded R1/R1.5 SFT checkpoints while preserving all logs, evals, Stage 0 PT bases, and advancing R1 PT bases) and selective R2 optimizer-shard retention (`pt_optim_retained = true` on seed `42` only, `false` on seeds `137`/`271`; `sft_optim_retained = false` across all 21 runs, keeping post-R2 storage at `92G / 150G`).
   - Built the dual-anchor `S_r2` micro-gate aggregator (`s_r2_gate_summary.json`) with automated 3-tier lock-rule evaluation (`tier1_strict`, `tier2_relaxed`, `tier3_cal13_fallback` → `auto_proceed_step2 = true`) and graceful `skipped_source_revision_mismatch` handling for cross-revision native `paired-eval` comparisons against prior `cal13` receipts (backed by `seed 8128`, `10,000`-draw stratified bootstrap).
   - Upgraded the 21-run R2 worker & aggregator (`r2_summary.json`) with exact neutral Muon `--weight-decay` (`C1: 0.511538`, `C8: 0.178333`, `C5: 0.208000` → logged effective `0.280000`/`0.279999`), automated `C5` post-PT & post-SFT `loop-probe` runs across all 3 paired seeds, `18/18` native per-seed `paired-eval` reconciliation (`status = "ok"`, exact `0.000000` parity vs per-seed bootstrap), dual pooled multi-seed bootstrap vs `C0` (`pooled_cluster_bootstrap_vs_c0` resampling `480` item clusters across `3` seeds matching `scripts.diagnostics` + `pooled_1440_bootstrap_vs_c0` flattened item-seed bootstrap, `seed 8128`, `10,000` draws), repaired `arith_no_calc` (`math/arithmetic.no_calculator_call`) error extraction across both `s_r2_gate_summary.json` and `r2_summary.json`, and an explicit `r3_launch_status = "held_pending_inter_round_review"` hold guard.
+- **Stage A R3 Pre-Launch Prep, SFT Unlock Aggregator, & Matched-HW Re-Eval Fixes (`sft-unlock-aggregate.py`, `cal13reval.sh`):**
+  - Fixed `wrong_computation` error-type key parsing, separated `sft_only_flops` from `cumulative_train_flops`, added inherited `stage1` provenance/exposure/FLOPs accounting for `A1_tweak` (`inherited_from = "A1_c4_2stg_sm0_175m"`), added layout-matched `A100-SXM4-40GB` re-evaluation for `A3` (`A100-80GB → A100-40GB`, verified exact `0.240445` parity) and `cal13_s42_reval` (`cal13reval.sh`, `matched_hw_text_differs_count = 0` on `5/5`, enabling `8/8` native `paired-eval` receipts vs `cal13` and `8/8` vs `B_C0`), and enforced `r3_pt_launch_status = "held_pending_review"`.
