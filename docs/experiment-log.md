@@ -356,6 +356,138 @@ R1.5b directly tested the `SmolTalk-Py` forensic hypothesis by removing `SmolTal
 
 ---
 
+## 4c. Phase 3c: Stage A Round 1.5c/d — `cal9..cal14`, Complete 11-Architecture Balanced Screen (`r15_summary.json`), & Stage 0 Packing Check
+
+Following the R1.5a/b hold, Round 1.5c/d executed three sequential stages on `1× NVIDIA H100 80GB HBM3` workers with full native `scripts.diagnostics` receipt instrumentation (`sft_exposure.json`, `telemetry_summary.json`, `official_eval_receipt.json` strictly on `panel=development`, and `paired-eval` JSONs): **(i)** Wave 1 v3 low-budget / low-LR calibration (`cal9..cal12`), **(ii)** Wave 1 v4 `150M` lock calibration (`cal13..cal14`) plus matched Stage 0 `cal13` PT-SNR & packing checks (`S0_lossless`, `S0_bestfit`), and **(iii)** Wave 2 complete 11-architecture balanced screen under locked `cal13` plus post-SFT `loop-probe` on `C5` and `C9`.
+
+### 4c.1 `C0` SFT Balance Calibration Round 3 (`cal9..cal12`, `c0_cal_v3_summary.json`, `0/4` Lock-Gate Pass)
+
+Wave 1 v3 tested whether shrinking total SFT tokens (`75M` / `44M` / `25M`) and lowering `init_lr_frac` (`0.15` on `cal9..cal11`, `0.20` on `cal12`) could curb `final_gsm8k` over-repetition (`8.04–12.18` realized epochs vs `36.71–60.26` in `cal5..cal8`) while pairing `Magicoder-Py` (`cal9`/`cal10`/`cal12`) or sub-1-epoch `SmolTalk-Py:0.85` (`cal11`) on `stageA_r1_C0_5e17_lossless_s42:1232` (`bs=512`, `load_optimizer=0`, `warmup_ratio=0.05`). **Pre-registered lock-gate thresholds (`0/4` passed, `auto_proceed_wave2 = false`):** `dev480_overall >= 23.0%`, `arith_calc >= 70.0%` & `arith_cb <= 10`, `math/arithmetic >= 35.0%` & `arith_nnf <= 35`, `math/gsm8k_easy >= 6.0%` & `dev_loss[gsm8k] <= 0.80`, `code/mbpp_easy >= 3/69` (`4.34%`) & `mbpp_syn <= 8`, and arm-specific `code/python_math >= {40% (cal9/cal11), 36% (cal10), 28% (cal12)}`.
+
+#### Table 4c.1a — `cal9..cal12` Recipes & Exact `--sft-exposure` Shares / Realized Epochs
+
+| Arm ID | Steps (`Tok`) / `lr` | SFT FLOPs (`Total`) | Mixture (`weights`) | `gsm8k` (`tok%` / `tgt%` / `ep`) | `tinygsm_clean` (`tok%` / `tgt%` / `ep`) | `magicoder_py` (`tok%` / `tgt%` / `ep`) | `smoltalk_py` (`tok%` / `tgt%` / `ep`) | `mbpp` (`tok%` / `tgt%` / `ep`) |
+|---|---:|---:|---|---|---|---|---|---|
+| `cal9_75m_mg55_lr015` | `143` (`75.0M`) / `0.15` | `5.802e16` (`5.579e17`) | `gsm8k:16,mbpp:14,tinygsm_clean:0.38,magicoder:5.5` | `20.25%` / `19.58%` / `12.02` | `56.13%` / `65.57%` / `0.29` | `20.22%` / `14.04%` / `4.13` | — | `0.82%` / `0.81%` / `10.48` |
+| `cal10_44m_mg34_lr015` | `84` (`44.0M`) / `0.15` | `3.408e16` (`5.339e17`) | `gsm8k:16,mbpp:14,tinygsm_clean:0.18,magicoder:3.4` | `32.91%` / `32.68%` / `11.45` | `42.96%` / `51.53%` / `0.13` | `20.28%` / `14.46%` / `2.44` | — | `1.31%` / `1.33%` / `9.88` |
+| `cal11_75m_sm085_lr015` | `143` (`75.0M`) / `0.15` | `5.802e16` (`5.579e17`) | `gsm8k:16,mbpp:14,tinygsm_clean:0.36,magicoder:4.2,smoltalk:0.85` | `20.53%` / `19.62%` / `12.18` | `53.85%` / `62.15%` / `0.27` | `15.65%` / `10.75%` / `3.20` | **`6.58%` / `6.67%` / `0.65`** | `0.83%` / `0.81%` / `10.60` |
+| `cal12_25m_mg20_lr020` | `48` (`25.2M`) / `0.20` | `1.947e16` (`5.193e17`) | `gsm8k:12,mbpp:14,tinygsm_clean:0.09,magicoder:2` | `40.42%` / `40.72%` / `8.04` | `35.24%` / `42.89%` / `0.06` | `19.61%` / `14.15%` / `1.34` | — | `2.17%` / `2.24%` / `9.25` |
+
+*(Padding positions accounted for `2.54%–2.58%` of charged positions across `cal9..cal12`: `1.93M`, `1.12M`, `1.92M`, `0.64M`; assistant targets: `45.60M`, `26.08M`, `46.15M`, `14.68M`.)*
+
+#### Table 4c.1b — `cal9..cal12` Evaluation, `dev_loss`, & `math/arithmetic` Error Breakdown (`0/4` Lock-Gate Pass)
+
+| Arm ID | `dev480` | `Δ vs R1 C0 s13` `[95% CI]` | `arith` | `gsm8k` | `py_math` | `mbpp` (`syn err`) | `dev_suite` | `dev_loss` (`gsm8k` / `py_syn`) | `arith` `cb` / `nc` / `nnf` / `wc` / `cor` | Arith Calc% (calls) | GSM8K Calc% | Lock Gate |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| *R1 `C0 s13` (ref)* | *17.97%* | *ref* | *10.00%* | *6.31%* | *52.67%* | *2.90%* *(1)* | *12.23%* | *0.3887* *(0.520 / 0.294)* | *39 / 65 / 18 / 11 / 15* *(+2 no_num)* | *28.00%* *(1.293)* | *100.00%* | *ref* |
+| `cal11_75m_sm085_lr015` | **14.30%** | `-3.67` `[-7.18, -0.20]` | `13.33%` | `5.41%` | `32.67%` | **`5.80%`** (`5`) | `7.71%` | `0.4713` (`0.668` / `0.307`) | **`1`** / `43` / `46` / `40` / `20` | `69.33%` (`1.680`) | `97.30%` | **FAIL** (`1/6`) |
+| `cal12_25m_mg20_lr020` | **13.63%** | `-4.34` `[-7.97, -0.73]` | `29.33%` | `3.60%` | `18.67%` | `2.90%` (`7`) | `3.80%` | `0.4178` (`0.511` / `0.435`) | **`0`** / `18` / **`70`** / `18` / `44` | `86.67%` (`10.293`) | `98.20%` | **FAIL** (`1/6`) |
+| `cal9_75m_mg55_lr015` | **12.02%** | `-5.95` `[-9.50, -2.45]` | `11.33%` | `4.50%` | `29.33%` | `2.90%` (`8`) | `7.42%` | `0.5033` (`0.672` / `0.474`) | `2` / `36` / `56` / `38` / `17` *(+1 no_num)* | `74.00%` (`1.660`) | `100.00%` | **FAIL** (`1/6`) |
+| `cal10_44m_mg34_lr015` | **11.96%** | `-6.01` `[-9.55, -2.46]` | `21.33%` | `3.60%` | `20.00%` | `2.90%` (`9`) | `3.68%` | `0.4417` (`0.563` / `0.435`) | **`0`** / `43` / `46` / `28` / `32` *(+1 inv)* | `70.00%` (`3.507`) | `99.10%` | **FAIL** (`1/6`) |
+
+- **Key Takeaways from `cal9..cal12`:**
+  1. **Shrinking SFT (`75M/44M/25M`) & Lowering LR (`0.15`) Crushed `dev480` (`11.96%–14.30%`):** Every arm regressed significantly below `R1 C0 s13` (`-3.67` to `-6.01 pp`, all four 95% CIs strictly negative), with severe undertraining on `code/python_math` (`18.67%–32.67%` vs `52.67%`) and `dev_suite` (`3.68%–7.71%`).
+  2. **Low `final_gsm8k` Epochs Did NOT Cure `number_not_final`:** Cutting `final_gsm8k` to `8.04–12.18` epochs still produced `46–70/150` `nnf` errors — peaking at **`70/150`** (`10.293` calc calls/answer) on `cal12` (`25M`, `8.04` ep).
+  3. **Breakthrough Diagnostic (`cal11` Sub-1-Epoch `SmolTalk-Py`):** Adding `SmolTalk-Py:0.85` at **`0.65` realized epochs (`6.58%` tok share)** cleanly lifted `code/mbpp_easy` to **`5.80%` (`4/69`, `syn=5`)** — the sole arm passing the MBPP gate — and dropped `dev_loss[python_synth]` from `0.4744` (`cal9`) to `0.3068`, while keeping `arith code_block = 1/150` (`+2.28 pp` `[-0.86, +5.47]` over `cal9`). This unlocked the `150M` recipe design in `cal13..cal14`.
+
+### 4c.2 `C0` `150M` Lock Calibration (`cal13..cal14`) & Stage 0 Packing Check (`c0_cal_v4_summary.json`)
+
+Wave 1 v4 (`stageA_r15d_step1_150m_lock_and_stage0_check`) restored the full `150M`-token (`286`-step, `lr=0.20`) SFT horizon while combining `final_gsm8k:{128,96}` with sub-1-epoch `SmolTalk-Py:1.5` (`0.67` / `0.77` ep) and `Magicoder-Py:2` (`0.90` / `1.01` ep), and immediately ran the locked `cal13` recipe on Stage 0's two `2,520`-step `1.022e18` PT bases (`stage0_c0_anchor_lossless_s42` and `stage0_c0_anchor_bestfit_s42`; `eligible_for_s_bal = false`). **Primary thresholds:** `arith_calc >= 65%`, `arith_cb <= 10`, `math/arithmetic >= 25%`, `math/gsm8k_easy >= 5%`, `code/python_math >= 42%`, `code/mbpp_easy >= 2/69`.
+
+#### Table 4c.2a — `cal13..cal14` & Stage 0 `cal13` Recipes and Exact `--sft-exposure` (`bs=512`, `lr=0.20`, `286` steps, `149.9M` tok)
+
+| Arm ID | Eligibility / Parent (`@Step`) | SFT FLOPs (`Total`) | Mixture (`weights`) | `gsm8k` (`tok%` / `tgt%` / `ep`) | `tinygsm_clean` (`tok%` / `tgt%` / `ep`) | `smoltalk_py` (`tok%` / `tgt%` / `ep`) | `magicoder_py` (`tok%` / `tgt%` / `ep`) | `mbpp` (`tok%` / `tgt%` / `ep`) |
+|---|---|---:|---|---|---|---|---|---|
+| **`cal13_150m_g128_sm15_mg2`** | **R1 Elig. (Selected)** (`R1 C0@1232`) | `1.160e17` (`6.159e17`) | `gsm8k:128,mbpp:16,tinygsm_clean:1,smoltalk:1.5,magicoder:2` | `47.87%` / `45.12%` / `56.78` | `43.63%` / `49.71%` / `0.44` | `3.41%` / `3.40%` / `0.67` | `2.22%` / `1.50%` / `0.90` | `0.28%` / `0.28%` / `7.13` |
+| `cal14_150m_g96_sm15_mg2` | **R1 Elig.** (`R1 C0@1232`) | `1.160e17` (`6.159e17`) | `gsm8k:96,mbpp:16,tinygsm_clean:1,smoltalk:1.5,magicoder:2` | `40.98%` / `38.20%` / `48.60` | `49.74%` / `56.02%` / `0.51` | `3.90%` / `3.82%` / `0.77` | `2.48%` / `1.65%` / `1.01` | `0.32%` / `0.30%` / `8.02` |
+| `s0_lossless_cal13` | **Excl. S0 Check** (`S0 lossless@2520`) | `1.160e17` (`1.138e18`) | *(identical to `cal13`)* | `47.87%` / `45.12%` / `56.78` | `43.63%` / `49.71%` / `0.44` | `3.41%` / `3.40%` / `0.67` | `2.22%` / `1.50%` / `0.90` | `0.28%` / `0.28%` / `7.13` |
+| `s0_bestfit_cal13` | **Excl. S0 Check** (`S0 bestfit@2520`) | `1.160e17` (`1.138e18`) | *(identical to `cal13`)* | `47.87%` / `45.12%` / `56.78` | `43.63%` / `49.71%` / `0.44` | `3.41%` / `3.40%` / `0.67` | `2.22%` / `1.50%` / `0.90` | `0.28%` / `0.28%` / `7.13` |
+
+*(Padding positions: `3,880,987` [`2.59%`] and assistant targets `93,529,752` identically on `cal13` and both Stage 0 runs; `3,879,239` [`2.59%`] and `94,603,209` on `cal14`.)*
+
+#### Table 4c.2b — `cal13..cal14` & Stage 0 `cal13` Evaluation, `dev_loss`, & `math/arithmetic` Error Breakdown
+
+| Arm ID | `dev480` | `Δ vs R1 C0 s13` `[95% CI]` | `Δ vs cal13` `[95% CI]` | `arith` | `gsm8k` | `py_math` | `mbpp` (`syn err`) | `dev_suite` | `dev_loss` (`gsm8k` / `py_syn`) | `arith` `cb` / `nc` / `nnf` / `wc` / `cor` | Arith Calc% (calls) | GSM8K Calc% | Primary / Fallback |
+|---|---:|---|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---|
+| *R1 `C0 s13` (ref)* | *17.97%* | *ref* | *-1.07* *[-4.43, +2.29]* | *10.00%* | *6.31%* | *52.67%* | *2.90%* *(1)* | *12.23%* | *0.3887* *(0.520 / 0.294)* | *39 / 65 / 18 / 11 / 15* *(+2 no_num)* | *28.00%* *(1.293)* | *100.00%* | *ref* |
+| **`cal13_150m_g128_sm15_mg2`** | **19.04%** | `+1.07` `[-2.29, +4.43]` | `ref` | `14.00%` | `9.91%` | `49.33%` | `2.90%` (`4`) | `12.12%` | `0.6580` (`1.023` / `0.293`) | **`2`** / `38` / `51` / `36` / `21` *(+1 inv, +1 no_num)* | **`70.00%`** (`1.320`) | `99.10%` | `5/6` / **PASS (Selected)** |
+| `cal14_150m_g96_sm15_mg2` | **17.64%** | `-0.32` `[-3.70, +3.07]` | `-1.39` `[-4.91, +2.08]` | `14.00%` | `9.01%` | `44.67%` | `2.90%` (`11`) | `12.04%` | `0.6450` (`0.990` / `0.291`) | **`20`** / `25` / `27` / `55` / `21` *(+2 inv)* | `68.00%` (`1.420`) | `98.20%` | `4/6` / **FAIL** |
+| `s0_lossless_cal13` *(S0 `1.022e18`)* | **21.91%** | `+3.94` `[+0.36, +7.48]` | **`+2.87`** `[-1.11, +6.93]` | `27.33%` | `4.50%` | `50.00%` | `5.80%` (`4`) | `13.40%` | `0.6760` (`1.076` / `0.270`) | **`0`** / `28` / **`55`** / `26` / `41` | `79.33%` (`1.393`) | `96.40%` | `5/6` / **PASS** *(excl.)* |
+| **`s0_bestfit_cal13`** *(S0 `1.022e18`)* | **23.29%** | **`+5.32`** `[+1.60, +9.09]` | **`+4.25`** `[+0.11, +8.34]` | **`32.67%`** | **`10.81%`** | `45.33%` | `4.35%` (`7`) | **`14.15%`** | `0.6727` (`1.061` / `0.269`) | `9` / `29` / **`19`** / `43` / `49` *(+1 inv)* | `75.33%` (`1.140`) | `99.10%` | **`6/6` PASS** *(excl.)* |
+
+- **Lock Selection & Stage 0 Packing Findings:**
+  1. **`cal13_150m_g128_sm15_mg2` Selected (`selection_tier = "tier2_antistall_fallback"`, `auto_proceed_step3 = true`):** `cal13` passed `5/6` primary checks (missing only `math/arithmetic >= 25%` at `14.00%`) and was the sole eligible arm passing anti-confound fallback (`cb=2`, `arith_calc=70.00%`, `py_math=49.33%`, `gsm8k=9.91%`, `mbpp=2.90%` with `syn` slashed from `14` in `cal5` → `4`, and `dev_loss[py_syn]=0.2932` matching `s13`). Lowering `gsm8k` weight from `128 → 96` (`cal14`) immediately re-triggered `cb=20` and `mbpp syn=11` (`17.64%`, `-1.39 pp` vs `cal13`).
+  2. **Positive PT-Scaling SNR (`S0_lossless` vs `R1 C0` under `cal13`):** Doubling `C0` `lossless` PT compute (`5.0e17 → 1.022e18`) lifted `dev480` by **`+2.87 pp` (`19.04% → 21.91%`, 95% CI `[-1.11, +6.93]`)**, driven by `math/arithmetic` (`14.00% → 27.33%`, `+13.33 pp`, `mcnemar_p = 0.0066`), `code/mbpp_easy` (`2.90% → 5.80%`, `4/69`), and `cb=0` (`calc=79.33%`), though `nnf` persisted at `55/150` and `gsm8k_easy` dipped to `4.50%` (`5/111`, the sole primary check missed at `5/6`).
+  3. **Decisive `bos_bestfit` Packing Advantage (`S0_bestfit` vs `S0_lossless`):** Under identical `cal13` SFT, **`S0_bestfit` hit `23.29%` (`6/6` primary pass; `+4.25 pp` vs `R1 C0` `[+0.11, +8.34]`; `+1.38 pp` over `S0_lossless` `[-2.68, +5.31]`, with a statistically significant math-family gain of `+5.82 pp` `[+0.12, +11.50]` vs code `-3.06 pp` `[-8.74, +2.57]`)**, lifting **`math/gsm8k_easy` from `4.50%` (`5/111`) → `10.81%` (`12/111`, `+6.31 pp`)** and `math/arithmetic` from `27.33% → 32.67%` (`49/150`) while **cutting `arith number_not_final` from `55 → 19` (`-65.5%`)** — despite worse `pt_val_bpb` (`1.2320` vs `1.1406`). Replicating Stage 0 `s15`'s bestfit margin under a clean single-stage SFT makes `bos_bestfit` vs `lossless` a first-order R2/Stage B.2 question.
+
+### 4c.3 Complete 11-Architecture Stage A R1.5 Balanced Leaderboard (`r15_summary.json`, `5.0e17` PT, `cal13` `150M` SFT, Seed 42)
+
+All 11 preserved `5.0e17` PT bases (`lossless`, `w_0 32/28.5/7.5/32`, seed `42`) were re-probed with locked `cal13_150m_g128_sm15_mg2` (`286` steps, `149,946,368` charged tokens, `93,529,752` assistant targets, `3,880,987` padding — **verified byte-identical `sft_exposure_summary` across all 11 architectures and both Stage 0 runs**; `0` overflow skips and `0` over-allowance outputs across all 13 runs).
+
+#### Table 4c.3a — 11-Architecture Balanced Screen Leaderboard, Compute, & Language-Model / Eval Metrics (`r15_summary.json`)
+
+| Rank (`R1`) | Arm | `dev480` | `Δ vs C0` `[95% CI]` *(native parity)* | `Δ vs R1 s13` `[95% CI]` | `dev_suite` | `dev_loss` (`gsm8k`) | `pt_val_bpb` | PT Steps (`PT FLOPs`) | SFT FLOPs | Total FLOPs (`% B`) |
+|---:|---|---:|---|---|---:|---:|---:|---:|---:|---:|
+| **1** (`#7`) | **`C11`** | **26.98%** | **`+7.94` `[+3.82, +12.14]`** | **`+10.93` `[+7.42, +14.40]`** | `12.93%` | `0.6616` (`1.039`) | `1.1933` | `1,232` (`4.9985e17`) | `1.1604e17` | `6.1588e17` (`20.53%`) |
+| **2** (`#4`) | **`Alt-hd64`** | **23.90%** | **`+4.86` `[+0.80, +8.95]`** | **`+5.25` `[+1.48, +9.00]`** | **`14.46%`** | **`0.6465`** (`1.003`) | `1.1940` | `1,232` (`4.9985e17`) | `1.1604e17` | `6.1589e17` (`20.53%`) |
+| **3** (`#2`) | **`C1`** | **23.25%** | **`+4.22` `[+0.25, +8.14]`** | `+1.52` `[-2.68, +5.71]` | `12.21%` | `0.6584` (`1.034`) | `1.1897` | `1,318` (`4.9996e17`) | `1.0849e17` | `6.0845e17` (`20.28%`) |
+| **4** (`new`) | **`C5`** | **22.90%** | `+3.86` `[-0.16, +7.82]` | — | `12.00%` | `0.6647` (`1.045`) | `1.2032` | `1,232` (`4.9985e17`) | `1.1604e17` | `6.1588e17` (`20.53%`) |
+| **5** (`new`) | **`C8`** | **21.64%** | `+2.61` `[-1.65, +6.90]` | — | `12.93%` | `0.6822` (`1.091`) | **`1.1849`** | **`1,909`** (`4.9982e17`) | **`7.4881e16`** | **`5.7470e17` (`19.16%`)** |
+| **6** (`#1`) | **`C4`** | **20.21%** | `+1.18` `[-2.63, +4.87]` | `-1.65` `[-5.89, +2.38]` | `11.27%` | `0.6525` (`1.014`) | `1.1948` | `1,232` (`4.9985e17`) | `1.1604e17` | `6.1588e17` (`20.53%`) |
+| **7** (`#6`) | **`C2`** | **20.19%** | `+1.16` `[-2.57, +4.85]` | `+3.35` `[-0.03, +6.75]` | `12.54%` | `0.6650` (`1.039`) | `1.1939` | `1,312` (`4.9985e17`) | `1.0896e17` | `6.0881e17` (`20.29%`) |
+| **8** (`new`) | **`C9`** | **19.18%** | `+0.14` `[-3.81, +4.00]` | — | `10.14%` | `0.6667` (`1.050`) | `1.2133` | `1,232` (`4.9985e17`) | `1.1604e17` | `6.1588e17` (`20.53%`) |
+| **9** (`#5`) | **`C0`** *(ctrl)* | **19.04%** | `ref` | `+1.07` `[-2.29, +4.43]` | `12.12%` | `0.6580` (`1.023`) | `1.1938` | `1,232` (`4.9985e17`) | `1.1604e17` | `6.1588e17` (`20.53%`) |
+| **10** (`#8`) | **`C6`** | **17.90%** | `-1.14` `[-5.03, +2.65]` | **`+4.05` `[+0.46, +7.63]`** | `10.55%` | `0.6648` (`1.040`) | `1.1929` | `1,232` (`4.9985e17`) | `1.1604e17` | `6.1589e17` (`20.53%`) |
+| **11** (`#3`) | **`C3`** | **15.88%** | `-3.16` `[-6.86, +0.50]` | **`-3.73` `[-7.37, -0.19]`** | `11.69%` | `0.6532` (`1.022`) | `1.1985` | `1,329` (`4.9975e17`) | `1.0755e17` | `6.0729e17` (`20.24%`) |
+| *S0 ref* | *`S0_bestfit`* | *23.29%* | *`+4.25` `[+0.11, +8.34]`* | *—* | *14.15%* | *0.6727* *(1.061)* | *1.2320* | *2,520* *(1.0224e18)* | *1.1604e17* | *1.1385e18* *(37.95%)* |
+| *S0 ref* | *`S0_lossless`* | *21.91%* | *`+2.87` `[-1.11, +6.93]`* | *—* | *13.40%* | *0.6760* *(1.076)* | *1.1406* | *2,520* *(1.0224e18)* | *1.1604e17* | *1.1385e18* *(37.95%)* |
+
+*(SFT wall times on `1× H100` across the 11 R1.5 arms: `380s` [`C8`] to `517s` [`C1`], plus `S0_lossless = 492s` and `S0_bestfit = 524s`; total eval wall times `145s–247s` across all 13 runs. Exact `dev_suite_overall`: `C8 = 0.129316` [#2] vs `C11 = 0.129274` [#3]. Native `scripts.diagnostics paired-eval` receipts match the stratified item bootstrap above to `<= 1e-6` on `macro_delta` and `0.000000` on `macro_ci95` across all 10 non-`C0` arms and both Stage 0 references.)*
+
+#### Table 4c.3b — 11-Architecture `dev480` Subset Breakdown & `math/arithmetic` Error / Calculator Diagnostics (`n=150` arith, `n=111` gsm8k, `n=150` py_math, `n=69` mbpp)
+
+| Rank | Arm | `math/arith` | `math/gsm8k` | `code/py_math` | `code/mbpp` (`syn err`) | `arith` `cb` / `nc` / `nnf` / `wc` / `cor` | Arith Calc% (calls/ans) | GSM8K Calc% (calls/ans) |
+|---:|---|---:|---:|---:|---:|---|---:|---:|
+| **1** | **`C11`** | **`45.33%`** (`68`) | `7.21%` (`8`) | `46.67%` (`70`) | **`8.70%`** (`6`, `syn=7`) | **`0`** / `35` / `25` / `22` / **`68`** | **`76.67%`** (`1.247`) | `98.20%` (`2.847`) |
+| **2** | **`Alt-hd64`** | `30.67%` (`46`) | **`9.91%`** (`11`) | **`50.67%`** (`76`) | `4.35%` (`3`, `syn=3`) | **`17`** / `40` / `16` / `30` / `46` | `58.67%` (`0.813`) | `98.20%` (`2.730`) |
+| **3** | **`C1`** | `34.67%` (`52`) | `8.11%` (`9`) | `47.33%` (`71`) | `2.90%` (`2`, `syn=5`) | `1` / `47` / `23` / `27` / `52` | `66.00%` (`0.980`) | `99.10%` (`2.685`) |
+| **4** | **`C5`** | `29.33%` (`44`) | **`9.91%`** (`11`) | `48.00%` (`72`) | `4.35%` (`3`, `syn=12`) | `2` / `35` / `41` / `27` / `44` | `72.67%` (`1.293`) | `96.40%` (`2.622`) |
+| **5** | **`C8`** | `25.33%` (`38`) | `7.21%` (`8`) | `45.33%` (`68`) | **`8.70%`** (`6`, `syn=6`) | **`20`** / `38` / `31` / `23` / `38` | `63.33%` (`0.860`) | `98.20%` (`2.712`) |
+| **6** | **`C4`** | `27.33%` (`41`) | `5.41%` (`6`) | `46.67%` (`70`) | `1.45%` (`1`, `syn=7`) | `2` / `37` / `27` / `43` / `41` | `72.67%` (`1.073`) | `97.30%` (`2.793`) |
+| **7** | **`C2`** | `26.00%` (`39`) | `7.21%` (`8`) | `44.67%` (`67`) | `2.90%` (`2`, `syn=10`) | **`14`** / `61` / `17` / `12` / `39` | `43.33%` (`0.947`) | `100.00%` (`2.775`) |
+| **8** | **`C9`** | `26.67%` (`40`) | `1.80%` (`2`) | `45.33%` (`68`) | `2.90%` (`2`, `syn=5`) | **`49`** / `31` / `12` / `9` / `40` | `39.33%` (`0.500`) | `96.40%` (`2.847`) |
+| **9** | **`C0`** | `14.00%` (`21`) | **`9.91%`** (`11`) | `49.33%` (`74`) | `2.90%` (`2`, `syn=4`) | `2` / `38` / `51` / `36` / `21` | `70.00%` (`1.320`) | `99.10%` (`2.820`) |
+| **10** | **`C6`** | `19.33%` (`29`) | **`9.91%`** (`11`) | `38.00%` (`57`) | `4.35%` (`3`, `syn=7`) | `5` / `35` / **`65`** / `15` / `29` | `70.67%` (`1.227`) | `98.20%` (`2.721`) |
+| **11** | **`C3`** | `13.33%` (`20`) | `4.50%` (`5`) | `41.33%` (`62`) | `4.35%` (`3`, `syn=7`) | **`28`** / **`78`** / `8` / `16` / `20` | **`27.33%`** (`0.420`) | `99.10%` (`2.604`) |
+
+*(Remaining `math/arithmetic` errors: `invalid_expression`: `C9=1`, `C0=1`; `no_number`: `Alt-hd64=1`, `C5=1`, `C2=7`, `C9=8`, `C0=1`, `C6=1`; `over_allowance=0` and `text_differs=0` across all 11 arms.)*
+
+- **Post-SFT `loop-probe` on `C5` & `C9` (`c5_sft_loop_probe.json`, `c9_sft_loop_probe.json`, `8` frozen `dev_holdout` examples, `796` valid targets):** Both weight-tied checkpoints passed `two_pass_stock_parity = true` (`max_abs_logit_error = 0.0`, `status = "ok"`) and **amplified** their second-pass target-NLL gains after `cal13` SFT (`second_pass_effect = "improved_frozen_target_nll"`):
+  - **`C5` SFT** (`sft:stageA_r1_C5_5e17_lossless_s42_cal13_150m_g128_sm15_mg2:286`): **`ΔNLL = -1.199`** (`-1.198713`, range `[-1.663, -0.588]`, deepened from post-PT `-0.892`), `wrong → correct = 213` vs `correct → wrong = 17` (`+196` net top-1 gains, vs `+134` post-PT), `277` argmax flips, `second_pass_delta_rms = 8.481` mean (`[8.124, 9.049]`), `max_abs_log_prob_change = 23.279`.
+  - **`C9` SFT** (`sft:stageA_r1_C9_5e17_lossless_s42_cal13_150m_g128_sm15_mg2:286`): **`ΔNLL = -3.400`** (`-3.399919`, range `[-5.188, -1.895]`, deepened from post-PT `-2.604`), `wrong → correct = 375` vs `correct → wrong = 16` (`+359` net top-1 gains, vs `+241` post-PT), `467` argmax flips, `second_pass_delta_rms = 8.276` mean (`[7.785, 8.787]`), `max_abs_log_prob_change = 25.875`.
+- **Headline Scientific Findings:**
+  1. **Massive Rank Inversion (`R1 s13` → `R1.5 cal13`) & Three Statistically Significant Winners Over `C0` (`#9 19.04%`):**
+     - **`#1 C11` (`laplacian=3`, `26.98%`, `+7.94 pp` `[+3.82, +12.14]` vs `C0`):** Jumped from **R1 `#7` (`16.05%`) → R1.5 `#1` (`26.98%`, `+10.93 pp` vs R1 `s13`)** — surpassing even `S0_bestfit` (`23.29%`) trained on `2×` PT FLOPs — via `#1 math/arithmetic` (`45.33%`, `+31.33 pp` vs `C0`, `mcnemar_p = 2.05e-9`, `cb=0`), `#1-tie code/mbpp_easy` (`8.70%`, `6/69`), and `#3 dev_suite` (`12.93%`).
+     - **`#2 Alt-hd64` (`head_dim=64`, `23.90%`, `+4.86 pp` `[+0.80, +8.95]` vs `C0`):** Rose from **R1 `#4` → R1.5 `#2`** while sweeping **`#1 dev_suite` (`14.46%`)**, **`#1 dev_loss` (`0.6465`)**, **`#1 code/python_math` (`50.67%`)**, and **`#1-tie math/gsm8k_easy` (`9.91%`)** despite `17/150` residual `arith code_block`.
+     - **`#3 C1` (`16×640`, `23.25%`, `+4.22 pp` `[+0.25, +8.14]` vs `C0`):** Only architecture in the top 3 across *both* R1 (`#2`, `21.73%`) and R1.5 (`#3`, `23.25%`), pairing `#2 pt_val_bpb` (`1.1897`) with `#2 math/arithmetic` (`34.67%`, `cb=1`).
+     - **`#4 C5` (`--shared-depth`, `22.90%`, `+3.86 pp` `[-0.16, +7.82]`) & `#5 C8` (`10×640`, `21.64%`, `+2.61 pp` `[-1.65, +6.90]`):** Both R1.5 fair-chance admissions outranked `C0` (`#9`), `C4` (`#6`), `C2` (`#7`), `C6` (`#10`), and `C3` (`#11`). `C8` held **`#1 pt_val_bpb` (`1.1849`)**, **`#1-tie mbpp_easy` (`8.70%`, `6/69`)**, `#2 dev_suite` (`12.9316%`), and the **lowest lineage compute (`19.16% B`)** despite `20/150` residual `arith code_block`.
+     - **Former R1 Leaders Reversed:** R1 `#1 C4` (`SwiGLU`) dropped to `#6` (`20.21%`) and R1 `#3 C3` (`GQA kv=2`) fell to **`#11` (`15.88%`, `-3.16 pp` vs `C0`, `-3.73 pp` vs R1 `s13`)** under severe arithmetic calculator drop (`27.33%`, `cb=28, nc=78`). Gate-saturated `C6` stayed near the bottom at `#10` (`17.90%`, `nnf=65`).
+  2. **Residual Architecture-Dependent `code_block` Hijacking:** Even with `SmolTalk-Py` capped at `0.67` realized epochs (`3.41%` tok share), `math/arithmetic` `code_block` hijacking persisted unevenly across architectures: **`C9: 49`, `C3: 28`, `C8: 20`, `Alt-hd64: 17`, `C2: 14`** (vs `C11: 0`, `C1: 1`, `C0/C4/C5: 2`, `C6: 5`). Thus both `Alt-hd64` (`#2`) and `C8` (`#5`) still retain unrecovered arithmetic upside, and architecture-specific prompt-format sensitivity must be accounted for in Stage B SFT.
+
+### 4c.4 Native Toolkit Receipts Integration & Program Status (`r2_launch_status = held_pending_inter_round_review`)
+
+- **End-to-End Native `scripts.diagnostics` Provenance:** Every Wave 1 (`cal9..cal14`, `s0_{lossless,bestfit}_cal13`) and Wave 2 (`11`-architecture R1.5 screen) run now emits full native receipts:
+  - `sft_exposure.json` (`chat_sft --sft-exposure`): exact per-lane tokens, assistant targets, realized epochs, unique conversations, and padding (verified identical across all 13 `cal13` runs).
+  - `telemetry_summary.json` (`scripts.diagnostics telemetry-summary`): `status = "ok"` across all runs, `0` sampled overflow skips, warmup vs steady-state throughput and measured loss logged.
+  - `official_eval_receipt.json` (`scripts.diagnostics official-eval`): executed **strictly on `panel=development`** (`$MAIN_ARM/base/dev_panel_480_official/development`, `partition` manifest `$MAIN_ARM/base/dev_panel_480_official/manifest.json`, `panel_sha256 = ceb8f2648d369e0a42609f1db6a56dda2a738e9920e810879e7d9eae7abbb867`, `status = "ok"`, `0` over-allowance outputs; the 158-item sealed audit partition remains 100% untouched).
+  - `paired-eval` JSONs (`paired_eval/{wave1,wave1_v4,wave2}/paired_eval_*.json`): `status = "ok"` across all contrasts, matching stratified item bootstrap (`seed 8128`, `10,000` draws) to `<= 1e-6` on `macro_delta` and exact `0.000000` on `macro_ci95`.
+  - Post-SFT `loop-probe` receipts (`c5_sft_loop_probe.json`, `c9_sft_loop_probe.json`): `status = "ok"`, `two_pass_stock_parity = true`, `max_abs_logit_error = 0.0`.
+- **Current Storage & Decision Hold:**
+  - **All 11 `5.0e17` R1/R1.5 PT bases + both Stage 0 PT bases (`anchor_lossless`, `anchor_bestfit`) preserved on disk** on RCP (**`88G / 150G`** workspace storage used).
+  - **Stage A Round 2 launch held (`r2_launch_status = "held_pending_inter_round_review"`):** Zero irreversible architecture cuts executed yet; awaiting independent inter-round review to lock the R2 (`1.022e18` PT, paired seeds) candidate set, composition choices, and `lossless` vs `bos_bestfit` PT packing policy.
+
+---
+
 ## 5. Running Code & Infrastructure Fixes Log
 
 ### 5.1 Repository Commits (`df75439`..`907e48e`, all `2026-12-08`)
@@ -377,3 +509,4 @@ R1.5b directly tested the `SmolTalk-Py` forensic hypothesis by removing `SmolTal
 - **R1.5 Fair-Chance D01 & Neutral Muon `--weight-decay` Fixes (`stageA_r15` jobs):** Extended D01 precheck (`d01_precheck_extra.json`) to validate single-owner tied-parameter optimizer accounting (`one_owner_per_tensor_ok = true`, `duplicate_tensor_owners = 0`) and KV-slot parity for `C5`/`C9`/`C8`, and passed exact `S_model / S_ref`-normalized CLI `--weight-decay` (`C5: 0.208000`, `C9: 0.172000`, `C8: 0.178333` → logged effective `0.280000`/`0.279999`) so every R1/R1.5 PT base trains at identical effective initial Muon decay.
 - **R1.5a/b SFT Calibration & Automated Hold-Gate Harness (`stageA_r15` / `stageA_r15b`):** Wired native `chat_sft --sft-exposure` (with `--require-exact-steps`) into `cal1..cal8` to record exact per-lane token/target shares, realized epochs, unique conversations, and padding into `c0_cal_summary.json` / `c0_cal_v2_summary.json`; added automated lock-gate evaluation (`auto_proceed_phase_c = false` hold guard), paired stratified bootstrap (`seed 8128`, `10,000` draws) against both R1 `C0 s13` and Stage 0 `C0 lossless s15`, and explicit `eligible_for_s_bal` separation excluding Stage 0 horizon control `cal8` from R1 `S_bal` selection.
 - **R1.5 Mechanistic Diagnostics Pipeline (`stageA_r15/diagnostics/`):** Added automated real-text `dev_holdout` `C6` `mid_depth_read` gate telemetry (`c6_gate_summary.json`), `C5`/`C9` post-PT `loop-probe` runs (`c5_pt_loop_probe.json`, `c9_pt_loop_probe.json`), 8-arm `dev_panel_480` `number_not_final` forensic auditing (`r1_number_not_final_audit.json`), and unified 11-base PT + diagnostic aggregation (`r15_phaseAB_summary.json`).
+- **R1.5c/d (`v3`/`v4` & Wave 2) Native-Toolkit & Provenance Script Upgrades (`stageA_r15` Wave 1/Wave 2 runners & aggregators):** Upgraded `c0_cal_v3_summary.json` (`cal9..cal12`), `c0_cal_v4_summary.json` (`cal13..cal14`, `s0_{lossless,bestfit}_cal13`), and `r15_summary.json` (`11`-architecture screen) pipelines to emit and validate full native `scripts.diagnostics` provenance receipts per run: frozen `partition`-derived `dev_panel_480_official/development` (`panel_sha256 = ceb8f2648d369e0a...`) strictly scoped to `panel=development` via `official-eval` (`official_eval_receipt.json` with `panel_sha256`, `rows_sha256`, `summary_sha256`), including an official `r1_c0_s13_official_ref` re-evaluation so every `paired-eval` contrast pairs native receipts under the identical `panel_sha256`, `telemetry-summary` (`telemetry_summary.json`), `paired-eval` (`pairs_*.json` + `paired_eval_*.json` reconciled to `<= 1e-6` on `macro_delta` and exact `0.000000` on `macro_ci95` against stratified item bootstrap), native `chat_sft --sft-exposure` (`sft_exposure.json`), and automated post-SFT `loop-probe` receipts on `C5`/`C9`. Added v3 `arith_nnf`/`mbpp_syn` lock-gate checks, v4 Tier-1/Tier-2 anti-stall lock selection (`not_blown_up` + `fallback_anti_confound_passed`) with `eligible_for_s_bal` isolation for Stage 0 packing checks, and an explicit `r2_launch_status = "held_pending_inter_round_review"` hold guard.
