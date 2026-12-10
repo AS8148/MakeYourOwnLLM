@@ -1347,3 +1347,59 @@ class CandidateModelsTest(unittest.TestCase):
         missing_lap = {k: v for k, v in r3_config.items() if k != "laplacian_heads"}
         with self.assertRaisesRegex(ValueError, "exactly the resolved"):
             provision_model(missing_lap, "cpu", 17)
+        # Partial upgrade fields without MODEL_TREATMENT_FIELDS must also be rejected
+        pre_treatment = {k: v for k, v in r3_config.items() if k not in MODEL_TREATMENT_FIELDS}
+        self.assertEqual(_checkpoint_model_config(pre_treatment), cfg)
+        partial_without_treatment = pre_treatment | {"attn_gate": "none"}
+        with self.assertRaisesRegex(ValueError, "exactly the resolved"):
+            provision_model(partial_without_treatment, "cpu", 17)
+        with self.assertRaisesRegex(ValueError, "checkpoint step/config"):
+            _checkpoint_model_config(partial_without_treatment)
+
+    def test_dynamo_cache_limit_covers_adamw_shapes_and_upgrade_edge_cases(self):
+        # Composed config where h_2d_shapes <= 8, but AdamW distinct (shape, dtype) > 8
+        saved_limit = torch._dynamo.config.cache_size_limit
+        try:
+            torch._dynamo.config.cache_size_limit = 8
+            composed_cfg = build_model_config(
+                depth=6, aspect_ratio=32, head_dim=64, n_kv_head=1, max_seq_len=16, vocab_size=64,
+                mlp_type="swiglu", mid_depth_read=True, unet_skips=True, v0_residual=True,
+                moe_experts=8, moe_top_k=2, moe_shared_width=0, moe_expert_width=64, moe_dense_layer0=False,
+            )
+            with torch.device("meta"):
+                m = GPT(composed_cfg)
+            h_2d = {p.shape for p in m.transformer.h.parameters() if p.ndim == 2}
+            self.assertLessEqual(len(h_2d), 8)
+            self.assertGreater(torch._dynamo.config.cache_size_limit, 8)
+            # Even if reset before setup_optimizer(matrix_optimizer="adamw"), setup_optimizer bumps it
+            torch._dynamo.config.cache_size_limit = 8
+            m.to_empty(device="cpu")
+            m.init_weights()
+            opt = m.setup_optimizer(matrix_optimizer="adamw")
+            adamw_sigs = {(p.shape, p.dtype) for g in opt.param_groups if g["kind"] == "adamw" for p in g["params"]}
+            self.assertGreater(len(adamw_sigs), 8)
+            self.assertGreaterEqual(torch._dynamo.config.cache_size_limit, len(adamw_sigs) + 8)
+        finally:
+            torch._dynamo.config.cache_size_limit = saved_limit
+
+        # MoE shared=0, dense0=False, top_k=1 and top_k=E; AttnRes boundary depth=1 N in {1, 2}
+        tokenizer = make_tokenizer()
+        edge_specs = (
+            dict(depth=2, aspect_ratio=12, head_dim=8, max_seq_len=8, mlp_type="swiglu",
+                 moe_experts=4, moe_top_k=1, moe_shared_width=0, moe_expert_width=16, moe_dense_layer0=False),
+            dict(depth=2, aspect_ratio=12, head_dim=8, max_seq_len=8, mlp_type="swiglu",
+                 moe_experts=4, moe_top_k=4, moe_shared_width=16, moe_expert_width=16, moe_dense_layer0=True),
+            dict(depth=1, aspect_ratio=24, head_dim=8, max_seq_len=8, mlp_type="swiglu", attn_res_blocks=1),
+            dict(depth=1, aspect_ratio=24, head_dim=8, max_seq_len=8, mlp_type="swiglu", attn_res_blocks=2),
+        )
+        for spec in edge_specs:
+            with self.subTest(spec=spec), sdpa_kernel(SDPBackend.MATH):
+                cfg = build_model_config(**spec, vocab_size=tokenizer.get_vocab_size())
+                m = make_model(cfg, active=True)
+                with torch.no_grad():
+                    m.lm_head.weight[256:].zero_()
+                report = probe_model(m, length=4, tokenizer=tokenizer)
+                self.assertEqual(report["status"], "ok", report)
+                for phase in report["counts"].values():
+                    self.assertEqual(phase["unreconciled_flops"], 0)
+                self.assertEqual(report["training"]["absent_gradient_parameters"], 0)

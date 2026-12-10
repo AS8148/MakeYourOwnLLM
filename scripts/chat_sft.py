@@ -297,7 +297,7 @@ if args.freeze_moe_router:
         if isinstance(block.mlp, SortedMoESwiGLU)
     }
     for group in optimizer.param_groups:
-        if router_param_ids and all(id(p) in router_param_ids for p in group["params"]):
+        if router_param_ids and group["params"] and all(id(p) in router_param_ids for p in group["params"]):
             group["lr"] = 0.0
             group["initial_lr"] = 0.0
             group["weight_decay"] = 0.0

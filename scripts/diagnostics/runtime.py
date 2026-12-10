@@ -51,16 +51,19 @@ def _resolved_config_fields(config, fields, legacy):
         return False
     treatment_fields = set(MODEL_TREATMENT_FIELDS)
     upgrade_fields = set(MODEL_UPGRADE_FIELDS)
-    # A trainer that records any treatment field must record the full treatment
-    # block and all pre-upgrade fields; if it also records any upgrade field,
-    # it must record the full current configuration. Older R2/R3/R4 records
-    # include the treatment block while omitting the upgrade block, and even
-    # older records omit the whole stock treatment block.
-    if treatment_fields & keys:
-        if upgrade_fields & keys:
-            return keys == fields
-        return keys == fields - upgrade_fields
-    return fields - (legacy | treatment_fields | upgrade_fields) <= keys <= fields
+    # Neither treatment_fields nor upgrade_fields may be recorded partially.
+    # Older R2/R3/R4 records include the full treatment block while omitting
+    # the upgrade block, and pre-treatment records omit the treatment block.
+    has_treatment = bool(treatment_fields & keys)
+    if has_treatment and not treatment_fields <= keys:
+        return False
+    has_upgrade = bool(upgrade_fields & keys)
+    if has_upgrade and not upgrade_fields <= keys:
+        return False
+    if has_treatment:
+        return keys == (fields if has_upgrade else fields - upgrade_fields)
+    required = fields - (legacy | treatment_fields | (set() if has_upgrade else upgrade_fields))
+    return required <= keys
 
 
 def _checkpoint_model_config(config):

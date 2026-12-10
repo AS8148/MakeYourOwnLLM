@@ -28,6 +28,11 @@ from nanochat.optim import MuonAdamW
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import flash_attn
 
+def _ensure_dynamo_cache_limit(required):
+    if required > torch._dynamo.config.cache_size_limit:
+        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, required + 8)
+
+
 def _validate_qk_scale(value, dtype):
     """Reject gains that underflow or overflow even for a unit Q/K activation."""
     limits = torch.finfo(dtype)
@@ -705,13 +710,13 @@ class GPT(nn.Module):
             for block in self.transformer.h
             if isinstance(block.mlp, SortedMoESwiGLU)
         )
-        # Fixed nanochat/optim.py compiles muon_step_fused with dynamic=False, fullgraph=True.
-        # Models with >8 distinct 2D matrix shapes inside transformer.h (e.g. MoE + dense layer 0
-        # under fixed rl.py, or composed MoE + attn_gate/GQA) would otherwise exceed Dynamo's
-        # default cache_size_limit=8 on step 1.
-        h_2d_shapes = {p.shape for p in self.transformer.h.parameters() if p.ndim == 2}
-        if len(h_2d_shapes) > torch._dynamo.config.cache_size_limit:
-            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, len(h_2d_shapes) + 8)
+        # Fixed nanochat/optim.py compiles both adamw_step_fused and muon_step_fused with
+        # dynamic=False, fullgraph=True. Models with >8 distinct parameter shapes/dtypes
+        # (e.g. MoE + dense layer 0, GQA + upgrades, or matrix_optimizer="adamw") would
+        # otherwise hit Dynamo's default cache_size_limit=8 on step 1.
+        all_param_shapes = {p.shape for p in self.parameters()}
+        # wte and value_embeds are cast to COMPUTE_DTYPE in init_weights(), adding up to 2 dtype variants.
+        _ensure_dynamo_cache_limit(len(all_param_shapes) + 2)
         # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
         # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
@@ -1148,6 +1153,9 @@ class GPT(nn.Module):
         else:
             raise ValueError(f"Unknown matrix optimizer: {matrix_optimizer}")
 
+        adamw_sigs = {(p.shape, p.dtype) for g in param_groups if g["kind"] == "adamw" for p in g["params"]}
+        muon_sigs = {(len(g["params"]), g["params"][0].shape, g["params"][0].dtype) for g in param_groups if g["kind"] == "muon"}
+        _ensure_dynamo_cache_limit(max(len(adamw_sigs), len(muon_sigs)))
         optimizer = MuonAdamW(param_groups)
         for group in optimizer.param_groups:
             group["initial_lr"] = group["lr"]
