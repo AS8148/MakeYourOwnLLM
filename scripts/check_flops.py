@@ -4,6 +4,7 @@ match the FLOPs actually executed, measured with torch.utils.flop_counter.FlopCo
 
 Run this whenever you modify the architecture in nanochat/gpt.py:
 python -m scripts.check_flops --depth 4 --max-seq-len 256
+python -m scripts.check_flops --depth 4 --max-seq-len 256 --mlp-type swiglu
 
 It checks three things on a small model on CPU:
   1. training:  forward+backward over T tokens   vs  estimate_flops() * T
@@ -21,7 +22,7 @@ import torch
 from torch.utils.flop_counter import FlopCounterMode
 from torch.nn.attention import sdpa_kernel, SDPBackend
 
-from nanochat.gpt import GPT, GPTConfig
+from nanochat.gpt import GPT, GPTConfig, MLP_TYPES
 from nanochat.engine import KVCache
 from nanochat.common import COMPUTE_DTYPE
 
@@ -31,6 +32,7 @@ parser.add_argument("--aspect-ratio", type=int, default=64)
 parser.add_argument("--head-dim", type=int, default=128)
 parser.add_argument("--max-seq-len", type=int, default=256)
 parser.add_argument("--window-pattern", type=str, default="L")
+parser.add_argument("--mlp-type", type=str, default="relu2", choices=MLP_TYPES)
 parser.add_argument("--vocab-size", type=int, default=32768)
 parser.add_argument("--tolerance", type=float, default=0.05)
 args = parser.parse_args()
@@ -39,7 +41,8 @@ base_dim = args.depth * args.aspect_ratio
 model_dim = ((base_dim + args.head_dim - 1) // args.head_dim) * args.head_dim
 num_heads = model_dim // args.head_dim
 config = GPTConfig(sequence_len=args.max_seq_len, vocab_size=args.vocab_size, n_layer=args.depth,
-                   n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim, window_pattern=args.window_pattern)
+                   n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
+                   window_pattern=args.window_pattern, mlp_type=args.mlp_type)
 with torch.device("meta"):
     model = GPT(config)
 model.to_empty(device="cpu")

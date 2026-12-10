@@ -518,6 +518,11 @@ torchrun --standalone --nproc_per_node=8 -m scripts.base_train -- --depth 12 ...
   multiple of `--head-dim` (default 128). A d12 has d = 768 with 6 attention heads of 128; a d16 has d = 1,024 with 8
   heads. Each layer's MLP has an inner size of 4d. §6 gives the cost per token. The learning rates and weight decay
   follow the size automatically (muP-style transfer from d12).
+- **MLP**: `--mlp-type swiglu` replaces the starter's ReLU² MLP (`relu2`, the default) by a
+  SwiGLU MLP ([Shazeer 2020](https://arxiv.org/abs/2002.05202)): three matrices of inner size
+  8d/3, rounded up to a multiple of 64. They hold the parameters of the two `relu2` matrices, so
+  the FLOPs per token are the same (exactly at d12: 2,048 = 8 × 768 / 3). `--init-from` takes the
+  MLP type from its checkpoint; checkpoints without one are `relu2`.
 - **Training length**: `--num-iterations 3000`, the number of optimization steps (required). The tokens trained on
   are steps × batch size × sequence length: 2,520 × 512 × 1,024 = 1.32B for the baseline. `plan_budget` prints the
   number that matches your plan (§6.1).
@@ -800,6 +805,7 @@ Plan small-scale experiments first: a d6 or d8 run costs 1–10% of a d12 run.
 **If you change the architecture**, keep the three `estimate_*` methods exact, then run
 ```bash
 python -m scripts.check_flops --depth 4 --max-seq-len 256
+python -m scripts.check_flops --depth 4 --max-seq-len 256 --mlp-type swiglu   # SwiGLU MLP (§5.3)
 ```
 This compares them with FLOPs measured by `torch.utils.flop_counter`. The graders run it on your code, and the
 estimates must be within 5%.
@@ -821,10 +827,11 @@ python -m scripts.plan_budget --depth 14 --print-plan > my_plan.json   # turn fl
 ```
 
 It prints every term with its share of B (C_pretrain, C_SFT, C_RL; C_data separately), how many more pretraining tokens the rest of
-the budget buys, and an A100 time estimate. Flags: model (`--depth`, `--aspect-ratio`, `--max-seq-len`, … as in
-`base_train`), training (`--tokens-per-param` or `--pretrain-tokens`, `--sft-steps`, `--sft-batch-size`,
-`--rl-math-tokens`, `--rl-code-tokens`) and data (`--data-params` and `--data-tokens`, giving 2 × params × tokens, or
-`--data-flops`).
+the budget buys, and an A100 time estimate. Flags: model (`--depth`, `--aspect-ratio`,
+`--max-seq-len`, `--mlp-type`, … as in `base_train`; in a plan file's `models`: `depth`,
+`mlp_type`, …), training (`--tokens-per-param` or `--pretrain-tokens`, `--sft-steps`,
+`--sft-batch-size`, `--rl-math-tokens`, `--rl-code-tokens`) and data (`--data-params` and
+`--data-tokens`, giving 2 × params × tokens, or `--data-flops`).
 
 **From plan to experiment runner.** Every report ends with the flags that give each stage its planned compute:
 `--num-iterations` and `--batch-size` (sequences). Copy them into your experiment runner (§9) and add the rest
@@ -1133,8 +1140,8 @@ stated; a difference is the mean of the 5 per-base differences, with its standar
 └── tests/                               # behavioural tests: filters, data config, scripts, seeds, loader,
                                          #   runner, run records, error types, answer texts,
                                          #   validation halves, dev loss, mixture regression,
-                                         #   TinyGSM labels and their review (pytest; fixtures of
-                                         #   the TinyGSM labels in conftest.py)
+                                         #   MLP type, TinyGSM labels and their review (pytest;
+                                         #   fixtures of the TinyGSM labels in conftest.py)
 ```
 
 ---

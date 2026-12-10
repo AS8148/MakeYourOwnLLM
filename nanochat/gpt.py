@@ -4,7 +4,7 @@ Notable features:
 - rotary embeddings (and no positional embeddings)
 - QK norm
 - untied weights for token embedding and lm_head
-- relu^2 activation in MLP
+- relu^2 activation in MLP (or SwiGLU, with GPTConfig.mlp_type)
 - norm after token embedding
 - no learnable params in rmsnorm
 - no bias in linear layers
@@ -37,6 +37,12 @@ class GPTConfig:
     # Characters: L=long (full context), S=short (quarter context)
     # Examples: "L"=all full context, "SL"=alternating, "SSL"=two short then one long
     window_pattern: str = "SSSL"
+    # MLP of every block: "relu2" (the starter's) or "swiglu" (see class MLP)
+    mlp_type: str = "relu2"
+
+
+MLP_TYPES = ("relu2", "swiglu")
+SWIGLU_WIDTH_MULTIPLE = 64 # the SwiGLU width is rounded up to a multiple of 64 for the tensor cores
 
 
 def norm(x):
@@ -130,14 +136,31 @@ class CausalSelfAttention(nn.Module):
 
 
 class MLP(nn.Module):
+    """
+    The MLP of a block, chosen by config.mlp_type:
+    - "relu2": c_proj(relu(c_fc(x))^2), width 4 * n_embd.
+    - "swiglu": c_proj(silu(c_gate(x)) * c_fc(x)), https://arxiv.org/abs/2002.05202. Its width is
+      8/3 * n_embd, rounded up: three matrices then hold the parameters of the two of "relu2", so
+      the FLOPs per token stay the same, exactly at d12 (3 x 768 x 2048 = 2 x 768 x 3072) and
+      within 1% at d10 and d14 (the rounding adds a little).
+    """
     def __init__(self, config):
         super().__init__()
-        self.c_fc = Linear(config.n_embd, 4 * config.n_embd, bias=False)
-        self.c_proj = Linear(4 * config.n_embd, config.n_embd, bias=False)
+        assert config.mlp_type in MLP_TYPES, (
+            f"Invalid mlp_type: {config.mlp_type}. Use one of {', '.join(MLP_TYPES)}.")
+        swiglu = config.mlp_type == "swiglu"
+        width = 4 * config.n_embd
+        if swiglu:
+            width = -(-8 * config.n_embd // (3 * SWIGLU_WIDTH_MULTIPLE)) * SWIGLU_WIDTH_MULTIPLE
+        self.c_fc = Linear(config.n_embd, width, bias=False)
+        self.c_gate = Linear(config.n_embd, width, bias=False) if swiglu else None
+        self.c_proj = Linear(width, config.n_embd, bias=False)
 
     def forward(self, x):
-        x = self.c_fc(x)
-        x = F.relu(x).square()
+        if self.c_gate is None:
+            x = F.relu(self.c_fc(x)).square()
+        else:
+            x = F.silu(self.c_gate(x)) * self.c_fc(x)
         x = self.c_proj(x)
         return x
 
@@ -214,6 +237,7 @@ class GPT(nn.Module):
             attn.c_v:        uniform, std=1/sqrt(n_embd)
             attn.c_proj:     zeros
             mlp.c_fc:        uniform, std=1/sqrt(n_embd)
+            mlp.c_gate:      as mlp.c_fc (swiglu only)
             mlp.c_proj:      zeros
         """
 
@@ -230,6 +254,8 @@ class GPT(nn.Module):
             torch.nn.init.uniform_(block.attn.c_v.weight, -s, s)
             torch.nn.init.zeros_(block.attn.c_proj.weight) # projections are zero
             torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
+            if block.mlp.c_gate is not None:
+                torch.nn.init.uniform_(block.mlp.c_gate.weight, -s * 0.4, s * 0.4)
             torch.nn.init.zeros_(block.mlp.c_proj.weight)
 
         # Per-layer scalars

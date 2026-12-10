@@ -25,6 +25,9 @@ def _patch_missing_config_keys(model_config_kwargs):
     if "window_pattern" not in model_config_kwargs:
         model_config_kwargs["window_pattern"] = "L"
         log0(f"Patching missing window_pattern in model config to 'L'")
+    # Models saved before GPTConfig.mlp_type have the starter's MLP
+    if "mlp_type" not in model_config_kwargs:
+        model_config_kwargs["mlp_type"] = "relu2"
 
 def _patch_missing_keys(model_data, model_config):
     """Add default values for new parameters that may be missing in old checkpoints."""
@@ -67,6 +70,7 @@ def load_checkpoint(checkpoint_dir, step, device, load_optimizer=False, rank=0):
         optimizer_path = os.path.join(checkpoint_dir, f"optim_{step:06d}_rank{rank:d}.pt")
         optimizer_data = torch.load(optimizer_path, map_location=device)
     meta_data = load_metadata(checkpoint_dir, step)
+    _patch_missing_config_keys(meta_data["model_config"])
     return model_data, optimizer_data, meta_data
 
 
@@ -97,7 +101,6 @@ def build_model(checkpoint_dir, step, device, phase, tokenizer_dir=None):
     # Hack: fix torch compile issue, which prepends all keys with _orig_mod.
     model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
     model_config_kwargs = meta_data["model_config"]
-    _patch_missing_config_keys(model_config_kwargs)
     log0(f"Building model with config: {model_config_kwargs}")
     model_config = GPTConfig(**model_config_kwargs)
     _patch_missing_keys(model_data, model_config)

@@ -39,7 +39,7 @@ import wandb
 import torch
 import torch.distributed as dist
 
-from nanochat.gpt import GPT, GPTConfig, Linear
+from nanochat.gpt import GPT, GPTConfig, Linear, MLP_TYPES
 from nanochat.dataloader import tokenizing_distributed_data_loader_bos_bestfit, tokenizing_distributed_data_loader_with_state_bos_bestfit
 from nanochat.dataloader import STARTER_SEED, LONG_DOCUMENT_MODES, token_shares
 from nanochat.dataset import load_mixture, format_mixture
@@ -80,6 +80,8 @@ parser.add_argument("--aspect-ratio", type=int, default=64, help="model_dim = de
 parser.add_argument("--head-dim", type=int, default=128, help="target head dimension for attention")
 parser.add_argument("--max-seq-len", type=int, default=1024, help="max context length")
 parser.add_argument("--window-pattern", type=str, default="L", help="sliding window pattern tiled across layers: L=full, S=quarter context (e.g. 'SSSL'). Use S only with Flash Attention 3 (H100)")
+parser.add_argument("--mlp-type", type=str, default="relu2", choices=MLP_TYPES,
+                    help="MLP of every block: relu2 (starter) or swiglu (same FLOPs per token)")
 # Initialization
 parser.add_argument("--init-from", type=str, default=None, help="continue from a base checkpoint '<model_tag>[:<step>]' (architecture args are then taken from it)")
 parser.add_argument("--seed", type=int, default=STARTER_SEED,
@@ -167,7 +169,7 @@ def build_model_meta(depth):
     config = GPTConfig(
         sequence_len=args.max_seq_len, vocab_size=vocab_size,
         n_layer=depth, n_head=num_heads, n_kv_head=num_heads, n_embd=model_dim,
-        window_pattern=args.window_pattern,
+        window_pattern=args.window_pattern, mlp_type=args.mlp_type,
     )
     with torch.device("meta"):
         model_meta = GPT(config)
@@ -185,6 +187,7 @@ if args.init_from is not None:
     init_data = {k.removeprefix("_orig_mod."): v for k, v in init_data.items()}
     init_cfg = init_meta["model_config"]
     args.depth, args.max_seq_len, args.window_pattern = init_cfg["n_layer"], init_cfg["sequence_len"], init_cfg["window_pattern"]
+    args.mlp_type = init_cfg["mlp_type"]
     args.head_dim = init_cfg["n_embd"] // init_cfg["n_head"]
     args.aspect_ratio = init_cfg["n_embd"] // init_cfg["n_layer"] # rounds back up to n_embd in build_model_meta
 
