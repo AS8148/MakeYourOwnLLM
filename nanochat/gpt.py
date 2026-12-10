@@ -1287,6 +1287,7 @@ class GPT(nn.Module):
             completed = [x0]
             partial_block = None
             block_ends = self._attn_res_block_ends
+            attn_res_scale = self.config.n_embd ** -0.5
             for i, block in enumerate(blocks):
                 key = str(i)
                 ve = value_embeds[key](idx).to(x.dtype) if key in value_embeds else None
@@ -1297,7 +1298,7 @@ class GPT(nn.Module):
                 else:
                     sources_a = completed if partial_block is None else completed + [partial_block]
                     V_a = torch.stack(sources_a, dim=0)
-                    logits_a = block.attn_res_q(norm(V_a)).squeeze(-1)
+                    logits_a = block.attn_res_q(norm(V_a)).squeeze(-1) * attn_res_scale
                     alpha_a = F.softmax(logits_a, dim=0)
                     h_in_a = (alpha_a.unsqueeze(-1) * V_a).sum(dim=0)
                 v0_arg = v0_holder[0] if (use_v0 and i > 0 and not has_ve(i, n_layer)) else None
@@ -1313,7 +1314,7 @@ class GPT(nn.Module):
                 s_m = 2 * i + 1
                 sources_m = completed if partial_block is None else completed + [partial_block]
                 V_m = torch.stack(sources_m, dim=0)
-                logits_m = block.mlp_res_q(norm(V_m)).squeeze(-1)
+                logits_m = block.mlp_res_q(norm(V_m)).squeeze(-1) * attn_res_scale
                 alpha_m = F.softmax(logits_m, dim=0)
                 h_in_m = (alpha_m.unsqueeze(-1) * V_m).sum(dim=0)
                 delta_m = block.mlp(norm(h_in_m))
@@ -1324,7 +1325,7 @@ class GPT(nn.Module):
                 if i == backout_layer:
                     x_backout = h_in_m
             V_f = torch.stack(completed, dim=0)
-            logits_f = blocks[-1].attn_res_final_q(norm(V_f)).squeeze(-1)
+            logits_f = blocks[-1].attn_res_final_q(norm(V_f)).squeeze(-1) * attn_res_scale
             alpha_f = F.softmax(logits_f, dim=0)
             x = (alpha_f.unsqueeze(-1) * V_f).sum(dim=0)
             x = x + 0.0 * (self.resid_lambdas.sum() + self.x0_lambdas.sum()).to(x.dtype)
