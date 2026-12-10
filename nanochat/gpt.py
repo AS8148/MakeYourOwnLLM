@@ -58,12 +58,20 @@ class GPTConfig:
     attn_output_init_std: float = 0.0
     mlp_output_init_std: float = 0.0
     logit_softcap: float | None = 15.0
+    attn_gate: str = "none"
+    gated_residual: bool = False
+    attn_res_blocks: int = 0
+    v0_residual: bool = False
+    unet_skips: bool = False
+    moe_experts: int = 0
+    moe_top_k: int = 2
+    moe_shared_width: int = 1024
+    moe_expert_width: int = 512
+    moe_dense_layer0: bool = True
 
     def __post_init__(self):
         if self.mlp_type not in ("relu2", "swiglu"):
             raise ValueError(f"Unknown MLP type: {self.mlp_type}")
-        if self.mlp_type == "swiglu" and self.n_embd % 3:
-            raise ValueError("Matched-matrix SwiGLU requires model width divisible by 3")
         if type(self.shared_depth) is not bool:
             raise ValueError("shared_depth must be a boolean")
         if self.shared_depth and self.n_layer != 12:
@@ -82,6 +90,50 @@ class GPTConfig:
             raise ValueError("laplacian_heads must be an integer between 0 and the query head count")
         if self.laplacian_heads and self.n_kv_head != self.n_head:
             raise ValueError("Laplacian heads currently require multi-head attention (matching query and KV head counts)")
+        if self.attn_gate not in ("none", "headwise", "gated_laplacian"):
+            raise ValueError(f"Unknown attn_gate: {self.attn_gate}")
+        if self.attn_gate == "gated_laplacian" and self.laplacian_heads != 0:
+            raise ValueError("attn_gate='gated_laplacian' is mutually exclusive with laplacian_heads")
+        if type(self.gated_residual) is not bool:
+            raise ValueError("gated_residual must be a boolean")
+        if type(self.attn_res_blocks) is not int or not 0 <= self.attn_res_blocks <= 2 * self.n_layer:
+            raise ValueError("attn_res_blocks must be an integer between 0 and 2 * n_layer")
+        if self.gated_residual and self.attn_res_blocks > 0:
+            raise ValueError("gated_residual and attn_res_blocks are mutually exclusive")
+        if type(self.v0_residual) is not bool:
+            raise ValueError("v0_residual must be a boolean")
+        if self.v0_residual and self.n_layer < 3:
+            raise ValueError("v0_residual requires at least 3 layers")
+        if type(self.unet_skips) is not bool:
+            raise ValueError("unet_skips must be a boolean")
+        if self.unet_skips and self.n_layer < 2:
+            raise ValueError("unet_skips requires at least 2 layers")
+        if self.gated_residual or self.attn_res_blocks > 0:
+            if self.shared_depth or self.full_depth_cycle:
+                raise ValueError("gated_residual and attn_res_blocks cannot be combined with shared_depth or full_depth_cycle")
+            if self.mid_depth_read:
+                raise ValueError("gated_residual and attn_res_blocks cannot be combined with mid_depth_read")
+            if self.unet_skips:
+                raise ValueError("gated_residual and attn_res_blocks cannot be combined with unet_skips")
+        if type(self.moe_experts) is not int or self.moe_experts < 0:
+            raise ValueError("moe_experts must be a nonnegative integer")
+        if type(self.moe_top_k) is not int or self.moe_top_k <= 0:
+            raise ValueError("moe_top_k must be a positive integer")
+        if type(self.moe_shared_width) is not int or self.moe_shared_width < 0:
+            raise ValueError("moe_shared_width must be a nonnegative integer")
+        if type(self.moe_expert_width) is not int or self.moe_expert_width <= 0:
+            raise ValueError("moe_expert_width must be a positive integer")
+        if type(self.moe_dense_layer0) is not bool:
+            raise ValueError("moe_dense_layer0 must be a boolean")
+        if self.moe_experts > 0:
+            if not 1 <= self.moe_top_k <= self.moe_experts:
+                raise ValueError("moe_top_k must be between 1 and moe_experts")
+            if self.mlp_type != "swiglu":
+                raise ValueError("MoE requires mlp_type='swiglu'")
+            if self.moe_dense_layer0 and self.n_layer < 2:
+                raise ValueError("moe_dense_layer0 requires at least 2 layers")
+            if self.shared_depth or self.full_depth_cycle:
+                raise ValueError("MoE cannot be combined with shared_depth or full_depth_cycle")
         if type(self.qk_norm) is not bool:
             raise ValueError("qk_norm must be a boolean")
         for name, allow_none, allow_zero in (
@@ -127,6 +179,16 @@ MODEL_ARCHITECTURE_DEFAULTS = {
     "attn_output_init_std": GPTConfig.attn_output_init_std,
     "mlp_output_init_std": GPTConfig.mlp_output_init_std,
     "logit_softcap": GPTConfig.logit_softcap,
+    "attn_gate": GPTConfig.attn_gate,
+    "gated_residual": GPTConfig.gated_residual,
+    "attn_res_blocks": GPTConfig.attn_res_blocks,
+    "v0_residual": GPTConfig.v0_residual,
+    "unet_skips": GPTConfig.unet_skips,
+    "moe_experts": GPTConfig.moe_experts,
+    "moe_top_k": GPTConfig.moe_top_k,
+    "moe_shared_width": GPTConfig.moe_shared_width,
+    "moe_expert_width": GPTConfig.moe_expert_width,
+    "moe_dense_layer0": GPTConfig.moe_dense_layer0,
 }
 
 
@@ -143,7 +205,7 @@ def add_model_architecture_arguments(parser, **defaults):
     parser.add_argument("--max-seq-len", type=int, default=defaults["max_seq_len"], help="maximum context length")
     parser.add_argument("--window-pattern", default=defaults["window_pattern"], help="sliding-window pattern: L=full, S=quarter context (use S with Flash Attention 3)")
     parser.add_argument("--n-kv-head", type=int, default=defaults["n_kv_head"], help="number of KV heads (default: one per query head)")
-    parser.add_argument("--mlp-type", choices=("relu2", "swiglu"), default=defaults["mlp_type"], help="ReLU² or matched-matrix SwiGLU")
+    parser.add_argument("--mlp-type", choices=("relu2", "swiglu"), default=defaults["mlp_type"], help="ReLU² or 64-aligned SwiGLU")
     recurrence = parser.add_mutually_exclusive_group()
     recurrence.add_argument("--shared-depth", action="store_true", default=defaults["shared_depth"], help="repeat four middle projection sets at depth 12")
     recurrence.add_argument("--full-depth-cycle", action="store_true", default=defaults["full_depth_cycle"], help="run six projection sets twice across all 12 logical slots")
@@ -155,6 +217,16 @@ def add_model_architecture_arguments(parser, **defaults):
     parser.add_argument("--attn-output-init-std", type=float, default=defaults["attn_output_init_std"], help="scratch attention output init standard deviation (0 means zeros)")
     parser.add_argument("--mlp-output-init-std", type=float, default=defaults["mlp_output_init_std"], help="scratch MLP output init standard deviation (0 means zeros)")
     parser.add_argument("--logit-softcap", type=_float_or_none, default=defaults["logit_softcap"], help="final logit soft cap, or 'none' for raw FP32 logits")
+    parser.add_argument("--attn-gate", choices=("none", "headwise", "gated_laplacian"), default=defaults["attn_gate"], help="post-SDPA attention gating mode")
+    parser.add_argument("--gated-residual", action=BooleanOptionalAction, default=defaults["gated_residual"], help="enable 4-branch Qwen3.8-Next gated residual stream")
+    parser.add_argument("--attn-res-blocks", type=int, default=defaults["attn_res_blocks"], help="number of blocks for Kimi Block AttnRes (0 disables)")
+    parser.add_argument("--v0-residual", action=BooleanOptionalAction, default=defaults["v0_residual"], help="inject layer-0 value residual on even layers without value embeddings")
+    parser.add_argument("--unet-skips", action=BooleanOptionalAction, default=defaults["unet_skips"], help="add learnable U-Net encoder-to-decoder residual skip connections")
+    parser.add_argument("--moe-experts", type=int, default=defaults["moe_experts"], help="number of routed SwiGLU experts for SortedMoESwiGLU (0 disables)")
+    parser.add_argument("--moe-top-k", type=int, default=defaults["moe_top_k"], help="number of active routed experts per token")
+    parser.add_argument("--moe-shared-width", type=int, default=defaults["moe_shared_width"], help="hidden width of the always-active shared SwiGLU expert (0 disables)")
+    parser.add_argument("--moe-expert-width", type=int, default=defaults["moe_expert_width"], help="hidden width of each routed SwiGLU expert")
+    parser.add_argument("--moe-dense-layer0", action=BooleanOptionalAction, default=defaults["moe_dense_layer0"], help="keep layer 0 as a dense SwiGLU MLP when MoE is enabled")
 
 
 def _architecture_options(overrides):
@@ -183,6 +255,11 @@ def build_model_config(*, vocab_size=32768, **architecture):
         rope_base=spec["rope_base"], qk_norm=spec["qk_norm"], qk_scale=spec["qk_scale"],
         attn_output_init_std=spec["attn_output_init_std"], mlp_output_init_std=spec["mlp_output_init_std"],
         logit_softcap=spec["logit_softcap"],
+        attn_gate=spec["attn_gate"], gated_residual=spec["gated_residual"],
+        attn_res_blocks=spec["attn_res_blocks"], v0_residual=spec["v0_residual"],
+        unet_skips=spec["unet_skips"], moe_experts=spec["moe_experts"],
+        moe_top_k=spec["moe_top_k"], moe_shared_width=spec["moe_shared_width"],
+        moe_expert_width=spec["moe_expert_width"], moe_dense_layer0=spec["moe_dense_layer0"],
     )
 
 
@@ -231,10 +308,41 @@ class Linear(nn.Linear):
         return F.linear(x, self.weight.to(dtype=x.dtype))
 
 
-class _MidDepthReadGate(Linear):
+class _ZeroInitLinear(Linear):
     def reset_parameters(self):
         # Unlike the default Linear constructor, don't advance the stock RNG.
         nn.init.zeros_(self.weight)
+
+
+_MidDepthReadGate = _ZeroInitLinear
+
+
+def _attn_res_schedule(n_layer, n_blocks):
+    """Partition 2 * n_layer sublayers into n_blocks contiguous blocks.
+
+    Returns (block_ends, sublayer_ks, final_k):
+    - block_ends: frozenset of sublayer indices s in [0, 2*n_layer) that complete a block
+    - sublayer_ks: tuple of length 2*n_layer giving source counts k_s at each sublayer
+    - final_k: source count attended by the final readout (n_blocks + 1)
+    """
+    total = 2 * n_layer
+    base, rem = divmod(total, n_blocks)
+    block_ends = set()
+    cursor = 0
+    for b in range(n_blocks):
+        cursor += base + (1 if b < rem else 0)
+        block_ends.add(cursor - 1)
+    completed = 1  # b_0 = x0
+    has_partial = False
+    sublayer_ks = []
+    for s in range(total):
+        sublayer_ks.append(completed + (1 if has_partial else 0))
+        if s in block_ends:
+            completed += 1
+            has_partial = False
+        else:
+            has_partial = True
+    return frozenset(block_ends), tuple(sublayer_ks), completed
 
 
 def has_ve(layer_idx, n_layer):
@@ -260,6 +368,7 @@ class CausalSelfAttention(nn.Module):
         self.n_embd = config.n_embd
         self.head_dim = self.n_embd // self.n_head
         self.laplacian_heads = config.laplacian_heads
+        self.attn_gate = config.attn_gate
         self.qk_norm = config.qk_norm
         self.qk_scale = config.qk_scale
         assert self.n_embd % self.n_head == 0
@@ -269,10 +378,19 @@ class CausalSelfAttention(nn.Module):
             self.c_k = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
             self.c_v = Linear(self.n_embd, self.n_kv_head * self.head_dim, bias=False)
             self.c_proj = Linear(self.n_embd, self.n_embd, bias=False)
+            if self.attn_gate == "headwise":
+                self.c_attn_gate = _ZeroInitLinear(self.n_embd, self.n_head, bias=False)
+            elif self.attn_gate == "gated_laplacian":
+                self.c_attn_gate = _ZeroInitLinear(self.n_embd, 2 * self.n_head, bias=False)
+            else:
+                self.c_attn_gate = None
+        else:
+            self.c_attn_gate = None
         self.ve_gate_channels = 12
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None,
+                *, v0=None, v0_lambda=None, capture_v0=None):
         source = self if source is None else source
         B, T, C = x.size()
 
@@ -287,6 +405,12 @@ class CausalSelfAttention(nn.Module):
             ve = ve.view(B, T, self.n_kv_head, self.head_dim)
             gate = 3 * torch.sigmoid(self.ve_gate(x[..., :self.ve_gate_channels]))  # (B, T, n_kv_head), range (0, 3)
             v = v + gate.unsqueeze(-1) * ve
+
+        # Optional layer-0 value residual (stateless across decode steps)
+        if capture_v0 is not None:
+            capture_v0.append(v)
+        if v0 is not None and v0_lambda is not None:
+            v = v + v0_lambda.to(v.dtype) * v0
 
         # Rotary position encoding precedes the optional per-head normalization.
         if cos_sin is not None:
@@ -326,6 +450,21 @@ class CausalSelfAttention(nn.Module):
                 n = self.laplacian_heads
                 y = torch.cat((v[:, :, :n] - y[:, :, :n], y[:, :, n:]), dim=2)
 
+        # Post-SDPA Qwen3 G1 headwise gate or gated local-vs-context mix
+        if self.attn_gate == "headwise":
+            g = source.c_attn_gate(x).view(B, T, self.n_head, 1) * (self.n_embd ** -0.5)
+            y = y * torch.sigmoid(g)
+        elif self.attn_gate == "gated_laplacian":
+            g = source.c_attn_gate(x).view(B, T, self.n_head, 2) * (self.n_embd ** -0.5)
+            g_ctx, g_loc = g.unbind(dim=-1)
+            g_ctx = g_ctx.unsqueeze(-1)
+            g_loc = g_loc.unsqueeze(-1)
+            if self.n_kv_head != self.n_head:
+                v_exp = v.repeat_interleave(self.n_head // self.n_kv_head, dim=2)
+            else:
+                v_exp = v
+            y = torch.sigmoid(g_ctx) * y + torch.tanh(g_loc) * v_exp
+
         # Re-assemble the heads and project back to residual stream
         y = y.contiguous().view(B, T, -1)
         y = source.c_proj(y)
@@ -337,7 +476,7 @@ class MLP(nn.Module):
         super().__init__()
         d = config.n_embd
         gated = config.mlp_type == "swiglu"
-        width = 8 * d // 3 if gated else 4 * d
+        width = ((8 * d // 3 + 63) // 64) * 64 if gated else 4 * d
         self.c_fc = Linear(d, width, bias=False)
         self.c_gate = Linear(d, width, bias=False) if gated else None
         self.c_proj = Linear(width, d, bias=False)
@@ -348,26 +487,137 @@ class MLP(nn.Module):
         return self.c_proj(x)
 
 
+class _SwiGLUExpert(nn.Module):
+    def __init__(self, d, width):
+        super().__init__()
+        self.c_fc = Linear(d, width, bias=False)
+        self.c_gate = Linear(d, width, bias=False)
+        self.c_proj = Linear(width, d, bias=False)
+
+    def forward(self, x):
+        return self.c_proj(F.silu(self.c_gate(x)) * self.c_fc(x))
+
+
+class SortedMoESwiGLU(nn.Module):
+    """Fine-grained shared + routed SwiGLU MoE with exact nn.Linear sorted dispatch."""
+
+    def __init__(self, config):
+        super().__init__()
+        d = config.n_embd
+        self.n_experts = config.moe_experts
+        self.top_k = config.moe_top_k
+        self.shared = _SwiGLUExpert(d, config.moe_shared_width) if config.moe_shared_width > 0 else None
+        self.experts = nn.ModuleList([_SwiGLUExpert(d, config.moe_expert_width) for _ in range(self.n_experts)])
+        self.router = Linear(d, self.n_experts, bias=False)
+        self.register_buffer("expert_bias", torch.zeros(self.n_experts, dtype=torch.float32), persistent=True)
+        self.register_buffer("_load_accum", torch.zeros(self.n_experts, dtype=torch.float32), persistent=False)
+
+    def inactive_matmul_params(self):
+        expert_params = sum(p.numel() for p in self.experts[0].parameters())
+        return (self.n_experts - self.top_k) * expert_params
+
+    @torch.compiler.disable
+    def _dispatch(self, x, topk_idx, topk_weights):
+        B, T, d = x.shape
+        N = B * T
+        K = self.top_k
+        E = self.n_experts
+
+        xf = x.reshape(N, d)
+        flat_idx = topk_idx.reshape(-1)
+        flat_weights = topk_weights.reshape(-1)
+
+        counts_int = torch.bincount(flat_idx, minlength=E)
+        if self.training and torch.is_grad_enabled():
+            counts_f = counts_int.to(dtype=torch.float32)
+            if self._load_accum.device != counts_f.device:
+                self._load_accum = torch.zeros(E, dtype=torch.float32, device=counts_f.device)
+            self._load_accum.add_(counts_f.detach())
+
+        order = torch.argsort(flat_idx, stable=True)
+        sorted_tok_idx = order // K
+        sorted_x = xf.index_select(0, sorted_tok_idx)
+        sorted_w = flat_weights.index_select(0, order).unsqueeze(-1)
+
+        counts_list = counts_int.tolist()
+        chunks_x = sorted_x.split(counts_list, dim=0)
+        chunks_w = sorted_w.split(counts_list, dim=0)
+
+        out_chunks = []
+        empty_touch = None
+        for expert, count, cx, cw in zip(self.experts, counts_list, chunks_x, chunks_w):
+            if count > 0:
+                out_chunks.append(expert(cx) * cw)
+            elif self.training and torch.is_grad_enabled():
+                touch = 0.0 * expert(xf[:0]).sum()
+                empty_touch = touch if empty_touch is None else empty_touch + touch
+
+        if out_chunks:
+            sorted_out = torch.cat(out_chunks, dim=0)
+        else:
+            sorted_out = sorted_x.new_zeros((0, d))
+
+        routed = xf.new_zeros((N, d)).index_add(0, sorted_tok_idx, sorted_out)
+        if empty_touch is not None:
+            routed = routed + empty_touch.to(routed.dtype)
+        return routed.view(B, T, d)
+
+    def forward(self, x):
+        out = self.shared(x) if self.shared is not None else None
+        router_logits = self.router(x)
+        scores = F.softmax(router_logits, dim=-1, dtype=torch.float32)
+        biased_scores = scores + self.expert_bias.to(dtype=torch.float32)
+        topk_idx = torch.topk(biased_scores, self.top_k, dim=-1).indices
+        topk_scores = scores.gather(-1, topk_idx)
+        topk_weights = (topk_scores / topk_scores.sum(dim=-1, keepdim=True).clamp_min(1e-20)).to(x.dtype)
+        routed = self._dispatch(x, topk_idx, topk_weights)
+        return routed if out is None else out + routed
+
+
 class Block(nn.Module):
     def __init__(self, config, layer_idx, *, owns_projections=True):
         super().__init__()
         self.attn = CausalSelfAttention(config, layer_idx, owns_projections=owns_projections)
-        self.mlp = MLP(config) if owns_projections else None
+        if not owns_projections:
+            self.mlp = None
+        elif config.moe_experts > 0 and not (config.moe_dense_layer0 and layer_idx == 0):
+            self.mlp = SortedMoESwiGLU(config)
+        else:
+            self.mlp = MLP(config)
+        if config.gated_residual:
+            self.attn_read_proj = _ZeroInitLinear(config.n_embd, 4, bias=False)
+            self.mlp_read_proj = _ZeroInitLinear(config.n_embd, 4, bias=False)
+        else:
+            self.attn_read_proj = None
+            self.mlp_read_proj = None
+        if config.attn_res_blocks > 0:
+            self.attn_res_q = _ZeroInitLinear(config.n_embd, 1, bias=False) if layer_idx > 0 else None
+            self.mlp_res_q = _ZeroInitLinear(config.n_embd, 1, bias=False)
+            self.attn_res_final_q = _ZeroInitLinear(config.n_embd, 1, bias=False) if layer_idx == config.n_layer - 1 else None
+        else:
+            self.attn_res_q = None
+            self.mlp_res_q = None
+            self.attn_res_final_q = None
 
-    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None):
+    def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None,
+                *, v0=None, v0_lambda=None, capture_v0=None):
         # Shared projections deliberately keep a separate activation-dtype cast
         # per visit so each gradient accumulates into the FP32 master separately.
         if source is None:
             source_attn, mlp = None, self.mlp
         else:
             source_attn, mlp = source.attn, source.mlp
-        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, source_attn, defaults_observer)
+        x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, source_attn, defaults_observer,
+                          v0=v0, v0_lambda=v0_lambda, capture_v0=capture_v0)
         x = x + mlp(norm(x))
         return x
 
     def projection_count(self):
         """Count the large projection weights, excluding the logical-slot gate."""
-        return sum(layer.weight.numel() for layer in (self.attn.c_q, self.attn.c_k, self.attn.c_v, self.attn.c_proj)) + sum(
+        attn_layers = [self.attn.c_q, self.attn.c_k, self.attn.c_v, self.attn.c_proj]
+        if self.attn.c_attn_gate is not None:
+            attn_layers.append(self.attn.c_attn_gate)
+        return sum(layer.weight.numel() for layer in attn_layers) + sum(
             parameter.numel() for parameter in self.mlp.parameters()
         )
 
@@ -426,6 +676,18 @@ class GPT(nn.Module):
         self.mid_depth_read_layer = config.n_layer - 2 if config.mid_depth_read else None
         self.mid_depth_gate = _MidDepthReadGate(config.n_embd, 1, bias=False) if config.mid_depth_read else None
         self.mid_depth_gate_scale = config.n_embd ** -0.5 if config.mid_depth_read else None
+        # Optional residual-stream and structural memory upgrades
+        self.gated_residual_readout = _ZeroInitLinear(config.n_embd, 4, bias=False) if config.gated_residual else None
+        if config.attn_res_blocks > 0:
+            self._attn_res_block_ends, self._attn_res_sublayer_ks, self._attn_res_final_k = _attn_res_schedule(
+                config.n_layer, config.attn_res_blocks,
+            )
+        else:
+            self._attn_res_block_ends = None
+            self._attn_res_sublayer_ks = None
+            self._attn_res_final_k = 0
+        self.v0_lambdas = nn.Parameter(torch.zeros(config.n_layer)) if config.v0_residual else None
+        self.skip_lambdas = nn.Parameter(torch.zeros(config.n_layer // 2)) if config.unet_skips else None
         # The topology is fixed. FP8 swaps nn.Linear implementations, not weights
         # or GEMM shapes, and executes the same forward and two backward matmuls.
         self._stored_matmul_params = self._count_linear_weights()
@@ -433,6 +695,23 @@ class GPT(nn.Module):
             self.transformer.h[source].projection_count()
             for i, source in enumerate(self.block_sources) if i != source
         )
+        if config.attn_res_blocks > 0:
+            d = config.n_embd
+            self._repeated_matmul_params += d * (
+                sum(k - 1 for k in self._attn_res_sublayer_ks) + (self._attn_res_final_k - 1)
+            )
+        self._inactive_moe_matmul_params = sum(
+            block.mlp.inactive_matmul_params()
+            for block in self.transformer.h
+            if isinstance(block.mlp, SortedMoESwiGLU)
+        )
+        # Fixed nanochat/optim.py compiles muon_step_fused with dynamic=False, fullgraph=True.
+        # Models with >8 distinct 2D matrix shapes inside transformer.h (e.g. MoE + dense layer 0
+        # under fixed rl.py, or composed MoE + attn_gate/GQA) would otherwise exceed Dynamo's
+        # default cache_size_limit=8 on step 1.
+        h_2d_shapes = {p.shape for p in self.transformer.h.parameters() if p.ndim == 2}
+        if len(h_2d_shapes) > torch._dynamo.config.cache_size_limit:
+            torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, len(h_2d_shapes) + 8)
         # To support meta device initialization, we init the rotary embeddings here, but it's just "fake" meta tensors only.
         # As for rotary_seq_len, these rotary embeddings are pretty small/cheap in memory,
         # so let's just over-compute them by 10X, but assert fail if we ever reach that amount.
@@ -489,13 +768,32 @@ class GPT(nn.Module):
                 torch.nn.init.zeros_(block.attn.c_proj.weight)
             else:
                 torch.nn.init.normal_(block.attn.c_proj.weight, std=attn_std, generator=attn_rng)
-            torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
-            if block.mlp.c_gate is not None:
-                torch.nn.init.uniform_(block.mlp.c_gate.weight, -s * 0.4, s * 0.4)
-            if mlp_rng is None:
-                torch.nn.init.zeros_(block.mlp.c_proj.weight)
+            if isinstance(block.mlp, SortedMoESwiGLU):
+                if block.mlp.shared is not None:
+                    torch.nn.init.uniform_(block.mlp.shared.c_fc.weight, -s * 0.4, s * 0.4)
+                    torch.nn.init.uniform_(block.mlp.shared.c_gate.weight, -s * 0.4, s * 0.4)
+                    if mlp_rng is None:
+                        torch.nn.init.zeros_(block.mlp.shared.c_proj.weight)
+                    else:
+                        torch.nn.init.normal_(block.mlp.shared.c_proj.weight, std=mlp_std, generator=mlp_rng)
+                for expert in block.mlp.experts:
+                    torch.nn.init.uniform_(expert.c_fc.weight, -s * 0.4, s * 0.4)
+                    torch.nn.init.uniform_(expert.c_gate.weight, -s * 0.4, s * 0.4)
+                    if mlp_rng is None:
+                        torch.nn.init.zeros_(expert.c_proj.weight)
+                    else:
+                        torch.nn.init.normal_(expert.c_proj.weight, std=mlp_std, generator=mlp_rng)
+                torch.nn.init.normal_(block.mlp.router.weight, mean=0.0, std=0.02)
+                block.mlp.expert_bias.zero_()
+                block.mlp._load_accum.zero_()
             else:
-                torch.nn.init.normal_(block.mlp.c_proj.weight, std=mlp_std, generator=mlp_rng)
+                torch.nn.init.uniform_(block.mlp.c_fc.weight, -s * 0.4, s * 0.4)  # 0.4x init scale for c_fc
+                if block.mlp.c_gate is not None:
+                    torch.nn.init.uniform_(block.mlp.c_gate.weight, -s * 0.4, s * 0.4)
+                if mlp_rng is None:
+                    torch.nn.init.zeros_(block.mlp.c_proj.weight)
+                else:
+                    torch.nn.init.normal_(block.mlp.c_proj.weight, std=mlp_std, generator=mlp_rng)
 
         # Per-layer scalars
         # Per-layer resid init: stronger residual at early layers, weaker at deep layers
@@ -520,9 +818,28 @@ class GPT(nn.Module):
             if block.attn.ve_gate is not None:
                 torch.nn.init.uniform_(block.attn.ve_gate.weight, 0.0, 0.02)
 
-        # Do this after the stock draws; the optional gate begins as the identity.
+        # Do this after the stock draws; the optional gates and structural scalars begin at zero.
         if self.mid_depth_gate is not None:
             torch.nn.init.zeros_(self.mid_depth_gate.weight)
+        for block in self.transformer.h:
+            if block.attn.c_attn_gate is not None:
+                torch.nn.init.zeros_(block.attn.c_attn_gate.weight)
+            if block.attn_read_proj is not None:
+                torch.nn.init.zeros_(block.attn_read_proj.weight)
+            if block.mlp_read_proj is not None:
+                torch.nn.init.zeros_(block.mlp_read_proj.weight)
+            if block.attn_res_q is not None:
+                torch.nn.init.zeros_(block.attn_res_q.weight)
+            if block.mlp_res_q is not None:
+                torch.nn.init.zeros_(block.mlp_res_q.weight)
+            if block.attn_res_final_q is not None:
+                torch.nn.init.zeros_(block.attn_res_final_q.weight)
+        if self.gated_residual_readout is not None:
+            torch.nn.init.zeros_(self.gated_residual_readout.weight)
+        if self.v0_lambdas is not None:
+            torch.nn.init.zeros_(self.v0_lambdas)
+        if self.skip_lambdas is not None:
+            torch.nn.init.zeros_(self.skip_lambdas)
 
         if self.config.rope_base is not None:
             head_dim = self.config.n_embd // self.config.n_head
@@ -630,9 +947,13 @@ class GPT(nn.Module):
         num_flops_per_token = 6 * self.num_matmul_params() + attn_flops
         return num_flops_per_token
 
+    def _active_matmul_params(self):
+        """Executed matrix weight uses per token (stored + repeated - inactive MoE experts)."""
+        return self.num_stored_matmul_params() + self._repeated_matmul_params - self._inactive_moe_matmul_params
+
     def num_matmul_params(self):
-        """Matrix weight uses per token, including repeated shared projections."""
-        return self.num_stored_matmul_params() + self._repeated_matmul_params
+        """Matrix weight uses per token, including repeated shared projections and active MoE experts."""
+        return self._active_matmul_params()
 
     def num_stored_matmul_params(self):
         """Distinct matrix weights, excluding embedding lookups and scalars."""
@@ -699,9 +1020,15 @@ class GPT(nn.Module):
         value_embeds = sum(p.numel() for p in self.value_embeds.parameters())
         lm_head = sum(p.numel() for p in self.lm_head.parameters())
         transformer_matrices = sum(p.numel() for p in self.transformer.h.parameters())
+        if self.gated_residual_readout is not None:
+            transformer_matrices += self.gated_residual_readout.weight.numel()
         scalars = self.resid_lambdas.numel() + self.x0_lambdas.numel() + self.smear_gate.weight.numel() + self.smear_lambda.numel() + self.backout_lambda.numel()
         if self.mid_depth_gate is not None:
             scalars += self.mid_depth_gate.weight.numel()
+        if self.v0_lambdas is not None:
+            scalars += self.v0_lambdas.numel()
+        if self.skip_lambdas is not None:
+            scalars += self.skip_lambdas.numel()
         total = wte + value_embeds + lm_head + transformer_matrices + scalars
         assert total == sum(p.numel() for p in self.parameters()), "Parameter count mismatch"
         return {
@@ -713,6 +1040,25 @@ class GPT(nn.Module):
             'total': total,
         }
 
+    @torch.no_grad()
+    def update_moe_bias(self, gamma=1e-3):
+        """Step-end auxiliary-loss-free load balancing (DeepSeek-V3 ALF-LB)."""
+        moe_layers = [
+            block.mlp for block in self.transformer.h
+            if isinstance(block.mlp, SortedMoESwiGLU) and block.mlp._load_accum.device.type != "meta"
+        ]
+        if not moe_layers:
+            return
+        stacked = torch.stack([mlp._load_accum for mlp in moe_layers], dim=0)
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            torch.distributed.all_reduce(stacked, op=torch.distributed.ReduceOp.SUM)
+        has_load = (stacked.sum(dim=-1, keepdim=True) > 0).to(dtype=stacked.dtype)
+        avg = stacked.mean(dim=-1, keepdim=True)
+        delta = has_load * gamma * torch.sign(avg - stacked)
+        for idx, mlp in enumerate(moe_layers):
+            mlp.expert_bias.add_(delta[idx].to(dtype=mlp.expert_bias.dtype))
+            mlp._load_accum.zero_()
+
     def setup_optimizer(self, unembedding_lr=0.004, embedding_lr=0.2, matrix_lr=0.02,
                         weight_decay=0.0, scalar_lr=0.5, *, matrix_optimizer="muon"):
         # Your optimizer, for pretraining and SFT (README §5.3): every group is Muon ('muon', matrices only) or AdamW
@@ -720,7 +1066,21 @@ class GPT(nn.Module):
         model_dim = self.config.n_embd
 
         # Separate out all parameters into groups
-        matrix_params = list(self.transformer.h.parameters())
+        attn_res_params = []
+        moe_router_params = []
+        for block in self.transformer.h:
+            if block.attn_res_q is not None:
+                attn_res_params.append(block.attn_res_q.weight)
+            if block.mlp_res_q is not None:
+                attn_res_params.append(block.mlp_res_q.weight)
+            if block.attn_res_final_q is not None:
+                attn_res_params.append(block.attn_res_final_q.weight)
+            if isinstance(block.mlp, SortedMoESwiGLU):
+                moe_router_params.append(block.mlp.router.weight)
+        special_h_ids = {id(p) for p in attn_res_params + moe_router_params}
+        matrix_params = [p for p in self.transformer.h.parameters() if id(p) not in special_h_ids]
+        if self.gated_residual_readout is not None:
+            matrix_params.append(self.gated_residual_readout.weight)
         value_embeds_params = list(self.value_embeds.parameters())
         embedding_params = list(self.transformer.wte.parameters())
         lm_head_params = list(self.lm_head.parameters())
@@ -729,13 +1089,25 @@ class GPT(nn.Module):
         small_params = [self.smear_gate.weight, self.smear_lambda, self.backout_lambda]
         if self.mid_depth_gate is not None:
             small_params.append(self.mid_depth_gate.weight)
-        assert len(list(self.parameters())) == len(matrix_params) + len(embedding_params) + len(lm_head_params) + len(value_embeds_params) + len(resid_params) + len(x0_params) + len(small_params)
+        mem_scalar_params = []
+        if self.v0_lambdas is not None:
+            mem_scalar_params.append(self.v0_lambdas)
+        if self.skip_lambdas is not None:
+            mem_scalar_params.append(self.skip_lambdas)
+        all_grouped = (
+            matrix_params + embedding_params + lm_head_params + value_embeds_params
+            + resid_params + x0_params + small_params
+            + mem_scalar_params + attn_res_params + moe_router_params
+        )
+        assert len(list(self.parameters())) == len(all_grouped)
+        assert len({id(p) for p in all_grouped}) == len(all_grouped)
 
         # Scale the stock embedding and unembedding rates by ∝1/√dmodel.
         dmodel_lr_scale = (model_dim / 768) ** -0.5
         print0(f"Scaling the embedding and unembedding LRs ∝1/√({model_dim}/768) = {dmodel_lr_scale:.6f}")
 
-        # Build param_groups with all required fields explicit
+        # Build param_groups with all required fields explicit.
+        # All AdamW groups MUST precede the Muon loop (base_train indexes param_groups[-1]).
         param_groups = [
             # AdamW groups (embeddings, lm_head, scalars)
             dict(kind='adamw', params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
@@ -745,6 +1117,21 @@ class GPT(nn.Module):
             dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
             dict(kind='adamw', params=small_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
         ]
+        if mem_scalar_params:
+            param_groups.append(dict(
+                kind='adamw', params=mem_scalar_params, lr=scalar_lr * 0.01,
+                betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01,
+            ))
+        if attn_res_params:
+            param_groups.append(dict(
+                kind='adamw', params=attn_res_params, lr=0.01,
+                betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01,
+            ))
+        if moe_router_params:
+            param_groups.append(dict(
+                kind='adamw', params=moe_router_params, lr=unembedding_lr * dmodel_lr_scale,
+                betas=(0.9, 0.95), eps=1e-10, weight_decay=0.01,
+            ))
         if matrix_optimizer == "adamw":
             param_groups.append(dict(
                 kind='adamw', params=matrix_params, lr=matrix_lr,
@@ -853,33 +1240,127 @@ class GPT(nn.Module):
         block_sources = self.block_sources
         value_embeds = self.value_embeds
         read_layer = self.mid_depth_read_layer
-        if loop_observations is not None:
-            cycle_start = (self._loop_slots.start + self._loop_slots.stop) // 2
-            cycle_end = self._loop_slots.stop - 1
-        for i, block in enumerate(blocks):
-            source = block_sources[i]
-            if skip_second_pass and i != source:
+        use_v0 = self.v0_lambdas is not None
+        v0_holder = [] if use_v0 else None
+        if self.config.gated_residual:
+            branches = [x0, x0, x0, x0]
+            for i, block in enumerate(blocks):
+                key = str(i)
+                ve = value_embeds[key](idx).to(x.dtype) if key in value_embeds else None
+                # Attention sublayer (s = 2 * i)
+                R = torch.stack(branches, dim=2)
+                logits_a = block.attn_read_proj(norm(R.mean(dim=2)))
+                weights_a = F.softmax(logits_a, dim=-1).unsqueeze(-1)
+                h_in_a = (weights_a * R).sum(dim=2)
+                v0_arg = v0_holder[0] if (use_v0 and i > 0 and not has_ve(i, n_layer)) else None
+                v0_lam = self.v0_lambdas[i] if v0_arg is not None else None
+                cap_v0 = v0_holder if (use_v0 and i == 0) else None
+                delta_a = block.attn(norm(h_in_a), ve, cos_sin, self.window_sizes[i], kv_cache, None, defaults_observer,
+                                     v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0)
+                idx_a = (2 * i) % 4
+                branches[idx_a] = branches[idx_a] + delta_a
+                # MLP sublayer (s = 2 * i + 1)
+                R = torch.stack(branches, dim=2)
+                logits_m = block.mlp_read_proj(norm(R.mean(dim=2)))
+                weights_m = F.softmax(logits_m, dim=-1).unsqueeze(-1)
+                h_in_m = (weights_m * R).sum(dim=2)
+                delta_m = block.mlp(norm(h_in_m))
+                idx_m = (2 * i + 1) % 4
+                branches[idx_m] = branches[idx_m] + delta_m
                 if i == backout_layer:
-                    x_backout = x  # use the residual entering the bypassed backout slot
-                continue
+                    x_backout = (branches[0] + branches[1] + branches[2] + branches[3]) * 0.25
+            R = torch.stack(branches, dim=2)
+            logits_f = self.gated_residual_readout(norm(R.mean(dim=2)))
+            weights_f = F.softmax(logits_f, dim=-1).unsqueeze(-1)
+            x = (weights_f * R).sum(dim=2)
+            # Keep bypassed stock scalars in autograd with exact +0.0 so strict checkpointing & optim never see None grads.
+            x = x + 0.0 * (self.resid_lambdas.sum() + self.x0_lambdas.sum()).to(x.dtype)
+        elif self.config.attn_res_blocks > 0:
+            completed = [x0]
+            partial_block = None
+            block_ends = self._attn_res_block_ends
+            for i, block in enumerate(blocks):
+                key = str(i)
+                ve = value_embeds[key](idx).to(x.dtype) if key in value_embeds else None
+                # Attention sublayer (s = 2 * i)
+                s_a = 2 * i
+                if block.attn_res_q is None:
+                    h_in_a = completed[0]
+                else:
+                    sources_a = completed if partial_block is None else completed + [partial_block]
+                    V_a = torch.stack(sources_a, dim=0)
+                    logits_a = block.attn_res_q(norm(V_a)).squeeze(-1)
+                    alpha_a = F.softmax(logits_a, dim=0)
+                    h_in_a = (alpha_a.unsqueeze(-1) * V_a).sum(dim=0)
+                v0_arg = v0_holder[0] if (use_v0 and i > 0 and not has_ve(i, n_layer)) else None
+                v0_lam = self.v0_lambdas[i] if v0_arg is not None else None
+                cap_v0 = v0_holder if (use_v0 and i == 0) else None
+                delta_a = block.attn(norm(h_in_a), ve, cos_sin, self.window_sizes[i], kv_cache, None, defaults_observer,
+                                     v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0)
+                partial_block = delta_a if partial_block is None else partial_block + delta_a
+                if s_a in block_ends:
+                    completed.append(partial_block)
+                    partial_block = None
+                # MLP sublayer (s = 2 * i + 1)
+                s_m = 2 * i + 1
+                sources_m = completed if partial_block is None else completed + [partial_block]
+                V_m = torch.stack(sources_m, dim=0)
+                logits_m = block.mlp_res_q(norm(V_m)).squeeze(-1)
+                alpha_m = F.softmax(logits_m, dim=0)
+                h_in_m = (alpha_m.unsqueeze(-1) * V_m).sum(dim=0)
+                delta_m = block.mlp(norm(h_in_m))
+                partial_block = delta_m if partial_block is None else partial_block + delta_m
+                if s_m in block_ends:
+                    completed.append(partial_block)
+                    partial_block = None
+                if i == backout_layer:
+                    x_backout = h_in_m
+            V_f = torch.stack(completed, dim=0)
+            logits_f = blocks[-1].attn_res_final_q(norm(V_f)).squeeze(-1)
+            alpha_f = F.softmax(logits_f, dim=0)
+            x = (alpha_f.unsqueeze(-1) * V_f).sum(dim=0)
+            x = x + 0.0 * (self.resid_lambdas.sum() + self.x0_lambdas.sum()).to(x.dtype)
+        else:
+            use_unet = self.skip_lambdas is not None
+            unet_half = n_layer // 2
+            unet_saved = [] if use_unet else None
             if loop_observations is not None:
-                visit_input = x.float()  # residual before this slot's scale and x0 blend
-                if i == cycle_start:
-                    cycle_input = visit_input
-            x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
-            if i == read_layer:
-                score = self.mid_depth_gate(x_backout - x) * self.mid_depth_gate_scale
-                x = x + (0.2 * torch.tanh(score)) * x_backout
-            key = str(i)
-            ve = value_embeds[key](idx).to(x.dtype) if key in value_embeds else None
-            x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source], defaults_observer)
-            if loop_observations is not None:
-                visit_output = x.float()
-                loop_observations.visits.append((i, source, _rms(visit_output), _rms(visit_output - visit_input)))
-                if i == cycle_end:
-                    loop_observations.second_pass_delta_rms = _rms(visit_output - cycle_input)
-            if i == backout_layer:
-                x_backout = x
+                cycle_start = (self._loop_slots.start + self._loop_slots.stop) // 2
+                cycle_end = self._loop_slots.stop - 1
+            for i, block in enumerate(blocks):
+                source = block_sources[i]
+                if skip_second_pass and i != source:
+                    if i == backout_layer:
+                        x_backout = x  # use the residual entering the bypassed backout slot
+                    continue
+                if loop_observations is not None:
+                    visit_input = x.float()  # residual before this slot's scale and x0 blend
+                    if i == cycle_start:
+                        cycle_input = visit_input
+                x = self.resid_lambdas[i] * x + self.x0_lambdas[i] * x0
+                if i == read_layer:
+                    score = self.mid_depth_gate(x_backout - x) * self.mid_depth_gate_scale
+                    x = x + (0.2 * torch.tanh(score)) * x_backout
+                key = str(i)
+                ve = value_embeds[key](idx).to(x.dtype) if key in value_embeds else None
+                v0_arg = v0_holder[0] if (use_v0 and i > 0 and not has_ve(i, n_layer)) else None
+                v0_lam = self.v0_lambdas[i] if v0_arg is not None else None
+                cap_v0 = v0_holder if (use_v0 and i == 0) else None
+                x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source],
+                          defaults_observer, v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0)
+                if use_unet:
+                    if i < unet_half:
+                        unet_saved.append(x)
+                    elif i >= n_layer - unet_half:
+                        mirror = n_layer - 1 - i
+                        x = x + self.skip_lambdas[mirror].to(x.dtype) * unet_saved[mirror]
+                if loop_observations is not None:
+                    visit_output = x.float()
+                    loop_observations.visits.append((i, source, _rms(visit_output), _rms(visit_output - visit_input)))
+                    if i == cycle_end:
+                        loop_observations.second_pass_delta_rms = _rms(visit_output - cycle_input)
+                if i == backout_layer:
+                    x_backout = x
         if kv_cache is not None:
             kv_cache.advance(T)
         # Subtract mid-layer residual to remove low-level features before logit projection

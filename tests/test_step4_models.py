@@ -12,7 +12,7 @@ from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
-from nanochat import optim
+from nanochat import optim, rl
 from nanochat.checkpoint_manager import build_model as load_checkpoint_model, load_checkpoint, save_checkpoint
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.engine import Engine, KVCache
@@ -21,13 +21,23 @@ from nanochat.gpt import (
     GPT,
     GPTConfig,
     MODEL_ARCHITECTURE_DEFAULTS,
+    SortedMoESwiGLU,
     add_model_architecture_arguments,
     build_model_config,
+    has_ve,
     model_architecture_argv,
 )
 from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
 from scripts.diagnostics import decision, probes
-from scripts.diagnostics.runtime import MODEL_TREATMENT_FIELDS, _run as runtime_command, probe_model, provision_model, sha256_file
+from scripts.diagnostics.runtime import (
+    MODEL_TREATMENT_FIELDS,
+    MODEL_UPGRADE_FIELDS,
+    _checkpoint_model_config,
+    _run as runtime_command,
+    probe_model,
+    provision_model,
+    sha256_file,
+)
 from scripts.plan_budget import cost, training_flags
 
 
@@ -51,8 +61,14 @@ def make_model(cfg, *, active=False):
             model.smear_lambda.fill_(0.8)
             for layer in model.transformer.h:
                 if layer.mlp is not None:
-                    for projection in (layer.attn.c_proj, layer.mlp.c_proj):
-                        projection.weight.normal_(std=0.25 / cfg.n_embd**0.5)
+                    layer.attn.c_proj.weight.normal_(std=0.25 / cfg.n_embd**0.5)
+                    if isinstance(layer.mlp, SortedMoESwiGLU):
+                        if layer.mlp.shared is not None:
+                            layer.mlp.shared.c_proj.weight.normal_(std=0.25 / cfg.n_embd**0.5)
+                        for expert in layer.mlp.experts:
+                            expert.c_proj.weight.normal_(std=0.25 / cfg.n_embd**0.5)
+                    else:
+                        layer.mlp.c_proj.weight.normal_(std=0.25 / cfg.n_embd**0.5)
     return model
 
 
@@ -148,8 +164,9 @@ class CandidateModelsTest(unittest.TestCase):
             build_model_config(**TINY, n_kv_head=4)
         with self.assertRaisesRegex(ValueError, "12 logical slots"):
             build_model_config(depth=10, shared_depth=True)
-        with self.assertRaisesRegex(ValueError, "divisible by 3"):
-            build_model_config(**{**TINY, "aspect_ratio": 5}, mlp_type="swiglu")
+        # Upgrade #2: SwiGLU now uses 64-aligned hidden width and accepts non-multiple-of-3 d_model.
+        non_mult3 = build_model_config(**{**TINY, "aspect_ratio": 5}, mlp_type="swiglu")
+        self.assertNotEqual(non_mult3.n_embd % 3, 0)
         with self.assertRaisesRegex(ValueError, "penultimate slot"):
             build_model_config(depth=4, mid_depth_read=True)
         self.assertTrue(build_model_config(depth=5, mid_depth_read=True).mid_depth_read)
@@ -923,3 +940,410 @@ class CandidateModelsTest(unittest.TestCase):
             self.assertTrue(all(c["ok"] for c in report["parity"]["ordinary"].values()))
             self.assertTrue(all(c["ok"] for row in report["parity"]["ragged"] for c in row["checks"].values()))
             self.assertTrue(all(c["ok"] for c in report["parity"]["engine"].values()))
+
+    def test_upgrade2_swiglu_64_aligned_width_and_c1_flops(self):
+        with torch.device("meta"):
+            m768 = GPT(build_model_config(depth=12, aspect_ratio=64, head_dim=128, mlp_type="swiglu"))
+            m640 = GPT(build_model_config(depth=16, aspect_ratio=40, head_dim=128, mlp_type="swiglu"))
+        self.assertEqual(m768.transformer.h[0].mlp.c_fc.weight.shape, (2048, 768))
+        self.assertEqual(m768.transformer.h[0].mlp.c_gate.weight.shape, (2048, 768))
+        self.assertEqual(m768.transformer.h[0].mlp.c_proj.weight.shape, (768, 2048))
+        self.assertEqual(m640.transformer.h[0].mlp.c_fc.weight.shape, (1728, 640))
+        self.assertEqual(m640.transformer.h[0].mlp.c_gate.weight.shape, (1728, 640))
+        self.assertEqual(m640.transformer.h[0].mlp.c_proj.weight.shape, (640, 1728))
+        # Exact FLOP verification on a non-multiple-of-3 width (n_embd = 40 -> 64-aligned width = 128)
+        cfg = build_model_config(depth=4, aspect_ratio=10, head_dim=8, max_seq_len=8, vocab_size=64, mlp_type="swiglu")
+        self.assertEqual(cfg.n_embd, 40)
+        model = make_model(cfg, active=True)
+        self.assertEqual(model.transformer.h[0].mlp.c_fc.weight.shape, (128, 40))
+        with sdpa_kernel(SDPBackend.MATH):
+            with FlopCounterMode(display=False) as fc:
+                loss = model(IDS, IDS.roll(-1, dims=1))
+                loss.backward()
+            self.assertEqual(fc.get_total_flops(), model.estimate_flops() * IDS.size(1) - 6 * 24)
+
+    def test_upgrade1_attn_gate_headwise_and_gated_laplacian(self):
+        tokenizer = make_tokenizer()
+        with self.assertRaisesRegex(ValueError, "Unknown attn_gate"):
+            build_model_config(**TINY, attn_gate="bad")
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            build_model_config(**TINY, attn_gate="gated_laplacian", laplacian_heads=2)
+
+        for mode, kv_heads in (("headwise", 6), ("gated_laplacian", 6), ("gated_laplacian", 2)):
+            with self.subTest(mode=mode, kv_heads=kv_heads), sdpa_kernel(SDPBackend.MATH):
+                spec = {**TINY, "attn_gate": mode, "n_kv_head": kv_heads, "mlp_type": "swiglu"}
+                parser = argparse.ArgumentParser()
+                add_model_architecture_arguments(parser)
+                argv = model_architecture_argv(**spec)
+                self.assertEqual(build_model_config(**vars(parser.parse_args(argv))), build_model_config(**spec))
+                cfg = build_model_config(**spec, vocab_size=tokenizer.get_vocab_size())
+                model = make_model(cfg, active=True)
+                # Verify zero-init of c_attn_gate and exact gate shape
+                expected_rows = cfg.n_head if mode == "headwise" else 2 * cfg.n_head
+                gate = model.transformer.h[0].attn.c_attn_gate
+                self.assertEqual(gate.weight.shape, (expected_rows, cfg.n_embd))
+                self.assertTrue(torch.equal(gate.weight, torch.zeros_like(gate.weight)))
+                # Perturb gate weights to exercise non-trivial sigmoid/tanh path
+                with torch.no_grad():
+                    for b in model.transformer.h:
+                        b.attn.c_attn_gate.weight.normal_(std=0.2)
+                # Exact train/prefill/decode FLOPs
+                with FlopCounterMode(display=False) as counter:
+                    loss = model(IDS, IDS.roll(-1, dims=1))
+                    loss.backward()
+                self.assertEqual(counter.get_total_flops(), model.estimate_flops() * IDS.size(1) - 6 * 24)
+                for p in model.parameters():
+                    self.assertIsNotNone(p.grad)
+                    self.assertTrue(p.grad.isfinite().all())
+                self.assertGreater(gate.weight.grad.abs().max().item(), 0.0)
+                # Optimizer ordering & RL group check
+                opt = model.setup_optimizer()
+                self.assertEqual(opt.param_groups[-1]["kind"], "muon")
+                gate_owners = [g["kind"] for g in opt.param_groups for p in g["params"] if p is gate.weight]
+                self.assertEqual(gate_owners, ["muon"])
+                rl_opt = rl.setup_optimizer(model)
+                rl_gate_owners = [g["kind"] for g in rl_opt.param_groups for p in g["params"] if p is gate.weight]
+                self.assertEqual(rl_gate_owners, ["muon"])
+                # Strict checkpoint reload & D01 probe
+                with TemporaryDirectory() as tmp:
+                    tok_dir = Path(tmp) / "tokenizer"
+                    tokenizer.save(tok_dir)
+                    save_checkpoint(tmp, 1, model.state_dict(), opt.state_dict(), {"step": 1, "model_config": asdict(cfg)})
+                    restored, _, _ = load_checkpoint_model(tmp, 1, torch.device("cpu"), "eval", tokenizer_dir=tok_dir)
+                    self.assertEqual(restored.config, cfg)
+                    with torch.no_grad():
+                        torch.testing.assert_close(restored(IDS), model.eval()(IDS), rtol=0, atol=0)
+                        restored.lm_head.weight[256:].zero_()
+                    report = probe_model(restored, length=4, tokenizer=tokenizer)
+                    self.assertEqual(report["status"], "ok", report)
+                    for phase in report["counts"].values():
+                        self.assertEqual(phase["unreconciled_flops"], 0)
+        # Verify shared_depth + attn_gate accounts for repeated c_attn_gate uses
+        shared_gate_cfg = build_model_config(**TINY, vocab_size=64, shared_depth=True, attn_gate="headwise")
+        shared_gate_model = make_model(shared_gate_cfg, active=True)
+        with sdpa_kernel(SDPBackend.MATH):
+            with FlopCounterMode(display=False) as fc:
+                loss = shared_gate_model(IDS, IDS.roll(-1, dims=1))
+                loss.backward()
+            self.assertEqual(fc.get_total_flops(), shared_gate_model.estimate_flops() * IDS.size(1) - 6 * 24)
+
+    def test_upgrade3_gated_residual_and_attn_res_blocks(self):
+        tokenizer = make_tokenizer()
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            build_model_config(**TINY, gated_residual=True, attn_res_blocks=4)
+        with self.assertRaisesRegex(ValueError, "attn_res_blocks"):
+            build_model_config(depth=4, attn_res_blocks=9)
+        with self.assertRaisesRegex(ValueError, "shared_depth"):
+            build_model_config(**TINY, gated_residual=True, shared_depth=True)
+        with self.assertRaisesRegex(ValueError, "mid_depth_read"):
+            build_model_config(**TINY, attn_res_blocks=4, mid_depth_read=True)
+        with self.assertRaisesRegex(ValueError, "unet_skips"):
+            build_model_config(**TINY, gated_residual=True, unet_skips=True)
+
+        for label, extra in (("gated_residual", {"gated_residual": True}), ("attn_res_blocks", {"attn_res_blocks": 5})):
+            with self.subTest(label=label), sdpa_kernel(SDPBackend.MATH):
+                spec = dict(depth=4, aspect_ratio=12, head_dim=8, max_seq_len=8, mlp_type="swiglu", **extra)
+                parser = argparse.ArgumentParser()
+                add_model_architecture_arguments(parser)
+                argv = model_architecture_argv(**spec)
+                self.assertEqual(build_model_config(**vars(parser.parse_args(argv))), build_model_config(**spec))
+                cfg = build_model_config(**spec, vocab_size=tokenizer.get_vocab_size())
+                model = make_model(cfg, active=True)
+                with torch.no_grad():
+                    if cfg.gated_residual:
+                        for b in model.transformer.h:
+                            b.attn_read_proj.weight.normal_(std=0.2)
+                            b.mlp_read_proj.weight.normal_(std=0.2)
+                        model.gated_residual_readout.weight.normal_(std=0.2)
+                    else:
+                        for b in model.transformer.h:
+                            if b.attn_res_q is not None:
+                                b.attn_res_q.weight.normal_(std=0.2)
+                            b.mlp_res_q.weight.normal_(std=0.2)
+                            if b.attn_res_final_q is not None:
+                                b.attn_res_final_q.weight.normal_(std=0.2)
+                with FlopCounterMode(display=False) as fc:
+                    loss = model(IDS, IDS.roll(-1, dims=1))
+                    loss.backward()
+                self.assertEqual(fc.get_total_flops(), model.estimate_flops() * IDS.size(1) - 6 * 24)
+                for p in model.parameters():
+                    self.assertIsNotNone(p.grad)
+                    self.assertTrue(p.grad.isfinite().all())
+                opt = model.setup_optimizer()
+                self.assertEqual(opt.param_groups[-1]["kind"], "muon")
+                rl_opt = rl.setup_optimizer(model)
+                if cfg.attn_res_blocks > 0:
+                    # All AttnRes Linear(d, 1) weights must be AdamW (lr=0.01, wd=0.01) in setup_optimizer
+                    # and MUST land in "muon" (not "scalars" 40x trap) in fixed rl.py!
+                    res_params = [
+                        p for b in model.transformer.h
+                        for m in (b.attn_res_q, b.mlp_res_q, b.attn_res_final_q)
+                        if m is not None for p in m.parameters()
+                    ]
+                    self.assertEqual(len(res_params), 2 * cfg.n_layer)  # (2L - 1) sublayers + 1 final
+                    for rp in res_params:
+                        g_opt, = [g for g in opt.param_groups if any(p is rp for p in g["params"])]
+                        self.assertEqual(g_opt["kind"], "adamw")
+                        self.assertEqual(g_opt["lr"], 0.01)
+                        self.assertEqual(g_opt["weight_decay"], 0.01)
+                        g_rl, = [g for g in rl_opt.param_groups if any(p is rp for p in g["params"])]
+                        self.assertEqual(g_rl["kind"], "muon")
+                else:
+                    g_rl, = [g for g in rl_opt.param_groups if any(p is model.gated_residual_readout.weight for p in g["params"])]
+                    self.assertEqual(g_rl["kind"], "muon")
+                # Strict checkpoint reload & D01 probe
+                with TemporaryDirectory() as tmp:
+                    tok_dir = Path(tmp) / "tokenizer"
+                    tokenizer.save(tok_dir)
+                    save_checkpoint(tmp, 1, model.state_dict(), opt.state_dict(), {"step": 1, "model_config": asdict(cfg)})
+                    restored, _, _ = load_checkpoint_model(tmp, 1, torch.device("cpu"), "eval", tokenizer_dir=tok_dir)
+                    self.assertEqual(restored.config, cfg)
+                    with torch.no_grad():
+                        torch.testing.assert_close(restored(IDS), model.eval()(IDS), rtol=0, atol=0)
+                        restored.lm_head.weight[256:].zero_()
+                    report = probe_model(restored, length=4, tokenizer=tokenizer)
+                    self.assertEqual(report["status"], "ok", report)
+                    for phase in report["counts"].values():
+                        self.assertEqual(phase["unreconciled_flops"], 0)
+                    self.assertEqual(report["training"]["absent_gradient_parameters"], 0)
+
+    def test_upgrade4_v0_residual_and_unet_skips(self):
+        tokenizer = make_tokenizer()
+        with self.assertRaisesRegex(ValueError, "at least 3 layers"):
+            build_model_config(depth=2, aspect_ratio=16, head_dim=8, v0_residual=True)
+        with self.assertRaisesRegex(ValueError, "at least 2 layers"):
+            build_model_config(depth=1, aspect_ratio=16, head_dim=8, unet_skips=True)
+
+        for depth in (4, 5):
+            with self.subTest(depth=depth), sdpa_kernel(SDPBackend.MATH):
+                spec = dict(depth=depth, aspect_ratio=12, head_dim=8, max_seq_len=8,
+                            mlp_type="swiglu", v0_residual=True, unet_skips=True)
+                parser = argparse.ArgumentParser()
+                add_model_architecture_arguments(parser)
+                argv = model_architecture_argv(**spec)
+                self.assertEqual(build_model_config(**vars(parser.parse_args(argv))), build_model_config(**spec))
+                cfg = build_model_config(**spec, vocab_size=tokenizer.get_vocab_size())
+                stock_cfg = replace(cfg, v0_residual=False, unet_skips=False)
+                model = make_model(cfg, active=True)
+                stock = make_model(stock_cfg, active=True)
+                # Zero FLOP overhead, zero extra matmul params
+                self.assertEqual(model.estimate_flops(), stock.estimate_flops())
+                self.assertEqual(model.num_matmul_params(), stock.num_matmul_params())
+                self.assertEqual(model.num_stored_matmul_params(), stock.num_stored_matmul_params())
+                # Exact zero-init identity vs stock
+                with torch.no_grad():
+                    torch.testing.assert_close(model.eval()(IDS), stock.eval()(IDS), rtol=0, atol=0)
+                    model.v0_lambdas.fill_(0.25)
+                    model.skip_lambdas.fill_(0.25)
+                    self.assertGreater((model(IDS) - stock(IDS)).abs().max().item(), 1e-4)
+                model.train()
+                loss = model(IDS, IDS.roll(-1, dims=1))
+                loss.backward()
+                # Verify v0_lambdas receives grad ONLY on i > 0 where not has_ve(i, depth)
+                for i in range(depth):
+                    grad_val = model.v0_lambdas.grad[i].abs().item()
+                    if i > 0 and not has_ve(i, depth):
+                        self.assertGreater(grad_val, 0.0)
+                    else:
+                        self.assertEqual(grad_val, 0.0)
+                self.assertTrue((model.skip_lambdas.grad.abs() > 0).all())
+                # Optimizer group check: AdamW lr=scalar_lr*0.01, wd=0.01 BEFORE Muon loop
+                opt = model.setup_optimizer(scalar_lr=0.5)
+                self.assertEqual(opt.param_groups[-1]["kind"], "muon")
+                for p in (model.v0_lambdas, model.skip_lambdas):
+                    g, = [grp for grp in opt.param_groups if any(q is p for q in grp["params"])]
+                    self.assertEqual(g["kind"], "adamw")
+                    self.assertAlmostEqual(g["lr"], 0.005)
+                    self.assertEqual(g["weight_decay"], 0.01)
+                with TemporaryDirectory() as tmp:
+                    tok_dir = Path(tmp) / "tokenizer"
+                    tokenizer.save(tok_dir)
+                    save_checkpoint(tmp, 1, model.state_dict(), opt.state_dict(), {"step": 1, "model_config": asdict(cfg)})
+                    restored, _, _ = load_checkpoint_model(tmp, 1, torch.device("cpu"), "eval", tokenizer_dir=tok_dir)
+                    with torch.no_grad():
+                        restored.lm_head.weight[256:].zero_()
+                    report = probe_model(restored, length=4, tokenizer=tokenizer)
+                    self.assertEqual(report["status"], "ok", report)
+                    for phase in report["counts"].values():
+                        self.assertEqual(phase["unreconciled_flops"], 0)
+
+    def test_upgrade5_sorted_moe_dispatch_empty_expert_grads_bias_update_and_flops(self):
+        tokenizer = make_tokenizer()
+        with self.assertRaisesRegex(ValueError, "swiglu"):
+            build_model_config(depth=4, aspect_ratio=12, head_dim=8, mlp_type="relu2", moe_experts=4)
+        with self.assertRaisesRegex(ValueError, "moe_top_k"):
+            build_model_config(depth=4, aspect_ratio=12, head_dim=8, mlp_type="swiglu", moe_experts=4, moe_top_k=5)
+        with self.assertRaisesRegex(ValueError, "shared_depth"):
+            build_model_config(**TINY, mlp_type="swiglu", shared_depth=True, moe_experts=4)
+
+        spec = dict(depth=4, aspect_ratio=12, head_dim=8, max_seq_len=8, mlp_type="swiglu",
+                    moe_experts=4, moe_top_k=2, moe_shared_width=32, moe_expert_width=16, moe_dense_layer0=True)
+        parser = argparse.ArgumentParser()
+        add_model_architecture_arguments(parser)
+        argv = model_architecture_argv(**spec)
+        self.assertEqual(build_model_config(**vars(parser.parse_args(argv))), build_model_config(**spec))
+        argv_no_dense0 = model_architecture_argv(**(spec | {"moe_dense_layer0": False}))
+        self.assertIn("--no-moe-dense-layer0", argv_no_dense0)
+        self.assertFalse(build_model_config(**vars(parser.parse_args(argv_no_dense0))).moe_dense_layer0)
+
+        cfg = build_model_config(**spec, vocab_size=tokenizer.get_vocab_size())
+        model = make_model(cfg, active=True)
+        self.assertNotIsInstance(model.transformer.h[0].mlp, SortedMoESwiGLU)
+        for i in range(1, cfg.n_layer):
+            self.assertIsInstance(model.transformer.h[i].mlp, SortedMoESwiGLU)
+        # Activate MoE projections so outputs and gradients are non-trivial
+        with torch.no_grad():
+            for i in range(1, cfg.n_layer):
+                mlp = model.transformer.h[i].mlp
+                mlp.shared.c_proj.weight.normal_(std=0.25 / cfg.n_embd**0.5)
+                for expert in mlp.experts:
+                    expert.c_proj.weight.normal_(std=0.25 / cfg.n_embd**0.5)
+        # Verify stored > active matmul params by exact (E - K) * 3 * d * w_e * n_moe_layers
+        expected_inactive = (cfg.n_layer - 1) * (cfg.moe_experts - cfg.moe_top_k) * 3 * cfg.n_embd * cfg.moe_expert_width
+        self.assertEqual(model.num_stored_matmul_params() - model.num_matmul_params(), expected_inactive)
+        self.assertEqual(model.num_matmul_params(), model._active_matmul_params())
+
+        # Verify SortedMoESwiGLU matches naive reference token-by-token (including bias selection vs unbiased weight norm)
+        moe = model.transformer.h[1].mlp
+        with torch.no_grad():
+            moe.expert_bias.copy_(torch.tensor([10.0, 10.0, -10.0, -10.0]))
+            x_test = torch.randn(2, 5, cfg.n_embd)
+            actual = moe(x_test)
+            scores = torch.softmax(moe.router(x_test), dim=-1, dtype=torch.float32)
+            topk_idx = torch.topk(scores + moe.expert_bias, moe.top_k, dim=-1).indices
+            topk_w = scores.gather(-1, topk_idx)
+            topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True)).to(x_test.dtype)
+            ref = moe.shared(x_test).clone()
+            for b in range(2):
+                for t in range(5):
+                    for k in range(moe.top_k):
+                        e = topk_idx[b, t, k].item()
+                        ref[b, t] += topk_w[b, t, k] * moe.experts[e](x_test[b:b+1, t:t+1])[0, 0]
+            torch.testing.assert_close(actual, ref, atol=1e-5, rtol=1e-5)
+
+        # Force empty experts (experts 2 & 3 get 0 tokens!) and verify:
+        # 1) forward never mutates expert_bias
+        # 2) every parameter (including empty experts) gets non-None finite grad
+        # 3) MuonAdamW.step() succeeds without crashing on None grad
+        # 4) update_moe_bias shifts expert_bias according to sign(avg - counts) and resets _load_accum
+        with torch.no_grad():
+            for i in range(1, cfg.n_layer):
+                model.transformer.h[i].mlp.expert_bias.copy_(torch.tensor([5.0, 5.0, -5.0, -5.0]))
+                model.transformer.h[i].mlp._load_accum.zero_()
+        bias_before = [model.transformer.h[i].mlp.expert_bias.clone() for i in range(1, cfg.n_layer)]
+        with sdpa_kernel(SDPBackend.MATH):
+            model.train()
+            with FlopCounterMode(display=False) as fc:
+                loss = model(IDS, IDS.roll(-1, dims=1))
+                loss.backward()
+            self.assertEqual(fc.get_total_flops(), model.estimate_flops() * IDS.size(1) - 6 * 24)
+            for i, before in zip(range(1, cfg.n_layer), bias_before):
+                torch.testing.assert_close(model.transformer.h[i].mlp.expert_bias, before, rtol=0, atol=0)
+                self.assertEqual(model.transformer.h[i].mlp._load_accum.tolist(), [8.0, 8.0, 0.0, 0.0])
+            for p in model.parameters():
+                self.assertIsNotNone(p.grad)
+                self.assertTrue(p.grad.isfinite().all())
+            opt = model.setup_optimizer()
+            self.assertEqual(opt.param_groups[-1]["kind"], "muon")
+            for i in range(1, cfg.n_layer):
+                rw = model.transformer.h[i].mlp.router.weight
+                g, = [grp for grp in opt.param_groups if any(p is rw for p in grp["params"])]
+                self.assertEqual(g["kind"], "adamw")
+            rl_opt = rl.setup_optimizer(model)
+            self.assertEqual(rl_opt.param_groups[-1]["kind"], "muon")
+            with patch.object(optim, "adamw_step_fused", optim.adamw_step_fused.__wrapped__), \
+                    patch.object(optim, "muon_step_fused", optim.muon_step_fused.__wrapped__):
+                opt.step()
+            model.update_moe_bias(gamma=1e-3)
+            for i, before in zip(range(1, cfg.n_layer), bias_before):
+                expected = before + torch.tensor([-1e-3, -1e-3, 1e-3, 1e-3])
+                torch.testing.assert_close(model.transformer.h[i].mlp.expert_bias, expected, rtol=0, atol=1e-7)
+                self.assertEqual(model.transformer.h[i].mlp._load_accum.tolist(), [0.0, 0.0, 0.0, 0.0])
+            # Calling again with zero accumulated load is a no-op
+            model.update_moe_bias(gamma=1e-3)
+            for i, before in zip(range(1, cfg.n_layer), bias_before):
+                expected = before + torch.tensor([-1e-3, -1e-3, 1e-3, 1e-3])
+                torch.testing.assert_close(model.transformer.h[i].mlp.expert_bias, expected, rtol=0, atol=1e-7)
+
+            # Strict checkpoint reload (persisting non-zero expert_bias) & D01 probe
+            with TemporaryDirectory() as tmp:
+                tok_dir = Path(tmp) / "tokenizer"
+                tokenizer.save(tok_dir)
+                save_checkpoint(tmp, 1, model.state_dict(), opt.state_dict(), {"step": 1, "model_config": asdict(cfg)})
+                restored, _, _ = load_checkpoint_model(tmp, 1, torch.device("cpu"), "eval", tokenizer_dir=tok_dir)
+                self.assertEqual(restored.config, cfg)
+                torch.testing.assert_close(
+                    restored.transformer.h[1].mlp.expert_bias,
+                    model.transformer.h[1].mlp.expert_bias, rtol=0, atol=0,
+                )
+                with torch.no_grad():
+                    torch.testing.assert_close(restored(IDS), model.eval()(IDS), rtol=0, atol=0)
+                    restored.lm_head.weight[256:].zero_()
+                report = probe_model(restored, length=4, tokenizer=tokenizer)
+                self.assertEqual(report["status"], "ok", report)
+                for phase in report["counts"].values():
+                    self.assertEqual(phase["unreconciled_flops"], 0)
+                self.assertEqual(report["training"]["absent_gradient_parameters"], 0)
+
+            # Verify torch.compile (aot_eager) compatibility with @torch.compiler.disable dispatch
+            compiled = torch.compile(model.train(), backend="aot_eager")
+            model.zero_grad(set_to_none=True)
+            loss_c = compiled(IDS, IDS.roll(-1, dims=1))
+            loss_c.backward()
+            self.assertTrue(torch.isfinite(loss_c))
+            for p in model.parameters():
+                self.assertIsNotNone(p.grad)
+                self.assertTrue(p.grad.isfinite().all())
+
+            # Verify Dynamo cache_size_limit bump when transformer.h has >8 distinct 2D matrix shapes
+            saved_limit = torch._dynamo.config.cache_size_limit
+            try:
+                torch._dynamo.config.cache_size_limit = 8
+                wide_cfg = build_model_config(
+                    depth=4, aspect_ratio=32, head_dim=64, max_seq_len=8, vocab_size=64,
+                    mlp_type="swiglu", moe_experts=8, moe_top_k=2,
+                    moe_shared_width=192, moe_expert_width=64, moe_dense_layer0=True,
+                )
+                with torch.device("meta"):
+                    wide_m = GPT(wide_cfg)
+                h_2d = {p.shape for p in wide_m.transformer.h.parameters() if p.ndim == 2}
+                self.assertGreater(len(h_2d), 8)
+                self.assertGreaterEqual(torch._dynamo.config.cache_size_limit, len(h_2d) + 8)
+            finally:
+                torch._dynamo.config.cache_size_limit = saved_limit
+
+            # Verify --freeze-moe-router group zeroing leaves router weights bit-identical across AdamW step
+            router_before = [model.transformer.h[i].mlp.router.weight.detach().clone() for i in range(1, cfg.n_layer)]
+            router_ids = {id(model.transformer.h[i].mlp.router.weight) for i in range(1, cfg.n_layer)}
+            frozen_opt = model.setup_optimizer()
+            for grp in frozen_opt.param_groups:
+                if all(id(p) in router_ids for p in grp["params"]):
+                    grp["lr"] = 0.0
+                    grp["initial_lr"] = 0.0
+                    grp["weight_decay"] = 0.0
+            with patch.object(optim, "adamw_step_fused", optim.adamw_step_fused.__wrapped__), \
+                    patch.object(optim, "muon_step_fused", optim.muon_step_fused.__wrapped__):
+                frozen_opt.step()
+            for i, before in zip(range(1, cfg.n_layer), router_before):
+                torch.testing.assert_close(model.transformer.h[i].mlp.router.weight, before, rtol=0, atol=0)
+
+    def test_d01_backward_compat_for_r2_r3_r4_configs_without_upgrade_fields(self):
+        cfg = build_model_config(**TINY, vocab_size=64, mlp_type="swiglu", laplacian_heads=3)
+        full = asdict(cfg)
+        r3_config = {k: v for k, v in full.items() if k not in MODEL_UPGRADE_FIELDS}
+        # R3 config has all MODEL_TREATMENT_FIELDS and omits all MODEL_UPGRADE_FIELDS
+        self.assertTrue(set(MODEL_TREATMENT_FIELDS) <= r3_config.keys())
+        self.assertFalse(set(MODEL_UPGRADE_FIELDS) & r3_config.keys())
+        self.assertEqual(_checkpoint_model_config(r3_config), cfg)
+        model = provision_model(r3_config, "cpu", 17)
+        self.assertEqual(model.config, cfg)
+        # Partial upgrade fields alongside treatment fields must be rejected
+        partial_upgrade = r3_config | {"attn_gate": "none"}
+        with self.assertRaisesRegex(ValueError, "exactly the resolved"):
+            provision_model(partial_upgrade, "cpu", 17)
+        with self.assertRaisesRegex(ValueError, "checkpoint step/config"):
+            _checkpoint_model_config(partial_upgrade)
+        # Missing laplacian_heads from R3 config must still be rejected
+        missing_lap = {k: v for k, v in r3_config.items() if k != "laplacian_heads"}
+        with self.assertRaisesRegex(ValueError, "exactly the resolved"):
+            provision_model(missing_lap, "cpu", 17)

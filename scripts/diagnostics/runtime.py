@@ -29,17 +29,38 @@ MODEL_TREATMENT_FIELDS = (
     "rope_base", "qk_norm", "qk_scale", "attn_output_init_std", "mlp_output_init_std", "logit_softcap",
 )
 
+MODEL_UPGRADE_FIELDS = (
+    "attn_gate",
+    "gated_residual",
+    "attn_res_blocks",
+    "v0_residual",
+    "unet_skips",
+    "moe_experts",
+    "moe_top_k",
+    "moe_shared_width",
+    "moe_expert_width",
+    "moe_dense_layer0",
+)
+
 
 def _resolved_config_fields(config, fields, legacy):
     if not isinstance(config, dict):
         return False
     keys = config.keys()
+    if not keys <= fields:
+        return False
     treatment_fields = set(MODEL_TREATMENT_FIELDS)
-    # A trainer that records any treatment field must record the full current
-    # configuration. Older records omit the whole stock treatment block.
+    upgrade_fields = set(MODEL_UPGRADE_FIELDS)
+    # A trainer that records any treatment field must record the full treatment
+    # block and all pre-upgrade fields; if it also records any upgrade field,
+    # it must record the full current configuration. Older R2/R3/R4 records
+    # include the treatment block while omitting the upgrade block, and even
+    # older records omit the whole stock treatment block.
     if treatment_fields & keys:
-        return keys == fields
-    return fields - (legacy | treatment_fields) <= keys <= fields
+        if upgrade_fields & keys:
+            return keys == fields
+        return keys == fields - upgrade_fields
+    return fields - (legacy | treatment_fields | upgrade_fields) <= keys <= fields
 
 
 def _checkpoint_model_config(config):

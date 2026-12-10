@@ -932,6 +932,7 @@ while True:
         if measured:
             telemetry.before_update()
         optimizer.step()
+    orig_model.update_moe_bias()
     if measured:
         telemetry.phase_end("optimizer_host", event=True)
         telemetry.phase_start("end_step_synchronize_host")

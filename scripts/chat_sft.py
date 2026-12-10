@@ -26,7 +26,7 @@ import torch
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized, is_ddp_requested
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_model
-from nanochat.gpt import GPT
+from nanochat.gpt import GPT, SortedMoESwiGLU
 from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
 from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
@@ -82,6 +82,7 @@ parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR 
 parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of iterations for LR warmup")
 parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR as fraction of initial LR")
+parser.add_argument("--freeze-moe-router", action="store_true", default=False, help="freeze MoE router weights and expert_bias during SFT")
 # Evaluation and checkpointing
 parser.add_argument("--eval-every", type=int, default=200, help="evaluate internal validation BPB every N steps (nonpositive = terminal only)")
 parser.add_argument("--eval-tokens", type=int, default=10*524288, help="packed positions per validation BPB pass, rounded down to a whole distributed microbatch")
@@ -289,6 +290,17 @@ if scaler is not None:
 for group in optimizer.param_groups:
     group["lr"] = group["lr"] * args.init_lr_frac
     group["initial_lr"] = group["lr"]
+if args.freeze_moe_router:
+    router_param_ids = {
+        id(block.mlp.router.weight)
+        for block in orig_model.transformer.h
+        if isinstance(block.mlp, SortedMoESwiGLU)
+    }
+    for group in optimizer.param_groups:
+        if router_param_ids and all(id(p) in router_param_ids for p in group["params"]):
+            group["lr"] = 0.0
+            group["initial_lr"] = 0.0
+            group["weight_decay"] = 0.0
 
 # SFT data mixture and DataLoader
 if selected_data is not None:
@@ -607,6 +619,8 @@ while True:
         if measured:
             telemetry.before_update()
         optimizer.step()
+    if not args.freeze_moe_router:
+        orig_model.update_moe_bias()
     if measured:
         telemetry.phase_end("optimizer_host", event=True)
         telemetry.phase_start("end_step_synchronize_host")
