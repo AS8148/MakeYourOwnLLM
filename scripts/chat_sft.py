@@ -179,10 +179,6 @@ def check_rank_error(error, context):
         detail = "; ".join(f"rank {rank}: {message}" for rank, message in enumerate(errors) if message is not None)
         raise RuntimeError(f"{context}: {detail}")
 
-# wandb logging init
-use_dummy_wandb = args.run == "dummy" or not master_process
-wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="cs433-llm-sft", name=args.run, config=user_config)
-
 # Flash Attention status
 if not HAS_FA3:
     print0("WARNING: Flash Attention 3 not available, using PyTorch SDPA fallback. Training will be less efficient.")
@@ -222,6 +218,12 @@ for name, fallback, source in [
     ("matrix_lr",         0.02,  pretrain_user_config),
 ]:
     _inherit_parent_arg(name, fallback, source)
+user_config = vars(args).copy()
+user_config.pop("sft_exposure", None)
+
+# wandb logging init (after parent inheritance so W&B and saved meta record resolved values)
+use_dummy_wandb = args.run == "dummy" or not master_process
+wandb_run = DummyWandb() if use_dummy_wandb else wandb.init(project="cs433-llm-sft", name=args.run, config=user_config)
 if terminal_weights is not None:
     weight_error = None
     try:

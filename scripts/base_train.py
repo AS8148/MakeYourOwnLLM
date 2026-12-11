@@ -111,7 +111,13 @@ parser.add_argument("--muon-momentum-warmup-steps", type=int, default=None,
                     help=f"Muon momentum ramp length (default: {DEFAULT_MUON_MOMENTUM_WARMUP_STEPS} for fresh runs, saved length for resume; 0 skips the ramp)")
 parser.add_argument("--warmdown-ratio", type=float, default=0.65, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.05, help="final LR as fraction of initial LR")
+parser.add_argument("--anneal-final-lr-frac", type=float, default=argparse.SUPPRESS,
+                    help="optional phase-2 linear LR decay target fraction in [0, 1] starting at --final-mixture-start")
 parser.add_argument("--resume-from-step", type=int, default=-1, help="resume training from this step (-1 = disable)")
+parser.add_argument("--stop-at-step", type=int, default=argparse.SUPPRESS,
+                    help="stop early at this step (preserves --num-iterations schedule, saves checkpoint+optimizer+dataloader and exits cleanly)")
+parser.add_argument("--branch-from", type=str, default=argparse.SUPPRESS,
+                    help="branch from an un-annealed lossless base checkpoint '<parent_tag>:<step>' into a new --model-tag")
 # Evaluation
 parser.add_argument("--eval-every", type=int, default=250, help="evaluate val bpb every N steps (-1 = disable)")
 parser.add_argument("--eval-tokens", type=int, default=20*524288, help="number of tokens to evaluate val loss on")
@@ -135,6 +141,46 @@ lossless_packing = getattr(args, "lossless_packing", False)
 data_seed = getattr(args, "data_seed", None)
 pt_order_manifest = getattr(args, "pt_order_manifest", None)
 pt_order_sha256 = getattr(args, "pt_order_manifest_sha256", None)
+stop_at_step = getattr(args, "stop_at_step", None)
+branch_from = getattr(args, "branch_from", None)
+anneal_final_lr_frac = getattr(args, "anneal_final_lr_frac", None)
+# Strip control-flow-only flags so branched/stopped checkpoints match single-pass user_config.
+user_config.pop("stop_at_step", None)
+user_config.pop("branch_from", None)
+resuming = args.resume_from_step != -1
+branching = branch_from is not None
+branch_parent_tag = None
+branch_step = None
+if branching:
+    if resuming:
+        parser.error("--branch-from is mutually exclusive with --resume-from-step")
+    if args.init_from is not None:
+        parser.error("--branch-from is mutually exclusive with --init-from")
+    if not lossless_packing:
+        parser.error("--branch-from requires --lossless-packing")
+    if not args.model_tag or not args.model_tag.strip():
+        parser.error("--branch-from requires a non-empty --model-tag")
+    if pt_order_manifest is not None:
+        parser.error("--branch-from does not support --pt-order-manifest")
+    if branch_from.count(":") != 1:
+        parser.error("--branch-from must have format '<parent_tag>:<step>'")
+    branch_parent_tag, branch_step_str = branch_from.split(":", 1)
+    if not branch_parent_tag or not branch_parent_tag.strip():
+        parser.error("--branch-from must have a non-empty parent tag")
+    try:
+        branch_step = int(branch_step_str)
+    except ValueError:
+        parser.error(f"--branch-from step must be an integer (got {branch_step_str!r})")
+    if not (0 < branch_step < args.num_iterations):
+        parser.error(f"--branch-from step ({branch_step}) must satisfy 0 < branch_step < --num-iterations ({args.num_iterations})")
+start_step = args.resume_from_step if resuming else (branch_step if branching else 0)
+if stop_at_step is not None and not (start_step < stop_at_step < args.num_iterations):
+    parser.error(f"--stop-at-step ({stop_at_step}) must satisfy start_step ({start_step}) < --stop-at-step < --num-iterations ({args.num_iterations})")
+if anneal_final_lr_frac is not None:
+    if not math.isfinite(anneal_final_lr_frac) or not (0.0 <= anneal_final_lr_frac <= 1.0):
+        parser.error("--anneal-final-lr-frac must be a finite float in [0.0, 1.0]")
+    if args.final_mixture is None or args.final_mixture_start is None:
+        parser.error("--anneal-final-lr-frac requires --final-mixture and --final-mixture-start")
 if (pt_order_manifest is None) != (pt_order_sha256 is None):
     parser.error("--pt-order-manifest and --pt-order-manifest-sha256 must be supplied together")
 if pt_order_manifest is not None:
@@ -198,7 +244,6 @@ else:
 # Build the saved graph before applying its checkpoint weights. Architecture
 # flags apply to fresh models; on resume the CLI model tag selects the checkpoint.
 base_dir = get_base_dir()
-resuming = args.resume_from_step != -1
 model_data, init_meta, meta_data = None, None, None
 if resuming:
     output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
@@ -231,6 +276,40 @@ if resuming:
     if args.device_batch_size not in (None, saved_device_batch) or args.batch_size not in (-1, saved_batch):
         raise ValueError("Resume requires the checkpoint's batch and device-batch sizes")
     args.device_batch_size, args.batch_size = saved_device_batch, saved_batch
+elif branching:
+    output_dirname = args.model_tag
+    checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
+    parent_dir = os.path.join(base_dir, "base_checkpoints", branch_parent_tag)
+    if Path(checkpoint_dir).resolve() == Path(parent_dir).resolve():
+        raise ValueError("--branch-from parent directory must differ from --model-tag output checkpoint directory")
+    shard_prefix = f"optim_{branch_step:06d}_rank"
+    shards = {path.name for path in Path(parent_dir).glob(f"{shard_prefix}*.pt")}
+    expected_shards = {f"{shard_prefix}{rank}.pt" for rank in range(ddp_world_size)}
+    if shards != expected_shards:
+        raise ValueError("--branch-from requires the parent checkpoint's exact optimizer rank roster")
+    print0(f"Branching optimization from {parent_dir} at step {branch_step} -> {checkpoint_dir}")
+    model_data, optimizer_data, meta_data = load_checkpoint(
+        parent_dir, branch_step, device, load_optimizer=True, rank=ddp_rank,
+    )
+    if meta_data.get("step") != branch_step or meta_data.get("world_size") != ddp_world_size:
+        raise ValueError("--branch-from step or world size does not match parent checkpoint metadata")
+    saved_data_options = meta_data.get("user_config", {})
+    if not saved_data_options.get("lossless_packing", False):
+        raise ValueError("--branch-from requires a parent checkpoint trained with --lossless-packing")
+    if (
+        meta_data.get("final_mixture") is not None
+        or meta_data.get("anneal_final_lr_frac") is not None
+        or saved_data_options.get("anneal_final_lr_frac") is not None
+    ):
+        raise ValueError("--branch-from requires an un-annealed trunk checkpoint (final_mixture and anneal_final_lr_frac must be None)")
+    if meta_data.get("pt_order_manifest_sha256") is not None or saved_data_options.get("pt_order_manifest_sha256") is not None:
+        raise ValueError("--branch-from does not support parent checkpoints with --pt-order-manifest")
+    if saved_data_options.get("train_view_sha256") is not None:
+        raise ValueError("--branch-from does not support parent checkpoints with PT train views")
+    if data_seed != saved_data_options.get("data_seed"):
+        raise ValueError(f"--branch-from requires --data-seed ({data_seed}) to match parent ({saved_data_options.get('data_seed')})")
+    if args.device_batch_size != meta_data["device_batch_size"]:
+        raise ValueError(f"--branch-from requires --device-batch-size ({args.device_batch_size}) to match parent ({meta_data['device_batch_size']})")
 elif args.init_from is not None:
     init_tag, _, init_step = args.init_from.partition(":")
     init_dir = os.path.join(base_dir, "base_checkpoints", init_tag)
@@ -261,6 +340,10 @@ if args.final_mixture is not None:
     final_mixture_step = round(args.final_mixture_start * args.num_iterations)
     if not (0 < final_mixture_step < args.num_iterations):
         parser.error("--final-mixture-start must resolve to a step strictly between 0 and --num-iterations")
+    if anneal_final_lr_frac is not None and final_mixture_step < args.warmup_steps:
+        parser.error(
+            f"--anneal-final-lr-frac requires final_mixture_step ({final_mixture_step}) >= --warmup-steps ({args.warmup_steps})"
+        )
 all_sources = list(dict.fromkeys(name for name, _ in [*mixture, *(final_mixture or ())]))
 if pt_order_manifest is not None and (
     not lossless_packing or data_seed is None or all(name != PT_ORDER_SOURCE for name, _ in mixture)
@@ -278,13 +361,45 @@ if resuming:
             raise ValueError("Resume requires the checkpoint's final_mixture")
         if saved_final_mixture_step != final_mixture_step:
             raise ValueError("Resume requires the checkpoint's final_mixture_step")
+    saved_user_config = meta_data.get("user_config", {})
+    saved_anneal_lr = meta_data.get("anneal_final_lr_frac", saved_user_config.get("anneal_final_lr_frac"))
+    if saved_anneal_lr != anneal_final_lr_frac:
+        raise ValueError(
+            f"Resume requires matching --anneal-final-lr-frac (checkpoint={saved_anneal_lr}, got={anneal_final_lr_frac})"
+        )
+    for key in ("num_iterations", "warmup_steps", "warmdown_ratio", "final_lr_frac",
+                "embedding_lr", "unembedding_lr", "scalar_lr", "fp8", "fp8_recipe"):
+        if key in saved_user_config and getattr(args, key) != saved_user_config[key]:
+            raise ValueError(
+                f"Resume requires matching --{key.replace('_', '-')} "
+                f"(checkpoint={saved_user_config[key]}, got={getattr(args, key)})"
+            )
 if resuming and meta_data.get("user_config", {}).get("train_view_sha256") != getattr(args, "train_view_sha256", None):
     raise ValueError("Resume requires the checkpoint's PT train view digest")
+if branching:
+    if meta_data.get("mixture") != dict(mixture):
+        raise ValueError("--branch-from requires the parent checkpoint's training mixture")
+    if final_mixture is not None:
+        if not (set(dict(final_mixture)) <= set(dict(mixture))):
+            raise ValueError("--branch-from --final-mixture sources must be a subset of parent --mixture sources")
+        if final_mixture_step != branch_step:
+            raise ValueError(
+                f"--branch-from requires final_mixture_step ({final_mixture_step}) == branch_step ({branch_step})"
+            )
+    saved_user_config = meta_data.get("user_config", {})
+    for key in ("num_iterations", "warmup_steps", "warmdown_ratio", "final_lr_frac",
+                "embedding_lr", "unembedding_lr", "scalar_lr", "seed", "batch_size", "fp8", "fp8_recipe"):
+        if getattr(args, key) != saved_user_config.get(key):
+            raise ValueError(
+                f"--branch-from requires matching --{key.replace('_', '-')} "
+                f"(parent={saved_user_config.get(key)}, got={getattr(args, key)})"
+            )
 ordered_training = lossless_packing or data_seed is not None
 pretrain_fingerprints = data_identity = None
 order_plan = None
 order_metadata = {}
-dataloader_resume_state_dict = meta_data["dataloader_state_dict"] if resuming else None
+saved_rank_states = None
+dataloader_resume_state_dict = meta_data["dataloader_state_dict"] if (resuming or branching) else None
 if ordered_training:
     if ddp_world_size > 1 and not is_ddp_initialized():
         raise ValueError("Distributed lossless or seeded training requires an initialized process group")
@@ -298,6 +413,11 @@ if ordered_training:
         or meta_data["compute_ledger"]["stages"][-1]["data"]["pretrain"] != pretrain_fingerprints
     ):
         raise ValueError("Resume requires the checkpoint's exact training source order and fingerprints")
+    if branching and (
+        list(meta_data["mixture"].items()) != list(mixture)
+        or meta_data["compute_ledger"]["stages"][-1]["data"]["pretrain"] != pretrain_fingerprints
+    ):
+        raise ValueError("--branch-from requires the parent checkpoint's exact training source order and fingerprints")
     train_paths = {name: list_parquet_files(name, "train") for name in all_sources}
     file_rows = {PT_ORDER_SOURCE: []} if pt_order_manifest is not None else None
     data_identity = ordered_data_identity(
@@ -319,11 +439,13 @@ if ordered_training:
                 raise ValueError("All ranks must use the same independently pinned PT order manifest")
         order_metadata = order_plan.checkpoint_fields()
         user_config.update(order_metadata)
-    if resuming:
-        rank_states = dataloader_resume_state_dict["by_rank"]
-        if len(rank_states) != ddp_world_size:
-            raise ValueError("Resume requires one loader state per rank")
-        dataloader_resume_state_dict = rank_states[ddp_rank]
+    if resuming or branching:
+        if not isinstance(dataloader_resume_state_dict, dict) or "by_rank" not in dataloader_resume_state_dict:
+            raise ValueError("Checkpoint is missing lossless per-rank dataloader state")
+        saved_rank_states = dataloader_resume_state_dict["by_rank"]
+        if len(saved_rank_states) != ddp_world_size:
+            raise ValueError("Checkpoint requires one loader state per rank")
+        dataloader_resume_state_dict = saved_rank_states[ddp_rank]
 else:
     train_paths = train_view.pt_paths(ddp_world_size) if train_view is not None else None
 print0(f"Data mixture (token proportions): {format_mixture(mixture)}")
@@ -336,7 +458,7 @@ token_bytes = get_token_bytes(device=device)
 vocab_size = tokenizer.get_vocab_size()
 print0(f"Vocab size: {vocab_size:,}")
 
-source_meta = meta_data if resuming else init_meta
+source_meta = meta_data if (resuming or branching) else init_meta
 if source_meta is None:
     model_config = build_model_config(
         vocab_size=vocab_size, **{name: getattr(args, name) for name in MODEL_ARCHITECTURE_DEFAULTS},
@@ -347,24 +469,44 @@ else:
     model_config = GPTConfig(**checkpoint_config)
     if model_config.vocab_size != vocab_size:
         raise ValueError(f"Checkpoint vocab size {model_config.vocab_size} does not match tokenizer size {vocab_size}")
-    args.depth = model_config.n_layer
-    args.max_seq_len = model_config.sequence_len
-    args.head_dim = model_config.n_embd // model_config.n_head
-    # The d12 anchor uses the aspect ratio before head alignment. If a saved
-    # init-from ratio doesn't match the checkpoint graph, infer it from the
-    # checkpoint shape as in the stock init-from path.
-    saved_ratio = source_meta.get("user_config", {}).get("aspect_ratio")
-    if type(saved_ratio) is int and saved_ratio > 0 and -(-args.depth * saved_ratio // args.head_dim) == model_config.n_head:
-        args.aspect_ratio = saved_ratio
-    else:
-        args.aspect_ratio = max(1, model_config.n_embd // model_config.n_layer)
-    if resuming:
+    if branching:
+        requested_config = build_model_config(
+            vocab_size=vocab_size, **{name: getattr(args, name) for name in MODEL_ARCHITECTURE_DEFAULTS},
+        )
+        if requested_config != model_config:
+            raise ValueError(
+                f"--branch-from requires CLI model architecture to match parent checkpoint: "
+                f"requested {asdict(requested_config)} != parent {asdict(model_config)}"
+            )
+        saved_ratio = source_meta.get("user_config", {}).get("aspect_ratio")
+        if saved_ratio is not None and args.aspect_ratio != saved_ratio:
+            raise ValueError(
+                f"--branch-from requires --aspect-ratio ({args.aspect_ratio}) to match parent ({saved_ratio})"
+            )
+        if args.max_seq_len != source_meta["max_seq_len"]:
+            raise ValueError(
+                f"--branch-from requires --max-seq-len ({args.max_seq_len}) to match parent ({source_meta['max_seq_len']})"
+            )
         args.init_from = source_meta.get("user_config", {}).get("init_from", args.init_from)
-        saved_seed = source_meta.get("user_config", {}).get("seed")
-        if args.seed is not None and args.seed != (42 if saved_seed is None else saved_seed):
-            raise ValueError("--seed does not match the resumed checkpoint")
-        if args.seed is None:
-            args.seed = saved_seed
+    else:
+        args.depth = model_config.n_layer
+        args.max_seq_len = model_config.sequence_len
+        args.head_dim = model_config.n_embd // model_config.n_head
+        # The d12 anchor uses the aspect ratio before head alignment. If a saved
+        # init-from ratio doesn't match the checkpoint graph, infer it from the
+        # checkpoint shape as in the stock init-from path.
+        saved_ratio = source_meta.get("user_config", {}).get("aspect_ratio")
+        if type(saved_ratio) is int and saved_ratio > 0 and -(-args.depth * saved_ratio // args.head_dim) == model_config.n_head:
+            args.aspect_ratio = saved_ratio
+        else:
+            args.aspect_ratio = max(1, model_config.n_embd // model_config.n_layer)
+        if resuming:
+            args.init_from = source_meta.get("user_config", {}).get("init_from", args.init_from)
+            saved_seed = source_meta.get("user_config", {}).get("seed")
+            if args.seed is not None and args.seed != (42 if saved_seed is None else saved_seed):
+                raise ValueError("--seed does not match the resumed checkpoint")
+            if args.seed is None:
+                args.seed = saved_seed
 
 if not using_fa3 and "S" in model_config.window_pattern.upper():
     print0(f"WARNING: PyTorch SDPA honors the resolved sliding window pattern "
@@ -394,6 +536,32 @@ if resuming:
         args.muon_momentum_warmup_steps = saved_warmup
     if args.matrix_lr is None:
         args.matrix_lr = saved_user_config.get("matrix_lr", 0.02)
+elif branching:
+    saved_user_config = meta_data.get("user_config", {})
+    saved_kind = meta_data.get("matrix_optimizer", "muon")
+    saved_matrix_decay = meta_data.get("matrix_weight_decay")
+    saved_muon_decay = saved_user_config.get("weight_decay", 0.28)
+    saved_matrix_lr = saved_user_config.get("matrix_lr", 0.02)
+    resolved_kind = "muon" if args.matrix_optimizer is None else args.matrix_optimizer
+    resolved_matrix_lr = 0.02 if args.matrix_lr is None else args.matrix_lr
+    resolved_muon_decay = (0.28 if args.weight_decay is None else args.weight_decay) if resolved_kind == "muon" else args.weight_decay
+    resolved_warmup = (DEFAULT_MUON_MOMENTUM_WARMUP_STEPS if args.muon_momentum_warmup_steps is None else args.muon_momentum_warmup_steps) if resolved_kind == "muon" else args.muon_momentum_warmup_steps
+    if resolved_kind != saved_kind:
+        raise ValueError(f"--branch-from requires matching --matrix-optimizer (parent={saved_kind}, got={resolved_kind})")
+    if args.matrix_weight_decay != saved_matrix_decay:
+        raise ValueError(f"--branch-from requires matching --matrix-weight-decay (parent={saved_matrix_decay}, got={args.matrix_weight_decay})")
+    if resolved_muon_decay != (saved_muon_decay if saved_kind == "muon" else None):
+        raise ValueError(f"--branch-from requires matching --weight-decay (parent={saved_muon_decay}, got={resolved_muon_decay})")
+    if resolved_matrix_lr != saved_matrix_lr:
+        raise ValueError(f"--branch-from requires matching --matrix-lr (parent={saved_matrix_lr}, got={resolved_matrix_lr})")
+    if saved_kind == "muon":
+        saved_warmup = saved_user_config.get("muon_momentum_warmup_steps", DEFAULT_MUON_MOMENTUM_WARMUP_STEPS)
+        if resolved_warmup != saved_warmup:
+            raise ValueError(f"--branch-from requires matching --muon-momentum-warmup-steps (parent={saved_warmup}, got={resolved_warmup})")
+    args.matrix_optimizer = resolved_kind
+    args.matrix_lr = resolved_matrix_lr
+    args.weight_decay = resolved_muon_decay
+    args.muon_momentum_warmup_steps = resolved_warmup
 else:
     if args.matrix_optimizer is None:
         args.matrix_optimizer = "muon"
@@ -417,7 +585,7 @@ elif args.matrix_optimizer == "muon":
         args.muon_momentum_warmup_steps = DEFAULT_MUON_MOMENTUM_WARMUP_STEPS
 else:
     raise ValueError("Unknown checkpoint matrix optimizer")
-if not resuming:
+if not (resuming or branching):
     output_dirname = args.model_tag if args.model_tag else f"d{args.depth}"
     checkpoint_dir = os.path.join(base_dir, "base_checkpoints", output_dirname)
 user_config.update(aspect_ratio=args.aspect_ratio, init_from=args.init_from, seed=args.seed,
@@ -445,9 +613,9 @@ if model_data is not None:
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data
 
-# Resume charges this run from its original start; init-from starts a new stage.
+# Resume/branch charges this run from its original start; init-from starts a new stage.
 parent_ledger = ledger_from_meta(init_meta) if init_meta is not None else new_ledger()
-if resuming:
+if resuming or branching:
     parent_ledger = ledger_from_meta({"compute_ledger": meta_data["parent_ledger"]})
 
 # -----------------------------------------------------------------------------
@@ -576,17 +744,20 @@ if batch_size == -1:
 if order_plan is not None:
     order_plan.validate_batch_size(batch_size)
 total_batch_size = batch_size * args.max_seq_len # tokens per optimization step
-if resuming:
+if resuming or branching:
+    expected_step = args.resume_from_step if resuming else branch_step
     if (batch_size <= 0 or args.device_batch_size <= 0 or batch_size % (args.device_batch_size * ddp_world_size)
-            or meta_data["max_seq_len"] != args.max_seq_len or meta_data["total_batch_size"] != total_batch_size):
-        raise ValueError("Resume checkpoint has an inconsistent training layout")
-    positions = total_batch_size * args.resume_from_step
+            or meta_data["max_seq_len"] != args.max_seq_len
+            or meta_data["batch_size"] != batch_size
+            or meta_data["total_batch_size"] != total_batch_size):
+        raise ValueError("Checkpoint has an inconsistent training layout")
+    positions = total_batch_size * expected_step
     if meta_data.get("compute_ledger") is not None:
         stages = meta_data["compute_ledger"]["stages"]
         terminal = stages[-1] if stages else {}
-        if (terminal.get("stage") != "base_train" or terminal.get("step") != args.resume_from_step
+        if (terminal.get("stage") != "base_train" or terminal.get("step") != expected_step
                 or terminal.get("tokens") != positions or terminal.get("flops") != float(num_flops_per_token * positions)):
-            raise ValueError("Resume checkpoint has inconsistent charged positions or FLOPs")
+            raise ValueError("Checkpoint has inconsistent charged positions or FLOPs")
 
 # 3) Knowing the batch size, we can now calculate a learning rate correction (bigger batch size allows higher learning rates)
 batch_lr_scale = 1.0
@@ -621,7 +792,7 @@ optimizer = model.setup_optimizer(
     weight_decay=weight_decay_scaled if args.matrix_optimizer == "muon" else args.matrix_weight_decay,
 )
 
-if resuming:
+if resuming or branching:
     saved_groups = optimizer_data["param_groups"]
     if [g["kind"] for g in saved_groups] != [g["kind"] for g in optimizer.param_groups]:
         raise ValueError("Saved optimizer groups do not match the resolved matrix optimizer")
@@ -629,7 +800,9 @@ if resuming:
     if args.matrix_optimizer == "adamw" and saved_matrix["weight_decay"] != args.matrix_weight_decay:
         raise ValueError("Saved AdamW group decay does not match checkpoint metadata")
     if explicit_matrix_lr is not None and saved_matrix["initial_lr"] != explicit_matrix_lr * batch_lr_scale:
-        raise ValueError("--matrix-lr does not match the resumed checkpoint")
+        raise ValueError("--matrix-lr does not match the checkpoint")
+    if branching and saved_matrix["initial_lr"] != args.matrix_lr * batch_lr_scale:
+        raise ValueError("--matrix-lr does not match the parent checkpoint")
     optimizer.load_state_dict(optimizer_data)
     del optimizer_data
 matrix_initial_lr = optimizer.param_groups[-1]["initial_lr"]
@@ -666,8 +839,8 @@ print0(f"Compute budget: this run {100 * num_flops_per_token * total_tokens / TO
 warmdown_iters = round(args.warmdown_ratio * num_iterations)
 warmdown_start = num_iterations - warmdown_iters
 
-# Learning rate schedule (linear warmup, constant, linear warmdown)
-def get_lr_multiplier(it):
+# Learning rate schedule (linear warmup, constant, linear warmdown; optional phase-2 linear anneal)
+def _stock_lr_multiplier(it):
     warmup_iters = args.warmup_steps
     if it < warmup_iters:
         return (it + 1) / warmup_iters
@@ -677,6 +850,13 @@ def get_lr_multiplier(it):
         progress = (num_iterations - it) / warmdown_iters
         return progress * 1.0 + (1 - progress) * args.final_lr_frac
 
+def get_lr_multiplier(it):
+    if anneal_final_lr_frac is not None and it >= final_mixture_step:
+        start_lrm = _stock_lr_multiplier(final_mixture_step)
+        progress = (num_iterations - it) / (num_iterations - final_mixture_step)
+        return progress * start_lrm + (1.0 - progress) * anneal_final_lr_frac
+    return _stock_lr_multiplier(it)
+
 # Weight decay scheduler for Muon optimizer (cosine decay to zero over the course of training)
 def get_weight_decay(it):
     return weight_decay_scaled * 0.5 * (1 + math.cos(math.pi * it / num_iterations))
@@ -685,7 +865,7 @@ def get_weight_decay(it):
 # Training loop
 
 # Loop state (variables updated by the training loop)
-if not resuming:
+if not (resuming or branching):
     step = 0
     val_bpb = None # will be set if eval_every > 0
     min_val_bpb = float("inf")
@@ -705,6 +885,15 @@ world_tokens_per_fwdbwd = tokens_per_fwdbwd * ddp_world_size # total tokens per 
 assert batch_size % (args.device_batch_size * ddp_world_size) == 0, (
     f"--batch-size ({batch_size}) must be a multiple of --device-batch-size x GPUs ({args.device_batch_size} x {ddp_world_size})")
 grad_accum_steps = total_batch_size // world_tokens_per_fwdbwd
+if branching:
+    expected_batch_index = branch_step * grad_accum_steps
+    for rank_idx, rstate in enumerate(saved_rank_states):
+        got_idx = rstate.get("next_batch_index") if isinstance(rstate, dict) else None
+        if not isinstance(rstate, dict) or type(got_idx) is not int or got_idx != expected_batch_index:
+            raise ValueError(
+                f"--branch-from rank {rank_idx} dataloader state has next_batch_index={got_idx!r}, "
+                f"expected {expected_batch_index} (branch_step={branch_step} * grad_accum_steps={grad_accum_steps})"
+            )
 final_mixture_start_batch = (
     final_mixture_step * grad_accum_steps if final_mixture_step is not None else None
 )
@@ -716,7 +905,7 @@ telemetry = open_training_telemetry(
     args, stage="base_train", start_index=step, optimizer=optimizer, model=orig_model, device=device,
     rank=ddp_rank, world_size=ddp_world_size, dtype=COMPUTE_DTYPE, checkpoint_tag=output_dirname,
     loss_contract="all_next_tokens" if type(orig_model) is GPT else None,
-    resumed_from_step=args.resume_from_step if resuming else None,
+    resumed_from_step=start_step if (resuming or branching) else None,
 )
 consumed = None
 if args.consumed_receipts is not None:
@@ -747,11 +936,13 @@ x, y, dataloader_state_dict = next(train_loader)  # initial native prefetch
 # Go!
 while True:
     last_step = step == num_iterations # loop runs num_iterations+1 times so that we can eval/save at the end
+    reached_stop = stop_at_step is not None and step == stop_at_step
+    is_resume_boundary = start_step > 0 and step == start_step
     flops_so_far = num_flops_per_token * total_batch_size * step
     measured = telemetry is not None and telemetry.begin(step)
 
     # once in a while: evaluate the val bpb (all ranks participate)
-    if args.eval_every > 0 and (last_step or step % args.eval_every == 0):
+    if args.eval_every > 0 and (last_step or (not is_resume_boundary and step % args.eval_every == 0)):
         if measured:
             telemetry.phase_start("validation_bpb_host")
         model.eval()
@@ -774,7 +965,7 @@ while True:
 
     # once in a while: sample from the model (only on master process)
     # use the original uncompiled model because the inputs keep changing shape
-    if args.sample_every > 0 and master_process and (last_step or (step > 0 and step % args.sample_every == 0)):
+    if args.sample_every > 0 and master_process and (last_step or (step > 0 and not is_resume_boundary and step % args.sample_every == 0)):
         if measured:
             telemetry.phase_start("sample_generation_host")
         model.eval()
@@ -796,8 +987,8 @@ while True:
         if measured:
             telemetry.phase_end("sample_generation_host")
 
-    # save checkpoint: at the end of the run, or every save_every steps, except at the first step or the resume step
-    if last_step or (step > 0 and step != args.resume_from_step and args.save_every > 0 and step % args.save_every == 0):
+    # save checkpoint: at the end of the run, at --stop-at-step, or every save_every steps, except at the first/resume/branch step
+    if last_step or reached_stop or (step > 0 and not is_resume_boundary and args.save_every > 0 and step % args.save_every == 0):
         if measured:
             telemetry.phase_start("checkpoint_host")
         coordinated_save = (consumed is not None and (last_step or not consumed_terminal_only)
@@ -816,7 +1007,11 @@ while True:
                 packing_meta["lossless_packing"] = summary
                 print0(f"Step {step:05d} | Lossless packing: {json.dumps(summary)}")
         final_mixture_meta = (
-            {"final_mixture": dict(final_mixture), "final_mixture_step": final_mixture_step}
+            {
+                "final_mixture": dict(final_mixture),
+                "final_mixture_step": final_mixture_step,
+                **({"anneal_final_lr_frac": anneal_final_lr_frac} if anneal_final_lr_frac is not None else {}),
+            }
             if final_mixture is not None else {}
         )
         checkpoint_save_error = None
@@ -869,8 +1064,8 @@ while True:
             consumed.seal(checkpoint_dir, step, checkpoint_save_error=checkpoint_save_error)
 
     # termination conditions
-    if last_step:
-        if measured:
+    if last_step or reached_stop:
+        if last_step and measured:
             telemetry.finish_terminal()
         break
 
@@ -987,7 +1182,7 @@ while True:
         wandb_run.log(log_data)
 
     # state update
-    first_step_of_run = (step == 0) or (resuming and step == args.resume_from_step)
+    first_step_of_run = (step == start_step)
     step += 1
     if consumed is not None:
         consumed.complete(step)
@@ -1008,7 +1203,8 @@ if telemetry is not None:
 # print a few more stats
 print0(f"Peak memory usage: {get_max_memory() / 1024 / 1024:.2f}MiB")
 print0(f"Total training time: {total_training_time/60:.2f}m")
-print0(f"Training FLOPs of this run: {num_flops_per_token * total_batch_size * num_iterations:.3e} | cumulative incl. parents: {parent_ledger['train_flops'] + num_flops_per_token * total_batch_size * num_iterations:.3e} ({100 * (parent_ledger['train_flops'] + num_flops_per_token * total_batch_size * num_iterations) / TOTAL_BUDGET_FLOPS:.1f}% of budget)")
+final_run_flops = num_flops_per_token * total_batch_size * step
+print0(f"Training FLOPs of this run: {final_run_flops:.3e} | cumulative incl. parents: {parent_ledger['train_flops'] + final_run_flops:.3e} ({100 * (parent_ledger['train_flops'] + final_run_flops) / TOTAL_BUDGET_FLOPS:.1f}% of budget)")
 if val_bpb is not None:
     print0(f"Minimum validation bpb: {min_val_bpb:.6f}")
 

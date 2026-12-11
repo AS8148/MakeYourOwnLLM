@@ -51,20 +51,46 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "MLP_TYPE",
             "DEPTH_READ_GATE",
             "LAPLACIAN_HEADS",
+            "ATTN_RES_BLOCKS",
             "WEIGHT_DECAY",
             "WINDOW_PATTERN",
             "PT_PACKING",
             "WARMDOWN_RATIO",
             "FINAL_LR_FRAC",
+            "ANNEAL_FINAL_LR_FRAC",
             "SFT_INIT_LR_FRAC",
             "SFT_LOAD_OPTIMIZER",
             "SFT_WARMUP_RATIO",
+            "SFT_WARMDOWN_RATIO",
+            "SFT_FINAL_LR_FRAC",
+            "SFT_EMBEDDING_LR",
+            "SFT_UNEMBEDDING_LR",
+            "SFT_MATRIX_LR",
+            "SFT_SAVE_EVERY",
             "SFT_SOURCE",
             "SFT_PARENT_TAG",
             "SFT_PARENT_STEP",
             "SFT_ROSTER",
             "SFT_ROSTER_SHA256",
+            "SFT2_STEPS",
+            "SFT2_TAG",
+            "SFT2_BATCH",
+            "SFT2_DEVICE_BATCH",
+            "SFT2_MIXTURE",
+            "SFT2_INIT_LR_FRAC",
+            "SFT2_LOAD_OPTIMIZER",
+            "SFT2_WARMUP_RATIO",
+            "SFT2_WARMDOWN_RATIO",
+            "SFT2_FINAL_LR_FRAC",
+            "SFT2_EMBEDDING_LR",
+            "SFT2_UNEMBEDDING_LR",
+            "SFT2_MATRIX_LR",
+            "SFT2_SAVE_EVERY",
+            "SFT2_SEED",
+            "SFT2_ROSTER",
+            "SFT2_ROSTER_SHA256",
             "KEEP_CKPT_STEPS",
+            "PT_SAMPLE_EVERY",
             "PRETRAIN_STEPS",
             "SFT_DEVICE_BATCH",
             "SKIP_RL",
@@ -1074,6 +1100,262 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             self.assertTrue((base_ckpt / f"meta_{kept:06d}.json").exists())
             self.assertTrue((base_ckpt / f"optim_{kept:06d}_rank0.pt").exists())
             self.assertTrue((base_ckpt / f"optim_{kept:06d}_rank1.pt").exists())
+
+    def test_stage_b2_knobs_and_two_stage_sft4b_wiring(self) -> None:
+        # 1. ATTN_RES_BLOCKS, ANNEAL_FINAL_LR_FRAC, explicit SFT LRs/schedule/save_every, and Stage 4b -> Stage 5 RL
+        env = self._base_env()
+        env.update({
+            "NPROC": "4",
+            "TAG": "d12_b2_s42",
+            "ATTN_RES_BLOCKS": "4",
+            "FINAL_MIXTURE": "configs/mixtures/final_pt.json",
+            "FINAL_MIXTURE_START": "0.80",
+            "ANNEAL_FINAL_LR_FRAC": "0.0",
+            "SFT_STEPS": "192",
+            "SFT_SAVE_EVERY": "-1",
+            "SFT_EMBEDDING_LR": "0.25",
+            "SFT_UNEMBEDDING_LR": "0.006",
+            "SFT_MATRIX_LR": "0.015",
+            "SFT_WARMDOWN_RATIO": "0.4",
+            "SFT_FINAL_LR_FRAC": "0.1",
+            "SFT2_STEPS": "48",
+            "SFT2_TAG": "d12_b2_s42_polish",
+            "SFT2_BATCH": "256",
+            "SFT2_MIXTURE": "final_gsm8k:8,final_mbpp:8",
+            "SFT2_INIT_LR_FRAC": "0.15",
+            "SFT2_LOAD_OPTIMIZER": "0",
+            "SFT2_WARMUP_RATIO": "0.05",
+            "SFT2_WARMDOWN_RATIO": "0.6",
+            "SFT2_FINAL_LR_FRAC": "0.0",
+            "SFT2_EMBEDDING_LR": "0.1",
+            "SFT2_UNEMBEDDING_LR": "0.003",
+            "SFT2_MATRIX_LR": "0.01",
+            "SFT2_SAVE_EVERY": "24",
+            "SFT2_SEED": "77",
+        })
+        res = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        out = res.stdout
+        stage3 = out.split("=== Stage 3: Pretraining", 1)[1].split("=== Stage 4: SFT", 1)[0]
+        stage4 = out.split("=== Stage 4: SFT", 1)[1].split("=== Stage 4b: Stage-2 SFT", 1)[0]
+        stage4b = out.split("=== Stage 4b: Stage-2 SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        stage5 = out.split("=== Stage 5:", 1)[1].split("=== Stage 6a:", 1)[0]
+
+        self.assertIn("--attn-res-blocks=4", stage3)
+        self.assertIn("--final-mixture=configs/mixtures/final_pt.json", stage3)
+        self.assertIn("--final-mixture-start=0.80", stage3)
+        self.assertIn("--anneal-final-lr-frac=0.0", stage3)
+        self.assertNotIn("--sample-every=", stage3)
+
+        # PT_SAMPLE_EVERY passes --sample-every when set
+        env_samp = self._base_env()
+        env_samp.update({"NPROC": "4", "PT_SAMPLE_EVERY": "-1"})
+        res_samp = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_samp,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_samp.returncode, 0, res_samp.stderr)
+        stage3_samp = res_samp.stdout.split("=== Stage 3: Pretraining", 1)[1].split("=== Stage 4: SFT", 1)[0]
+        self.assertIn("--sample-every=-1", stage3_samp)
+
+        for flag in (
+            "--save-every=-1",
+            "--embedding-lr=0.25",
+            "--unembedding-lr=0.006",
+            "--matrix-lr=0.015",
+            "--warmdown-ratio=0.4",
+            "--final-lr-frac=0.1",
+        ):
+            self.assertIn(flag, stage4)
+
+        for flag in (
+            "--source=sft",
+            "--model-tag=d12_b2_s42",
+            "--model-step=192",
+            "--output-tag=d12_b2_s42_polish",
+            "--mixture=final_gsm8k:8,final_mbpp:8",
+            "--data-seed=77",
+            "--batch-size=256",
+            "--device-batch-size=32",
+            "--num-iterations=48",
+            "--load-optimizer=0",
+            "--init-lr-frac=0.15",
+            "--warmup-ratio=0.05",
+            "--warmdown-ratio=0.6",
+            "--final-lr-frac=0.0",
+            "--embedding-lr=0.1",
+            "--unembedding-lr=0.003",
+            "--matrix-lr=0.01",
+            "--save-every=24",
+        ):
+            self.assertIn(flag, stage4b.replace("\\,", ","))
+        self.assertNotIn("--require-optimizer-state", stage4b)
+
+        # Stage 5 RL must dynamically reference Stage-2 SFT output tag & step!
+        self.assertIn("--source=sft", stage5)
+        self.assertIn("--model-tag=d12_b2_s42_polish", stage5)
+        self.assertIn("--model-step=48", stage5)
+        self.assertIn("--output-tag=d12_b2_s42", stage5)
+        self.assertIn("--model rl:d12_b2_s42", out)
+
+        # 2. When SKIP_RL=1 and SFT2_STEPS>0, FINAL_SPEC must point to sft:${SFT2_TAG}!
+        env_no_rl = dict(env)
+        env_no_rl["SKIP_RL"] = "1"
+        env_no_rl.pop("SFT2_TAG")  # default ${TAG}_sft2
+        res_no_rl = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_no_rl,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_no_rl.returncode, 0, res_no_rl.stderr)
+        self.assertIn("--output-tag=d12_b2_s42_sft2", res_no_rl.stdout)
+        self.assertIn("--model sft:d12_b2_s42_sft2", res_no_rl.stdout)
+
+        # 3. Validation rejections for new Stage B.2 / Stage 4b knobs
+        bad_b2_cases = [
+            ({"ATTN_RES_BLOCKS": "-1"}, "ATTN_RES_BLOCKS"),
+            ({"ANNEAL_FINAL_LR_FRAC": "0.0"}, "ANNEAL_FINAL_LR_FRAC"),
+            ({"FINAL_MIXTURE": "configs/mixtures/final_pt.json", "FINAL_MIXTURE_START": "0.8", "ANNEAL_FINAL_LR_FRAC": "1.5"}, "ANNEAL_FINAL_LR_FRAC"),
+            ({"SFT_EMBEDDING_LR": "0"}, "SFT_EMBEDDING_LR"),
+            ({"SFT_UNEMBEDDING_LR": "-0.01"}, "SFT_UNEMBEDDING_LR"),
+            ({"SFT_MATRIX_LR": "nan"}, "SFT_MATRIX_LR"),
+            ({"SFT_WARMDOWN_RATIO": "1.2"}, "SFT_WARMDOWN_RATIO"),
+            ({"SFT_FINAL_LR_FRAC": "-0.1"}, "SFT_FINAL_LR_FRAC"),
+            ({"SFT_SAVE_EVERY": "abc"}, "SFT_SAVE_EVERY"),
+            ({"PT_SAMPLE_EVERY": "abc"}, "PT_SAMPLE_EVERY"),
+            ({"SFT2_STEPS": "10", "TAG": "same", "SFT2_TAG": "same"}, "SFT2_TAG"),
+            ({"SFT2_STEPS": "10", "NPROC": "4", "SFT2_DEVICE_BATCH": "7"}, "SFT2_DEVICE_BATCH"),
+            ({"SFT2_ROSTER": "foo.json"}, "SFT2_ROSTER"),
+        ]
+        for overrides, token in bad_b2_cases:
+            bad_env = self._base_env()
+            bad_env.update(overrides)
+            r_bad = subprocess.run(
+                ["bash", str(EXPERIMENT_SCRIPT)],
+                cwd=str(REPO_ROOT),
+                env=bad_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_bad.returncode, 2, f"Expected rc=2 for {overrides}, got {r_bad.returncode}")
+            self.assertIn(token, r_bad.stderr, f"Expected {token} in stderr for {overrides}: {r_bad.stderr}")
+
+        # 4. SFT2_DEVICE_BATCH inherits user-lowered SFT_DEVICE_BATCH when unset and divisible
+        env_db = self._base_env()
+        env_db.update({
+            "NPROC": "4",
+            "SFT_BATCH": "128",
+            "SFT_DEVICE_BATCH": "16",
+            "SFT2_STEPS": "48",
+        })
+        res_db = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_db,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_db.returncode, 0, res_db.stderr)
+        stage4b_db = res_db.stdout.split("=== Stage 4b: Stage-2 SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        self.assertIn("--device-batch-size=16", stage4b_db)
+
+    def test_stage_4b_live_resumability_and_sft_mixture_inheritance(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="exp_v81_sft4b_resume_") as td:
+            root = Path(td)
+            base = root / "cache"
+            (base / "tokenizer").mkdir(parents=True)
+            (base / "tokenizer" / "tokenizer.pkl").write_bytes(b"tok")
+            (base / "tokenizer" / "token_bytes.pt").write_bytes(b"tb")
+
+            # Seed valid Stage 4 terminal checkpoint at step 192 so Stage 4 skips!
+            sft1_dir = base / "chatsft_checkpoints" / "d12_res"
+            sft1_dir.mkdir(parents=True)
+            (sft1_dir / "meta_000192.json").write_text(json.dumps({"step": 192}), encoding="utf-8")
+            (sft1_dir / "model_000192.pt").write_bytes(b"PK\x03\x04fake")
+
+            log_file = root / "sft_calls.log"
+            wrapper = root / "python_shim.sh"
+            real_py = sys.executable
+            wrapper.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"for arg in \"$@\"; do\n"
+                f"  if [[ \"$arg\" == \"scripts.chat_sft\" ]]; then\n"
+                f"    printf '%s\\n' \"$*\" >> {str(log_file)!r}\n"
+                f"    exit 0\n"
+                f"  fi\n"
+                f"  if [[ \"$arg\" == \"scripts.prepare_data\" ]]; then\n"
+                f"    exit 0\n"
+                f"  fi\n"
+                f"done\n"
+                f"exec {real_py!r} \"$@\"\n",
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+
+            env = self._base_env()
+            env.update({
+                "NANOCHAT_BASE_DIR": str(base),
+                "PYTHON_BIN": str(wrapper),
+                "LOCAL_STAGE_DIR": "",
+                "TAG": "d12_res",
+                "SKIP_PRETRAIN": "1",
+                "SKIP_RL": "1",
+                "SKIP_EVAL": "1",
+                "SKIP_SUBMISSION": "1",
+                "SFT_STEPS": "192",
+                "SFT_MIXTURE": "custom_sft_mix:8",
+                "SFT2_STEPS": "48",
+                "DRY_RUN": "0",
+            })
+            # Run 1: Stage 4 skips (ckpt exists); Stage 4b runs and MUST inherit SFT_MIXTURE!
+            res1 = subprocess.run(
+                ["bash", str(EXPERIMENT_SCRIPT)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res1.returncode, 0, f"STDOUT:\n{res1.stdout}\nSTDERR:\n{res1.stderr}")
+            self.assertIn("skipping SFT", res1.stdout)
+            calls1 = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(calls1), 1)
+            self.assertIn("--output-tag=d12_res_sft2", calls1[0])
+            self.assertIn("--mixture=custom_sft_mix:8", calls1[0])
+
+            # Run 2: Seed valid Stage 4b terminal checkpoint at step 48 -> Stage 4b MUST skip!
+            sft2_dir = base / "chatsft_checkpoints" / "d12_res_sft2"
+            sft2_dir.mkdir(parents=True)
+            (sft2_dir / "meta_000048.json").write_text(json.dumps({"step": 48}), encoding="utf-8")
+            (sft2_dir / "model_000048.pt").write_bytes(b"PK\x03\x04fake")
+            log_file.unlink()
+            res2 = subprocess.run(
+                ["bash", str(EXPERIMENT_SCRIPT)],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res2.returncode, 0, f"STDOUT:\n{res2.stdout}\nSTDERR:\n{res2.stderr}")
+            self.assertIn("skipping Stage-2 SFT", res2.stdout)
+            self.assertFalse(log_file.exists(), "Expected Stage-2 SFT to be skipped when valid checkpoint exists")
 
 
 if __name__ == "__main__":

@@ -345,9 +345,9 @@ def tokenizing_distributed_data_loader_with_state_lossless(
             "sources": sources,
             "target_tokens": target_tokens.copy(),
             "wraps": wraps,
+            "next_batch_index": batch_index,
         }
         if final_mixture is not None:
-            state["next_batch_index"] = batch_index
             state["final_mixture_start_target_tokens"] = (
                 None if phase2_start_tokens is None else phase2_start_tokens.copy()
             )

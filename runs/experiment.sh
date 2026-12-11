@@ -41,27 +41,53 @@ N_KV_HEAD="${N_KV_HEAD:-}"
 MLP_TYPE="${MLP_TYPE:-}"
 DEPTH_READ_GATE="${DEPTH_READ_GATE:-0}"
 LAPLACIAN_HEADS="${LAPLACIAN_HEADS:-}"
+ATTN_RES_BLOCKS="${ATTN_RES_BLOCKS:-}"
 WEIGHT_DECAY="${WEIGHT_DECAY:-}"
 WINDOW_PATTERN="${WINDOW_PATTERN:-}"
 PT_PACKING="${PT_PACKING:-lossless}"
 WARMDOWN_RATIO="${WARMDOWN_RATIO:-}"
 FINAL_LR_FRAC="${FINAL_LR_FRAC:-}"
+ANNEAL_FINAL_LR_FRAC="${ANNEAL_FINAL_LR_FRAC:-}"
 PT_BATCH="${PT_BATCH:-512}"
 PT_DEVICE_BATCH="${PT_DEVICE_BATCH:-32}"
 SFT_BATCH="${SFT_BATCH:-128}"
 SFT_INIT_LR_FRAC="${SFT_INIT_LR_FRAC:-0.8}"
 SFT_LOAD_OPTIMIZER="${SFT_LOAD_OPTIMIZER:-1}"
 SFT_WARMUP_RATIO="${SFT_WARMUP_RATIO:-0.0}"
+SFT_WARMDOWN_RATIO="${SFT_WARMDOWN_RATIO:-}"
+SFT_FINAL_LR_FRAC="${SFT_FINAL_LR_FRAC:-}"
+SFT_EMBEDDING_LR="${SFT_EMBEDDING_LR:-}"
+SFT_UNEMBEDDING_LR="${SFT_UNEMBEDDING_LR:-}"
+SFT_MATRIX_LR="${SFT_MATRIX_LR:-}"
+SFT_SAVE_EVERY="${SFT_SAVE_EVERY:-48}"
 SFT_SOURCE="${SFT_SOURCE:-base}"
 SFT_PARENT_TAG="${SFT_PARENT_TAG:-}"
 SFT_PARENT_STEP="${SFT_PARENT_STEP:-}"
 SFT_ROSTER="${SFT_ROSTER:-}"
 SFT_ROSTER_SHA256="${SFT_ROSTER_SHA256:-}"
+SFT2_STEPS="${SFT2_STEPS:-0}"
+SFT2_TAG="${SFT2_TAG:-}"
+SFT2_BATCH="${SFT2_BATCH:-}"
+SFT2_DEVICE_BATCH="${SFT2_DEVICE_BATCH:-}"
+SFT2_MIXTURE="${SFT2_MIXTURE:-}"
+SFT2_INIT_LR_FRAC="${SFT2_INIT_LR_FRAC:-0.2}"
+SFT2_LOAD_OPTIMIZER="${SFT2_LOAD_OPTIMIZER:-0}"
+SFT2_WARMUP_RATIO="${SFT2_WARMUP_RATIO:-0.0}"
+SFT2_WARMDOWN_RATIO="${SFT2_WARMDOWN_RATIO:-}"
+SFT2_FINAL_LR_FRAC="${SFT2_FINAL_LR_FRAC:-}"
+SFT2_EMBEDDING_LR="${SFT2_EMBEDDING_LR:-}"
+SFT2_UNEMBEDDING_LR="${SFT2_UNEMBEDDING_LR:-}"
+SFT2_MATRIX_LR="${SFT2_MATRIX_LR:-}"
+SFT2_SAVE_EVERY="${SFT2_SAVE_EVERY:-}"
+SFT2_SEED="${SFT2_SEED:-}"
+SFT2_ROSTER="${SFT2_ROSTER:-}"
+SFT2_ROSTER_SHA256="${SFT2_ROSTER_SHA256:-}"
 RL_MATH_TOKENS="${RL_MATH_TOKENS:-10000000}"
 RL_CODE_TOKENS="${RL_CODE_TOKENS:-10000000}"
 SKIP_RL="${SKIP_RL:-0}"
 SFT_STEPS="${SFT_STEPS:-192}"
 PRETRAIN_SAVE_EVERY="${PRETRAIN_SAVE_EVERY:-500}"
+PT_SAMPLE_EVERY="${PT_SAMPLE_EVERY:-}"
 KEEP_LAST_CKPTS="${KEEP_LAST_CKPTS:-2}"
 KEEP_CKPT_STEPS="${KEEP_CKPT_STEPS:-}"
 PRETRAIN_RESUME_FROM_STEP="${PRETRAIN_RESUME_FROM_STEP:-auto}"
@@ -138,6 +164,9 @@ require_nonneg_int "RL_MATH_TOKENS" "$RL_MATH_TOKENS"
 require_nonneg_int "RL_CODE_TOKENS" "$RL_CODE_TOKENS"
 require_pos_int "SFT_STEPS" "$SFT_STEPS"
 require_int "PRETRAIN_SAVE_EVERY" "$PRETRAIN_SAVE_EVERY"
+if [[ -n "$PT_SAMPLE_EVERY" ]]; then
+    require_int "PT_SAMPLE_EVERY" "$PT_SAMPLE_EVERY"
+fi
 require_nonneg_int "KEEP_LAST_CKPTS" "$KEEP_LAST_CKPTS"
 require_flag "DEPTH_READ_GATE" "$DEPTH_READ_GATE"
 require_flag "SFT_LOAD_OPTIMIZER" "$SFT_LOAD_OPTIMIZER"
@@ -162,6 +191,31 @@ if [[ -n "$MLP_TYPE" ]]; then
 fi
 if [[ -n "$LAPLACIAN_HEADS" ]]; then
     require_nonneg_int "LAPLACIAN_HEADS" "$LAPLACIAN_HEADS"
+fi
+if [[ -n "$ATTN_RES_BLOCKS" ]]; then
+    require_nonneg_int "ATTN_RES_BLOCKS" "$ATTN_RES_BLOCKS"
+fi
+require_int "SFT_SAVE_EVERY" "$SFT_SAVE_EVERY"
+require_nonneg_int "SFT2_STEPS" "$SFT2_STEPS"
+require_flag "SFT2_LOAD_OPTIMIZER" "$SFT2_LOAD_OPTIMIZER"
+if [[ -z "$SFT2_TAG" ]]; then
+    SFT2_TAG="${TAG}_sft2"
+fi
+if [[ -z "$SFT2_BATCH" ]]; then
+    SFT2_BATCH="$SFT_BATCH"
+fi
+require_pos_int "SFT2_BATCH" "$SFT2_BATCH"
+if [[ -z "$SFT2_SAVE_EVERY" ]]; then
+    SFT2_SAVE_EVERY="$SFT_SAVE_EVERY"
+fi
+require_int "SFT2_SAVE_EVERY" "$SFT2_SAVE_EVERY"
+if [[ -z "$SFT2_SEED" ]]; then
+    SFT2_SEED="$SEED"
+fi
+require_int "SFT2_SEED" "$SFT2_SEED"
+if [[ ( -n "$SFT2_ROSTER" && -z "$SFT2_ROSTER_SHA256" ) || ( -z "$SFT2_ROSTER" && -n "$SFT2_ROSTER_SHA256" ) ]]; then
+    echo "ERROR: SFT2_ROSTER and SFT2_ROSTER_SHA256 must either both be set or both be unset." >&2
+    exit 2
 fi
 if [[ -n "$WINDOW_PATTERN" ]]; then
     if [[ ! "$WINDOW_PATTERN" =~ ^[SLsl]+$ ]]; then
@@ -200,6 +254,12 @@ if [[ "$DATA_ONLY" -eq 0 && "$SKIP_SFT" -eq 0 && "$SFT_SOURCE" == "sft" ]]; then
         exit 2
     fi
 fi
+if (( SFT2_STEPS > 0 )) && [[ "$DATA_ONLY" -eq 0 && "$SKIP_SFT" -eq 0 ]]; then
+    if [[ -z "$SFT2_TAG" || "$SFT2_TAG" == "$TAG" ]]; then
+        echo "ERROR: SFT2_STEPS>0 requires SFT2_TAG to be set and distinct from TAG ('${TAG}') so Stage-2 checkpoints cannot be shadowed by higher-step Stage-1 checkpoints." >&2
+        exit 2
+    fi
+fi
 require_flag "SKIP_EVAL" "$SKIP_EVAL"
 require_flag "SKIP_SUBMISSION" "$SKIP_SUBMISSION"
 require_flag "DRY_RUN" "$DRY_RUN"
@@ -232,6 +292,28 @@ if (( SFT_PER_RANK % SFT_DEVICE_BATCH != 0 )); then
     exit 2
 fi
 
+if (( SFT2_STEPS > 0 )); then
+    if (( SFT2_BATCH % NPROC != 0 )); then
+        echo "ERROR: SFT2_BATCH (${SFT2_BATCH}) must be divisible by NPROC (${NPROC})." >&2
+        exit 2
+    fi
+    SFT2_PER_RANK=$(( SFT2_BATCH / NPROC ))
+    if [[ -z "$SFT2_DEVICE_BATCH" ]]; then
+        if (( SFT2_PER_RANK % SFT_DEVICE_BATCH == 0 )); then
+            SFT2_DEVICE_BATCH="$SFT_DEVICE_BATCH"
+        elif (( SFT2_PER_RANK < 32 )); then
+            SFT2_DEVICE_BATCH="$SFT2_PER_RANK"
+        else
+            SFT2_DEVICE_BATCH=32
+        fi
+    fi
+    require_pos_int "SFT2_DEVICE_BATCH" "$SFT2_DEVICE_BATCH"
+    if (( SFT2_PER_RANK % SFT2_DEVICE_BATCH != 0 )); then
+        echo "ERROR: SFT2_DEVICE_BATCH (${SFT2_DEVICE_BATCH}) must divide SFT2_BATCH / NPROC (${SFT2_PER_RANK})." >&2
+        exit 2
+    fi
+fi
+
 RL_ACTIVE=0
 if [[ "$SKIP_RL" -eq 0 ]] && (( RL_MATH_TOKENS > 0 || RL_CODE_TOKENS > 0 )); then
     RL_ACTIVE=1
@@ -252,6 +334,10 @@ fi
 
 if [[ ( -n "$FINAL_MIXTURE" && -z "$FINAL_MIXTURE_START" ) || ( -z "$FINAL_MIXTURE" && -n "$FINAL_MIXTURE_START" ) ]]; then
     echo "ERROR: FINAL_MIXTURE and FINAL_MIXTURE_START must either both be set or both be unset." >&2
+    exit 2
+fi
+if [[ -n "$ANNEAL_FINAL_LR_FRAC" && -z "$FINAL_MIXTURE" ]]; then
+    echo "ERROR: ANNEAL_FINAL_LR_FRAC requires FINAL_MIXTURE and FINAL_MIXTURE_START to be set." >&2
     exit 2
 fi
 
@@ -279,15 +365,33 @@ if not math.isfinite(v) or not (0.0 < v < 1.0):
 PY
 fi
 
-"$PYTHON_BIN" - "$WEIGHT_DECAY" "$WARMDOWN_RATIO" "$FINAL_LR_FRAC" "$SFT_INIT_LR_FRAC" "$SFT_WARMUP_RATIO" <<'PY' || exit 2
+"$PYTHON_BIN" - \
+    "$WEIGHT_DECAY" "$WARMDOWN_RATIO" "$FINAL_LR_FRAC" "$ANNEAL_FINAL_LR_FRAC" \
+    "$SFT_INIT_LR_FRAC" "$SFT_WARMUP_RATIO" "$SFT_WARMDOWN_RATIO" "$SFT_FINAL_LR_FRAC" \
+    "$SFT_EMBEDDING_LR" "$SFT_UNEMBEDDING_LR" "$SFT_MATRIX_LR" \
+    "$SFT2_INIT_LR_FRAC" "$SFT2_WARMUP_RATIO" "$SFT2_WARMDOWN_RATIO" "$SFT2_FINAL_LR_FRAC" \
+    "$SFT2_EMBEDDING_LR" "$SFT2_UNEMBEDDING_LR" "$SFT2_MATRIX_LR" <<'PY' || exit 2
 import math, sys
 
 checks = [
     ("WEIGHT_DECAY", sys.argv[1], 0.0, None, False, True),
     ("WARMDOWN_RATIO", sys.argv[2], 0.0, 1.0, False, True),
     ("FINAL_LR_FRAC", sys.argv[3], 0.0, 1.0, False, True),
-    ("SFT_INIT_LR_FRAC", sys.argv[4], 0.0, None, True, False),
-    ("SFT_WARMUP_RATIO", sys.argv[5], 0.0, 1.0, False, False),
+    ("ANNEAL_FINAL_LR_FRAC", sys.argv[4], 0.0, 1.0, False, True),
+    ("SFT_INIT_LR_FRAC", sys.argv[5], 0.0, None, True, False),
+    ("SFT_WARMUP_RATIO", sys.argv[6], 0.0, 1.0, False, False),
+    ("SFT_WARMDOWN_RATIO", sys.argv[7], 0.0, 1.0, False, True),
+    ("SFT_FINAL_LR_FRAC", sys.argv[8], 0.0, 1.0, False, True),
+    ("SFT_EMBEDDING_LR", sys.argv[9], 0.0, None, True, True),
+    ("SFT_UNEMBEDDING_LR", sys.argv[10], 0.0, None, True, True),
+    ("SFT_MATRIX_LR", sys.argv[11], 0.0, None, True, True),
+    ("SFT2_INIT_LR_FRAC", sys.argv[12], 0.0, None, True, False),
+    ("SFT2_WARMUP_RATIO", sys.argv[13], 0.0, 1.0, False, False),
+    ("SFT2_WARMDOWN_RATIO", sys.argv[14], 0.0, 1.0, False, True),
+    ("SFT2_FINAL_LR_FRAC", sys.argv[15], 0.0, 1.0, False, True),
+    ("SFT2_EMBEDDING_LR", sys.argv[16], 0.0, None, True, True),
+    ("SFT2_UNEMBEDDING_LR", sys.argv[17], 0.0, None, True, True),
+    ("SFT2_MATRIX_LR", sys.argv[18], 0.0, None, True, True),
 ]
 for name, raw, lo, hi, strict_lo, optional in checks:
     if optional and raw == "":
@@ -1173,6 +1277,9 @@ else
         if [[ -n "$LAPLACIAN_HEADS" ]]; then
             PT_ARGS+=("--laplacian-heads=${LAPLACIAN_HEADS}")
         fi
+        if [[ -n "$ATTN_RES_BLOCKS" ]]; then
+            PT_ARGS+=("--attn-res-blocks=${ATTN_RES_BLOCKS}")
+        fi
         if [[ -n "$WEIGHT_DECAY" ]]; then
             PT_ARGS+=("--weight-decay=${WEIGHT_DECAY}")
         fi
@@ -1190,6 +1297,12 @@ else
         fi
         if [[ -n "$FINAL_MIXTURE_START" ]]; then
             PT_ARGS+=("--final-mixture-start=${FINAL_MIXTURE_START}")
+        fi
+        if [[ -n "$ANNEAL_FINAL_LR_FRAC" ]]; then
+            PT_ARGS+=("--anneal-final-lr-frac=${ANNEAL_FINAL_LR_FRAC}")
+        fi
+        if [[ -n "$PT_SAMPLE_EVERY" ]]; then
+            PT_ARGS+=("--sample-every=${PT_SAMPLE_EVERY}")
         fi
         if [[ "$RESOLVED_RESUME_STEP" -gt 0 ]]; then
             log "Resuming pretraining from validated checkpoint step ${RESOLVED_RESUME_STEP}."
@@ -1232,9 +1345,24 @@ else
             "--init-lr-frac=${SFT_INIT_LR_FRAC}"
             "--warmup-ratio=${SFT_WARMUP_RATIO}"
             "--val-every=-1"
-            "--save-every=48"
+            "--save-every=${SFT_SAVE_EVERY}"
             "--run=${WANDB_RUN}"
         )
+        if [[ -n "$SFT_EMBEDDING_LR" ]]; then
+            SFT_ARGS+=("--embedding-lr=${SFT_EMBEDDING_LR}")
+        fi
+        if [[ -n "$SFT_UNEMBEDDING_LR" ]]; then
+            SFT_ARGS+=("--unembedding-lr=${SFT_UNEMBEDDING_LR}")
+        fi
+        if [[ -n "$SFT_MATRIX_LR" ]]; then
+            SFT_ARGS+=("--matrix-lr=${SFT_MATRIX_LR}")
+        fi
+        if [[ -n "$SFT_WARMDOWN_RATIO" ]]; then
+            SFT_ARGS+=("--warmdown-ratio=${SFT_WARMDOWN_RATIO}")
+        fi
+        if [[ -n "$SFT_FINAL_LR_FRAC" ]]; then
+            SFT_ARGS+=("--final-lr-frac=${SFT_FINAL_LR_FRAC}")
+        fi
         if [[ "$SFT_SOURCE" == "base" ]]; then
             SFT_ARGS+=("--model-step=${SFT_PARENT_STEP:-$PRETRAIN_STEPS}")
         elif [[ -n "$SFT_PARENT_STEP" ]]; then
@@ -1251,9 +1379,79 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Stage 4b: Optional Stage-2 SFT (2-stage SFT when SFT2_STEPS > 0)
+# ---------------------------------------------------------------------------
+SFT_FINAL_TAG="$TAG"
+SFT_FINAL_STEP="$SFT_STEPS"
+if (( SFT2_STEPS > 0 )); then
+    SFT_FINAL_TAG="$SFT2_TAG"
+    SFT_FINAL_STEP="$SFT2_STEPS"
+    SFT2_CKPT_DIR="${NANOCHAT_BASE_DIR}/chatsft_checkpoints/${SFT2_TAG}"
+    if [[ "$SKIP_SFT" -eq 1 ]]; then
+        log "=== Stage 4b: Stage-2 SFT skipped (SKIP_SFT=1) ==="
+    else
+        log "=== Stage 4b: Stage-2 SFT (parent=sft:${TAG}:${SFT_STEPS}, output=${SFT2_TAG}, steps=${SFT2_STEPS}, batch=${SFT2_BATCH}, device_batch=${SFT2_DEVICE_BATCH}, init_lr_frac=${SFT2_INIT_LR_FRAC}, load_opt=${SFT2_LOAD_OPTIMIZER}) ==="
+        if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT2_CKPT_DIR" "$SFT2_STEPS"; then
+            log "Valid terminal Stage-2 SFT checkpoint at step ${SFT2_STEPS} found in ${SFT2_CKPT_DIR}; skipping Stage-2 SFT."
+        else
+            if [[ -n "$SFT2_MIXTURE" ]]; then
+                RESOLVED_SFT2_MIXTURE="$SFT2_MIXTURE"
+            elif [[ -n "${RESOLVED_SFT_MIXTURE:-}" ]]; then
+                RESOLVED_SFT2_MIXTURE="$RESOLVED_SFT_MIXTURE"
+            elif [[ -n "$SFT_MIXTURE" ]]; then
+                RESOLVED_SFT2_MIXTURE="$SFT_MIXTURE"
+            else
+                RESOLVED_SFT2_MIXTURE="$(resolve_sft_mixture "$SFT_DATA_CONFIG")"
+            fi
+            log "Resolved Stage-2 SFT mixture: ${RESOLVED_SFT2_MIXTURE}"
+            SFT2_ARGS=(
+                "--source=sft"
+                "--model-tag=${TAG}"
+                "--model-step=${SFT_STEPS}"
+                "--output-tag=${SFT2_TAG}"
+                "--mixture=${RESOLVED_SFT2_MIXTURE}"
+                "--data-seed=${SFT2_SEED}"
+                "--batch-size=${SFT2_BATCH}"
+                "--device-batch-size=${SFT2_DEVICE_BATCH}"
+                "--num-iterations=${SFT2_STEPS}"
+                "--require-exact-steps"
+                "--load-optimizer=${SFT2_LOAD_OPTIMIZER}"
+                "--init-lr-frac=${SFT2_INIT_LR_FRAC}"
+                "--warmup-ratio=${SFT2_WARMUP_RATIO}"
+                "--val-every=-1"
+                "--save-every=${SFT2_SAVE_EVERY}"
+                "--run=${WANDB_RUN}"
+            )
+            if [[ -n "$SFT2_EMBEDDING_LR" ]]; then
+                SFT2_ARGS+=("--embedding-lr=${SFT2_EMBEDDING_LR}")
+            fi
+            if [[ -n "$SFT2_UNEMBEDDING_LR" ]]; then
+                SFT2_ARGS+=("--unembedding-lr=${SFT2_UNEMBEDDING_LR}")
+            fi
+            if [[ -n "$SFT2_MATRIX_LR" ]]; then
+                SFT2_ARGS+=("--matrix-lr=${SFT2_MATRIX_LR}")
+            fi
+            if [[ -n "$SFT2_WARMDOWN_RATIO" ]]; then
+                SFT2_ARGS+=("--warmdown-ratio=${SFT2_WARMDOWN_RATIO}")
+            fi
+            if [[ -n "$SFT2_FINAL_LR_FRAC" ]]; then
+                SFT2_ARGS+=("--final-lr-frac=${SFT2_FINAL_LR_FRAC}")
+            fi
+            if [[ "$SFT2_LOAD_OPTIMIZER" -eq 1 ]]; then
+                SFT2_ARGS+=("--require-optimizer-state")
+            fi
+            if [[ -n "$SFT2_ROSTER" ]]; then
+                SFT2_ARGS+=("--sft-roster=${SFT2_ROSTER}" "--sft-roster-sha256=${SFT2_ROSTER_SHA256}")
+            fi
+            run_train_module scripts.chat_sft "${SFT2_ARGS[@]}"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # Stage 5: Optional RL
 # ---------------------------------------------------------------------------
-FINAL_SPEC="sft:${TAG}"
+FINAL_SPEC="sft:${SFT_FINAL_TAG}"
 if [[ "$RL_ACTIVE" -eq 1 ]]; then
     RL_ROOT="${NANOCHAT_BASE_DIR}/chatrl_checkpoints"
     RL_CKPT_DIR="${RL_ROOT}/${TAG}"
@@ -1281,8 +1479,8 @@ if [[ "$RL_ACTIVE" -eq 1 ]]; then
     else
         run_train_module scripts.chat_rl \
             "--source=sft" \
-            "--model-tag=${TAG}" \
-            "--model-step=${SFT_STEPS}" \
+            "--model-tag=${SFT_FINAL_TAG}" \
+            "--model-step=${SFT_FINAL_STEP}" \
             "--output-tag=${TAG}" \
             "--math-tokens=${RL_MATH_TOKENS}" \
             "--code-tokens=${RL_CODE_TOKENS}" \
