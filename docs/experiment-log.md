@@ -1191,6 +1191,140 @@ Stage A Round 5.5 (Wave 5.5) first cleared **`4` Step 0 H100 pre-flight checks**
 
 ---
 
+## 4k. Phase 7.6: Stage A Round 6 (Wave 6 — Preflight, `4×2` Muon WD Factorial, 3-Seed Architecture Lock, & Stage A Closure, Commit `94fb360`)
+
+Stage A Round 6 (Wave 6) completed the Stage A Architecture Arena at the **`1.80e18` PT FLOPs** scaling horizon (`--lossless-packing`, `bs=512` [`524,288` tok], `PT_MBS=32`, `SFT_MBS=32`, `w_0 32/28.5/7.5/32`, `matrix_lr = 0.020`, `embedding_lr = 0.3`, `unembedding_lr = 0.008`, `scalar_lr = 0.5`, `warmup_steps = 40`, `warmdown_ratio = 0.65`, `final_lr_frac = 0.05`, `RL = 0`) under the locked **`S_v3 (V3)`** evaluator (`320` + `32` steps = `184,549,376` SFT tokens), **`100%` on `1× NVIDIA H100 80GB HBM3`**, **`PyTorch SDPA` (`USE_FA3 = False`)**, pinned to **`source_revision = 94fb360ba0879ea04531cdffd7e0f84f34d47d89`** (`0` repo edits). Following a full 7-step inter-round governance review (§8.2), a zero-GPU `gsm8k_dev_long` AttnRes diagnostic (`gsm8k_dev_long_attnres_audit.json`), and Wave 6.0 H100 preflight (`d01_precheck_w6a_94fb360_h100.json`, `w60_dbs32_vram_check.json`), Wave 6 executed: (1) **Wave 6A** (`8/8` endpoints, `4×2` `s42` factorial across `{W6-0, W6-A, W6-B, W6-C} × {0.28, T_epoch}`, `w6a_summary.json`, `15.7165e18` FLOPs [`14.3990e18` PT + `1.3175e18` SFT], `18.11h` arm wall time) locking **`WD* = 0.28`** and pruning `W6-C`, and (2) **Wave 6B** (`9/9` endpoints across `{W6-0, W6-A, W6-B} × {42, 137, 271}` at `WD* = 0.28`: `3` reused `s42` + `6` newly trained `s137`/`s271` endpoints = `11.8478e18` new FLOPs [`10.7991e18` PT + `1.0488e18` SFT], `12.11h` new arm wall time; `9`-endpoint lineage = `17.7717e18` FLOPs [`16.1986e18` PT + `1.5731e18` SFT], `18.16h`; `14`-endpoint unique Wave 6 exploration total = `27.5643e18` FLOPs [`25.1980e18` PT + `2.3663e18` SFT], `30.22h`), passing **`7/7` evaluated Rule C + Rule D clauses** to lock **`A* = W6-B` (`d16×768 + SwiGLU + Block AttnRes8`)** and **`WD* = 0.28`** with **`0` discrepancies** and `$MAIN_ARM = 100.35 GiB < 125 GiB`.
+
+### 4k.1 7-Step Inter-Round Governance Trail (Wave 5.5 → Wave 6, §8.2)
+
+Before authorizing any Wave 6 GPU launch, all `7` independent inter-round governance steps were executed sequentially and signed off cleanly:
+
+| Step | Independent Role (`Agent ID`) | Scope & Key Verified Outcome |
+|---:|---|---|
+| **1** | **Analyst** (`776c418e`) | Synthesized Wave 5.5 3-seed results (`W5-4`/`W5-6`/`W55-1`), diagnosed the `1e18` `AttnRes` arithmetic/long-CoT trade-off, and framed the `1.80e18` Wave 6 `4×2` WD factorial + 3-seed confirmation design (`W6-0 / W6-A / W6-B / W6-C`). |
+| **2** | **Challenger** (`ff8e40bb`) | Stress-tested `T_epoch` Muon WD scaling (`eff_wd * T = 705.6`), tightened Rule A (`Δbpb <= -0.0009` `<2%` FPR), added the `gamma_lt_1_overshoot` dose-response diagnostic, Rule B2 early-prune guard, and Rule C/E `gsm8k_dev_long` + calculator diagnostic tracking. |
+| **3** | **Implementer** (`7c8f6f2b`) | Authored the `6` Wave 6 job artifacts (`cs433-main-stageA-r6-{manifest.json,preflight.sh,preflight.py,worker.sh,orchestrate.py,aggregate.py}`) with `0` repo edits, LPT scheduling, mid-run checkpoint janitor, and native `paired-eval` reconciliation. |
+| **4** | **Auditor** (`c8a6e15f`) | Audited Wave 6 scripts against §7/§8 invariants; caught the **critical janitor `kill 0` process-group termination bug** in `worker.sh` and enforced the cluster **`<= 4` concurrent GPU cap**. |
+| **5** | **Optimizer** (`eb2e635f`) | Scoped the `<= 4` concurrent GPU cap specifically to `cs433-main-*` Run:ai jobs (`OUR_ARM_JOB_PREFIX = "cs433-main-"`) and delivered **`1.7–2.1×` 0-ULP speedups** in preflight/aggregation/evaluation loops. |
+| **6** | **Bug Hunter** (`396109b4`) | Verified live RCP `MT19937` bootstrap / native `paired-eval` parity on cluster data and caught & resolved **`5` edge-case bugs** across worker/orchestrator/aggregator recovery and parsing paths. |
+| **7** | **Pre-Launch Reviewer** (`508a27ba`) | Issued formal **`GO` sign-off** after verifying **`6/6` SHA-256 parity** across all `6` staged Wave 6 job files (`manifest.json` `4f0ae16a219e`, `preflight.sh` `5cfdc70d7404`, `preflight.py` `5c75b30a7059`, `worker.sh` `012ca9425e4b`, `orchestrate.py` `de86544b135c`, `aggregate.py` `7813d0c57ed8`). |
+
+### 4k.2 Zero-GPU `gsm8k_dev_long` AttnRes Diagnostic (`gsm8k_dev_long_attnres_audit.json`)
+
+A read-only CPU forensic audit (`gpu_used = false`, `read_only_cpu_diagnostic = true`) inspected all `12` saved Wave 5.5 / R4 `dev_suite_outputs.jsonl` and `dev480_texts.jsonl` files (`W55-1` vs `W5-6` and `W5-4` vs `d14_lap0`, `3` seeds each):
+
+- **`gsm8k_dev_long` (`678` item-seeds = `3 × 226`) & `gsm8k_dev_short` (`360` item-seeds = `3 × 120`):** Although `all_6_of_6_seeds_dipped_on_gsm8k_dev_long = true` at `1e18`, the dip was **not** caused by 512-token cap truncation or runaway looping:
+  - **`d=640` (`W55-1` vs `W5-6`):** `gsm8k_dev_long` `32/678` (`4.72%`) vs `36/678` (`5.31%`), **`Δ = -4` items (`-0.59 pp`)** (`s42 -1`, `s137 -1`, `s271 -2`; `22` cand-only vs `26` ref-only flips, `0` recurring gain / `0` recurring regression items `>= 2` seeds). `W55-1` had **half as many 512-cap hits** (`16` vs `32`), **`0`** cap hits on regression items, and shorter mean generation on all `3` seeds (`144.15–150.62` vs `159.95–161.38` tok); `25/26` regressions were `wrong_equation_or_value` (`1` small-factor). On `gsm8k_dev_short`, `W55-1` *outperformed* `W5-6` by **`+11` items (`+3.06 pp`, `+3.0556 pp`)** (`48/360` [`13.33%`] vs `37/360` [`10.28%`], `10` vs `16` cap hits).
+  - **`d=768` (`W5-4` vs `d14_lap0`):** `gsm8k_dev_long` `26/678` (`3.83%`) vs `39/678` (`5.75%`), **`Δ = -13` items (`-1.92 pp`, `-1.9174 pp`)** (`s42 -3`, `s137 -7`, `s271 -3`; `22` vs `35` flips, `4` recurring gains / `4` recurring regressions `>= 2` seeds, `20` vs `25` cap hits, `1` cap hit on regression items, `26/35` `wrong_equation_or_value`). Prompt-length terciles ruled out long-context failure (long-prompt tercile **`+0.44 pp`**, vs mid `-1.78 pp` and short `-4.44 pp`). On `gsm8k_dev_short`, `W5-4` trailed by `-4` items (`-1.11 pp`, `-1.1111 pp`; `43/360` [`11.94%`] vs `47/360` [`13.06%`]).
+- **Full-CoT `dev480_texts.jsonl` Calculator Audit:** On `math/arithmetic` (`450` item-seeds), `W55-1`'s `15.56%` vs `W5-6`'s `21.34%` (exact `96/450 = 21.33%`; `21.34%` is the audit JSON's mean of 2-dp per-seed percentages) reflected lower `ok|calc` (`22.71%` vs `31.29%`) and higher `nnf|calc` (`30.77%` vs `19.73%`), whereas on `math/gsm8k_easy` (`333` item-seeds) `W55-1` beat `W5-6` (`13.21%` vs `12.31%`, `ok|calc = 13.50%` vs `12.19%`, fewer cap hits `9` vs `13` and invalid calc exprs `2` vs `8`). This confirmed no AttnRes decoding defect and motivated both the `gsm8k_dev_long >= -1.0 pp` guard in Rules C/E and `ok/wc/nnf per calc` diagnostic tracking in Wave 6.
+
+### 4k.3 Wave 6.0 H100 Preflight (`d01_precheck_w6a_94fb360_h100.json` & `w60_dbs32_vram_check.json`)
+
+#### Table 4k.3a — Wave 6.0 Preflight Verification (`100% PASSED`, `1× NVIDIA H100 80GB HBM3`, `source_revision = 94fb360`, `PyTorch SDPA`)
+
+| Check / Arm (`Snapshot` · `Elapsed`) | Config / `wd_cli` (`eff_wd`) | Peak VRAM (`MiB` · `%` · Headroom) | Steady `tok/s` (`MFU` st `2..4`) | Loss / FLOPs / Parity Telemetry (`NaN`) | Verdict |
+|---|---|---:|---:|---|---|
+| **D01 `W6-A`** (`d01_precheck_w6a_94fb360_h100.json` · `32.03s`) | `d16×768` plain SwiGLU; `wd = 0.484721` (`0.28`) / `0.349199` (`0.201715`) | — | — | `138,412,632` matmul (`138,412,608` scaling, `364,905,082` numel), `981,470,736` FLOPs/tok, `3,498` st (`1,833,959,424` tok, `-0.0012%` vs `1.8e18`), `check_flops` `0.0%`/`-0.13%`/`0.0%`, `unrec = 0`, KV `[16,1,16,6,128]` parity `ok`, `strict_reload = 0.0`, `0` opt/grad errs | **PASSED** (`all_passed = true`) |
+| **`W6-0` `dbs=32`** (`w60_dbs32_vram_check.json` · `85.93s`) | `d14_lap0`; `wd = 0.316` (`0.28`) | `17.67 GiB` (`18,098.59` · `22.32%` · `61.50 GiB`) | `432,060` (`38.34%`) | `loss 10.4013 → 10.1866` (`0` NaN, `5/5` st, throwaway ckpt deleted) | **PASSED** (`rc = 0`) |
+| **`W6-A` `dbs=32`** (`w60_dbs32_vram_check.json` · `74.46s`) | `d16×768_plain`; `wd = 0.484721` (`0.28`) | `19.79 GiB` (`20,264.04` · `24.99%` · `59.39 GiB`) | `385,059` (`38.21%`) | `loss 10.4013 → 10.1872` (`0` NaN, `5/5` st, throwaway ckpt deleted) | **PASSED** (`rc = 0`) |
+| **`W6-C` `dbs=32`** (`w60_dbs32_vram_check.json` · `84.19s`) | `d16×640_AttnRes8`; `wd = 0.515009` (`0.28`) | `30.47 GiB` (`31,200.51` · `38.48%` · `48.71 GiB`) | `272,508.3` (`20.06%`) | `loss 10.3925 → 10.1852` (`0` NaN, `5/5` st, throwaway ckpt deleted) | **PASSED** (`rc = 0`) |
+| *`W6-B` `dbs=32` (prior ref `w6b_dbs32_vram_check.json` · `91.29s`)* | *`d16×768_AttnRes8`; `wd = 0.484807` (`0.28`)* | *`36.32 GiB` (`37,192.84` · `45.87%` · `42.86 GiB`)* | *`234,946.7` (`23.33%`)* | *`loss 10.4013 → 10.1705` (`0` NaN, `5/5` st, throwaway ckpt deleted)* | ***PASSED*** (`rc = 0`) |
+
+*(All `4` Wave 6 arms cleared `PT_MBS=32`, `bs=512` [`524,288` tok] on `1× H100 80GB HBM3` [`81,079.0 MiB`] with `>= 42.86 GiB` VRAM headroom, exact `effective_muon_wd_logged = 0.28`, and `0` NaNs; `w60_dbs32_vram_check.json` total elapsed `244.58s`.)*
+
+### 4k.4 Wave 6A `4×2` `s42` Factorial (`w6a_summary.json`, `1.80e18` PT) & Rules A / B / B2
+
+#### Table 4k.4a — Wave 6A Complete `8`-Endpoint `s42` Results (`w6a_summary.json`, `100% H100`, `94fb360`, `S_v3 (V3)`)
+
+| Arm · WD Regime (`wd_cli` → `eff_wd`) | `pt_val_bpb` | `dev480` | `arith` / `gsm8k` / `py_math` / `mbpp` | `non_mbpp3` (`dev_suite`) | `gsm8k_long` | `dev_loss` (`dl_gsm8k`) | Cum FLOPs (`% B`) | PT `tok/s` (`MFU` · VRAM `MiB`) |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| **`W6-0` · `0.28`** (`0.316` → `0.280000`) | `1.109143` | `25.98%` | `14.00` / `18.02` / `64.67` / `7.25` | `22.82%` (`18.58%`) | `4.87%` | `0.5974` (`0.7486`) | `1.9616e18` (`65.39%`) | `424.1k` (`37.64%` · `18,095.5`) |
+| **`W6-0` · `T_epoch`** (`0.20361` → `0.180414`) | `1.108689` | `24.06%` | `11.33` / `17.12` / `62.00` / `5.80` | `22.00%` (`16.50%`) | `2.65%` | `0.5982` (`0.7376`) | `1.9616e18` (`65.39%`) | **`428.6k`** (**`38.03%`** · `18,095.5`) |
+| **`W6-A` · `0.28`** (`0.484721` → `0.280000`) | `1.109891` | `23.54%` | `16.00` / `11.71` / `60.67` / `5.80` | `24.53%` (**`21.34%`**) | `6.19%` | `0.5980` (`0.7464`) | `1.9811e18` (`66.04%`) | `383.2k` (**`38.03%`** · `20,260.9`) |
+| **`W6-A` · `T_epoch`** (`0.349199` → `0.201715`) | `1.109612` | `24.90%` | `22.00` / `17.12` / `54.67` / `5.80` | `23.99%` (`20.93%`) | `5.75%` | `0.5981` (`0.7452`) | `1.9811e18` (`66.04%`) | `378.6k` (`37.57%` · `20,260.9`) |
+| **`W6-B` · `0.28`** (`0.484807` → `0.280000`) | `1.107840` | `27.04%` | `18.00` / `18.02` / `62.00` / `10.14` | `25.40%` (`20.52%`) | `7.52%` | `0.5815` (`0.7293`) | `1.9812e18` (`66.04%`) | `229.9k` (`22.84%` · `37,190.9`) |
+| **`W6-B` · `T_epoch`** (`0.349561` → `0.201889`) | `1.107553` | **`28.34%`** | **`30.00`** / `17.12` / `54.67` / **`11.59`** | `23.38%` (`19.00%`) | `5.75%` | **`0.5737`** (`0.7075`) | `1.9812e18` (`66.04%`) | `231.8k` (`23.02%` · `37,190.9`) |
+| **`W6-C` · `0.28`** (`0.515009` → `0.280000`) | `1.107194` | `27.59%` | `20.67` / `17.12` / **`65.33`** / `7.25` | **`25.46%`** (`20.56%`) | **`9.29%`** | `0.5885` (`0.7342`) | `1.9343e18` (`64.48%`) | `270.1k` (`19.88%` · `31,201.2`) |
+| **`W6-C` · `T_epoch`** (`0.275254` → `0.149650`) | **`1.107049`** | `25.63%` | `14.67` / **`20.72`** / `61.33` / `5.80` | `22.16%` (`16.62%`) | `5.31%` | `0.5744` (**`0.7072`**) | `1.9343e18` (`64.48%`) | `268.0k` (`19.73%` · `31,201.2`) |
+
+*(Exact rational `dev480` scores: `W6-0/0.28 = 33,167/127,650`, `W6-0/Te = 6,143/25,530`, `W6-A/0.28 = 24,043/102,120`, `W6-A/Te = 25,423/102,120`, `W6-B/0.28 = 13,807/51,060`, `W6-B/Te = 144,727/510,600`, `W6-C/0.28 = 140,879/510,600`, `W6-C/Te = 16,358/63,825`. Per-arm PT steps / tokens / PT FLOPs / SFT-only FLOPs: `W6-0` `3,911` / `2,050,490,368` / `1.7996e18` / `1.6197e17`; `W6-A` `3,498` / `1,833,959,424` / `1.8000e18` / `1.8113e17`; `W6-B` `3,495` / `1,832,386,560` / `1.7999e18` / `1.8128e17`; `W6-C` `4,715` / `2,472,017,920` / `1.7999e18` / `1.3438e17`. Across all `16/16` native `paired-eval` contrasts [`12` pairwise within-WD + `4` `T_epoch − 0.28`], exactly `1` reached `p < 0.05`: `W6-B > W6-0` at `T_epoch` [`+4.28 pp [+0.30, +8.32]`]; at `WD* = 0.28`, `W6-B − W6-0 = +1.06 pp [-3.06, +5.16]`, `W6-B − W6-A = +3.50 pp [-0.67, +7.65]`, `W6-C − W6-A = +4.05 pp [-0.09, +8.12]`, `W6-C − W6-B = +0.55 pp [-3.80, +4.90]`. `dev_suite` subset breakdown [`py_dev / long / short · mbpp_dev`]: `W6-0/0.28 = 52.75/4.87/10.83 · 5.88`, `W6-0/Te = 50.85/2.65/12.50 · 0.00`, `W6-A/0.28 = 52.40/6.19/15.00 · 11.76`, `W6-A/Te = 52.05/5.75/14.17 · 11.76`, `W6-B/0.28 = 54.50/7.52/14.17 · 5.88`, `W6-B/Te = 53.55/5.75/10.83 · 5.88`, `W6-C/0.28 = 53.75/9.29/13.33 · 5.88`, `W6-C/Te = 52.00/5.31/9.17 · 0.00`.)*
+
+- **Exact Pre-Registered Wave 6A Lock Verdicts (`w6a_summary.json["locks"]`):**
+  1. **Rule A (`T_epoch − 0.28`) — FAIL → `LOCK WD* = 0.28` (`passed_lock_t_epoch = false`):**
+     - **Clause (a) `Δbpb <= -0.0009`** (`>= 3/4` arms or `3/3` `d=768`): **FAIL** (`clause_a_all4_branch = false`, `clause_a_d768_branch = false`). While `4/4` arms (`3/3` `d=768`) improved marginally (`W6-0 -0.000454`, `W6-A -0.000279`, `W6-B -0.000286` [6-dp diff `-0.000287`], `W6-C -0.000146` [6-dp diff `-0.000145`]), both 4-arm mean (**`-0.000291`**) and `d=768` mean (**`-0.000340`**) fell far short of `-0.0009`.
+     - **Clause (b) 4-arm mean `Δdev_loss <= +0.010`:** **PASS** (**`-0.005233`**: `W6-0 +0.000870`, `W6-A +0.000022`, `W6-B -0.007772`, `W6-C -0.014053`).
+     - **Clause (c) 4-arm mean `Δnon_mbpp3 >= -1.25 pp`:** **FAIL** (**`-1.6686 pp`**: `W6-0 -0.8152`, `W6-A -0.5419`, `W6-B -2.0177`, `W6-C -3.2997`; `T_epoch` degraded `non_mbpp3` and `gsm8k_dev_long` on `4/4` arms).
+     - **Dose-Response Diagnostic:** **`gamma_lt_1_overshoot = true`**, full-precision ratio `Δbpb(W6-C) / mean_d768(Δbpb) = 0.428894` (`0.429`; 6-dp rounded components `-0.000146 / -0.000340`), confirming sub-linear (`γ < 1`) Muon WD decay scaling at longer horizons (`4,715` steps).
+  2. **Rule B (`W6-C` vs best-bpb `d=768` arm `W6-B` at `WD* = 0.28`) — FAIL → `PRUNE W6-C after Wave 6A` (`retain_w6c = false`):**
+     - `Δbpb <= -0.0012`: **FAIL** (**`-0.000645`** raw floats; 6-dp diff `-0.000646`); `Δdev_loss <= +0.010`: **PASS** (`+0.006990`); `Δnon_mbpp3 >= -1.0 pp`: **PASS** (`+0.0622 pp`).
+  3. **Rule B2 (2-WD Pooled `W6-B − W6-A` Early-Prune Guard; prune iff `> -0.0005`) — PASS → `RETAIN W6-B into Wave 6B` (`retain_w6b = true`, `prune_w6b = false`):**
+     - `Δbpb @ 0.28 = -0.002051`, `Δbpb @ T_epoch = -0.002058` (6-dp diff `-0.002059`), **pooled `Δbpb = -0.002055`** (`4.1×` stronger than the `-0.0005` prune cutoff). Surviving Wave 6B arms (LPT order): **`[W6-B, W6-0, W6-A]`** at locked **`WD* = 0.28`**.
+- **Wave 6A Audit & Disk Pruning (`w6a_summary.json["audit", "pruning"]`):** `8/8` `100% H100`, `8/8` `94fb360`, `0` resumed PT runs, **`16/16` native `paired-eval` `ok`**, **`0` `decision_bootstrap_discrepancies`**, **`0` `native_vs_bootstrap_discrepancies`**, **`0` `text_differs` / `outputs_texts_extracted_diffs`** across `3,840` items, `16/16` `sft_exposure` SHA-256 verified (`0` truncations / overflow skips / over-allowance). Post-audit pruning deleted **`10` `.pt` files** (`4` `T_epoch` PT + `4` `T_epoch` Stg2 SFT + `2` `W6-C @ 0.28` PT & Stg2 SFT), retaining `6` `s42` `.pt` files (`W6-0`, `W6-A`, `W6-B` at `0.28`) and reducing `$MAIN_ARM` **`108.64 → 100.31 GiB < 125 GiB`**.
+
+### 4k.5 Wave 6B 3-Seed Confirmation (`w6b_summary.json`, `{42, 137, 271}` at `WD* = 0.28`) & Rules C / D / E
+
+#### Table 4k.5a — Wave 6B 3-Seed Summary (`{42, 137, 271}`, `WD* = 0.28`, `w6b_summary.json`, `100% H100`, `94fb360`)
+
+| Rank | Arm (`Label`) | `pt_val_bpb` (`mean±std`) | `dev480` (`mean±std`) | `arith` / `gsm8k` / `py_math` / `mbpp` | `non_mbpp3` (`mean±std`) | `dev_suite` (`mean±std`) | `gsm8k_long` (`mean±std`) | `dev_loss` (`dl_gsm8k`) | 3-Seed `arith` `cb`/`nc`/`nnf`/`wc` · `syn` | PT `tok/s` (`MFU`) |
+|---:|---|---:|---:|---|---:|---:|---:|---:|---|---:|
+| **1** | **`W6-B`** (`d16×768+AttnRes8`) | **`1.1081 ± 0.0011`** (`1.108131`) | **`27.21% ± 1.13%`** | `18.00` / `16.52` / **`64.67`** / **`9.66`** | `24.39% ± 1.44%` | **`21.23% ± 0.63%`** | **`6.64% ± 1.53%`** | **`0.5882`** (**`0.7379`**) | **`3`** / `130` / `93` / `140` · **`22`** | `229.9k` (`22.84%`) |
+| **2** | **`W6-0`** (`d14_lap0`) | `1.1092 ± 0.0007` (`1.109152`) | `26.86% ± 0.93%` | `18.00` / **`18.62`** / `63.56` / `7.25` | **`24.73% ± 1.67%`** | `21.00% ± 2.10%` | `4.42% ± 0.44%` | `0.5992` (`0.7517`) | `11` / `141` / **`81`** / `124` · `30` | **`425.4k`** (**`37.75%`**) |
+| **3** | **`W6-A`** (`d16×768_plain`) | `1.1093 ± 0.0007` (`1.109274`) | `25.94% ± 2.08%` | **`24.22`** / `13.81` / `60.89` / `4.83` | `23.54% ± 1.64%` | `19.12% ± 1.94%` | `5.60% ± 2.27%` | `0.5995` (`0.7584`) | `6` / **`108`** / `131` / **`87`** · `28` | `379.1k` (`37.62%`) |
+
+*(Exact rational 3-seed `dev480` means: `W6-B = 208,411/765,900` [`27.2113%`], `W6-0 = 411,367/1,531,800` [`26.8551%`], `W6-A = 397,333/1,531,800` [`25.9390%`]. 3-seed `dev_suite` subset means [`py_dev / long / short · mbpp_dev`]: `W6-B = 53.75 / 6.64 / 12.78 · 11.76`, `W6-0 = 53.10 / 4.42 / 16.67 · 9.80`, `W6-A = 52.78 / 5.60 / 12.22 · 5.88`. 3-seed `dev_loss` / `dl_gsm8k` SDs: `W6-B = 0.0080 / 0.0078`, `W6-0 = 0.0028 / 0.0028`, `W6-A = 0.0042 / 0.0182`.)*
+
+#### Table 4k.5b — Wave 6B Full `9`-Endpoint Per-Seed Breakdown (`w6b_summary.json`, `WD* = 0.28`, `pt_resumed_from_step = -1` on `9/9`)
+
+| Arm · Seed | `pt_val_bpb` | `dev480` | `arith` / `gsm8k` / `py_math` / `mbpp` | `non_mbpp3` | `dev_suite` | `gsm8k_long` | `dev_loss` | `dl_gsm8k` | `cb`/`nc`/`wc`/`nnf`/`syn` | `calc%` | PT `tok/s` (`MFU`) |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---|---:|---:|
+| `W6-B` · `s42`\* | `1.107840` | `27.04%` | `18.00` / `18.02` / `62.00` / **`10.14`** | `25.40%` | `20.52%` | **`7.52%`** | **`0.5815`** | **`0.7293`** | `0`/`39`/`48`/`34`/`9` | `72.00%` | `229.9k` (`22.84%`) |
+| `W6-B` · `s137` | `1.109361` | **`28.41%`** | `25.33` / `13.51` / `64.67` / **`10.14`** | `22.74%` | `21.47%` | `4.87%` | `0.5970` | `0.7395` | `0`/`34`/`59`/`19`/`9` | `76.00%` | `230.4k` (`22.88%`) |
+| `W6-B` · `s271` | **`1.107192`** | `26.18%` | `10.67` / `18.02` / **`67.33`** / `8.70` | `25.03%` | `21.71%` | **`7.52%`** | `0.5861` | `0.7447` | `3`/`57`/`33`/`40`/`4` | `56.00%` | `229.5k` (`22.80%`) |
+| `W6-0` · `s42`\* | `1.109143` | `25.98%` | `14.00` / `18.02` / `64.67` / `7.25` | `22.82%` | `18.58%` | `4.87%` | `0.5974` | `0.7486` | `5`/`36`/`45`/`36`/`8` | `68.00%` | `424.1k` (`37.64%`) |
+| `W6-0` · `s137` | `1.109829` | `27.83%` | `20.00` / **`20.72`** / `63.33` / `7.25` | `25.48%` | `22.05%` | `3.98%` | `0.6024` | `0.7531` | `5`/`44`/`48`/`19`/`11` | `62.67%` | **`428.2k`** (`38.00%`) |
+| `W6-0` · `s271` | `1.108485` | `26.76%` | `20.00` / `17.12` / `62.67` / `7.25` | **`25.89%`** | **`22.36%`** | `4.42%` | `0.5977` | `0.7536` | `1`/`61`/`31`/`26`/`11` | `55.33%` | `423.8k` (`37.61%`) |
+| `W6-A` · `s42`\* | `1.109891` | `23.54%` | `16.00` / `11.71` / `60.67` / `5.80` | `24.53%` | `21.34%` | `6.19%` | `0.5980` | `0.7464` | `2`/`42`/`34`/`48`/`9` | `68.67%` | `383.2k` (**`38.03%`**) |
+| `W6-A` · `s137` | `1.109419` | `26.95%` | `26.00` / `16.22` / `62.67` / `2.90` | `21.64%` | `17.70%` | `3.10%` | `0.5963` | `0.7495` | `3`/`50`/`32`/`18`/`12` | `56.67%` | `379.0k` (`37.61%`) |
+| `W6-A` · `s271` | `1.108513` | `27.33%` | **`30.67`** / `13.51` / `59.33` / `5.80` | `24.44%` | `18.33%` | **`7.52%`** | `0.6043` | `0.7793` | `1`/`16`/`21`/`65`/`7` | **`88.67%`** | `375.1k` (`37.22%`) |
+
+*(\*`s42` endpoints reused directly from Wave 6A at `WD* = 0.28`. Peak PT VRAM [`PT_MBS=32`, identical across all `3` seeds per arm]: `W6-B = 37,190.85 MiB`, `W6-0 = 18,095.48 MiB`, `W6-A = 20,260.92 MiB`. Error column order is `cb/nc/wc/nnf/syn` [`arith_code_block` / `arith_no_calculator_call` / `arith_wrong_computation` / `arith_number_not_final` / `mbpp_syntax_error`].)*
+
+#### Table 4k.5c — Wave 6B 3-Seed Pooled Contrasts (`10,000` Draws, `seed 8128`, `0` Discrepancies) & Diagnostic Calculator Breakdown
+
+| Contrast / Arm | `Δbpb` | `Δdev_loss` | `Δnon_mbpp3` | `Δgsm8k_long` | `Δdev480` `[95% CI]` (`pp`) | `Code` / `Math` `Δ` `[95% CI]` (`pp`) | Pooled Calc Diagnostics (`calc%` → `ok / wc / nnf` per calc) |
+|---|---:|---:|---:|---:|---|---|---|
+| **`W6-B − W6-A`** | **`-0.001143`** | **`-0.011328`** | **`+0.85 pp`** (`+0.8516`) | **`+1.03 pp`** (`+1.0324`) | `+1.27` `[-1.24, +3.73]` | **`+4.30 [+0.78, +7.77]`**\* / `-1.76 [-5.31, +1.77]` | **`W6-B`**: `arith` `68.00%` (`306/450`) → `25.49 / 45.75 / 28.10%` (`nnf_all 30.39%`); `gsm8k` `97.30%` (`324/333`) → `16.98 / 65.74 / 16.36%` |
+| **`W6-B − W6-0`** | **`-0.001021`** | **`-0.010985`** | `-0.34 pp` (`-0.3422`) | **`+2.21 pp`** (`+2.2124`) | `+0.36` `[-2.22, +2.93]` | `+1.76 [-1.91, +5.50]` / `-1.05 [-4.63, +2.56]` | **`W6-0`**: `arith` `62.00%` (`279/450`) → `27.24 / 44.44 / 26.52%` (`nnf_all 29.03%`); `gsm8k` `99.40%` (`331/333`) → `18.73 / 64.35 / 15.11%` |
+| **`W6-A − W6-0`** | `+0.000122` | `+0.000343` | `-1.19 pp` (`-1.1937`) | `+1.18 pp` (`+1.1799`) | `-0.92` `[-3.42, +1.59]` | `-2.54 [-5.95, +0.78]` / `+0.71 [-2.99, +4.40]` | **`W6-A`**: `arith` `71.33%` (`321/450`) → `32.71 / 27.10 / 39.25%` (`nnf_all 40.81%`); `gsm8k` `97.00%` (`323/333`) → `13.93 / 66.87 / 17.34%` |
+
+*(\*`W6-B − W6-A` pooled `code` family gain **`+4.30 pp [+0.78, +7.77]`** is statistically significant at `p < 0.05` [`mbpp_easy +4.83 pp [+0.00, +9.66]`, `py_math +3.78 pp [-1.11, +8.67]`], while `W6-A` had a significant `math/arithmetic` edge over both `W6-B` [`+6.22 pp [+1.11, +11.33]`] and `W6-0` [`+6.22 pp [+1.33, +11.33]`] driven by seed `271` [`30.67%` vs `10.67%` for `W6-B`, where `W6-A` still suffered `nnf/calc = 48.12%`]. All `9/9` per-seed native `paired-eval` receipts passed with `status = "ok"` and `0` discrepancies; pooled 3-seed contrasts verified at `0` `decision_bootstrap_discrepancies`.)*
+
+- **Exact Pre-Registered Wave 6B Lock Verdicts (`w6b_summary.json["locks"]` — `7/7` Evaluated Clauses PASSED):**
+  1. **Rule C (`W6-B` vs `W6-A`, `4/4` clauses PASSED → `PROMOTE W6-B over W6-A`):**
+     - **Clause (a) `Δbpb <= -0.0010` AND `3/3` seeds `< 0`:** **PASS** (`-0.001143`; `s42 -0.002051`, `s137 -0.000058`, `s271 -0.001321` → `3/3` seeds improved).
+     - **Clause (b) `Δdev_loss <= -0.005`:** **PASS** (`-0.011328`; `Δdl_gsm8k = -0.020530`).
+     - **Clause (c) `Δnon_mbpp3 >= 0.0 pp`:** **PASS** (`+0.8516 pp`; `Δdev_suite = +2.1093 pp`).
+     - **Clause (d) `Δgsm8k_dev_long >= -1.0 pp`:** **PASS** (**`+1.0324 pp`** — at `1.80e18`, `AttnRes8` completely reversed the `1e18` long-CoT dip!).
+  2. **Rule D (`W6-B` vs `W6-0`, `3/3` clauses PASSED → `PROMOTE W6-B over W6-0`):**
+     - **Clause (a) `Δbpb <= +0.0005`:** **PASS** (**`-0.001021`**; `W6-B` beat `W6-0` on `3/3` seeds: `s42 -0.001303`, `s137 -0.000468`, `s271 -0.001292` [6-dp diff `-0.001293`]).
+     - **Clause (b) `Δdev_loss <= +0.008`:** **PASS** (**`-0.010985`**; `Δdl_gsm8k = -0.013893`).
+     - **Clause (c) `Δnon_mbpp3 >= -0.75 pp`:** **PASS** (`-0.3422 pp`; diagnostic bonuses: `Δdev480 = +0.3561 pp`, `Δdev_suite = +0.2336 pp`, `Δgsm8k_dev_long = +2.2124 pp`).
+  3. **Rule E (`W6-C` vs `d=768` winner) — `SKIPPED` (`status = "skipped_w6c_pruned_by_rule_b"`):** `W6-C` was pruned at Wave 6A by Rule B → **`wave6_winner = W6-B`**.
+- **Wave 6B Audit, Provenance & Disk Pruning (`w6b_summary.json["audit", "pruning"]`):**
+  - `9/9` `100% NVIDIA H100 80GB HBM3` (`all_100pct_h100 = true`), `PyTorch SDPA (USE_FA3 = False)`, `9/9` exact `source_revision = 94fb360ba0879ea04531cdffd7e0f84f34d47d89`, `9/9` unique PT + `9/9` unique SFT `metadata_sha256` lineages, `0` resumed PT runs, **`9/9` per-seed native `paired-eval` `ok`**, **`0` `decision_bootstrap_discrepancies`**, **`0` `native_vs_bootstrap_discrepancies`**, **`0` `text_differs` / `outputs_texts_extracted_diffs`** across **`4,320` items** (`9 × 480`), **`18/18` `sft_exposure` SHA-256 verified** (`0` truncations), and **`0` `over_allowance` / `sampled_overflow_skips`**.
+  - Post-verification pruning deleted **`12` `.pt` files** (`s137`/`s271` PT + Stg2 SFT across `W6-0`, `W6-A`, `W6-B`), retaining `6` `s42` `.pt` files (`W6-0`, `W6-A`, `W6-B` at `WD* = 0.28`) and reducing `$MAIN_ARM` from **`111.20 → 100.35 GiB < 125 GiB`** (`disk_under_125gib = true`, `disk_under_150gib = true`).
+
+### 4k.6 Formal Stage A Closure & Architecture Lock
+
+- **Stage A Architecture Arena Status:** **100% COMPLETE & CLOSED** (sealed 158-item audit panel and `data/val` remain `100%` untouched; `$MAIN_ARM = 100.35 GiB < 125 GiB`).
+- **Locked Architecture Winner `A* = W6-B` (`d16×768 + SwiGLU + Block AttnRes8`):**
+  - **CLI Flags & Revision:** `--depth=16 --aspect-ratio=48 --head-dim=128 --mlp-type=swiglu --attn-res-blocks=8 --window-pattern=L` at pinned **`source_revision = 94fb360ba0879ea04531cdffd7e0f84f34d47d89`** (`n_layer = 16`, `n_embd = 768`, `n_head = n_kv_head = 6`, `head_dim = 128`, `138,437,208` stored / `138,437,184` scaling / `138,547,800` active matmul params, `364,929,658` total params, `982,281,744` FLOPs/tok, `36.32 GiB` peak H100 VRAM at `PT_MBS=32`, `100%` RL-safe).
+  - **Why `W6-B` Wins Decisively at `1.80e18`:** `W6-B` ranked **`#1` on `pt_val_bpb` (`1.1081 ± 0.0011`), `#1` on `dev480` (`27.21% ± 1.13%`), `#1` on `dev_suite` (`21.23% ± 0.63%`, lowest variance across arms), `#1` on `gsm8k_dev_long` (`6.64% ± 1.53%`), `#1` on `dev_loss` (`0.5882`) & `dl_gsm8k` (`0.7379`), `#1` on `code/python_math` (`64.67%`) & `code/mbpp_easy` (`9.66%`), and lowest `arith_code_block` (`3`) & `mbpp_syntax_error` (`22`)** — passing all `7/7` evaluated Rule C + Rule D promotion clauses cleanly.
+- **Locked Neutral Muon WD Regime `WD* = 0.28`:** Constant effective initial Muon weight decay `0.280000` (`wd_cli = 0.484807` for `W6-B`).
+- **Next Stage:** Cleared to enter **Stage B.1 (RegMix)** on locked `(A* = W6-B, WD* = 0.28, 94fb360)`.
+
+---
+
 ## 5. Running Code & Infrastructure Fixes Log
 
 ### 5.1 Repository Commits (`df75439`..`907e48e`, all `2026-12-08`)
@@ -1233,3 +1367,6 @@ Stage A Round 5.5 (Wave 5.5) first cleared **`4` Step 0 H100 pre-flight checks**
 - **Stage A R5.5 Wave 5.5 Step 0 Pre-Flight, 3-Seed `AttnRes` / `C1+SwiGLU` Gate, & Disk Hygiene (`stageA_r55` @ `94fb360`):**
   - Cleared `4/4` Step 0 H100 pre-flight checks (`d01_precheck_w55_w6_h100.json` `2/2` `W55-1`/`W6-B`; `w6b_dbs32_vram_check.json` `36.32 GiB` peak / `42.86 GiB` headroom after fixing log-regex parse bug on saved log; `w54_terminal_attnres_probe.json` `0/28` collapsed at step 2220; `w54_rl_smoke_5step.json` `6` steps `rc = 0`, `28/28` AttnRes queries routed to Muon, `0` NaN/Inf).
   - Executed and audited the `9`-endpoint 3-seed Wave 5.5 gate (`w55_summary.json`: `9/9` H100, `9/9` `94fb360`, `9/9` per-seed native `paired-eval` `ok` + `15` pooled 3-seed `decision._bootstrap` contrasts at `0` discrepancies, `0` `text_differs`/`outputs_texts_extracted_diffs` across `4,320` items, `18/18` `sft_exposure` SHA-256 verified, `0` overflow skips/truncations; `d=768` gate FAIL → retain `d14_lap0`, `16×640` gate PASS → promote `W55-1`), and pruned `16` `.pt` files (`107.34 → 94.83 GiB < 110 GiB`, retaining `6` `s42` `.pt` weights for `W5-4`/`W5-6`/`W55-1`).
+- **Stage A R6 Wave 6 Governance, Preflight, `4×2` WD Factorial, 3-Seed Confirmation, & Stage A Closure (`stageA_r6` @ `94fb360`):**
+  - Completed the full 7-step inter-round governance review (`776c418e` → `ff8e40bb` → `7c8f6f2b` → `c8a6e15f` [janitor `kill 0` fix + GPU cap] → `eb2e635f` [scoping `<= 4` GPU cap to `cs433-main-*` + `1.7–2.1×` 0-ULP speedups] → `396109b4` [RCP MT19937/paired-eval check + `5` edge-case fixes] → `508a27ba` `GO` with `6/6` SHA-256 parity), zero-GPU `gsm8k_dev_long` forensic audit (`gsm8k_dev_long_attnres_audit.json`), and Wave 6.0 H100 preflight (`d01_precheck_w6a_94fb360_h100.json`, `w60_dbs32_vram_check.json` `3/3` + prior `W6-B` `PT_MBS=32` `PASSED`).
+  - Executed and audited Wave 6A (`w6a_summary.json`: `8/8` H100, `16/16` native `paired-eval` `ok`, `0` discrepancies, Rule A → `LOCK WD* = 0.28` + `gamma_lt_1_overshoot = true` [`0.429`], Rule B → prune `W6-C`, Rule B2 → retain `W6-B` [`-0.002055`], pruned `10` `.pt` → `100.31 GiB`) and Wave 6B (`w6b_summary.json`: `9/9` H100, `9/9` native `paired-eval` `ok`, `0` discrepancies across `4,320` items, `7/7` Rule C + Rule D clauses PASSED, pruned `12` `.pt` → `100.35 GiB < 125 GiB`), closing Stage A with locked **`A* = W6-B` (`d16×768+SwiGLU+Block AttnRes8`, `94fb360`)** and **`WD* = 0.28`**.
