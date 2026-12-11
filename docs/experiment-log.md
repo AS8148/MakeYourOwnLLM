@@ -1325,6 +1325,80 @@ A read-only CPU forensic audit (`gpu_used = false`, `read_only_cpu_diagnostic = 
 
 ---
 
+## 4l. Phase 8: Stage B.1 — RegMix Pretraining Mixture Search & `1.80e18` 3-Seed Confirmation (Commit `07609dc`)
+
+Stage B.1 executed the pre-registered RegMix pretraining mixture search and full-scale 3-seed confirmation on the locked Stage A winner **`A* = W6-B`** (`d16×768 + SwiGLU + Block AttnRes8`, `982,281,744` FLOPs/tok, **`WD* = 0.28`**, `wd_cli = 0.484807`, `--lossless-packing`, `bs = 512` [`524,288` tok], `PT_MBS = 32`, `SFT_MBS = 32`, locked **`S_v3 (V3)`** evaluator [`320` Stg1 + `32` Stg2 steps]). All **`26` Stage B.1 GPU runs** (`20` `6.0e17` probes + `6` `1.80e18` confirmations) ran **`100%` on `1× NVIDIA H100 80GB HBM3`**, **`PyTorch SDPA` (`USE_FA3 = False`)**, pinned to **`source_revision = 07609dc5d7dd1529510664d807f81543027e3eba`** (`0` repo code diffs vs the reused Wave 6B `W6-B` anchor at **`94fb360ba0879ea04531cdffd7e0f84f34d47d89`**, whose sole diff is `docs/experiment-log.md`), with **`0` `data/val` violations** (`dev_holdout` + `dev_suite` only; `dev480` and sealed `audit158` untouched), **`0` truncations**, **`0` run failures**, **`audit.all_passed = true`** across both fit (`all_eff_wd_verified = true`, `all_sft_v3_lineage_verified = true`) and confirm summaries, and **`$MAIN_ARM = 101G / 150G`** after `--prune-after-verify`. Both promoted dual-rep candidates (`w*` and `w*_1.0x`) failed the pre-registered `1.80e18` `dev_loss` confirmation gate, formally locking **`RETAIN anchor w_0` (`adopted_new_mixture = false`, `locked_pt_mixture.json`)** — while revealing a decisive generative advantage for high-math **`w*_1.0x`** (`3/3` seeds on `dev_suite`, **`+1.01 pp`** mean) that directly motivates Stage B.2 late-PT math annealing and full-scale SFT tuning.
+
+### 4l.1 7-Step Inter-Round Governance Trail (Wave 6 → Stage B.1, §8.2)
+
+Before launching any Stage B.1 GPU pod, all `7` independent inter-round governance steps were executed sequentially by fresh agents under the `<= 4` concurrent `cs433-main-*` GPU cap and `0` repo edits:
+
+- **Steps 1–2 (Analyst & Challenger):** Framed the `16`-point / `20`-run D-optimal RegMix simplex design (`M00`..`M15`, `logdet = 31.1912`, `cond = 204.66`; `M00` anchor `w_0` × `3` seeds + `M01` interior pin × `3` seeds + `M02`..`M15` × `s42`), pre-registered the `6`-step fit triage cascade (`Path_1` → `Path_2a` → `Path_2b` → `Path_3a` → `Path_3b` → `fallback_lock_w0`), added `dev_loss_stg1_no_mbpp` (`Path_2b`) to isolate PT mixture signal from Stage-2 `S_v3 (V3)` overfitting, and pre-registered the dual-rep confirmation trigger (`w_FMv > 0.1369` [`> 1.0×` full-PT wrap] and `L1 > 0.04`) plus `opt2_rescue` and `dual_rep_tiebreak` rules.
+- **Steps 3–6 (Implementer, Auditor, Optimizer, Bug Hunter):** Authored, audited, optimized, and hardened the `4` staged Stage B.1 cluster artifacts (`cs433-main-stageB1-regmix-{manifest.json,worker.sh,orchestrate.py,aggregate.py}`), enforcing `100% H100` pinning, `USE_FA3 = False`, exact `eff_wd = 0.28` verification, zero-leakage eval isolation, wave-level checkpoint pruning (`probe_4pod_peak = 119.49 GiB`, `confirm_3pod_peak = 114.71 GiB`), and `--prune-after-verify` disk control.
+- **Step 7 (Pre-Launch Reviewer):** Issued formal **`GO`** sign-off after verifying **`4/4` SHA-256 parity** across all `4` staged Stage B.1 job scripts (`manifest.json`, `worker.sh`, `orchestrate.py`, `aggregate.py`).
+
+### 4l.2 Phase 1: `6.0e17` 20-Probe RegMix Slate & `--phase fit` (`stageB1_runs_w6b_6e17.json`, `stageB1_fit_summary.json`)
+
+All **`20/20` probe runs** (`1,165` PT steps = `610,795,520` tok = `5.9997e17` PT FLOPs each, `5` waves × `4` H100s) completed with `0` failures, `0` truncations, `0` `data/val` violations, and `all_probe_pt_pruned = true`. At `6.0e17`, anchor `M00` (`w_0`, 3-seed mean) scored `fw_bpb = 1.1843`, `dev_loss = 0.5605`, `dev_loss_no_mbpp = 0.5100`, `dev_loss_stg1_no_mbpp = 0.3637`, `dl_gsm8k = 0.694665`, `dev_suite = 15.79%`; paired interior pin `M01` (`0.24 FW / 0.40 FMc / 0.12 FMv / 0.24 CP`, 3-seed mean) scored `fw_bpb = 1.2043`, `dev_loss = 0.5595`, `dev_loss_no_mbpp = 0.5089`, `dev_loss_stg1_no_mbpp = 0.3599`, `dl_gsm8k = 0.694735` (`Δgsm8k = -0.00007`), `dev_suite = 18.48%` (`+2.70 pp`); single-seed high-math extremes `M10` (`22/48/14/16`, `FM_total = 0.62`) and `M13` (`20/44/20/16`, `FM_total = 0.64`) reached `dev_suite = 21.10%` and `dev_loss_no_mbpp = 0.5015` / `dl_gsm8k = 0.6825`, while high-prose `M04` (`44/20/20/16`, `FM_total = 0.40`) reached `fw_bpb = 1.1564` and `dev_loss_stg1_no_mbpp = 0.3550`.
+
+#### Table 4l.2a — `--phase fit` Surrogate & Fallback Triage Verdicts (`stageB1_fit_summary.json`, `model_b_8p`, `λ = 1.0`, `2,000` Bootstrap Draws)
+
+| Triage Path (`Target Metric`) | `LOO R²` (`>= 0.50`) | `LOO ρ` (`>= 0.65`) | `P_boot` (`>= 0.80`) | `pred_gain` (`pred_gsm8k_gain`) | `fw24` Optimum (`FW / FMc / FMv / CP` · `FM_tot`) | Gate Verdict (`Reason`) |
+|---|---:|---:|---:|---:|---|---|
+| **`Path_1_dev_loss`** (`dev_loss`) | `0.2890` (FAIL) | `0.6235` (FAIL) | `0.989` (PASS) | `+0.00769` (`+0.00776`) | `0.24 / 0.16 / 0.20 / 0.40` (`0.36`) | **FAIL (`3/5`)** — Stage-2 `S_v3 (V3)` overfit masks PT mixture signal |
+| **`Path_2a_dev_loss_no_mbpp`** (`dev_loss_no_mbpp`) | `-0.1121` (FAIL) | `0.3941` (FAIL) | `0.997` (PASS) | `+0.00608` (`+0.00978`) | `0.24 / 0.40 / 0.20 / 0.16` (`0.60`) | **FAIL (`3/5`)** — Stage-2 `S_v3 (V3)` overfit persists without `mbpp` |
+| **`Path_2b_dev_loss_stg1_no_mbpp`** (`dev_loss_stg1_no_mbpp`) | **`0.9086` (PASS)** | **`0.9412` (PASS)** | **`1.000` (PASS)** | **`+0.00831`** (**`+0.00902`**) | **`0.44 / 0.20 / 0.20 / 0.16`** (`0.40`) | **PASS (`5/5` — SELECTED)** — Clean Stage-1 PT signal (`uncon` override `false`) |
+| *`Path_3a_M01_paired` (fallback)* | — | — | — | `Δno_mbpp = +0.00106` (`-0.00007`) | `0.24 / 0.40 / 0.12 / 0.24` (`0.52`) | *FAIL (`2/3` wins, `< 0.006` req, `Δgsm8k <= 0`)* |
+| *`Path_3b_feasible_M_best` (fallback)* | — | — | — | `best +0.00649` (`+0.00862`) | `M12`: `0.34 / 0.16 / 0.20 / 0.30` (`0.36`) | *FAIL (`0` feasible `s42` probes `>= req 0.01451 = 5·σ_seed`; `σ_seed = 0.00290`, `df = 4`)* |
+
+*(Diagnostic `dl_gsm8k` surrogate also confirmed Stage-2 noise: `LOO R² = -0.2147`, `LOO ρ = 0.2912`. Under `Path_2b`, the unconstrained `FW >= 0.20` optimum `0.20 / 0.44 / 0.20 / 0.16` [`FM_total = 0.64`, `pred_gain = +0.00841`] did **not** trigger `unconstrained_fw_override` [`no_mbpp_gain_vs_fw24 = +0.00289 < 0.005`], keeping `max_prose_regression_for_confirm = 0.035` and `arith_calc_risk_flag = false`.)*
+
+- **Promoted Dual-Rep Candidates (`confirm_dual_rep = true`, `L1(w*, w*_1.0x) = 0.53 > 0.04`):** Because `w*` wrapped `final_finemath_checked` (`FMv`) above `1.0×` at full PT (`pt_tokens_full = 2,727,870,464` vs `373,502,996` BPE supply), both candidates were promoted to `1.80e18` 3-seed confirmation:
+  1. **`w*` (`0.44 FW / 0.20 FMc / 0.20 FMv / 0.16 CP`, `FM_total = 0.40`):** Full-PT repetition factors `FW 0.1166×`, `FMc 0.4081×`, **`FMv 1.4607×` (`1.46×` wrap)**, `CP 0.2490×`.
+  2. **`w*_1.0x` (`0.24 FW / 0.465 FMc / 0.135 FMv / 0.16 CP`, `FM_total = 0.60`):** **`1.0×` zero-wrap** across all `4` pools at full PT (`FW 0.0636×`, `FMc 0.9489×`, `FMv 0.9860×`, `CP 0.2490×`).
+
+### 4l.3 Phase 2: `1.80e18` 3-Seed Confirmation vs Wave 6B `W6-B w_0` Anchor (`stageB1_confirm_summary.json`, `stageB1_confirm_breakdown.json`)
+
+All **`6/6` new confirmation runs** (`{w*, w*_1.0x} × {42, 137, 271}`, `3,495` PT steps = `1,832,386,560` tok = `1.7999e18` PT FLOPs each) were evaluated against the exact matched-control Wave 6B **`W6-B w_0`** 3-seed anchor (`94fb360`, `0` code diffs, `data_val_violations = 0`, `total_truncations = 0`, `audit.all_passed = true`). Sign convention below matches `stageB1_confirm_summary.json`: **`Δdev_loss = anchor − cand > 0` denotes improvement** (lower candidate loss), while **`Δfw_bpb`** and **`Δdev_suite`** are **`cand − anchor`**.
+
+#### Table 4l.3a — Full `1.80e18` 3-Seed Confirmation Breakdown (`s42 / s137 / s271` + Mean ± SD, `100% H100`, `S_v3 (V3)`)
+
+| Mixture (`FW / FMc / FMv / CP` · `FM_tot`) | Seed | `fw_bpb` | `dev_loss` (`dl2`) | `dev_loss_no_mbpp` | `dl1` (`Stg1`) | `dev_suite` | `mbpp` (`/17`) | `pyMath` (`/2000`) | `gsm8k_long` (`/226`) | `gsm8k_short` (`/120`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`w_0` (`W6-B` anchor)** | `s42` | `1.107840` | `0.581506` | `0.533564` | — | `20.52%` | `5.88%` (`1`) | `54.50%` (`1090`) | `7.52%` (`17`) | `14.17%` (`17`) |
+| `0.32 / 0.285 / 0.075 / 0.32` | `s137` | `1.109361` | `0.597021` | `0.539692` | — | `21.47%` | `17.65%` (`3`) | `53.35%` (`1067`) | `4.87%` (`11`) | `10.00%` (`12`) |
+| (`FM_total = 0.36`, zero-wrap) | `s271` | `1.107192` | `0.586054` | `0.539794` | — | `21.71%` | `11.76%` (`2`) | `53.40%` (`1068`) | `7.52%` (`17`) | `14.17%` (`17`) |
+| **`w_0` 3-Seed Mean ± SD** | **Mean** | `1.1081 ± 0.0011` | **`0.5882 ± 0.0080`** | **`0.5377 ± 0.0036`** | — | `21.23% ± 0.63%` | **`11.76% ± 5.88%`** | `53.75% ± 0.65%` | **`6.64% ± 1.53%`** | `12.78% ± 2.41%` |
+| **`w*` (`Path_2b` `fw24` opt)** | `s42` | `1.082532` | `0.593562` | `0.542047` | `0.397356` | `21.14%` | `11.76%` (`2`) | `53.75%` (`1075`) | `4.87%` (`11`) | `14.17%` (`17`) |
+| `0.44 / 0.20 / 0.20 / 0.16` | `s137` | `1.087010` | `0.592028` | `0.540183` | `0.400980` | `20.33%` | `5.88%` (`1`) | `55.45%` (`1109`) | `6.64%` (`15`) | `13.33%` (`16`) |
+| (`FM_total = 0.40`, `1.46×` FMv) | `s271` | `1.085266` | `0.587299` | `0.537427` | `0.401533` | `20.05%` | `11.76%` (`2`) | `54.40%` (`1088`) | `4.87%` (`11`) | `9.17%` (`11`) |
+| **`w*` 3-Seed Mean ± SD** | **Mean** | **`1.0849 ± 0.0023`** | `0.5910 ± 0.0033` | `0.5399 ± 0.0023` | `0.4000 ± 0.0023` | `20.50% ± 0.57%` | `9.80% ± 3.40%` | `54.53% ± 0.86%` | `5.46% ± 1.02%` | `12.22% ± 2.68%` |
+| **`w*_1.0x` (zero-wrap opt)** | `s42` | `1.124302` | `0.588118` | `0.537384` | `0.395569` | `21.39%` | `11.76%` (`2`) | `55.55%` (`1111`) | `5.75%` (`13`) | `12.50%` (`15`) |
+| `0.24 / 0.465 / 0.135 / 0.16` | `s137` | `1.127541` | `0.597364` | `0.542419` | `0.402593` | `22.91%` | `11.76%` (`2`) | `56.25%` (`1125`) | `5.31%` (`12`) | `18.33%` (`22`) |
+| (`FM_total = 0.60`, `1.0×` cap) | `s271` | `1.127851` | `0.587235` | `0.536187` | `0.395790` | `22.41%` | `11.76%` (`2`) | `55.40%` (`1108`) | `6.64%` (`15`) | `15.83%` (`19`) |
+| **`w*_1.0x` 3-Seed Mean ± SD** | **Mean** | `1.1266 ± 0.0020` | `0.5909 ± 0.0056` | `0.5387 ± 0.0033` | **`0.3980 ± 0.0040`** | **`22.24% ± 0.78%`** | **`11.76% ± 0.00%`** | **`55.73% ± 0.45%`** | `5.90% ± 0.68%` | **`15.56% ± 2.93%`** |
+
+*(Exact rational 3-seed `dev_suite` means: `w_0 = 1,174,679/5,532,480` [`21.2324%`], `w* = 3,544,967/17,289,000` [`20.5042%`], `w*_1.0x = 480,598/2,161,125` [`22.2383%`]. Exact 6-dp `fw_bpb` / `dev_loss` / `dev_loss_no_mbpp` means: `w_0 = 1.108131 / 0.588194 / 0.537683`, `w* = 1.084936 / 0.590963 / 0.539886`, `w*_1.0x = 1.126565 / 0.590906 / 0.538663`. Reused Wave 6B `w_0` runs did not log Stage-1 `dl1`.)*
+
+#### Table 4l.3b — Pre-Registered `1.80e18` Confirmation Gate Verdicts (`stageB1_confirm_summary.json`)
+
+| Candidate | Primary `Δdev_loss` (`req` · `SE` · Wins) | `no_mbpp` `Δdev_loss` (`req` · `SE` · Wins) | `Δfw_bpb` (`<= +0.035`) | `Δdev_suite` (`>= -0.50 pp`) | `opt2_rescue` (`mbpp_reg <= 0.05`) | Official Verdict |
+|---|---:|---:|---:|---:|---|---|
+| **`w*`** | `-0.00277` (`0.00996` · `0.00498` · `1/3` FAIL) | `-0.00220` (`0.00649` · `0.00325` · `1/3` FAIL) | `-0.0232` (**PASS**) | `-0.73 pp` (FAIL) | FAIL (`+0.00674` bpb PASS, `1/3` FAIL) | **FAIL (`pass_mode = "failed"`)** |
+| **`w*_1.0x`** | `-0.00271` (`0.00500` · `0.00197` · `0/3` FAIL) | `-0.00098` (`0.00500` · `0.00232` · `1/3` FAIL) | `+0.0184` (**PASS**) | **`+1.01 pp` (PASS, `3/3`)** | FAIL (`+0.01483` bpb PASS, `0/3` FAIL) | **FAIL (`pass_mode = "failed"`)** |
+
+*(Per-seed `Δdev_loss` [`anchor − cand`]: `w* = -0.01206 / +0.00499 / -0.00125`, `w*_1.0x = -0.00661 / -0.00034 / -0.00118`. Per-seed `Δdev_loss_no_mbpp`: `w* = -0.00848 / -0.00049 / +0.00237`, `w*_1.0x = -0.00382 / -0.00273 / +0.00361`. `dual_rep_tiebreak` [`w*` over `w*_1.0x`]: `mean_dev_loss_gain = -0.00006` [`-0.000058`], `1/3` wins, `wstar_beats_1p0x_rule = false`. Post-verify pruning deleted `4` `s42` confirm `.pt` files [`w*` & `w*_1.0x` PT `model_003495.pt` + Stg2 `model_000032.pt`], keeping `$MAIN_ARM = 101G / 150G`.)*
+
+### 4l.4 Official Pre-Registered Decision & Critical Stage B.2 Empirical Insight
+
+- **Official Pre-Registered Decision (`locked_pt_mixture.json`):** **`RETAIN anchor w_0`** (`0.32 FW / 0.285 FMc / 0.075 FMv / 0.32 CP`, `FM_total = 0.36`, **`adopted_new_mixture = false`**, `locked_candidate = "w_0"`), because both `w*` (`Δdev_loss = -0.00277`, `Δdev_suite = -0.73 pp`) and `w*_1.0x` (`Δdev_loss = -0.00271`, `0/3` wins; `Δdev_loss_no_mbpp = -0.00098`, `1/3` wins) failed the pre-registered `dev_loss` confirmation gate (`>= max(0.005, 2·SE_paired)` and `3/3` wins).
+- **Critical Stage B.2 Empirical Insight — High-Math `w*_1.0x` Dominates Generative `dev_suite` (`3/3` Seeds):**
+  - Despite trailing slightly on teacher-forced Stage-2 `dev_loss` (`0.5909` vs `0.5882`), **`w*_1.0x` (`60%` math [`46.5% FMc + 13.5% FMv`], `16%` CP, `24%` FW) beat `w_0` on `3/3` paired seeds on generative `dev_suite`** (**`22.24%`** vs `21.23%`, **`+1.01 pp`** [`+1.0059 pp`] mean; per-seed `+0.87 / +1.45 / +0.70 pp`): **`pyMath +1.98 pp`** (`+1.9833 pp`, **`3/3` wins**: `55.73%` vs `53.75%`), **`gsm8k_short +2.78 pp`** (`+2.7778 pp`, `2/3` wins: `15.56%` vs `12.78%`), **`mbpp 11.76%` exact tie** (`0.00 pp`, `2/17` on all `3/3` seeds despite halving CP from `32% → 16%`), and `gsm8k_long -0.74 pp` (`-0.7375 pp`: `5.90%` vs `6.64%`).
+  - Conversely, **`w_0`** retained the best teacher-forced `dev_loss` (`0.5882`), `dev_loss_no_mbpp` (`0.5377`), and `gsm8k_long` (`6.64%`), while **`w*`** (`44%` FW, `1.46×` FMv wrap) improved prose `fw_bpb` (`-0.0232`) while losing on both `dev_loss` (`-0.00277`) and `dev_suite` (`-0.73 pp`).
+  - **Direct Consequence for Stage B.2:** This clean decoupling between Stage-2 `dev_loss` (corrupted by probe `S_v3 (V3)` Stage-2 overfitting, already exposed in Phase 1 `Path_1`/`Path_2a`) and generative reasoning accuracy directly motivates **(1) Stage B.2 two-stage PT + math-heavy late-PT annealing (mid-training)** — starting from broad `w_0` representations and annealing into a `w*_1.0x`-style math-heavy mix — and **(2) full-scale SFT tuning** replacing the overfit `S_v3 (V3)` probe evaluator.
+
+---
+
 ## 5. Running Code & Infrastructure Fixes Log
 
 ### 5.1 Repository Commits (`df75439`..`907e48e`, all `2026-12-08`)
@@ -1370,3 +1444,6 @@ A read-only CPU forensic audit (`gpu_used = false`, `read_only_cpu_diagnostic = 
 - **Stage A R6 Wave 6 Governance, Preflight, `4×2` WD Factorial, 3-Seed Confirmation, & Stage A Closure (`stageA_r6` @ `94fb360`):**
   - Completed the full 7-step inter-round governance review (`776c418e` → `ff8e40bb` → `7c8f6f2b` → `c8a6e15f` [janitor `kill 0` fix + GPU cap] → `eb2e635f` [scoping `<= 4` GPU cap to `cs433-main-*` + `1.7–2.1×` 0-ULP speedups] → `396109b4` [RCP MT19937/paired-eval check + `5` edge-case fixes] → `508a27ba` `GO` with `6/6` SHA-256 parity), zero-GPU `gsm8k_dev_long` forensic audit (`gsm8k_dev_long_attnres_audit.json`), and Wave 6.0 H100 preflight (`d01_precheck_w6a_94fb360_h100.json`, `w60_dbs32_vram_check.json` `3/3` + prior `W6-B` `PT_MBS=32` `PASSED`).
   - Executed and audited Wave 6A (`w6a_summary.json`: `8/8` H100, `16/16` native `paired-eval` `ok`, `0` discrepancies, Rule A → `LOCK WD* = 0.28` + `gamma_lt_1_overshoot = true` [`0.429`], Rule B → prune `W6-C`, Rule B2 → retain `W6-B` [`-0.002055`], pruned `10` `.pt` → `100.31 GiB`) and Wave 6B (`w6b_summary.json`: `9/9` H100, `9/9` native `paired-eval` `ok`, `0` discrepancies across `4,320` items, `7/7` Rule C + Rule D clauses PASSED, pruned `12` `.pt` → `100.35 GiB < 125 GiB`), closing Stage A with locked **`A* = W6-B` (`d16×768+SwiGLU+Block AttnRes8`, `94fb360`)** and **`WD* = 0.28`**.
+- **Stage B.1 RegMix Search & `1.80e18` 3-Seed Confirmation (`stageB1_regmix` @ `07609dc`, anchor `W6-B` @ `94fb360`):**
+  - Completed the full 7-step inter-round governance review (§8.2, Steps 1–7 fresh agents, Step 7 `GO` with `4/4` SHA-256 parity across `cs433-main-stageB1-regmix-{manifest.json,worker.sh,orchestrate.py,aggregate.py}`, `0` repo edits, `<= 4` GPU cap) and executed all `20/20` `6.0e17` RegMix probes + `6/6` `1.80e18` dual-rep confirmation runs (`100% H100`, `USE_FA3 = False`, `eff_wd = 0.28`, `0` `data/val` violations, `0` truncations, `0` failures).
+  - Audited `--phase fit` (`stageB1_fit_summary.json`: `Path_2b_dev_loss_stg1_no_mbpp` passed `5/5` gates [`LOO R² = 0.9086`, `ρ = 0.9412`, `P_boot = 1.000`], promoting `w*` and `w*_1.0x`) and `--phase confirm` (`stageB1_confirm_summary.json`: both candidates failed `dev_loss` confirm → `RETAIN anchor w_0` [`adopted_new_mixture = false`, `locked_pt_mixture.json`], while `w*_1.0x` won `3/3` seeds on generative `dev_suite` [`+1.01 pp`]; `--prune-after-verify` kept `$MAIN_ARM = 101G / 150G`).
