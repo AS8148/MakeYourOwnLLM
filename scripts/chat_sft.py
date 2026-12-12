@@ -15,6 +15,7 @@ decoding, and with --save-every you keep intermediate checkpoints for checkpoint
 The training FLOPs are added to the compute ledger inherited from the parent checkpoint.
 """
 
+import copy
 import gc
 import math
 import argparse
@@ -26,7 +27,7 @@ import torch
 from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized, is_ddp_requested
 from nanochat.tokenizer import get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_model
-from nanochat.gpt import GPT, SortedMoESwiGLU
+from nanochat.gpt import GPT, SortedMoESwiGLU, build_sft_doc_mask_kwargs
 from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
 from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
@@ -78,11 +79,17 @@ parser.add_argument("--batch-size", type=int, default=None, help="sequences per 
 parser.add_argument("--embedding-lr", type=float, default=None, help="learning rate for embedding parameters (Adam) (default: inherit from pretrain)")
 parser.add_argument("--unembedding-lr", type=float, default=None, help="learning rate for unembedding parameters (Adam) (default: inherit from pretrain)")
 parser.add_argument("--matrix-lr", type=float, default=None, help="learning rate for matrix parameters (Muon) (default: inherit from pretrain)")
+parser.add_argument("--weight-decay", type=float, default=None, help="explicit Muon weight decay override (None = 0.0 for fresh optimizer, or inherit saved parent decay when --load-optimizer=1)")
+parser.add_argument("--muon-momentum-warmup-steps", type=int, default=300, help="steps to ramp Muon momentum from 0.85 to 0.95 (<=0 holds 0.95 immediately)")
 parser.add_argument("--init-lr-frac", type=float, default=0.8, help="initial LR as fraction of base LR")
 parser.add_argument("--warmup-ratio", type=float, default=0.0, help="ratio of iterations for LR warmup")
 parser.add_argument("--warmdown-ratio", type=float, default=0.5, help="ratio of iterations for LR warmdown")
 parser.add_argument("--final-lr-frac", type=float, default=0.0, help="final LR as fraction of initial LR")
 parser.add_argument("--freeze-moe-router", action="store_true", default=False, help="freeze MoE router weights and expert_bias during SFT")
+parser.add_argument("--doc-mask", action="store_true", default=False, help="isolate packed SFT conversations via block-diagonal doc masking, per-doc RoPE reset, and BOS bigram smear barrier")
+parser.add_argument("--swa-last-k", type=int, default=0, help="number of warmdown SWA snapshots to average in CPU fp32 at terminal step (0 disables)")
+parser.add_argument("--swa-start-frac", type=float, default=0.75, help="fraction of --num-iterations at which warmdown SWA begins collecting snapshots")
+parser.add_argument("--swa-save-live", action="store_true", default=False, help="when SWA is active, also save live terminal weights to sibling <output_tag>_live directory")
 # Evaluation and checkpointing
 parser.add_argument("--eval-every", type=int, default=200, help="evaluate internal validation BPB every N steps (nonpositive = terminal only)")
 parser.add_argument("--eval-tokens", type=int, default=10*524288, help="packed positions per validation BPB pass, rounded down to a whole distributed microbatch")
@@ -116,6 +123,16 @@ def prepare_startup_data():
     roster_options = sft_roster_options(args)
     explicit_roster = roster_options is not None
     weight_options = terminal_weight_options(args, explicit_roster=explicit_roster)
+    if args.doc_mask and weight_options is not None:
+        raise ValueError("--doc-mask cannot be combined with --sft-terminal-weights")
+    if args.weight_decay is not None and (not math.isfinite(args.weight_decay) or args.weight_decay < 0.0):
+        raise ValueError(f"--weight-decay must be finite and >= 0 (got {args.weight_decay})")
+    if args.swa_last_k < 0:
+        raise ValueError(f"--swa-last-k must be >= 0 (got {args.swa_last_k})")
+    if not math.isfinite(args.swa_start_frac) or not (0.0 <= args.swa_start_frac <= 1.0):
+        raise ValueError(f"--swa-start-frac must be in [0.0, 1.0] (got {args.swa_start_frac})")
+    if args.swa_last_k > 0 and args.num_iterations <= 0:
+        raise ValueError("--swa-last-k > 0 requires a positive --num-iterations")
     exact_steps = getattr(args, "require_exact_steps", False) or explicit_roster
     exposure_arg = getattr(args, "sft_exposure", None)
     exact_rows = any(isinstance(weight, int) for _, weight in parse_sft_mixture(args.mixture))
@@ -220,6 +237,7 @@ for name, fallback, source in [
     _inherit_parent_arg(name, fallback, source)
 user_config = vars(args).copy()
 user_config.pop("sft_exposure", None)
+user_config.pop("swa_save_live", None)
 
 # wandb logging init (after parent inheritance so W&B and saved meta record resolved values)
 use_dummy_wandb = args.run == "dummy" or not master_process
@@ -255,11 +273,12 @@ print0(f"Total batch size {total_batch_size:,} => gradient accumulation steps: {
 token_bytes = get_token_bytes(device=device)
 
 # Initialize the Optimizer (combined MuonAdamW: Muon for matrix params, AdamW for rest)
-# Fresh SFT uses zero Muon decay; warm-start can carry the parent's saved decay.
-optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=0.0)
+# Fresh SFT uses zero Muon decay unless --weight-decay is set; warm-start can carry or override the parent's saved decay.
+init_weight_decay = 0.0 if args.weight_decay is None else args.weight_decay
+optimizer = model.setup_optimizer(unembedding_lr=args.unembedding_lr, embedding_lr=args.embedding_lr, matrix_lr=args.matrix_lr, weight_decay=init_weight_decay)
 
 # Warm-start loads both optimizer state and parameter-group settings from the parent.
-# Keep the fresh SFT group LRs instead of the parent's scheduled LRs.
+# Keep the fresh SFT group LRs (and any explicit --weight-decay override for Muon) instead of the parent's scheduled values.
 base_dir = get_base_dir()
 if args.load_optimizer:
     optimizer_error = None
@@ -278,6 +297,8 @@ if args.load_optimizer:
         del optimizer_data
         for group, base_lr in zip(optimizer.param_groups, base_lrs):
             group["lr"] = base_lr
+            if args.weight_decay is not None and group.get("kind") == "muon":
+                group["weight_decay"] = args.weight_decay
         # Keep the log prefix used by the experiment runner's warm-start check.
         print0(f"Loaded optimizer state from pretrained checkpoint (source={args.source}; saved state and group settings loaded, SFT LRs restored)")
     else:
@@ -373,12 +394,42 @@ if terminal_weights is not None:
 
 # Momentum scheduler for Muon optimizer
 def get_muon_momentum(it):
-    frac = min(it / 300, 1)
+    if args.muon_momentum_warmup_steps <= 0:
+        return 0.95
+    frac = min(it / args.muon_momentum_warmup_steps, 1.0)
     momentum = (1 - frac) * 0.85 + frac * 0.95
     return momentum
 
+bos_id = tokenizer.get_bos_token_id()
+doc_mask_fn = (lambda bx: build_sft_doc_mask_kwargs(bx, bos_id)) if args.doc_mask else None
+if args.doc_mask:
+    print0(f"Document isolation (--doc-mask) enabled (bos_id={bos_id})")
+
+def _compute_swa_snapshot_steps(num_iterations, swa_last_k, swa_start_frac):
+    if swa_last_k <= 0 or num_iterations <= 0:
+        return ()
+    if swa_last_k == 1:
+        return (num_iterations,)
+    start = max(1, min(num_iterations, int(round(swa_start_frac * num_iterations))))
+    span_len = num_iterations - start + 1
+    if swa_last_k >= span_len:
+        return tuple(range(start, num_iterations + 1))
+    steps = {int(round(start + i * (num_iterations - start) / (swa_last_k - 1))) for i in range(swa_last_k)}
+    steps.add(num_iterations)
+    return tuple(sorted(steps))
+
+swa_snapshot_steps = _compute_swa_snapshot_steps(args.num_iterations, args.swa_last_k, args.swa_start_frac)
+swa_snapshot_set = frozenset(swa_snapshot_steps)
+swa_accum = {}
+swa_count = 0
+swa_recorded_steps = []
+live_state_dict = None
+if swa_snapshot_steps:
+    print0(f"Warmdown SWA enabled: {len(swa_snapshot_steps)} snapshots at steps {list(swa_snapshot_steps)} (CPU fp32)")
+
 # -----------------------------------------------------------------------------
 # Training loop
+val_bpb = float("inf")
 min_val_bpb = float("inf")
 smooth_train_loss = 0 # EMA of training loss
 ema_beta = 0.9 # EMA decay factor
@@ -425,6 +476,22 @@ while True:
         if measured:
             telemetry.phase_end("stop_flag_reduce_host")
 
+    # At terminal step only, swap in warmdown SWA weights (preserving each tensor's dtype) before eval/save
+    if packing_state.last_step and swa_count > 0:
+        if args.swa_save_live and master_process:
+            live_state_dict = {k: v.detach().cpu().clone() for k, v in orig_model.state_dict().items()}
+        with torch.no_grad():
+            orig_state = orig_model.state_dict()
+            for k, tensor in orig_state.items():
+                if k in swa_accum:
+                    if tensor.is_floating_point():
+                        avg = (swa_accum[k] / swa_count).to(device=tensor.device, dtype=tensor.dtype)
+                        tensor.copy_(avg)
+                    else:
+                        tensor.copy_(swa_accum[k].to(device=tensor.device, dtype=tensor.dtype))
+        swa_accum.clear()
+        print0(f"Applied warmdown SWA average over {swa_count} snapshots: steps={swa_recorded_steps}")
+
     # once in a while: evaluate the val bpb (all ranks participate)
     if packing_state.last_step or (args.eval_every > 0 and step % args.eval_every == 0):
         if packing_state.last_step:
@@ -436,7 +503,7 @@ while True:
         model.eval()
         val_loader = build_loader("val", val_dataset)
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
-        val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes, masked_targets=True)
+        val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes, masked_targets=True, doc_mask_fn=doc_mask_fn)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
         if val_bpb < min_val_bpb:
             min_val_bpb = val_bpb
@@ -489,22 +556,51 @@ while True:
                                       data={"sft": sft_fingerprints})
             if terminal_weights is not None:
                 ledger["stages"][-1]["sft_terminal_weights_sha256"] = terminal_weights.digest
+            meta_payload = {
+                "step": step,
+                "val_bpb": val_bpb, # loss at last step
+                "model_config": asdict(orig_model.config),
+                "user_config": user_config, # inputs to the training script
+                "max_seq_len": args.max_seq_len,
+                "device_batch_size": args.device_batch_size,
+                "batch_size": args.batch_size, # sequences per step
+                "total_batch_size": total_batch_size, # tokens per step
+                "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
+            }
+            if packing_state.last_step and swa_count > 0:
+                meta_payload["swa_snapshots"] = {
+                    "count": swa_count,
+                    "steps": list(swa_recorded_steps),
+                }
+            if packing_state.last_step and swa_count > 0 and args.swa_save_live and master_process and live_state_dict is not None:
+                live_tag = f"{output_dirname}_live"
+                live_checkpoint_dir = os.path.join(os.path.dirname(checkpoint_dir), live_tag)
+                live_user_config = dict(user_config)
+                live_user_config["output_tag"] = live_tag
+                live_user_config["swa_last_k"] = 0
+                live_user_config.pop("swa_start_frac", None)
+                live_ledger = copy.deepcopy(ledger)
+                if live_ledger.get("stages"):
+                    live_ledger["stages"][-1]["model_tag"] = live_tag
+                live_meta = {k: v for k, v in meta_payload.items() if k != "swa_snapshots"}
+                live_meta["val_bpb"] = None
+                live_meta["user_config"] = live_user_config
+                live_meta["compute_ledger"] = live_ledger
+                save_checkpoint(
+                    live_checkpoint_dir,
+                    step,
+                    live_state_dict,
+                    None,
+                    live_meta,
+                    rank=0,
+                )
+                live_state_dict = None
             save_checkpoint(
                 checkpoint_dir,
                 step,
                 orig_model.state_dict(),
                 optimizer.state_dict(),
-                {
-                    "step": step,
-                    "val_bpb": val_bpb, # loss at last step
-                    "model_config": asdict(orig_model.config),
-                    "user_config": user_config, # inputs to the training script
-                    "max_seq_len": args.max_seq_len,
-                    "device_batch_size": args.device_batch_size,
-                    "batch_size": args.batch_size, # sequences per step
-                    "total_batch_size": total_batch_size, # tokens per step
-                    "compute_ledger": ledger, # cumulative training compute of this checkpoint (incl. parents)
-                },
+                meta_payload,
                 rank=ddp_rank,
             )
         except Exception as exc:
@@ -578,7 +674,11 @@ while True:
             telemetry.phase_start("forward_backward_host", event=True)
         original_targets = loss_normalizers.get(micro_step) if loss_normalizers else None
         if original_targets is None:
-            loss = model(x, y)
+            if args.doc_mask:
+                doc_kwargs = build_sft_doc_mask_kwargs(x, bos_id)
+                loss = model(x, y, **doc_kwargs)
+            else:
+                loss = model(x, y)
         else:
             loss = terminal_weighted_loss(model, x, y, original_targets)
         train_loss = loss.detach() # for logging
@@ -602,7 +702,8 @@ while True:
     # step the optimizer
     if measured:
         telemetry.phase_start("optimizer_host", event=True)
-    lrm = get_lr_multiplier(progress)
+    lr_progress = (step + 0.5) / args.num_iterations if (exact_steps and terminal_weights is None) else progress
+    lrm = get_lr_multiplier(lr_progress)
     muon_momentum = get_muon_momentum(step)
     for group in optimizer.param_groups:
         group["lr"] = group["initial_lr"] * lrm
@@ -636,6 +737,20 @@ while True:
 
     # State
     step += 1
+    if swa_snapshot_set and step in swa_snapshot_set:
+        with torch.no_grad():
+            for k, v in orig_model.state_dict().items():
+                if v.is_floating_point():
+                    t = v.detach().to(device="cpu", dtype=torch.float32)
+                    if k not in swa_accum:
+                        swa_accum[k] = t.clone()
+                    else:
+                        swa_accum[k].add_(t)
+                else:
+                    swa_accum[k] = v.detach().to(device="cpu").clone()
+        swa_count += 1
+        swa_recorded_steps.append(step)
+        print0(f"SWA snapshot {swa_count}/{len(swa_snapshot_steps)} accumulated at step {step}")
     if consumed is not None:
         consumed.complete(step)
 
@@ -647,7 +762,7 @@ while True:
     if not math.isfinite(train_loss_f):
         raise RuntimeError(f"Non-finite training loss at step {step}: check the data (e.g. batches without any supervised token) and the learning rates")
     smooth_train_loss = ema_beta * smooth_train_loss + (1 - ema_beta) * train_loss_f # EMA the training loss
-    debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1)) # debias the EMA
+    debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**step) # debias the EMA
     pct_done = 100 * progress
     tok_per_sec = int(total_batch_size / dt)
     flops_per_sec = num_flops_per_token * total_batch_size / dt

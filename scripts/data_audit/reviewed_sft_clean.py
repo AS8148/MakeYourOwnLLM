@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import gzip
 import io
 import json
 import math
@@ -61,7 +62,10 @@ from scripts.data_audit.reviewed_pretrain import (
 from scripts.data_audit.reviewed_pretrain import (
     _equation_agrees,
 )
-from scripts.data_audit.reviewed_sft import _TINY_PREFIX, gsm8k_reason, tinygsm_reason
+from scripts.data_audit.gsm8k_filters import _BINARY_OP, _FINAL_LABEL
+from scripts.data_audit.reviewed_sft import _TINY_PREFIX, gsm8k_reason, keep_gsm8k, tinygsm_reason
+from scripts.data_audit.sft import arithmetic as _sft_arithmetic
+from scripts.data_audit.sft import number as _sft_number
 from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction
 from scripts.data_v1_filters import _tiny_entry, sft_partition
 from tasks.eval_suite import extract_math_answer, extract_program, math_answers_match
@@ -1517,15 +1521,38 @@ def keep_metamath_clean_pool_uncapped(document: dict[str, Any], record: dict[str
 # 5. Pinned doc_key allowlist filters & C_data manifest config emitter
 # ---------------------------------------------------------------------------
 
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_GSM8K_NUM = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+"
+_GSM8K_UNCALLED_BINOP_EQ_RE = re.compile(
+    rf"(?<!\d)\$?(?:{_GSM8K_NUM})%?"
+    r"[ \t]*[+\-*/×÷xX\u2212\u2013][ \t]*"
+    rf"\$?(?:{_GSM8K_NUM})%?"
+    rf"[ \t]*=[ \t]*[+\-\u2212]?\$?(?:{_GSM8K_NUM})%?"
+)
+
+
 @cache
 def _load_pinned_allowlist(path_str: str, expected_sha256: str) -> frozenset[str]:
     raw = Path(path_str).read_bytes()
     actual = sha256(raw).hexdigest()
     if expected_sha256 and actual != expected_sha256:
         raise ValueError(f"Allowlist SHA-256 mismatch for {path_str}: expected {expected_sha256}, got {actual}")
+    lower = path_str.lower()
+    if lower.endswith(".json.gz"):
+        payload = json.loads(gzip.decompress(raw).decode("utf-8"))
+        keys = payload.get("doc_keys") if isinstance(payload, dict) else payload
+        if not isinstance(keys, list) or not all(isinstance(k, str) and _HEX40_RE.fullmatch(k) for k in keys):
+            raise ValueError(f"Invalid doc_key allowlist in {path_str}")
+        return frozenset(keys)
+    if lower.endswith(".txt.gz"):
+        lines = gzip.decompress(raw).decode("utf-8").splitlines()
+        keys = [line.strip() for line in lines if line.strip()]
+        if not all(_HEX40_RE.fullmatch(k) for k in keys):
+            raise ValueError(f"Invalid line-delimited 40-hex doc_key allowlist in {path_str}")
+        return frozenset(keys)
     payload = json.loads(raw.decode("utf-8"))
-    keys = payload["doc_keys"] if isinstance(payload, dict) else payload
-    if not isinstance(keys, list) or not all(isinstance(k, str) and len(k) == 40 for k in keys):
+    keys = payload.get("doc_keys") if isinstance(payload, dict) else payload
+    if not isinstance(keys, list) or not all(isinstance(k, str) and _HEX40_RE.fullmatch(k) for k in keys):
         raise ValueError(f"Invalid doc_key allowlist in {path_str}")
     return frozenset(keys)
 
@@ -1540,6 +1567,91 @@ def _check_env_allowlist(document: dict[str, Any], path_var: str, sha_var: str) 
     return doc_key(document) in _load_pinned_allowlist(path_str, sha_str)
 
 
+def _assistant_starts_with_python_fence(document: dict[str, Any]) -> bool:
+    msgs = document.get("messages")
+    if not isinstance(msgs, list) or len(msgs) != 2 or not isinstance(msgs[1], dict):
+        return False
+    asst_text = msgs[1].get("content")
+    return isinstance(asst_text, str) and asst_text.lstrip().startswith("```python")
+
+
+def _has_single_top_def(document: dict[str, Any]) -> bool:
+    msgs = document.get("messages")
+    if not isinstance(msgs, list) or len(msgs) != 2 or not isinstance(msgs[1], dict):
+        return False
+    asst_text = msgs[1].get("content")
+    if not isinstance(asst_text, str) or "```python" not in asst_text:
+        return False
+    code = extract_program(asst_text)
+    info = analyze_python_synth_code(code)
+    return info is not None and info["num_top_defs"] == 1
+
+
+def keep_gsm8k_1_2call_clean(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """Deterministic GSM8K filter selecting clean 1- or 2-call calculator traces with zero mental-math bypass.
+
+    Requires:
+      - `keep_gsm8k(document, record)` (train split + zero same-context contradiction)
+      - 1 <= n_calls <= 2 structured `(python, python_output)` calculator calls
+      - Every calculator call is exact (`arithmetic(expr) == number(out)`) and a binary op (`_BINARY_OP`)
+      - Single `#### <final>` marker with `final == last_out`
+      - Zero uncalled binary equations inside assistant `"text"` parts (incl. Unicode `−`/`–` and `$`).
+    """
+    if not keep_gsm8k(document, record):
+        return False
+    msgs = document.get("messages")
+    if not isinstance(msgs, list) or len(msgs) != 2 or not isinstance(msgs[1], dict):
+        return False
+    parts = msgs[1].get("content")
+    if not isinstance(parts, list) or not parts or not isinstance(parts[-1], dict) or parts[-1].get("type") != "text":
+        return False
+    last_text = parts[-1].get("text")
+    if not isinstance(last_text, str):
+        return False
+    label = _FINAL_LABEL.search(last_text)
+    final = _sft_number(label[1]) if label else None
+    if final is None:
+        return False
+    calls: list[tuple[str, str]] = []
+    labels = 0
+    for i, part in enumerate(parts):
+        if not isinstance(part, dict):
+            return False
+        kind = part.get("type")
+        if kind == "text":
+            text = part.get("text")
+            if not isinstance(text, str):
+                return False
+            labels += text.count("####")
+            if _GSM8K_UNCALLED_BINOP_EQ_RE.search(text):
+                return False
+        elif kind == "python_output":
+            if i == 0 or not isinstance(parts[i - 1], dict) or parts[i - 1].get("type") != "python":
+                return False
+        elif kind == "python":
+            if i + 1 >= len(parts) or not isinstance(parts[i + 1], dict) or parts[i + 1].get("type") != "python_output":
+                return False
+            p_expr = part.get("text")
+            p_out = parts[i + 1].get("text")
+            if not isinstance(p_expr, str) or not isinstance(p_out, str):
+                return False
+            calls.append((p_expr, p_out))
+        else:
+            return False
+    if labels != 1 or not (1 <= len(calls) <= 2):
+        return False
+    last_out = None
+    for expr, out_text in calls:
+        val = _sft_arithmetic(expr)
+        out = _sft_number(out_text)
+        if val is None or out is None or val != out:
+            return False
+        if _BINARY_OP.search(expr) is None:
+            return False
+        last_out = out
+    return final == last_out
+
+
 def keep_tinygsm_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
     """prepare_data filter admitting ONLY deterministic-clean + Qwen-selected TinyGSM doc_keys."""
     return _check_env_allowlist(document, "CS433_TINYGSM_ALLOWLIST", "CS433_TINYGSM_ALLOWLIST_SHA256") and keep_tinygsm_clean_pool(document, record)
@@ -1550,9 +1662,36 @@ def keep_smoltalk_py_qwen_selected(document: dict[str, Any], record: dict[str, A
     return _check_env_allowlist(document, "CS433_SMOLTALK_PY_ALLOWLIST", "CS433_SMOLTALK_PY_ALLOWLIST_SHA256") and keep_smoltalk_python_synth(document, record)
 
 
+def keep_smoltalk_py_qwen_bare(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """prepare_data filter for bare-fence (`pre_prose == 0`) Qwen-selected SmolTalk Python rows."""
+    return (
+        _check_env_allowlist(document, "CS433_SMOLTALK_PY_ALLOWLIST", "CS433_SMOLTALK_PY_ALLOWLIST_SHA256")
+        and _assistant_starts_with_python_fence(document)
+        and keep_smoltalk_python_synth(document, record)
+    )
+
+
+def keep_smoltalk_py_qwen_1def(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """prepare_data filter for single-top-def (`num_top_defs == 1`) concise Qwen-selected SmolTalk Python rows."""
+    return (
+        _check_env_allowlist(document, "CS433_SMOLTALK_PY_ALLOWLIST", "CS433_SMOLTALK_PY_ALLOWLIST_SHA256")
+        and _has_single_top_def(document)
+        and keep_smoltalk_python_synth(document, record)
+    )
+
+
 def keep_magicoder_py_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
     """prepare_data filter admitting ONLY deterministic-clean + Qwen-selected Magicoder Python doc_keys."""
     return _check_env_allowlist(document, "CS433_MAGICODER_PY_ALLOWLIST", "CS433_MAGICODER_PY_ALLOWLIST_SHA256") and keep_magicoder_python_synth(document, record)
+
+
+def keep_magicoder_py_qwen_purebare(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """prepare_data filter for bare-fence (`pre_prose == 0`) Qwen-selected Magicoder Python rows."""
+    return (
+        _check_env_allowlist(document, "CS433_MAGICODER_PY_ALLOWLIST", "CS433_MAGICODER_PY_ALLOWLIST_SHA256")
+        and _assistant_starts_with_python_fence(document)
+        and keep_magicoder_python_synth(document, record)
+    )
 
 
 def keep_metamath_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
@@ -1913,5 +2052,105 @@ def emit_qwen_sft_data_config(
         ),
         "sft": sft_sources,
     }
+    Path(out_path).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return cfg
+
+
+STAGE_B2C_TINYGSM_FULL_DATA_FLOPS = 1_317_370_964_931_379_200
+STAGE_B2C_SMOLTALK_PY_DATA_FLOPS = 138_640_796_193_089_125
+STAGE_B2C_MAGICODER_PY_DATA_FLOPS = 43_781_304_060_975_515
+
+
+def build_stage_b2c_sft_data_config(
+    *,
+    tinygsm_full_data_flops: int = STAGE_B2C_TINYGSM_FULL_DATA_FLOPS,
+    smoltalk_py_bare_data_flops: int = STAGE_B2C_SMOLTALK_PY_DATA_FLOPS,
+    smoltalk_py_1def_data_flops: int = 0,
+    magicoder_py_purebare_data_flops: int = STAGE_B2C_MAGICODER_PY_DATA_FLOPS,
+    oversupplied_val_fraction: float = DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION,
+) -> dict[str, Any]:
+    """Build Stage B.2C `scripts/prepare_data.py` SFT config with deduplicated `C_data` accounting.
+
+    Top-level keys are strictly `{"comment", "sft"}` per fixed `scripts/prepare_data.py:195`.
+    By default (Wave 1), `final_smoltalk_py_b2c_bare` carries the full Lane-2 SmolTalk Python
+    Qwen `data_flops` (`138,640,796,193,089,125`) and `final_smoltalk_py_qwen_1def` declares
+    `data_flops: 0` so `scripts/make_submission.py` never double-counts shared Lane-2 receipts.
+    `b2c_w0_cpu` always passes `--only` for `new_sft_sources` so pre-existing reused sources are
+    never rebuilt or modified on disk.
+    """
+    for name, val in (
+        ("tinygsm_full_data_flops", tinygsm_full_data_flops),
+        ("smoltalk_py_bare_data_flops", smoltalk_py_bare_data_flops),
+        ("smoltalk_py_1def_data_flops", smoltalk_py_1def_data_flops),
+        ("magicoder_py_purebare_data_flops", magicoder_py_purebare_data_flops),
+    ):
+        if type(val) is not int or val < 0:
+            raise ValueError(f"{name} must be a non-negative integer (got {val!r})")
+    if not (0.0 < oversupplied_val_fraction <= 0.05):
+        raise ValueError(f"oversupplied_val_fraction must be in (0, 0.05]; got {oversupplied_val_fraction!r}")
+    return {
+        "comment": (
+            "Stage B.2C SFT catalog data config with deduplicated Qwen4-35B-A3B C_data accounting. "
+            "Scarce native pools (final_gsm8k, final_gsm8k_1_2call_clean, final_mbpp) use val_fraction=0.0; "
+            f"oversupplied Qwen-selected pools use val_fraction={oversupplied_val_fraction}. "
+            "Wave-1 deduplication assigns full Lane-2 SmolTalk Python C_data to final_smoltalk_py_b2c_bare "
+            "and 0 to final_smoltalk_py_qwen_1def to prevent double-counting in make_submission.py. "
+            "b2c_w0_cpu always invokes scripts.prepare_data with --only for new_sft_sources (never touching reused sources)."
+        ),
+        "sft": {
+            "final_gsm8k": {
+                "registry": "gsm8k",
+                "filter": "scripts.data_audit.reviewed_sft:keep_gsm8k",
+                "val_fraction": 0.0,
+                "data_flops": 0,
+            },
+            "final_gsm8k_1_2call_clean": {
+                "registry": "gsm8k",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_1_2call_clean",
+                "val_fraction": 0.0,
+                "data_flops": 0,
+                "notes": "Deterministic 1-2 call exact binary-op GSM8K traces with zero uncalled text equations",
+            },
+            "final_mbpp": {
+                "registry": "mbpp",
+                "filter": "scripts.data_audit.reviewed_sft:keep_mbpp",
+                "val_fraction": 0.0,
+                "data_flops": 0,
+            },
+            "final_tinygsm_qwen_full": {
+                "registry": "tinygsm",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_qwen_selected",
+                "val_fraction": oversupplied_val_fraction,
+                "data_flops": tinygsm_full_data_flops,
+                "notes": "Uncapped Qwen4-35B-A3B blind-solve selection over sandbox-verified TinyGSM",
+            },
+            "final_smoltalk_py_b2c_bare": {
+                "registry": "smoltalk",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_py_qwen_bare",
+                "val_fraction": oversupplied_val_fraction,
+                "data_flops": smoltalk_py_bare_data_flops,
+                "notes": "Stage B.2C bare-fence (pre_prose == 0) Qwen4-35B-A3B SmolTalk Python subset (carries Lane-2 SmolTalk C_data)",
+            },
+            "final_smoltalk_py_qwen_1def": {
+                "registry": "smoltalk",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_py_qwen_1def",
+                "val_fraction": oversupplied_val_fraction,
+                "data_flops": smoltalk_py_1def_data_flops,
+                "notes": "Single-top-def (num_top_defs == 1) concise Qwen4-35B-A3B SmolTalk Python subset (C_data deduplicated on final_smoltalk_py_b2c_bare)",
+            },
+            "final_magicoder_py_qwen_purebare": {
+                "registry": "magicoder",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_magicoder_py_qwen_purebare",
+                "val_fraction": oversupplied_val_fraction,
+                "data_flops": magicoder_py_purebare_data_flops,
+                "notes": "Bare-fence (pre_prose == 0) Qwen4-35B-A3B Magicoder Python subset",
+            },
+        },
+    }
+
+
+def emit_stage_b2c_sft_data_config(out_path: str | Path, **kwargs: Any) -> dict[str, Any]:
+    """Write Stage B.2C SFT data config JSON to `out_path` and return the config dict."""
+    cfg = build_stage_b2c_sft_data_config(**kwargs)
     Path(out_path).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     return cfg

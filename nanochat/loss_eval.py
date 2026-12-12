@@ -6,7 +6,7 @@ import torch
 import torch.distributed as dist
 
 @torch.no_grad()
-def evaluate_bpb(model, batches, steps, token_bytes, *, masked_targets=None):
+def evaluate_bpb(model, batches, steps, token_bytes, *, masked_targets=None, doc_mask_fn=None):
     """
     Instead of the naive 'mean loss', this function returns the bits per byte (bpb),
     which is a tokenization vocab size-independent metric, meaning you are still comparing
@@ -37,7 +37,11 @@ def evaluate_bpb(model, batches, steps, token_bytes, *, masked_targets=None):
     batch_iter = iter(batches)
     for _ in range(steps):
         x, y = next(batch_iter)
-        loss2d = model(x, y, loss_reduction='none') # (B, T)
+        if doc_mask_fn is not None:
+            doc_kwargs = doc_mask_fn(x)
+            loss2d = model(x, y, loss_reduction='none', **doc_kwargs) # (B, T)
+        else:
+            loss2d = model(x, y, loss_reduction='none') # (B, T)
         loss2d = loss2d.view(-1) # flatten
         y = y.view(-1) # flatten
         if masked_targets is None:

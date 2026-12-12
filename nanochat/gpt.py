@@ -28,6 +28,46 @@ from nanochat.optim import MuonAdamW
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import flash_attn
 
+_COMPILED_CREATE_BLOCK_MASK = None
+
+
+def _get_compiled_create_block_mask():
+    global _COMPILED_CREATE_BLOCK_MASK
+    if _COMPILED_CREATE_BLOCK_MASK is None:
+        from torch.nn.attention.flex_attention import create_block_mask
+        _COMPILED_CREATE_BLOCK_MASK = torch.compile(create_block_mask)
+    return _COMPILED_CREATE_BLOCK_MASK
+
+
+def build_sft_doc_mask_kwargs(x, bos_id):
+    """Build per-document isolation kwargs (`block_mask`, `doc_pos`, `doc_start`) for SFT.
+
+    Runs outside `torch.compile(model, dynamic=False)` once per microbatch using pure
+    tensor operations with zero host synchronization.
+    """
+    B, T = x.shape
+    doc_start = (x == bos_id)
+    doc_ids = doc_start.to(torch.int32).cumsum(dim=1)
+    pos = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0)
+    start_pos = torch.where(doc_start, pos, torch.zeros_like(pos))
+    doc_pos = pos - start_pos.cummax(dim=1).values
+    if x.is_cuda:
+        def mask_mod(b, h, q_idx, kv_idx):
+            return (doc_ids[b, q_idx] == doc_ids[b, kv_idx]) & (q_idx >= kv_idx)
+
+        block_mask = _get_compiled_create_block_mask()(
+            mask_mod, B=B, H=None, Q_LEN=T, KV_LEN=T, device=x.device
+        )
+    else:
+        causal = torch.tril(torch.ones((T, T), dtype=torch.bool, device=x.device))
+        same_doc = doc_ids[:, :, None] == doc_ids[:, None, :]
+        block_mask = (same_doc & causal.unsqueeze(0)).unsqueeze(1)
+    return {
+        "block_mask": block_mask,
+        "doc_pos": doc_pos,
+        "doc_start": doc_start,
+    }
+
 def _ensure_dynamo_cache_limit(required):
     if required > torch._dynamo.config.cache_size_limit:
         torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, required + 8)
@@ -395,7 +435,9 @@ class CausalSelfAttention(nn.Module):
         self.ve_gate = Linear(self.ve_gate_channels, self.n_kv_head, bias=False) if has_ve(layer_idx, config.n_layer) else None
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None,
-                *, v0=None, v0_lambda=None, capture_v0=None):
+                *, v0=None, v0_lambda=None, capture_v0=None, block_mask=None):
+        if block_mask is not None and kv_cache is not None:
+            raise ValueError("block_mask is incompatible with kv_cache")
         source = self if source is None else source
         B, T, C = x.size()
 
@@ -432,8 +474,24 @@ class CausalSelfAttention(nn.Module):
         # Flash Attention (FA3 or SDPA fallback)
         # window_size is (left, right) tuple: (N, 0) for causal, (-1, 0) for full context
         if kv_cache is None:
-            # Training: causal attention with optional sliding window
-            y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+            # Training: causal attention with optional sliding window (or document block_mask)
+            if block_mask is None:
+                y = flash_attn.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+            else:
+                if window_size[0] >= 0 and window_size[0] < q.size(1):
+                    raise ValueError("block_mask does not support sliding window attention")
+                q_bhtd = q.transpose(1, 2)
+                k_bhtd = k.transpose(1, 2)
+                v_bhtd = v.transpose(1, 2)
+                enable_gqa = q_bhtd.size(1) != k_bhtd.size(1)
+                if q.is_cuda and not isinstance(block_mask, torch.Tensor):
+                    from torch.nn.attention.flex_attention import flex_attention
+                    y = flex_attention(q_bhtd, k_bhtd, v_bhtd, block_mask=block_mask, enable_gqa=enable_gqa)
+                else:
+                    y = F.scaled_dot_product_attention(
+                        q_bhtd, k_bhtd, v_bhtd, attn_mask=block_mask, is_causal=False, enable_gqa=enable_gqa
+                    )
+                y = y.transpose(1, 2)
         else:
             # Inference: use flash_attn_with_kvcache which handles cache management
             k_cache, v_cache = kv_cache.get_layer_cache(self.layer_idx)
@@ -605,7 +663,9 @@ class Block(nn.Module):
             self.attn_res_final_q = None
 
     def forward(self, x, ve, cos_sin, window_size, kv_cache, source=None, defaults_observer=None,
-                *, v0=None, v0_lambda=None, capture_v0=None):
+                *, v0=None, v0_lambda=None, capture_v0=None, block_mask=None):
+        if block_mask is not None and kv_cache is not None:
+            raise ValueError("block_mask is incompatible with kv_cache")
         # Shared projections deliberately keep a separate activation-dtype cast
         # per visit so each gradient accumulates into the FP32 master separately.
         if source is None:
@@ -613,7 +673,7 @@ class Block(nn.Module):
         else:
             source_attn, mlp = source.attn, source.mlp
         x = x + self.attn(norm(x), ve, cos_sin, window_size, kv_cache, source_attn, defaults_observer,
-                          v0=v0, v0_lambda=v0_lambda, capture_v0=capture_v0)
+                          v0=v0, v0_lambda=v0_lambda, capture_v0=capture_v0, block_mask=block_mask)
         x = x + mlp(norm(x))
         return x
 
@@ -1161,8 +1221,9 @@ class GPT(nn.Module):
             group["initial_lr"] = group["lr"]
         return optimizer
 
-    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean'):
-        logits = self._forward_logits(idx, kv_cache)
+    def forward(self, idx, targets=None, kv_cache=None, loss_reduction='mean',
+                block_mask=None, doc_pos=None, doc_start=None):
+        logits = self._forward_logits(idx, kv_cache, block_mask=block_mask, doc_pos=doc_pos, doc_start=doc_start)
         if targets is not None:
             return F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1),
                                    ignore_index=-1, reduction=loss_reduction)
@@ -1197,8 +1258,11 @@ class GPT(nn.Module):
             "second_pass_delta_rms": numbers[-1] if passes == 2 else None,
         }
 
-    def _forward_logits(self, idx, kv_cache, *, skip_second_pass=False, loop_observations=None, defaults_observer=None):
+    def _forward_logits(self, idx, kv_cache, *, skip_second_pass=False, loop_observations=None, defaults_observer=None,
+                        block_mask=None, doc_pos=None, doc_start=None):
         """Optionally expose actual uncached Q/K operands and readout as read-only tensors."""
+        if (block_mask is not None or doc_pos is not None or doc_start is not None) and kv_cache is not None:
+            raise ValueError("doc-mask kwargs are incompatible with kv_cache")
         if defaults_observer is not None and kv_cache is not None:
             raise ValueError("Defaults observations require an uncached forward")
         B, T = idx.size()
@@ -1209,7 +1273,9 @@ class GPT(nn.Module):
             assert T <= self.cos.size(1), f"Sequence length grew beyond the rotary embeddings cache: {T} > {self.cos.size(1)}"
             assert idx.device == self.cos.device, f"Rotary embeddings and idx are on different devices: {idx.device} != {self.cos.device}"
             assert self.cos.dtype == COMPUTE_DTYPE, f"Rotary embeddings must be in {COMPUTE_DTYPE}, got {self.cos.dtype}"
-            if kv_cache is not None and kv_cache.ragged:
+            if doc_pos is not None:
+                cos_sin = self.cos[0, doc_pos], self.sin[0, doc_pos] # (B, T, 1, head_dim/2)
+            elif kv_cache is not None and kv_cache.ragged:
                 # Every row is at its own position in batched generation.
                 pos = kv_cache.cache_seqlens.long().unsqueeze(1) + torch.arange(T, device=idx.device).unsqueeze(0) # (B, T)
                 cos_sin = self.cos[0, pos], self.sin[0, pos] # (B, T, 1, head_dim/2)
@@ -1235,6 +1301,8 @@ class GPT(nn.Module):
                 first = first + gate * prev_embedding
         if T > 1:
             gate = self.smear_lambda.to(x.dtype) * torch.sigmoid(self.smear_gate(x[:, 1:, :24]))
+            if doc_start is not None:
+                gate = gate * (~doc_start[:, 1:]).to(x.dtype).unsqueeze(-1)
             x = torch.cat([first, x[:, 1:] + gate * x[:, :-1]], dim=1)
         else:
             x = first
@@ -1264,7 +1332,7 @@ class GPT(nn.Module):
                 v0_lam = self.v0_lambdas[i] if v0_arg is not None else None
                 cap_v0 = v0_holder if (use_v0 and i == 0) else None
                 delta_a = block.attn(norm(h_in_a), ve, cos_sin, self.window_sizes[i], kv_cache, None, defaults_observer,
-                                     v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0)
+                                     v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0, block_mask=block_mask)
                 idx_a = (2 * i) % 4
                 branches[idx_a] = branches[idx_a] + delta_a
                 # MLP sublayer (s = 2 * i + 1)
@@ -1305,7 +1373,7 @@ class GPT(nn.Module):
                 v0_lam = self.v0_lambdas[i] if v0_arg is not None else None
                 cap_v0 = v0_holder if (use_v0 and i == 0) else None
                 delta_a = block.attn(norm(h_in_a), ve, cos_sin, self.window_sizes[i], kv_cache, None, defaults_observer,
-                                     v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0)
+                                     v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0, block_mask=block_mask)
                 partial_block = delta_a if partial_block is None else partial_block + delta_a
                 if s_a in block_ends:
                     completed.append(partial_block)
@@ -1356,7 +1424,7 @@ class GPT(nn.Module):
                 v0_lam = self.v0_lambdas[i] if v0_arg is not None else None
                 cap_v0 = v0_holder if (use_v0 and i == 0) else None
                 x = block(x, ve, cos_sin, self.window_sizes[i], kv_cache, None if i == source else blocks[source],
-                          defaults_observer, v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0)
+                          defaults_observer, v0=v0_arg, v0_lambda=v0_lam, capture_v0=cap_v0, block_mask=block_mask)
                 if use_unet:
                     if i < unet_half:
                         unet_saved.append(x)

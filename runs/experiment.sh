@@ -65,6 +65,11 @@ SFT_PARENT_TAG="${SFT_PARENT_TAG:-}"
 SFT_PARENT_STEP="${SFT_PARENT_STEP:-}"
 SFT_ROSTER="${SFT_ROSTER:-}"
 SFT_ROSTER_SHA256="${SFT_ROSTER_SHA256:-}"
+SFT_DOC_MASK="${SFT_DOC_MASK:-0}"
+SFT_WEIGHT_DECAY="${SFT_WEIGHT_DECAY:-}"
+SFT_MUON_MOMENTUM_WARMUP_STEPS="${SFT_MUON_MOMENTUM_WARMUP_STEPS:-}"
+SFT_SWA_LAST_K="${SFT_SWA_LAST_K:-0}"
+SFT_SWA_START_FRAC="${SFT_SWA_START_FRAC:-}"
 SFT2_STEPS="${SFT2_STEPS:-0}"
 SFT2_TAG="${SFT2_TAG:-}"
 SFT2_BATCH="${SFT2_BATCH:-}"
@@ -82,6 +87,11 @@ SFT2_SAVE_EVERY="${SFT2_SAVE_EVERY:-}"
 SFT2_SEED="${SFT2_SEED:-}"
 SFT2_ROSTER="${SFT2_ROSTER:-}"
 SFT2_ROSTER_SHA256="${SFT2_ROSTER_SHA256:-}"
+SFT2_DOC_MASK="${SFT2_DOC_MASK:-0}"
+SFT2_WEIGHT_DECAY="${SFT2_WEIGHT_DECAY:-}"
+SFT2_MUON_MOMENTUM_WARMUP_STEPS="${SFT2_MUON_MOMENTUM_WARMUP_STEPS:-}"
+SFT2_SWA_LAST_K="${SFT2_SWA_LAST_K:-0}"
+SFT2_SWA_START_FRAC="${SFT2_SWA_START_FRAC:-}"
 RL_MATH_TOKENS="${RL_MATH_TOKENS:-10000000}"
 RL_CODE_TOKENS="${RL_CODE_TOKENS:-10000000}"
 SKIP_RL="${SKIP_RL:-0}"
@@ -95,6 +105,7 @@ PT_MIXTURE="${PT_MIXTURE:-configs/mixtures/final_pt.json}"
 FINAL_MIXTURE="${FINAL_MIXTURE:-}"
 FINAL_MIXTURE_START="${FINAL_MIXTURE_START:-}"
 SFT_MIXTURE="${SFT_MIXTURE:-}"
+SFT_DATA_CONFIG="${SFT_DATA_CONFIG:-}"
 COMPILED_DIR="${COMPILED_DIR:-}"
 SHARED_RAW_DIR="${SHARED_RAW_DIR:-}"
 SHARED_TASK_DATA_DIR="${SHARED_TASK_DATA_DIR:-}"
@@ -196,8 +207,18 @@ if [[ -n "$ATTN_RES_BLOCKS" ]]; then
     require_nonneg_int "ATTN_RES_BLOCKS" "$ATTN_RES_BLOCKS"
 fi
 require_int "SFT_SAVE_EVERY" "$SFT_SAVE_EVERY"
+require_flag "SFT_DOC_MASK" "$SFT_DOC_MASK"
+require_nonneg_int "SFT_SWA_LAST_K" "$SFT_SWA_LAST_K"
+if [[ -n "$SFT_MUON_MOMENTUM_WARMUP_STEPS" ]]; then
+    require_nonneg_int "SFT_MUON_MOMENTUM_WARMUP_STEPS" "$SFT_MUON_MOMENTUM_WARMUP_STEPS"
+fi
 require_nonneg_int "SFT2_STEPS" "$SFT2_STEPS"
 require_flag "SFT2_LOAD_OPTIMIZER" "$SFT2_LOAD_OPTIMIZER"
+require_flag "SFT2_DOC_MASK" "$SFT2_DOC_MASK"
+require_nonneg_int "SFT2_SWA_LAST_K" "$SFT2_SWA_LAST_K"
+if [[ -n "$SFT2_MUON_MOMENTUM_WARMUP_STEPS" ]]; then
+    require_nonneg_int "SFT2_MUON_MOMENTUM_WARMUP_STEPS" "$SFT2_MUON_MOMENTUM_WARMUP_STEPS"
+fi
 if [[ -z "$SFT2_TAG" ]]; then
     SFT2_TAG="${TAG}_sft2"
 fi
@@ -370,7 +391,8 @@ fi
     "$SFT_INIT_LR_FRAC" "$SFT_WARMUP_RATIO" "$SFT_WARMDOWN_RATIO" "$SFT_FINAL_LR_FRAC" \
     "$SFT_EMBEDDING_LR" "$SFT_UNEMBEDDING_LR" "$SFT_MATRIX_LR" \
     "$SFT2_INIT_LR_FRAC" "$SFT2_WARMUP_RATIO" "$SFT2_WARMDOWN_RATIO" "$SFT2_FINAL_LR_FRAC" \
-    "$SFT2_EMBEDDING_LR" "$SFT2_UNEMBEDDING_LR" "$SFT2_MATRIX_LR" <<'PY' || exit 2
+    "$SFT2_EMBEDDING_LR" "$SFT2_UNEMBEDDING_LR" "$SFT2_MATRIX_LR" \
+    "$SFT_WEIGHT_DECAY" "$SFT_SWA_START_FRAC" "$SFT2_WEIGHT_DECAY" "$SFT2_SWA_START_FRAC" <<'PY' || exit 2
 import math, sys
 
 checks = [
@@ -392,6 +414,10 @@ checks = [
     ("SFT2_EMBEDDING_LR", sys.argv[16], 0.0, None, True, True),
     ("SFT2_UNEMBEDDING_LR", sys.argv[17], 0.0, None, True, True),
     ("SFT2_MATRIX_LR", sys.argv[18], 0.0, None, True, True),
+    ("SFT_WEIGHT_DECAY", sys.argv[19], 0.0, None, False, True),
+    ("SFT_SWA_START_FRAC", sys.argv[20], 0.0, 1.0, False, True),
+    ("SFT2_WEIGHT_DECAY", sys.argv[21], 0.0, None, False, True),
+    ("SFT2_SWA_START_FRAC", sys.argv[22], 0.0, 1.0, False, True),
 ]
 for name, raw, lo, hi, strict_lo, optional in checks:
     if optional and raw == "":
@@ -418,11 +444,11 @@ fi
 if [[ -n "$COMPILED_DIR" ]]; then
     COMPILED_DIR="${COMPILED_DIR%/}"
     PT_DATA_CONFIG="${COMPILED_DIR}/final_pt.json"
-    SFT_DATA_CONFIG="${COMPILED_DIR}/final_sft.json"
+    SFT_DATA_CONFIG="${SFT_DATA_CONFIG:-${COMPILED_DIR}/final_sft.json}"
     ALLOWLISTS_ENV="${COMPILED_DIR}/allowlists.env"
 else
     PT_DATA_CONFIG="configs/data/final_pt.json"
-    SFT_DATA_CONFIG="configs/data/final_sft.json"
+    SFT_DATA_CONFIG="${SFT_DATA_CONFIG:-configs/data/final_sft.json}"
     ALLOWLISTS_ENV=""
 fi
 
@@ -1374,6 +1400,21 @@ else
         if [[ -n "$SFT_ROSTER" ]]; then
             SFT_ARGS+=("--sft-roster=${SFT_ROSTER}" "--sft-roster-sha256=${SFT_ROSTER_SHA256}")
         fi
+        if [[ "$SFT_DOC_MASK" -eq 1 ]]; then
+            SFT_ARGS+=("--doc-mask")
+        fi
+        if [[ -n "$SFT_WEIGHT_DECAY" ]]; then
+            SFT_ARGS+=("--weight-decay=${SFT_WEIGHT_DECAY}")
+        fi
+        if [[ -n "$SFT_MUON_MOMENTUM_WARMUP_STEPS" ]]; then
+            SFT_ARGS+=("--muon-momentum-warmup-steps=${SFT_MUON_MOMENTUM_WARMUP_STEPS}")
+        fi
+        if (( SFT_SWA_LAST_K > 0 )); then
+            SFT_ARGS+=("--swa-last-k=${SFT_SWA_LAST_K}")
+            if [[ -n "$SFT_SWA_START_FRAC" ]]; then
+                SFT_ARGS+=("--swa-start-frac=${SFT_SWA_START_FRAC}")
+            fi
+        fi
         run_train_module scripts.chat_sft "${SFT_ARGS[@]}"
     fi
 fi
@@ -1442,6 +1483,21 @@ if (( SFT2_STEPS > 0 )); then
             fi
             if [[ -n "$SFT2_ROSTER" ]]; then
                 SFT2_ARGS+=("--sft-roster=${SFT2_ROSTER}" "--sft-roster-sha256=${SFT2_ROSTER_SHA256}")
+            fi
+            if [[ "$SFT2_DOC_MASK" -eq 1 ]]; then
+                SFT2_ARGS+=("--doc-mask")
+            fi
+            if [[ -n "$SFT2_WEIGHT_DECAY" ]]; then
+                SFT2_ARGS+=("--weight-decay=${SFT2_WEIGHT_DECAY}")
+            fi
+            if [[ -n "$SFT2_MUON_MOMENTUM_WARMUP_STEPS" ]]; then
+                SFT2_ARGS+=("--muon-momentum-warmup-steps=${SFT2_MUON_MOMENTUM_WARMUP_STEPS}")
+            fi
+            if (( SFT2_SWA_LAST_K > 0 )); then
+                SFT2_ARGS+=("--swa-last-k=${SFT2_SWA_LAST_K}")
+                if [[ -n "$SFT2_SWA_START_FRAC" ]]; then
+                    SFT2_ARGS+=("--swa-start-frac=${SFT2_SWA_START_FRAC}")
+                fi
             fi
             run_train_module scripts.chat_sft "${SFT2_ARGS[@]}"
         fi
