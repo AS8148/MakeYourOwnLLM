@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import gzip
 import json
 import os
@@ -976,9 +977,13 @@ class ReviewedSFTCleanFilterAndConfigTests(unittest.TestCase):
 
         self.assertEqual(sft["final_gsm8k_1_2call_clean"]["val_fraction"], 0.0)
         self.assertEqual(sft["final_gsm8k_1_2call_clean"]["data_flops"], 0)
+        self.assertEqual(sft["final_gsm8k_1call_clean"]["val_fraction"], 0.0)
+        self.assertEqual(sft["final_gsm8k_1call_clean"]["data_flops"], 0)
         self.assertNotIn("final_smoltalk_py_bare_qwen", sft)
         self.assertEqual(sft["final_smoltalk_py_b2c_bare"]["data_flops"], 138_640_796_193_089_125)
         self.assertEqual(sft["final_smoltalk_py_qwen_1def"]["data_flops"], 0)
+        self.assertEqual(sft["final_smoltalk_py_qwen_1def_mbpp"]["val_fraction"], 0.003)
+        self.assertEqual(sft["final_smoltalk_py_qwen_1def_mbpp"]["data_flops"], 0)
         self.assertEqual(sft["final_magicoder_py_qwen_purebare"]["data_flops"], 43_781_304_060_975_515)
         self.assertEqual(sft["final_tinygsm_qwen_full"]["data_flops"], 1_317_370_964_931_379_200)
 
@@ -1002,6 +1007,187 @@ class ReviewedSFTCleanFilterAndConfigTests(unittest.TestCase):
             total_c_data,
             1_317_370_964_931_379_200 + 138_640_796_193_089_125 + 43_781_304_060_975_515,
         )
+
+    def test_gsm8k_1call_clean_filter_exact_and_zero_edits(self) -> None:
+        def make_gsm(parts: list[dict[str, str]], salt: str) -> dict:
+            return {
+                "messages": [
+                    {"role": "user", "content": f"A shop sells boxes ({salt}). How many total?"},
+                    {"role": "assistant", "content": parts},
+                ]
+            }
+
+        doc_1call = _find_train_partition_doc(lambda i: make_gsm([
+            {"type": "text", "text": "Total cost is 12 * 4 = $"},
+            {"type": "python", "text": "12*4"},
+            {"type": "python_output", "text": "48"},
+            {"type": "text", "text": "48.\n#### 48"},
+        ], salt=f"1call-ok-{i}"))
+        snap_1call = copy.deepcopy(doc_1call)
+        self.assertTrue(rsc.keep_gsm8k_1call_clean(doc_1call))
+        self.assertEqual(doc_1call, snap_1call)
+
+        doc_0call = _find_train_partition_doc(lambda i: make_gsm([
+            {"type": "text", "text": "The answer is clearly 10.\n#### 10"},
+        ], salt=f"1call-0c-{i}"))
+        snap_0call = copy.deepcopy(doc_0call)
+        self.assertFalse(rsc.keep_gsm8k_1call_clean(doc_0call))
+        self.assertEqual(doc_0call, snap_0call)
+
+        doc_2call = _find_train_partition_doc(lambda i: make_gsm([
+            {"type": "text", "text": "First sum 12 + 8 = "},
+            {"type": "python", "text": "12+8"},
+            {"type": "python_output", "text": "20"},
+            {"type": "text", "text": "20. Then multiply 20 * 3 = "},
+            {"type": "python", "text": "20*3"},
+            {"type": "python_output", "text": "60"},
+            {"type": "text", "text": "60.\n#### 60"},
+        ], salt=f"1call-2c-{i}"))
+        snap_2call = copy.deepcopy(doc_2call)
+        self.assertTrue(rsc.keep_gsm8k_1_2call_clean(doc_2call))
+        self.assertFalse(rsc.keep_gsm8k_1call_clean(doc_2call))
+        self.assertEqual(doc_2call, snap_2call)
+
+        doc_mental_1call = _find_train_partition_doc(lambda i: make_gsm([
+            {"type": "text", "text": "First, 160 - 108 = 52. Then 52 * 2 = "},
+            {"type": "python", "text": "52*2"},
+            {"type": "python_output", "text": "104"},
+            {"type": "text", "text": "104.\n#### 104"},
+        ], salt=f"1call-mm-{i}"))
+        snap_mm = copy.deepcopy(doc_mental_1call)
+        self.assertFalse(rsc.keep_gsm8k_1call_clean(doc_mental_1call))
+        self.assertEqual(doc_mental_1call, snap_mm)
+
+    def test_smoltalk_py_qwen_1def_mbpp_filter_and_zero_edits(self) -> None:
+        class _FakeTok:
+            def encode(self, text: str) -> list[int]:
+                return list(range(len(text.split())))
+
+            def render_conversation(self, doc: dict, max_tokens=None):
+                total = sum(len(str(m["content"]).split()) for m in doc["messages"]) + 6
+                return list(range(total)), [1] * total
+
+        good_doc = _find_train_partition_doc(lambda i: {
+            "messages": [
+                {"role": "user", "content": f"Write a Python function add_one_{i}(x) that returns x + 1."},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "```python\n"
+                        f"def add_one_{i}(x):\n"
+                        "    return x + 1\n"
+                        "```"
+                    ),
+                },
+            ]
+        })
+        classdef_doc = _find_train_partition_doc(lambda i: {
+            "messages": [
+                {"role": "user", "content": f"Write a counter class and helper_{i}(n)."},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "```python\n"
+                        "class Counter:\n"
+                        "    def __init__(self, n):\n"
+                        "        self.n = n\n\n"
+                        f"def helper_{i}(n):\n"
+                        "    return Counter(n).n\n"
+                        "```"
+                    ),
+                },
+            ]
+        })
+        classdef_second_block = _find_train_partition_doc(lambda i: {
+            "messages": [
+                {"role": "user", "content": f"Write a function fn_{i}(x)."},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "```python\n"
+                        f"def fn_{i}(x):\n"
+                        "    return x + 1\n"
+                        "```\n"
+                        "```python\n"
+                        "class Wrapper:\n"
+                        "    pass\n"
+                        "```"
+                    ),
+                },
+            ]
+        })
+        long_user_doc = _find_train_partition_doc(lambda i: {
+            "messages": [
+                {"role": "user", "content": f"Write fn_{i}(x). " + ("a" * 600)},
+                {
+                    "role": "assistant",
+                    "content": f"```python\ndef fn_{i}(x):\n    return x\n```",
+                },
+            ]
+        })
+        long_asst_doc = _find_train_partition_doc(lambda i: {
+            "messages": [
+                {"role": "user", "content": f"Write fn_{i}(x)."},
+                {
+                    "role": "assistant",
+                    "content": (
+                        f"```python\ndef fn_{i}(x):\n    return x\n```\n"
+                        + ("Explanation text. " * 30)
+                    ),
+                },
+            ]
+        })
+        multi_def_doc = _find_train_partition_doc(lambda i: {
+            "messages": [
+                {"role": "user", "content": f"Write two helpers and f_{i}(x)."},
+                {
+                    "role": "assistant",
+                    "content": (
+                        "```python\n"
+                        f"def h_{i}(x):\n    return x + 1\n"
+                        f"def f_{i}(x):\n    return h_{i}(x)\n"
+                        "```"
+                    ),
+                },
+            ]
+        })
+
+        docs = [good_doc, classdef_doc, classdef_second_block, long_user_doc, long_asst_doc, multi_def_doc]
+        snaps = [copy.deepcopy(d) for d in docs]
+        self.assertLessEqual(len(good_doc["messages"][0]["content"]), 600)
+        self.assertLessEqual(len(good_doc["messages"][1]["content"]), 500)
+        self.assertGreater(len(long_user_doc["messages"][0]["content"]), 600)
+        self.assertGreater(len(long_asst_doc["messages"][1]["content"]), 500)
+
+        all_keys = [doc_key(d) for d in docs]
+        with tempfile.TemporaryDirectory(prefix="smol_1def_mbpp_") as td:
+            smol_path = Path(td) / "smol.txt.gz"
+            smol_raw = gzip.compress(("\n".join(all_keys) + "\n").encode("utf-8"))
+            smol_path.write_bytes(smol_raw)
+            smol_sha = sha256(smol_raw).hexdigest()
+            env_patch = {
+                "CS433_SMOLTALK_PY_ALLOWLIST": str(smol_path),
+                "CS433_SMOLTALK_PY_ALLOWLIST_SHA256": smol_sha,
+            }
+            with mock.patch.dict(os.environ, env_patch, clear=False), mock.patch.object(rsc, "_get_tok", return_value=_FakeTok()):
+                self.assertTrue(rsc.keep_smoltalk_py_qwen_1def_mbpp(good_doc))
+                self.assertTrue(rsc.keep_smoltalk_py_qwen_1def(good_doc))
+
+                self.assertTrue(rsc.keep_smoltalk_py_qwen_1def(classdef_doc))
+                self.assertFalse(rsc.keep_smoltalk_py_qwen_1def_mbpp(classdef_doc))
+
+                self.assertFalse(rsc.keep_smoltalk_py_qwen_1def_mbpp(classdef_second_block))
+
+                self.assertTrue(rsc.keep_smoltalk_py_qwen_1def(long_user_doc))
+                self.assertFalse(rsc.keep_smoltalk_py_qwen_1def_mbpp(long_user_doc))
+
+                self.assertTrue(rsc.keep_smoltalk_py_qwen_1def(long_asst_doc))
+                self.assertFalse(rsc.keep_smoltalk_py_qwen_1def_mbpp(long_asst_doc))
+
+                self.assertFalse(rsc.keep_smoltalk_py_qwen_1def_mbpp(multi_def_doc))
+
+                for d, snap in zip(docs, snaps, strict=True):
+                    self.assertEqual(d, snap)
 
 
 class ExperimentRunnerStageB2CKnobTests(unittest.TestCase):

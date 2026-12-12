@@ -14,6 +14,13 @@
       "data_flops": 0,
       "notes": "Deterministic 1-2 call exact binary-op GSM8K traces with zero uncalled text equations"
     },
+    "final_gsm8k_1call_clean": {
+      "registry": "gsm8k",
+      "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_1call_clean",
+      "val_fraction": 0.0,
+      "data_flops": 0,
+      "notes": "Deterministic exact-1-call binary-op GSM8K traces with zero uncalled text equations (strict subset of final_gsm8k_1_2call_clean)"
+    },
     "final_mbpp": {
       "registry": "mbpp",
       "filter": "scripts.data_audit.reviewed_sft:keep_mbpp",
@@ -40,6 +47,13 @@
       "val_fraction": 0.003,
       "data_flops": 0,
       "notes": "Single-top-def (num_top_defs == 1) concise Qwen4-35B-A3B SmolTalk Python subset (C_data deduplicated on final_smoltalk_py_b2c_bare)"
+    },
+    "final_smoltalk_py_qwen_1def_mbpp": {
+      "registry": "smoltalk",
+      "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_py_qwen_1def_mbpp",
+      "val_fraction": 0.003,
+      "data_flops": 0,
+      "notes": "MBPP-shaped (no ClassDef, len(user)<=600, len(assistant)<=500) single-top-def Qwen4-35B-A3B SmolTalk Python subset (C_data deduplicated on final_smoltalk_py_b2c_bare)"
     },
     "final_magicoder_py_qwen_purebare": {
       "registry": "magicoder",

@@ -1652,6 +1652,59 @@ def keep_gsm8k_1_2call_clean(document: dict[str, Any], record: dict[str, Any] | 
     return final == last_out
 
 
+def keep_gsm8k_1call_clean(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """Deterministic GSM8K filter selecting clean exact-1-call calculator traces with zero mental-math bypass.
+
+    Strict subset of `keep_gsm8k_1_2call_clean` requiring exact `n_calls == 1` structured
+    `(python, python_output)` calculator call (0 uncalled text equations, 0 content edits).
+    """
+    if not keep_gsm8k_1_2call_clean(document, record):
+        return False
+    parts = document["messages"][1]["content"]
+    n_calls = sum(1 for part in parts if isinstance(part, dict) and part.get("type") == "python")
+    return n_calls == 1
+
+
+MAX_SMOLTALK_1DEF_MBPP_USER_CHARS = 600
+MAX_SMOLTALK_1DEF_MBPP_ASST_CHARS = 500
+
+
+def _code_blocks_have_classdef(asst_text: str) -> bool:
+    """True iff any extracted Python code block (or primary extracted program) contains `ast.ClassDef`."""
+    blocks = _PROMPT_CODE_BLOCK_RE.findall(asst_text)
+    primary = extract_program(asst_text)
+    candidates = list(blocks)
+    if primary and primary not in candidates:
+        candidates.append(primary)
+    if not candidates:
+        return True
+    parsed_any = False
+    for code in candidates:
+        try:
+            tree = ast.parse(code)
+        except (SyntaxError, ValueError):
+            continue
+        parsed_any = True
+        if any(isinstance(node, ast.ClassDef) for node in ast.walk(tree)):
+            return True
+    return not parsed_any
+
+
+def _is_mbpp_shaped_1def(document: dict[str, Any]) -> bool:
+    msgs = document.get("messages")
+    if not isinstance(msgs, list) or len(msgs) != 2 or not isinstance(msgs[0], dict) or not isinstance(msgs[1], dict):
+        return False
+    user_text = msgs[0].get("content")
+    asst_text = msgs[1].get("content")
+    if not isinstance(user_text, str) or not isinstance(asst_text, str):
+        return False
+    if len(user_text) > MAX_SMOLTALK_1DEF_MBPP_USER_CHARS or len(asst_text) > MAX_SMOLTALK_1DEF_MBPP_ASST_CHARS:
+        return False
+    if "```python" not in asst_text:
+        return False
+    return not _code_blocks_have_classdef(asst_text)
+
+
 def keep_tinygsm_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
     """prepare_data filter admitting ONLY deterministic-clean + Qwen-selected TinyGSM doc_keys."""
     return _check_env_allowlist(document, "CS433_TINYGSM_ALLOWLIST", "CS433_TINYGSM_ALLOWLIST_SHA256") and keep_tinygsm_clean_pool(document, record)
@@ -1675,6 +1728,22 @@ def keep_smoltalk_py_qwen_1def(document: dict[str, Any], record: dict[str, Any] 
     """prepare_data filter for single-top-def (`num_top_defs == 1`) concise Qwen-selected SmolTalk Python rows."""
     return (
         _check_env_allowlist(document, "CS433_SMOLTALK_PY_ALLOWLIST", "CS433_SMOLTALK_PY_ALLOWLIST_SHA256")
+        and _has_single_top_def(document)
+        and keep_smoltalk_python_synth(document, record)
+    )
+
+
+def keep_smoltalk_py_qwen_1def_mbpp(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """prepare_data filter for concise MBPP-shaped single-top-def Qwen-selected SmolTalk Python rows.
+
+    Strict subset of `keep_smoltalk_py_qwen_1def` enforcing:
+      - Zero `ast.ClassDef` nodes in extracted Python code block(s)
+      - `len(user) <= 600` and `len(assistant) <= 500`
+      - Zero content edits (pure deterministic row selection).
+    """
+    return (
+        _check_env_allowlist(document, "CS433_SMOLTALK_PY_ALLOWLIST", "CS433_SMOLTALK_PY_ALLOWLIST_SHA256")
+        and _is_mbpp_shaped_1def(document)
         and _has_single_top_def(document)
         and keep_smoltalk_python_synth(document, record)
     )
@@ -2111,6 +2180,13 @@ def build_stage_b2c_sft_data_config(
                 "data_flops": 0,
                 "notes": "Deterministic 1-2 call exact binary-op GSM8K traces with zero uncalled text equations",
             },
+            "final_gsm8k_1call_clean": {
+                "registry": "gsm8k",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_1call_clean",
+                "val_fraction": 0.0,
+                "data_flops": 0,
+                "notes": "Deterministic exact-1-call binary-op GSM8K traces with zero uncalled text equations (strict subset of final_gsm8k_1_2call_clean)",
+            },
             "final_mbpp": {
                 "registry": "mbpp",
                 "filter": "scripts.data_audit.reviewed_sft:keep_mbpp",
@@ -2137,6 +2213,13 @@ def build_stage_b2c_sft_data_config(
                 "val_fraction": oversupplied_val_fraction,
                 "data_flops": smoltalk_py_1def_data_flops,
                 "notes": "Single-top-def (num_top_defs == 1) concise Qwen4-35B-A3B SmolTalk Python subset (C_data deduplicated on final_smoltalk_py_b2c_bare)",
+            },
+            "final_smoltalk_py_qwen_1def_mbpp": {
+                "registry": "smoltalk",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_py_qwen_1def_mbpp",
+                "val_fraction": oversupplied_val_fraction,
+                "data_flops": 0,
+                "notes": "MBPP-shaped (no ClassDef, len(user)<=600, len(assistant)<=500) single-top-def Qwen4-35B-A3B SmolTalk Python subset (C_data deduplicated on final_smoltalk_py_b2c_bare)",
             },
             "final_magicoder_py_qwen_purebare": {
                 "registry": "magicoder",
