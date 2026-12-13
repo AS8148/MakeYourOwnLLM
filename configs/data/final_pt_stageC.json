@@ -1,0 +1,29 @@
+{
+  "comment": "Stage C locked pretraining data config (A1_code_bal): FineWeb 15 shards, deterministic-clean CodeParrot 10 shards, plus Qwen4-35B-A3B allowlist-selected FineMath CHECKED_ARITHMETIC (Lane 3) and FineMath COMPLEMENT (Lane 4) with exact metered C_data FLOPs. Source configs/allowlists/allowlists.env before building. Tokenizer uses the separate 4-shard fineweb pool from configs/data/baseline.json.",
+  "pretrain": {
+    "fineweb_pt15": {
+      "registry": "fineweb",
+      "num_shards": 15
+    },
+    "final_finemath_complement": {
+      "registry": "finemath",
+      "num_shards": 64,
+      "filter": "scripts.data_audit.reviewed_pretrain:keep_finemath_complement_qwen_selected",
+      "data_flops": 11031558344844410880,
+      "notes": "Lane 4 Qwen4-35B-A3B (enable_thinking=True, thinking_budget=128, 3,500-char head+mid+tail excerpts) pre-packing stratified zero-wrap build allowlist over uniform stratified 1.60M-doc draw of deterministically cleaned FineMath COMPLEMENT (allowlist_path=configs/allowlists/finemath_complement_allowlist.json.gz)"
+    },
+    "final_finemath_checked": {
+      "registry": "finemath",
+      "num_shards": 64,
+      "filter": "scripts.data_audit.reviewed_pretrain:keep_finemath_checked_qwen_selected",
+      "data_flops": 2703070699479367680,
+      "notes": "Lane 3 Qwen4-35B-A3B (enable_thinking=True, thinking_budget=128, 3,500-char head+mid+tail excerpts) pre-packing zero-wrap build allowlist over 100% of deterministically cleaned FineMath CHECKED_ARITHMETIC"
+    },
+    "final_codeparrot_clean": {
+      "registry": "codeparrot",
+      "num_shards": 10,
+      "filter": "scripts.data_audit.reviewed_pretrain:keep_codeparrot_clean_python",
+      "data_flops": 0
+    }
+  }
+}

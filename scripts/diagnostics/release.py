@@ -10,7 +10,8 @@ import subprocess
 from types import SimpleNamespace
 
 from .decision import (
-    CAP, RELEASED_SHA256, _artifact, _artifact_bytes, _artifact_object, _check_suite, _decode, _equal_number,
+    CAP, COURSE_REVISION, EVALUATOR_COURSE_PATHS, RELEASED_SHA256, _COURSE_FILES,
+    _artifact, _artifact_bytes, _artifact_object, _check_suite, _decode, _equal_number,
     _RECORDER_FLAGS, _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count, digest, digest_json, macro,
     number, read_official_rows, require, sha256, text, validate_official,
 )
@@ -221,7 +222,8 @@ def _built_sources(package, card, required, locked, declared):
         pin = locked.get(kind, {}).get(name, declared.get(kind, {}).get(name))
         require(fingerprint == pin, f"source not pinned by the seal or frozen supplemental source pins: {key}")
         data_flops = source.get("data_flops")
-        require(number(data_flops) and data_flops == source["spec"].get("data_flops", 0.0), f"invalid data FLOPs: {key}")
+        spec_flops = source["spec"].get("data_flops", 0.0)
+        require(number(data_flops) and number(spec_flops) and data_flops == float(spec_flops), f"invalid data FLOPs: {key}")
         total += data_flops
         files[key] = source
     _compliance(files.keys() == required.keys(), "package is missing lineage source manifests")
@@ -743,10 +745,69 @@ def _failure_identity(source_revision, release_revision, identity, metadata_sha,
             "seal_sha256": SEAL_SHA256, "layout": layout}
 
 
+def _canonical_freeze(base, slot, freeze, config, identity, metadata_sha, development):
+    require(freeze.get("schema_version") == 1 and freeze.get("tool") == "canonical-freeze"
+            and freeze.get("status") == "ok" and freeze.get("decision") == "freeze"
+            and freeze.get("eligible") is True
+            and freeze.get("source_revision") == config["source_revision"]
+            and freeze.get("panel_sha256") == development
+            and checkpoint_id(freeze.get("selected_checkpoint"))
+            and freeze["selected_checkpoint"] == identity
+            and digest(freeze.get("checkpoint_metadata_sha256"))
+            and freeze["checkpoint_metadata_sha256"] == metadata_sha
+            and number(freeze.get("lineage_flops")) and 0 < freeze["lineage_flops"] <= CAP,
+            "invalid canonical freeze selection")
+    protocol = freeze.get("source_and_tokenizer")
+    require(isinstance(protocol, dict)
+            and set(protocol) == {"scorer_sources_sha256", "tokenizer_sha256", "token_bytes_sha256"}
+            and all(digest(v) for v in protocol.values()),
+            "canonical freeze requires pinned source_and_tokenizer protocol")
+    dev_slot = freeze.get("development_launch")
+    require(isinstance(dev_slot, dict) and text(dev_slot.get("receipt")) and digest(dev_slot.get("receipt_sha256")),
+            "canonical freeze requires a SHA-256-pinned development official-eval launch receipt")
+    freeze_base = (base / slot["receipt"]).resolve().parent
+    launch = _artifact_object(freeze_base, dev_slot, "receipt")
+    require(launch.get("schema_version") == 1 and launch.get("tool") == "official-eval"
+            and launch.get("status") == "ok" and launch.get("panel") == "development"
+            and launch.get("freeze_sha256") is None
+            and launch.get("reproduction_authorization_sha256") is None
+            and launch.get("source_revision") == config["source_revision"]
+            and launch.get("panel_sha256") == development
+            and launch.get("checkpoint_id") == identity
+            and launch.get("metadata_sha256") == metadata_sha
+            and launch.get("course_revision") == COURSE_REVISION
+            and launch.get("protected_course_sha256") == {k: _COURSE_FILES[k] for k in EVALUATOR_COURSE_PATHS}
+            and isinstance(launch.get("isolation"), dict)
+            and launch["isolation"].get("scope") == "operator_attested_external_isolation"
+            and launch["isolation"].get("network_disabled") is True
+            and launch["isolation"].get("isolated_from_host_and_secrets") is True
+            and launch["isolation"].get("verified_by_tool") is False
+            and all(digest(launch.get(f"{field}_sha256")) for field in ("summary", "rows", "stdout"))
+            and isinstance(launch.get("before"), dict) and launch.get("before") == launch.get("after")
+            and isinstance(launch.get("fixed_source_sha256"), dict) and bool(launch["fixed_source_sha256"])
+            and launch["before"].get("metadata", {}).get("sha256") == metadata_sha
+            and all(digest(launch["before"].get(k, {}).get("sha256")) for k in ("tokenizer", "token_bytes"))
+            and digest(launch["fixed_source_sha256"].get("nanochat/gpt.py"))
+            and launch.get("editable_model_sha256") == launch["fixed_source_sha256"].get("nanochat/gpt.py")
+            and _scorer_protocol(launch["before"], launch["fixed_source_sha256"]) == protocol,
+            "canonical freeze development official-eval launch receipt does not match frozen checkpoint or protocol")
+    return {
+        "checkpoint_id": identity,
+        "checkpoint_metadata_sha256": metadata_sha,
+        "lineage_flops": freeze["lineage_flops"],
+        "eligible": True,
+        "source_and_tokenizer": protocol,
+        "development_launch_sha256": dev_slot["receipt_sha256"],
+        "compliance_failure_sha256": None,
+    }
+
+
 def _freeze(base, config, identity, metadata_sha, development, *, full_panel_sha=None, freeze=None):
     slot = config["freeze"]
     if freeze is None:
         freeze = _artifact_object(base, slot, "receipt")
+    if freeze.get("tool") == "canonical-freeze":
+        return _canonical_freeze(base, slot, freeze, config, identity, metadata_sha, development)
     require(freeze.get("schema_version") == 1 and freeze.get("tool") == "after-round"
             and freeze.get("status") in ("ok", "partial") and freeze.get("source_revision") == config["source_revision"]
             and freeze.get("panel_sha256") == development and checkpoint_id(freeze.get("selected_checkpoint")),

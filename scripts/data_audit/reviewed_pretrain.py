@@ -1,6 +1,7 @@
 """Read-only predicates for the reviewed FineMath and CodeParrot originals."""
 
 import ast
+import gzip
 import io
 import json
 import os
@@ -709,7 +710,10 @@ def _load_pt_allowlist(path_str: str, expected_sha256: str) -> frozenset[str]:
     actual = sha256(raw).hexdigest()
     if expected_sha256 and actual != expected_sha256:
         raise ValueError(f"PT allowlist SHA-256 mismatch for {path_str}: expected {expected_sha256}, got {actual}")
-    payload = json.loads(raw.decode("utf-8"))
+    if path_str.lower().endswith(".json.gz"):
+        payload = json.loads(gzip.decompress(raw).decode("utf-8"))
+    else:
+        payload = json.loads(raw.decode("utf-8"))
     keys = payload["doc_keys"] if isinstance(payload, dict) else payload
     if (
         not isinstance(keys, list)

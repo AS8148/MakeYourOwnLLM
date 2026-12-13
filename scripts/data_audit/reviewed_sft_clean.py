@@ -204,7 +204,11 @@ def execute_tinygsm_solution(response: str, *, timeout: float = 3.0) -> Fraction
 
 @cache
 def _load_exec_cache(path_str: str) -> dict[str, Fraction]:
-    raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    if path_str.lower().endswith(".json.gz"):
+        with gzip.open(path_str, "rt", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    else:
+        raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
     out: dict[str, Fraction] = {}
     for k, v in raw.items():
         try:

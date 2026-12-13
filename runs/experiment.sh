@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Production v8.1 RCP-ready end-to-end experiment runner for CS433 d12 policy.
-# Rebuilds data, tokenizer, pretraining, SFT, optional RL, evaluation, and submission
-# within the <=98% compute cap (B = 3.0e18 FLOPs).
+# Stage C locked end-to-end experiment runner for CS-433 Option A (W6-B + A1_code_bal + R3_smol1def_1callS2 + J2_bal_6M).
+# Rebuilds data, tokenizer, pretraining, 2-stage SFT, fixed RL, evaluation, and submission
+# within the <=98% compute cap (B = 3.0e18 FLOPs; planned 93.72% B).
 #
 # Examples:
-#   NPROC=4 bash runs/experiment.sh                               # full 0-FLOP end-to-end
-#   NPROC=4 COMPILED_DIR=/mnt/scratch/qwen/compiled bash runs/experiment.sh
-#   DRY_RUN=1 NPROC=4 bash runs/experiment.sh                     # print commands only
-#   DATA_ONLY=1 bash runs/experiment.sh                           # build data + tokenizer only
+#   NPROC=4 bash runs/experiment.sh                                             # full end-to-end on 4 GPUs
+#   PT_NPROC=4 SFT_NPROC=1 RL_NPROC=1 bash runs/experiment.sh                   # canonical per-stage parallelism
+#   DRY_RUN=1 PT_NPROC=4 SFT_NPROC=1 RL_NPROC=1 bash runs/experiment.sh         # print commands only
+#   DATA_ONLY=1 bash runs/experiment.sh                                         # build data + tokenizer only
 set -euo pipefail
 
 # Locate repository root cleanly whether invoked directly or from a packaged copy.
@@ -28,85 +28,156 @@ fi
 # Environment knobs & validation
 # ---------------------------------------------------------------------------
 NPROC="${NPROC:-1}"
-case "$NPROC" in
-    1|2|4|8) ;;
-    *) echo "ERROR: NPROC must be 1, 2, 4, or 8 (got '${NPROC}')." >&2; exit 2 ;;
-esac
+PT_NPROC="${PT_NPROC:-$NPROC}"
+SFT_NPROC="${SFT_NPROC:-$NPROC}"
+RL_NPROC="${RL_NPROC:-$NPROC}"
+for _nproc_var in NPROC PT_NPROC SFT_NPROC RL_NPROC; do
+    _nproc_val="${!_nproc_var}"
+    case "$_nproc_val" in
+        1|2|4|8) ;;
+        *) echo "ERROR: ${_nproc_var} must be 1, 2, 4, or 8 (got '${_nproc_val}')." >&2; exit 2 ;;
+    esac
+done
+unset _nproc_var _nproc_val
 
 SEED="${SEED:-42}"
-DEPTH="${DEPTH:-12}"
-ASPECT_RATIO="${ASPECT_RATIO:-}"
-HEAD_DIM="${HEAD_DIM:-}"
+DATA_SEED="${DATA_SEED:-$SEED}"
+DEPTH="${DEPTH:-16}"
+ASPECT_RATIO="${ASPECT_RATIO:-48}"
+HEAD_DIM="${HEAD_DIM:-128}"
+MAX_SEQ_LEN="${MAX_SEQ_LEN:-1024}"
 N_KV_HEAD="${N_KV_HEAD:-}"
-MLP_TYPE="${MLP_TYPE:-}"
+MLP_TYPE="${MLP_TYPE:-swiglu}"
 DEPTH_READ_GATE="${DEPTH_READ_GATE:-0}"
 LAPLACIAN_HEADS="${LAPLACIAN_HEADS:-}"
-ATTN_RES_BLOCKS="${ATTN_RES_BLOCKS:-}"
-WEIGHT_DECAY="${WEIGHT_DECAY:-}"
-WINDOW_PATTERN="${WINDOW_PATTERN:-}"
-PT_PACKING="${PT_PACKING:-lossless}"
-WARMDOWN_RATIO="${WARMDOWN_RATIO:-}"
-FINAL_LR_FRAC="${FINAL_LR_FRAC:-}"
-ANNEAL_FINAL_LR_FRAC="${ANNEAL_FINAL_LR_FRAC:-}"
-PT_BATCH="${PT_BATCH:-512}"
-PT_DEVICE_BATCH="${PT_DEVICE_BATCH:-32}"
-SFT_BATCH="${SFT_BATCH:-128}"
-SFT_INIT_LR_FRAC="${SFT_INIT_LR_FRAC:-0.8}"
-SFT_LOAD_OPTIMIZER="${SFT_LOAD_OPTIMIZER:-1}"
-SFT_WARMUP_RATIO="${SFT_WARMUP_RATIO:-0.0}"
-SFT_WARMDOWN_RATIO="${SFT_WARMDOWN_RATIO:-}"
-SFT_FINAL_LR_FRAC="${SFT_FINAL_LR_FRAC:-}"
+ATTN_RES_BLOCKS="${ATTN_RES_BLOCKS:-8}"
+WEIGHT_DECAY="${WEIGHT_DECAY:-${PT_WEIGHT_DECAY:-0.484807}}"
+WINDOW_PATTERN="${WINDOW_PATTERN:-L}"
+PT_LOSSLESS_PACKING="${PT_LOSSLESS_PACKING:-}"
+if [[ -n "$PT_LOSSLESS_PACKING" ]]; then
+    case "$PT_LOSSLESS_PACKING" in
+        1) PT_PACKING="${PT_PACKING:-lossless}" ;;
+        0) PT_PACKING="${PT_PACKING:-bos_bestfit}" ;;
+        *) echo "ERROR: PT_LOSSLESS_PACKING must be 0 or 1 (got '${PT_LOSSLESS_PACKING}')." >&2; exit 2 ;;
+    esac
+else
+    PT_PACKING="${PT_PACKING:-lossless}"
+fi
+PT_MATRIX_LR="${PT_MATRIX_LR:-0.02}"
+PT_EMBEDDING_LR="${PT_EMBEDDING_LR:-0.3}"
+PT_UNEMBEDDING_LR="${PT_UNEMBEDDING_LR:-0.008}"
+PT_SCALAR_LR="${PT_SCALAR_LR:-0.5}"
+PT_WARMUP_STEPS="${PT_WARMUP_STEPS:-40}"
+PT_MUON_MOMENTUM_WARMUP_STEPS="${PT_MUON_MOMENTUM_WARMUP_STEPS:-400}"
+WARMDOWN_RATIO="${WARMDOWN_RATIO:-${PT_WARMDOWN_RATIO:-0.65}}"
+FINAL_LR_FRAC="${FINAL_LR_FRAC:-${PT_FINAL_LR_FRAC:-0.05}}"
+PT_BATCH="${PT_BATCH:-${PT_BATCH_SIZE:-512}}"
+PT_DEVICE_BATCH="${PT_DEVICE_BATCH:-${PT_DEVICE_BATCH_SIZE:-32}}"
+SFT_BATCH="${SFT_BATCH:-${SFT_BATCH_SIZE:-128}}"
+SFT_DEVICE_BATCH="${SFT_DEVICE_BATCH:-${SFT_DEVICE_BATCH_SIZE:-}}"
+SFT_INIT_LR_FRAC="${SFT_INIT_LR_FRAC:-0.1}"
+SFT_LOAD_OPTIMIZER="${SFT_LOAD_OPTIMIZER:-0}"
+SFT_WARMUP_RATIO="${SFT_WARMUP_RATIO:-0.05}"
+SFT_WARMDOWN_RATIO="${SFT_WARMDOWN_RATIO:-0.5}"
+SFT_FINAL_LR_FRAC="${SFT_FINAL_LR_FRAC:-0.0}"
 SFT_EMBEDDING_LR="${SFT_EMBEDDING_LR:-}"
 SFT_UNEMBEDDING_LR="${SFT_UNEMBEDDING_LR:-}"
 SFT_MATRIX_LR="${SFT_MATRIX_LR:-}"
-SFT_SAVE_EVERY="${SFT_SAVE_EVERY:-48}"
+SFT_SAVE_EVERY="${SFT_SAVE_EVERY:--1}"
+SFT_VAL_EVERY="${SFT_VAL_EVERY:--1}"
 SFT_SOURCE="${SFT_SOURCE:-base}"
 SFT_PARENT_TAG="${SFT_PARENT_TAG:-}"
 SFT_PARENT_STEP="${SFT_PARENT_STEP:-}"
 SFT_ROSTER="${SFT_ROSTER:-}"
 SFT_ROSTER_SHA256="${SFT_ROSTER_SHA256:-}"
-SFT_DOC_MASK="${SFT_DOC_MASK:-0}"
-SFT_WEIGHT_DECAY="${SFT_WEIGHT_DECAY:-}"
-SFT_MUON_MOMENTUM_WARMUP_STEPS="${SFT_MUON_MOMENTUM_WARMUP_STEPS:-}"
+SFT_DOC_MASK="${SFT_DOC_MASK:-1}"
+SFT_WEIGHT_DECAY="${SFT_WEIGHT_DECAY:-0.1}"
+SFT_MUON_MOMENTUM_WARMUP_STEPS="${SFT_MUON_MOMENTUM_WARMUP_STEPS:-300}"
 SFT_SWA_LAST_K="${SFT_SWA_LAST_K:-0}"
 SFT_SWA_START_FRAC="${SFT_SWA_START_FRAC:-}"
-SFT2_STEPS="${SFT2_STEPS:-0}"
+SFT2_STEPS="${SFT2_STEPS:-96}"
 SFT2_TAG="${SFT2_TAG:-}"
-SFT2_BATCH="${SFT2_BATCH:-}"
-SFT2_DEVICE_BATCH="${SFT2_DEVICE_BATCH:-}"
-SFT2_MIXTURE="${SFT2_MIXTURE:-}"
-SFT2_INIT_LR_FRAC="${SFT2_INIT_LR_FRAC:-0.2}"
+SFT2_BATCH="${SFT2_BATCH:-${SFT2_BATCH_SIZE:-}}"
+SFT2_DEVICE_BATCH="${SFT2_DEVICE_BATCH:-${SFT2_DEVICE_BATCH_SIZE:-}}"
+SFT2_INIT_LR_FRAC="${SFT2_INIT_LR_FRAC:-0.045}"
 SFT2_LOAD_OPTIMIZER="${SFT2_LOAD_OPTIMIZER:-0}"
-SFT2_WARMUP_RATIO="${SFT2_WARMUP_RATIO:-0.0}"
-SFT2_WARMDOWN_RATIO="${SFT2_WARMDOWN_RATIO:-}"
-SFT2_FINAL_LR_FRAC="${SFT2_FINAL_LR_FRAC:-}"
+SFT2_WARMUP_RATIO="${SFT2_WARMUP_RATIO:-0.05}"
+SFT2_WARMDOWN_RATIO="${SFT2_WARMDOWN_RATIO:-0.5}"
+SFT2_FINAL_LR_FRAC="${SFT2_FINAL_LR_FRAC:-0.0}"
 SFT2_EMBEDDING_LR="${SFT2_EMBEDDING_LR:-}"
 SFT2_UNEMBEDDING_LR="${SFT2_UNEMBEDDING_LR:-}"
 SFT2_MATRIX_LR="${SFT2_MATRIX_LR:-}"
-SFT2_SAVE_EVERY="${SFT2_SAVE_EVERY:-}"
+SFT2_SAVE_EVERY="${SFT2_SAVE_EVERY:--1}"
+SFT2_VAL_EVERY="${SFT2_VAL_EVERY:--1}"
 SFT2_SEED="${SFT2_SEED:-}"
 SFT2_ROSTER="${SFT2_ROSTER:-}"
 SFT2_ROSTER_SHA256="${SFT2_ROSTER_SHA256:-}"
-SFT2_DOC_MASK="${SFT2_DOC_MASK:-0}"
-SFT2_WEIGHT_DECAY="${SFT2_WEIGHT_DECAY:-}"
-SFT2_MUON_MOMENTUM_WARMUP_STEPS="${SFT2_MUON_MOMENTUM_WARMUP_STEPS:-}"
+SFT2_DOC_MASK="${SFT2_DOC_MASK:-1}"
+SFT2_WEIGHT_DECAY="${SFT2_WEIGHT_DECAY:-0.05}"
+SFT2_MUON_MOMENTUM_WARMUP_STEPS="${SFT2_MUON_MOMENTUM_WARMUP_STEPS:-0}"
 SFT2_SWA_LAST_K="${SFT2_SWA_LAST_K:-0}"
 SFT2_SWA_START_FRAC="${SFT2_SWA_START_FRAC:-}"
-RL_MATH_TOKENS="${RL_MATH_TOKENS:-10000000}"
-RL_CODE_TOKENS="${RL_CODE_TOKENS:-10000000}"
+RL_MATH_TOKENS="${RL_MATH_TOKENS:-3000000}"
+RL_CODE_TOKENS="${RL_CODE_TOKENS:-3000000}"
+RL_SAVE_EVERY="${RL_SAVE_EVERY:-10000}"
 SKIP_RL="${SKIP_RL:-0}"
-SFT_STEPS="${SFT_STEPS:-192}"
+SFT_STEPS="${SFT_STEPS:-1280}"
 PRETRAIN_SAVE_EVERY="${PRETRAIN_SAVE_EVERY:-500}"
 PT_SAMPLE_EVERY="${PT_SAMPLE_EVERY:-}"
 KEEP_LAST_CKPTS="${KEEP_LAST_CKPTS:-2}"
 KEEP_CKPT_STEPS="${KEEP_CKPT_STEPS:-}"
 PRETRAIN_RESUME_FROM_STEP="${PRETRAIN_RESUME_FROM_STEP:-auto}"
-PT_MIXTURE="${PT_MIXTURE:-configs/mixtures/final_pt.json}"
-FINAL_MIXTURE="${FINAL_MIXTURE:-}"
-FINAL_MIXTURE_START="${FINAL_MIXTURE_START:-}"
-SFT_MIXTURE="${SFT_MIXTURE:-}"
-SFT_DATA_CONFIG="${SFT_DATA_CONFIG:-}"
+PT_MIXTURE="${PT_MIXTURE:-fineweb_pt15:0.32,final_finemath_complement:0.285,final_finemath_checked:0.075,final_codeparrot_clean:0.32}"
+_DEFAULT_PT_FINAL_MIXTURE="fineweb_pt15:0.1,final_finemath_complement:0.38,final_finemath_checked:0.2,final_codeparrot_clean:0.32"
+if [[ "${FINAL_MIXTURE+x}" == "x" ]]; then
+    : # caller explicitly set FINAL_MIXTURE (possibly empty to disable annealing)
+elif [[ "${PT_FINAL_MIXTURE+x}" == "x" ]]; then
+    FINAL_MIXTURE="$PT_FINAL_MIXTURE"
+else
+    FINAL_MIXTURE="$_DEFAULT_PT_FINAL_MIXTURE"
+fi
+if [[ "${FINAL_MIXTURE_START+x}" == "x" ]]; then
+    :
+elif [[ "${PT_FINAL_MIXTURE_START+x}" == "x" ]]; then
+    FINAL_MIXTURE_START="$PT_FINAL_MIXTURE_START"
+elif [[ -n "$FINAL_MIXTURE" ]]; then
+    FINAL_MIXTURE_START="0.8"
+else
+    FINAL_MIXTURE_START=""
+fi
+if [[ "${ANNEAL_FINAL_LR_FRAC+x}" == "x" ]]; then
+    :
+elif [[ "${PT_ANNEAL_FINAL_LR_FRAC+x}" == "x" ]]; then
+    ANNEAL_FINAL_LR_FRAC="$PT_ANNEAL_FINAL_LR_FRAC"
+elif [[ -n "$FINAL_MIXTURE" ]]; then
+    ANNEAL_FINAL_LR_FRAC="0.0"
+else
+    ANNEAL_FINAL_LR_FRAC=""
+fi
+unset _DEFAULT_PT_FINAL_MIXTURE
+
 COMPILED_DIR="${COMPILED_DIR:-}"
+_DEFAULT_SFT_MIXTURE="final_tinygsm_qwen_full:1.8201,final_smoltalk_py_qwen_1def:2.194,final_magicoder_py_qwen_purebare:2.4974,final_gsm8k:7.1345,final_mbpp:7.1209"
+_DEFAULT_SFT2_MIXTURE="final_tinygsm_qwen_full:0.1043,final_gsm8k:1.2945,final_gsm8k_1_2call_clean:3.214,final_gsm8k_1call_clean:5.8976,final_smoltalk_py_b2c_bare:5.5435,final_magicoder_py_qwen_purebare:0.2688,final_mbpp:3.3333"
+if [[ "${SFT_MIXTURE+x}" != "x" ]]; then
+    if [[ -n "$COMPILED_DIR" ]]; then
+        SFT_MIXTURE=""
+    else
+        SFT_MIXTURE="$_DEFAULT_SFT_MIXTURE"
+    fi
+fi
+if [[ "${SFT2_MIXTURE+x}" != "x" ]]; then
+    if [[ -n "$COMPILED_DIR" ]]; then
+        SFT2_MIXTURE=""
+    else
+        SFT2_MIXTURE="$_DEFAULT_SFT2_MIXTURE"
+    fi
+fi
+unset _DEFAULT_SFT_MIXTURE _DEFAULT_SFT2_MIXTURE
+PT_DATA_CONFIG="${PT_DATA_CONFIG:-}"
+SFT_DATA_CONFIG="${SFT_DATA_CONFIG:-}"
+ALLOWLISTS_ENV="${ALLOWLISTS_ENV:-}"
+DATA_CARD="${DATA_CARD-configs/data/data_card_stageC.json}"
 SHARED_RAW_DIR="${SHARED_RAW_DIR:-}"
 SHARED_TASK_DATA_DIR="${SHARED_TASK_DATA_DIR:-}"
 LOCAL_STAGE_DIR="${LOCAL_STAGE_DIR-/tmp/nanochat_stage_$$}"
@@ -121,8 +192,8 @@ SKIP_EVAL="${SKIP_EVAL:-0}"
 SKIP_SUBMISSION="${SKIP_SUBMISSION:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 
-PLAN_FILE="${PLAN_FILE:-configs/plans/final_d12.json}"
-TAG="${TAG:-d${DEPTH}_final_s${SEED}}"
+PLAN_FILE="${PLAN_FILE:-configs/plans/final_w6b_stageC.json}"
+TAG="${TAG:-${MODEL_TAG:-w6b_final_s${SEED}}}"
 RESULTS_DIR="${RESULTS_DIR:-results/${TAG}}"
 SUBMISSION_DIR="${SUBMISSION_DIR:-submission/${TAG}}"
 WANDB_RUN="${WANDB_RUN:-dummy}"
@@ -167,12 +238,17 @@ require_flag() {
 }
 
 require_int "SEED" "$SEED"
+require_int "DATA_SEED" "$DATA_SEED"
 require_pos_int "DEPTH" "$DEPTH"
+require_pos_int "MAX_SEQ_LEN" "$MAX_SEQ_LEN"
 require_pos_int "PT_BATCH" "$PT_BATCH"
 require_pos_int "PT_DEVICE_BATCH" "$PT_DEVICE_BATCH"
+require_nonneg_int "PT_WARMUP_STEPS" "$PT_WARMUP_STEPS"
+require_nonneg_int "PT_MUON_MOMENTUM_WARMUP_STEPS" "$PT_MUON_MOMENTUM_WARMUP_STEPS"
 require_pos_int "SFT_BATCH" "$SFT_BATCH"
 require_nonneg_int "RL_MATH_TOKENS" "$RL_MATH_TOKENS"
 require_nonneg_int "RL_CODE_TOKENS" "$RL_CODE_TOKENS"
+require_nonneg_int "RL_SAVE_EVERY" "$RL_SAVE_EVERY"
 require_pos_int "SFT_STEPS" "$SFT_STEPS"
 require_int "PRETRAIN_SAVE_EVERY" "$PRETRAIN_SAVE_EVERY"
 if [[ -n "$PT_SAMPLE_EVERY" ]]; then
@@ -207,6 +283,7 @@ if [[ -n "$ATTN_RES_BLOCKS" ]]; then
     require_nonneg_int "ATTN_RES_BLOCKS" "$ATTN_RES_BLOCKS"
 fi
 require_int "SFT_SAVE_EVERY" "$SFT_SAVE_EVERY"
+require_int "SFT_VAL_EVERY" "$SFT_VAL_EVERY"
 require_flag "SFT_DOC_MASK" "$SFT_DOC_MASK"
 require_nonneg_int "SFT_SWA_LAST_K" "$SFT_SWA_LAST_K"
 if [[ -n "$SFT_MUON_MOMENTUM_WARMUP_STEPS" ]]; then
@@ -230,8 +307,9 @@ if [[ -z "$SFT2_SAVE_EVERY" ]]; then
     SFT2_SAVE_EVERY="$SFT_SAVE_EVERY"
 fi
 require_int "SFT2_SAVE_EVERY" "$SFT2_SAVE_EVERY"
+require_int "SFT2_VAL_EVERY" "$SFT2_VAL_EVERY"
 if [[ -z "$SFT2_SEED" ]]; then
-    SFT2_SEED="$SEED"
+    SFT2_SEED="$DATA_SEED"
 fi
 require_int "SFT2_SEED" "$SFT2_SEED"
 if [[ ( -n "$SFT2_ROSTER" && -z "$SFT2_ROSTER_SHA256" ) || ( -z "$SFT2_ROSTER" && -n "$SFT2_ROSTER_SHA256" ) ]]; then
@@ -290,16 +368,16 @@ if [[ -n "$PREPARE_DATA_WORKERS" ]]; then
     require_pos_int "PREPARE_DATA_WORKERS" "$PREPARE_DATA_WORKERS"
 fi
 
-if (( PT_BATCH % (PT_DEVICE_BATCH * NPROC) != 0 )); then
-    echo "ERROR: PT_BATCH (${PT_BATCH}) must be divisible by PT_DEVICE_BATCH * NPROC (${PT_DEVICE_BATCH} * ${NPROC})." >&2
+if (( PT_BATCH % (PT_DEVICE_BATCH * PT_NPROC) != 0 )); then
+    echo "ERROR: PT_BATCH (${PT_BATCH}) must be divisible by PT_DEVICE_BATCH * PT_NPROC (${PT_DEVICE_BATCH} * ${PT_NPROC})." >&2
     exit 2
 fi
 
-if (( SFT_BATCH % NPROC != 0 )); then
-    echo "ERROR: SFT_BATCH (${SFT_BATCH}) must be divisible by NPROC (${NPROC})." >&2
+if (( SFT_BATCH % SFT_NPROC != 0 )); then
+    echo "ERROR: SFT_BATCH (${SFT_BATCH}) must be divisible by SFT_NPROC (${SFT_NPROC})." >&2
     exit 2
 fi
-SFT_PER_RANK=$(( SFT_BATCH / NPROC ))
+SFT_PER_RANK=$(( SFT_BATCH / SFT_NPROC ))
 if [[ -z "${SFT_DEVICE_BATCH:-}" ]]; then
     if (( SFT_PER_RANK < 32 )); then
         SFT_DEVICE_BATCH="$SFT_PER_RANK"
@@ -309,16 +387,16 @@ if [[ -z "${SFT_DEVICE_BATCH:-}" ]]; then
 fi
 require_pos_int "SFT_DEVICE_BATCH" "$SFT_DEVICE_BATCH"
 if (( SFT_PER_RANK % SFT_DEVICE_BATCH != 0 )); then
-    echo "ERROR: SFT_DEVICE_BATCH (${SFT_DEVICE_BATCH}) must divide SFT_BATCH / NPROC (${SFT_PER_RANK})." >&2
+    echo "ERROR: SFT_DEVICE_BATCH (${SFT_DEVICE_BATCH}) must divide SFT_BATCH / SFT_NPROC (${SFT_PER_RANK})." >&2
     exit 2
 fi
 
 if (( SFT2_STEPS > 0 )); then
-    if (( SFT2_BATCH % NPROC != 0 )); then
-        echo "ERROR: SFT2_BATCH (${SFT2_BATCH}) must be divisible by NPROC (${NPROC})." >&2
+    if (( SFT2_BATCH % SFT_NPROC != 0 )); then
+        echo "ERROR: SFT2_BATCH (${SFT2_BATCH}) must be divisible by SFT_NPROC (${SFT_NPROC})." >&2
         exit 2
     fi
-    SFT2_PER_RANK=$(( SFT2_BATCH / NPROC ))
+    SFT2_PER_RANK=$(( SFT2_BATCH / SFT_NPROC ))
     if [[ -z "$SFT2_DEVICE_BATCH" ]]; then
         if (( SFT2_PER_RANK % SFT_DEVICE_BATCH == 0 )); then
             SFT2_DEVICE_BATCH="$SFT_DEVICE_BATCH"
@@ -330,7 +408,7 @@ if (( SFT2_STEPS > 0 )); then
     fi
     require_pos_int "SFT2_DEVICE_BATCH" "$SFT2_DEVICE_BATCH"
     if (( SFT2_PER_RANK % SFT2_DEVICE_BATCH != 0 )); then
-        echo "ERROR: SFT2_DEVICE_BATCH (${SFT2_DEVICE_BATCH}) must divide SFT2_BATCH / NPROC (${SFT2_PER_RANK})." >&2
+        echo "ERROR: SFT2_DEVICE_BATCH (${SFT2_DEVICE_BATCH}) must divide SFT2_BATCH / SFT_NPROC (${SFT2_PER_RANK})." >&2
         exit 2
     fi
 fi
@@ -340,13 +418,7 @@ if [[ "$SKIP_RL" -eq 0 ]] && (( RL_MATH_TOKENS > 0 || RL_CODE_TOKENS > 0 )); the
     RL_ACTIVE=1
 fi
 
-if [[ -z "${PRETRAIN_STEPS:-}" ]]; then
-    if [[ "$RL_ACTIVE" -eq 1 ]]; then
-        PRETRAIN_STEPS=7146
-    else
-        PRETRAIN_STEPS=7198
-    fi
-fi
+PRETRAIN_STEPS="${PRETRAIN_STEPS:-5100}"
 require_pos_int "PRETRAIN_STEPS" "$PRETRAIN_STEPS"
 
 if [[ "$PRETRAIN_RESUME_FROM_STEP" != "auto" ]]; then
@@ -392,7 +464,8 @@ fi
     "$SFT_EMBEDDING_LR" "$SFT_UNEMBEDDING_LR" "$SFT_MATRIX_LR" \
     "$SFT2_INIT_LR_FRAC" "$SFT2_WARMUP_RATIO" "$SFT2_WARMDOWN_RATIO" "$SFT2_FINAL_LR_FRAC" \
     "$SFT2_EMBEDDING_LR" "$SFT2_UNEMBEDDING_LR" "$SFT2_MATRIX_LR" \
-    "$SFT_WEIGHT_DECAY" "$SFT_SWA_START_FRAC" "$SFT2_WEIGHT_DECAY" "$SFT2_SWA_START_FRAC" <<'PY' || exit 2
+    "$SFT_WEIGHT_DECAY" "$SFT_SWA_START_FRAC" "$SFT2_WEIGHT_DECAY" "$SFT2_SWA_START_FRAC" \
+    "$PT_MATRIX_LR" "$PT_EMBEDDING_LR" "$PT_UNEMBEDDING_LR" "$PT_SCALAR_LR" <<'PY' || exit 2
 import math, sys
 
 checks = [
@@ -418,6 +491,10 @@ checks = [
     ("SFT_SWA_START_FRAC", sys.argv[20], 0.0, 1.0, False, True),
     ("SFT2_WEIGHT_DECAY", sys.argv[21], 0.0, None, False, True),
     ("SFT2_SWA_START_FRAC", sys.argv[22], 0.0, 1.0, False, True),
+    ("PT_MATRIX_LR", sys.argv[23], 0.0, None, True, True),
+    ("PT_EMBEDDING_LR", sys.argv[24], 0.0, None, True, True),
+    ("PT_UNEMBEDDING_LR", sys.argv[25], 0.0, None, True, True),
+    ("PT_SCALAR_LR", sys.argv[26], 0.0, None, True, True),
 ]
 for name, raw, lo, hi, strict_lo, optional in checks:
     if optional and raw == "":
@@ -443,13 +520,13 @@ fi
 
 if [[ -n "$COMPILED_DIR" ]]; then
     COMPILED_DIR="${COMPILED_DIR%/}"
-    PT_DATA_CONFIG="${COMPILED_DIR}/final_pt.json"
+    PT_DATA_CONFIG="${PT_DATA_CONFIG:-${COMPILED_DIR}/final_pt.json}"
     SFT_DATA_CONFIG="${SFT_DATA_CONFIG:-${COMPILED_DIR}/final_sft.json}"
-    ALLOWLISTS_ENV="${COMPILED_DIR}/allowlists.env"
+    ALLOWLISTS_ENV="${ALLOWLISTS_ENV:-${COMPILED_DIR}/allowlists.env}"
 else
-    PT_DATA_CONFIG="configs/data/final_pt.json"
-    SFT_DATA_CONFIG="${SFT_DATA_CONFIG:-configs/data/final_sft.json}"
-    ALLOWLISTS_ENV=""
+    PT_DATA_CONFIG="${PT_DATA_CONFIG:-configs/data/final_pt_stageC.json}"
+    SFT_DATA_CONFIG="${SFT_DATA_CONFIG:-configs/data/final_sft_stageC.json}"
+    ALLOWLISTS_ENV="${ALLOWLISTS_ENV:-configs/allowlists/allowlists.env}"
 fi
 
 log() {
@@ -470,14 +547,19 @@ run_cmd() {
     "$@"
 }
 
-run_train_module() {
-    local module="$1"
-    shift
-    if [[ "$NPROC" -gt 1 ]]; then
-        run_cmd "$TORCHRUN_BIN" --standalone --nproc_per_node="$NPROC" -m "$module" -- "$@"
+run_train_module_nproc() {
+    local stage_nproc="$1"
+    local module="$2"
+    shift 2
+    if [[ "$stage_nproc" -gt 1 ]]; then
+        run_cmd "$TORCHRUN_BIN" --standalone --nproc_per_node="$stage_nproc" -m "$module" -- "$@"
     else
         run_cmd "$PYTHON_BIN" -m "$module" "$@"
     fi
+}
+
+run_train_module() {
+    run_train_module_nproc "$NPROC" "$@"
 }
 
 stage_readonly_tree() {
@@ -1062,7 +1144,7 @@ budget = float(report["budget"])
 ratio = total / budget
 if not report.get("within"):
     raise SystemExit(f"ERROR: plan {plan_path} exceeds compute budget ({ratio:.4%})")
-if plan_path.as_posix().endswith("configs/plans/final_d12.json") and ratio > 0.9805:
+if plan_path.as_posix().endswith(("configs/plans/final_d12.json", "configs/plans/final_w6b_stageC.json")) and ratio > 0.9805:
     raise SystemExit(f"ERROR: default plan {plan_path} exceeds 98.05% cap ({ratio:.4%})")
 print(f"Budget check PASSED: {total:.3e} / {budget:.3e} ({ratio:.4%})")
 PY
@@ -1259,10 +1341,10 @@ BASE_CKPT_DIR="${NANOCHAT_BASE_DIR}/base_checkpoints/${TAG}"
 if [[ "$SKIP_PRETRAIN" -eq 1 ]]; then
     log "=== Stage 3: Pretraining skipped (SKIP_PRETRAIN=1) ==="
 else
-    log "=== Stage 3: Pretraining (TAG=${TAG}, steps=${PRETRAIN_STEPS}, NPROC=${NPROC}) ==="
+    log "=== Stage 3: Pretraining (TAG=${TAG}, steps=${PRETRAIN_STEPS}, PT_NPROC=${PT_NPROC}) ==="
     RESOLVED_RESUME_STEP=-1
     if [[ "$PRETRAIN_RESUME_FROM_STEP" == "auto" ]]; then
-        RESOLVED_RESUME_STEP="$(find_highest_valid_base_ckpt "$BASE_CKPT_DIR" "$NPROC" "$PRETRAIN_STEPS")"
+        RESOLVED_RESUME_STEP="$(find_highest_valid_base_ckpt "$BASE_CKPT_DIR" "$PT_NPROC" "$PRETRAIN_STEPS")"
     else
         RESOLVED_RESUME_STEP="$PRETRAIN_RESUME_FROM_STEP"
     fi
@@ -1272,13 +1354,14 @@ else
     else
         PT_ARGS=(
             "--depth=${DEPTH}"
+            "--max-seq-len=${MAX_SEQ_LEN}"
             "--model-tag=${TAG}"
             "--mixture=${PT_MIXTURE}"
             "--num-iterations=${PRETRAIN_STEPS}"
             "--batch-size=${PT_BATCH}"
             "--device-batch-size=${PT_DEVICE_BATCH}"
             "--seed=${SEED}"
-            "--data-seed=${SEED}"
+            "--data-seed=${DATA_SEED}"
             "--save-every=${PRETRAIN_SAVE_EVERY}"
             "--run=${WANDB_RUN}"
         )
@@ -1309,6 +1392,24 @@ else
         if [[ -n "$WEIGHT_DECAY" ]]; then
             PT_ARGS+=("--weight-decay=${WEIGHT_DECAY}")
         fi
+        if [[ -n "$PT_MATRIX_LR" ]]; then
+            PT_ARGS+=("--matrix-lr=${PT_MATRIX_LR}")
+        fi
+        if [[ -n "$PT_EMBEDDING_LR" ]]; then
+            PT_ARGS+=("--embedding-lr=${PT_EMBEDDING_LR}")
+        fi
+        if [[ -n "$PT_UNEMBEDDING_LR" ]]; then
+            PT_ARGS+=("--unembedding-lr=${PT_UNEMBEDDING_LR}")
+        fi
+        if [[ -n "$PT_SCALAR_LR" ]]; then
+            PT_ARGS+=("--scalar-lr=${PT_SCALAR_LR}")
+        fi
+        if [[ -n "$PT_WARMUP_STEPS" ]]; then
+            PT_ARGS+=("--warmup-steps=${PT_WARMUP_STEPS}")
+        fi
+        if [[ -n "$PT_MUON_MOMENTUM_WARMUP_STEPS" ]]; then
+            PT_ARGS+=("--muon-momentum-warmup-steps=${PT_MUON_MOMENTUM_WARMUP_STEPS}")
+        fi
         if [[ -n "$WINDOW_PATTERN" ]]; then
             PT_ARGS+=("--window-pattern=${WINDOW_PATTERN}")
         fi
@@ -1334,7 +1435,7 @@ else
             log "Resuming pretraining from validated checkpoint step ${RESOLVED_RESUME_STEP}."
             PT_ARGS+=("--resume-from-step=${RESOLVED_RESUME_STEP}")
         fi
-        run_train_module scripts.base_train "${PT_ARGS[@]}"
+        run_train_module_nproc "$PT_NPROC" scripts.base_train "${PT_ARGS[@]}"
         prune_base_checkpoints "$BASE_CKPT_DIR" "$KEEP_LAST_CKPTS" "$PRETRAIN_STEPS" "$KEEP_CKPT_STEPS"
     fi
 fi
@@ -1347,7 +1448,7 @@ if [[ "$SKIP_SFT" -eq 1 ]]; then
     log "=== Stage 4: SFT skipped (SKIP_SFT=1) ==="
 else
     SFT_MODEL_TAG="${SFT_PARENT_TAG:-$TAG}"
-    log "=== Stage 4: SFT (source=${SFT_SOURCE}, parent=${SFT_MODEL_TAG}, TAG=${TAG}, steps=${SFT_STEPS}, batch=${SFT_BATCH}, device_batch=${SFT_DEVICE_BATCH}, init_lr_frac=${SFT_INIT_LR_FRAC}, load_opt=${SFT_LOAD_OPTIMIZER}) ==="
+    log "=== Stage 4: SFT (source=${SFT_SOURCE}, parent=${SFT_MODEL_TAG}, TAG=${TAG}, steps=${SFT_STEPS}, batch=${SFT_BATCH}, device_batch=${SFT_DEVICE_BATCH}, SFT_NPROC=${SFT_NPROC}, init_lr_frac=${SFT_INIT_LR_FRAC}, load_opt=${SFT_LOAD_OPTIMIZER}) ==="
     if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT_CKPT_DIR" "$SFT_STEPS"; then
         log "Valid terminal SFT checkpoint at step ${SFT_STEPS} found in ${SFT_CKPT_DIR}; skipping SFT."
     else
@@ -1362,7 +1463,7 @@ else
             "--model-tag=${SFT_MODEL_TAG}"
             "--output-tag=${TAG}"
             "--mixture=${RESOLVED_SFT_MIXTURE}"
-            "--data-seed=${SEED}"
+            "--data-seed=${DATA_SEED}"
             "--batch-size=${SFT_BATCH}"
             "--device-batch-size=${SFT_DEVICE_BATCH}"
             "--num-iterations=${SFT_STEPS}"
@@ -1370,7 +1471,7 @@ else
             "--load-optimizer=${SFT_LOAD_OPTIMIZER}"
             "--init-lr-frac=${SFT_INIT_LR_FRAC}"
             "--warmup-ratio=${SFT_WARMUP_RATIO}"
-            "--val-every=-1"
+            "--val-every=${SFT_VAL_EVERY}"
             "--save-every=${SFT_SAVE_EVERY}"
             "--run=${WANDB_RUN}"
         )
@@ -1415,7 +1516,7 @@ else
                 SFT_ARGS+=("--swa-start-frac=${SFT_SWA_START_FRAC}")
             fi
         fi
-        run_train_module scripts.chat_sft "${SFT_ARGS[@]}"
+        run_train_module_nproc "$SFT_NPROC" scripts.chat_sft "${SFT_ARGS[@]}"
     fi
 fi
 
@@ -1431,7 +1532,7 @@ if (( SFT2_STEPS > 0 )); then
     if [[ "$SKIP_SFT" -eq 1 ]]; then
         log "=== Stage 4b: Stage-2 SFT skipped (SKIP_SFT=1) ==="
     else
-        log "=== Stage 4b: Stage-2 SFT (parent=sft:${TAG}:${SFT_STEPS}, output=${SFT2_TAG}, steps=${SFT2_STEPS}, batch=${SFT2_BATCH}, device_batch=${SFT2_DEVICE_BATCH}, init_lr_frac=${SFT2_INIT_LR_FRAC}, load_opt=${SFT2_LOAD_OPTIMIZER}) ==="
+        log "=== Stage 4b: Stage-2 SFT (parent=sft:${TAG}:${SFT_STEPS}, output=${SFT2_TAG}, steps=${SFT2_STEPS}, batch=${SFT2_BATCH}, device_batch=${SFT2_DEVICE_BATCH}, SFT_NPROC=${SFT_NPROC}, init_lr_frac=${SFT2_INIT_LR_FRAC}, load_opt=${SFT2_LOAD_OPTIMIZER}) ==="
         if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT2_CKPT_DIR" "$SFT2_STEPS"; then
             log "Valid terminal Stage-2 SFT checkpoint at step ${SFT2_STEPS} found in ${SFT2_CKPT_DIR}; skipping Stage-2 SFT."
         else
@@ -1459,7 +1560,7 @@ if (( SFT2_STEPS > 0 )); then
                 "--load-optimizer=${SFT2_LOAD_OPTIMIZER}"
                 "--init-lr-frac=${SFT2_INIT_LR_FRAC}"
                 "--warmup-ratio=${SFT2_WARMUP_RATIO}"
-                "--val-every=-1"
+                "--val-every=${SFT2_VAL_EVERY}"
                 "--save-every=${SFT2_SAVE_EVERY}"
                 "--run=${WANDB_RUN}"
             )
@@ -1499,7 +1600,7 @@ if (( SFT2_STEPS > 0 )); then
                     SFT2_ARGS+=("--swa-start-frac=${SFT2_SWA_START_FRAC}")
                 fi
             fi
-            run_train_module scripts.chat_sft "${SFT2_ARGS[@]}"
+            run_train_module_nproc "$SFT_NPROC" scripts.chat_sft "${SFT2_ARGS[@]}"
         fi
     fi
 fi
@@ -1512,7 +1613,7 @@ if [[ "$RL_ACTIVE" -eq 1 ]]; then
     RL_ROOT="${NANOCHAT_BASE_DIR}/chatrl_checkpoints"
     RL_CKPT_DIR="${RL_ROOT}/${TAG}"
     RL_RESUME_TAG="${TAG}_resume_src"
-    log "=== Stage 5: RL (math=${RL_MATH_TOKENS}, code=${RL_CODE_TOKENS}) ==="
+    log "=== Stage 5: RL (math=${RL_MATH_TOKENS}, code=${RL_CODE_TOKENS}, save_every=${RL_SAVE_EVERY}, RL_NPROC=${RL_NPROC}) ==="
     read -r rl_status rl_src_tag rl_step rl_rem_math rl_rem_code <<< "$(inspect_rl_progress "$RL_ROOT" "$TAG" "$RL_MATH_TOKENS" "$RL_CODE_TOKENS")"
     if [[ "$DRY_RUN" -eq 0 && "$rl_status" == "done" ]]; then
         if [[ "$rl_src_tag" != "$TAG" ]]; then
@@ -1523,23 +1624,25 @@ if [[ "$RL_ACTIVE" -eq 1 ]]; then
     elif [[ "$DRY_RUN" -eq 0 && "$rl_status" == "resume" ]]; then
         log "Resuming RL from ${rl_src_tag} step ${rl_step} (remaining math=${rl_rem_math}, code=${rl_rem_code})."
         stage_rl_resume_source "$RL_ROOT" "$rl_src_tag" "$RL_RESUME_TAG" "$rl_step" "$TAG"
-        run_train_module scripts.chat_rl \
+        run_train_module_nproc "$RL_NPROC" scripts.chat_rl \
             "--source=rl" \
             "--model-tag=${RL_RESUME_TAG}" \
             "--model-step=${rl_step}" \
             "--output-tag=${TAG}" \
             "--math-tokens=${rl_rem_math}" \
             "--code-tokens=${rl_rem_code}" \
+            "--save-every=${RL_SAVE_EVERY}" \
             "--run=${WANDB_RUN}"
         rm -rf "${RL_ROOT}/${RL_RESUME_TAG}"
     else
-        run_train_module scripts.chat_rl \
+        run_train_module_nproc "$RL_NPROC" scripts.chat_rl \
             "--source=sft" \
             "--model-tag=${SFT_FINAL_TAG}" \
             "--model-step=${SFT_FINAL_STEP}" \
             "--output-tag=${TAG}" \
             "--math-tokens=${RL_MATH_TOKENS}" \
             "--code-tokens=${RL_CODE_TOKENS}" \
+            "--save-every=${RL_SAVE_EVERY}" \
             "--run=${WANDB_RUN}"
     fi
     FINAL_SPEC="rl:${TAG}"
@@ -1568,10 +1671,15 @@ if [[ "$SKIP_SUBMISSION" -eq 0 ]]; then
     if [[ "$DRY_RUN" -eq 0 ]]; then
         mkdir -p "$SUBMISSION_DIR"
     fi
-    run_cmd "$PYTHON_BIN" -m scripts.make_submission \
-        --model "$FINAL_SPEC" \
-        --runner runs/experiment.sh \
+    SUBMISSION_ARGS=(
+        --model "$FINAL_SPEC"
+        --runner runs/experiment.sh
         --out "$SUBMISSION_DIR"
+    )
+    if [[ -n "$DATA_CARD" ]]; then
+        SUBMISSION_ARGS+=(--data-card "$DATA_CARD")
+    fi
+    run_cmd "$PYTHON_BIN" -m scripts.make_submission "${SUBMISSION_ARGS[@]}"
 else
     log "=== Stage 6b: Submission skipped (SKIP_SUBMISSION=1) ==="
 fi

@@ -41,9 +41,28 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "RANK",
             "LOCAL_RANK",
             "WORLD_SIZE",
+            "NPROC",
+            "PT_NPROC",
+            "SFT_NPROC",
+            "RL_NPROC",
+            "SEED",
+            "DATA_SEED",
+            "DEPTH",
+            "MAX_SEQ_LEN",
             "COMPILED_DIR",
+            "PT_DATA_CONFIG",
+            "SFT_DATA_CONFIG",
+            "ALLOWLISTS_ENV",
+            "DATA_CARD",
+            "PLAN_FILE",
+            "TAG",
+            "MODEL_TAG",
+            "PT_MIXTURE",
             "FINAL_MIXTURE",
             "FINAL_MIXTURE_START",
+            "PT_FINAL_MIXTURE",
+            "PT_FINAL_MIXTURE_START",
+            "PT_ANNEAL_FINAL_LR_FRAC",
             "SFT_MIXTURE",
             "ASPECT_RATIO",
             "HEAD_DIM",
@@ -53,11 +72,29 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "LAPLACIAN_HEADS",
             "ATTN_RES_BLOCKS",
             "WEIGHT_DECAY",
+            "PT_WEIGHT_DECAY",
+            "PT_MATRIX_LR",
+            "PT_EMBEDDING_LR",
+            "PT_UNEMBEDDING_LR",
+            "PT_SCALAR_LR",
+            "PT_WARMUP_STEPS",
+            "PT_MUON_MOMENTUM_WARMUP_STEPS",
+            "PT_BATCH",
+            "PT_BATCH_SIZE",
+            "PT_DEVICE_BATCH",
+            "PT_DEVICE_BATCH_SIZE",
             "WINDOW_PATTERN",
             "PT_PACKING",
+            "PT_LOSSLESS_PACKING",
             "WARMDOWN_RATIO",
+            "PT_WARMDOWN_RATIO",
             "FINAL_LR_FRAC",
+            "PT_FINAL_LR_FRAC",
             "ANNEAL_FINAL_LR_FRAC",
+            "SFT_BATCH",
+            "SFT_BATCH_SIZE",
+            "SFT_DEVICE_BATCH_SIZE",
+            "SFT_STEPS",
             "SFT_INIT_LR_FRAC",
             "SFT_LOAD_OPTIMIZER",
             "SFT_WARMUP_RATIO",
@@ -67,6 +104,10 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "SFT_UNEMBEDDING_LR",
             "SFT_MATRIX_LR",
             "SFT_SAVE_EVERY",
+            "SFT_VAL_EVERY",
+            "SFT_DOC_MASK",
+            "SFT_WEIGHT_DECAY",
+            "SFT_MUON_MOMENTUM_WARMUP_STEPS",
             "SFT_SOURCE",
             "SFT_PARENT_TAG",
             "SFT_PARENT_STEP",
@@ -75,7 +116,9 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "SFT2_STEPS",
             "SFT2_TAG",
             "SFT2_BATCH",
+            "SFT2_BATCH_SIZE",
             "SFT2_DEVICE_BATCH",
+            "SFT2_DEVICE_BATCH_SIZE",
             "SFT2_MIXTURE",
             "SFT2_INIT_LR_FRAC",
             "SFT2_LOAD_OPTIMIZER",
@@ -86,9 +129,16 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "SFT2_UNEMBEDDING_LR",
             "SFT2_MATRIX_LR",
             "SFT2_SAVE_EVERY",
+            "SFT2_VAL_EVERY",
+            "SFT2_DOC_MASK",
+            "SFT2_WEIGHT_DECAY",
+            "SFT2_MUON_MOMENTUM_WARMUP_STEPS",
             "SFT2_SEED",
             "SFT2_ROSTER",
             "SFT2_ROSTER_SHA256",
+            "RL_MATH_TOKENS",
+            "RL_CODE_TOKENS",
+            "RL_SAVE_EVERY",
             "KEEP_CKPT_STEPS",
             "PT_SAMPLE_EVERY",
             "PRETRAIN_STEPS",
@@ -238,36 +288,128 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         )
         self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         out = res.stdout
+        out_unq = out.replace("\\,", ",")
+        self.assertIn("configs/plans/final_w6b_stageC.json", out)
+        self.assertIn("Sourcing compiled allowlists: configs/allowlists/allowlists.env", out)
         self.assertIn("scripts.prepare_data --config configs/data/baseline.json --only fineweb", out)
         self.assertIn("scripts.tok_train --mixture fineweb", out)
-        self.assertIn("scripts.prepare_data --config configs/data/final_pt.json", out)
-        self.assertIn("scripts.prepare_data --config configs/data/final_sft.json --rl", out)
+        self.assertIn("scripts.prepare_data --config configs/data/final_pt_stageC.json", out)
+        self.assertIn("scripts.prepare_data --config configs/data/final_sft_stageC.json --rl", out)
         self.assertIn("--nproc_per_node=4 -m scripts.base_train --", out)
-        self.assertIn("--num-iterations=7146", out)
-        self.assertIn("--seed=42", out)
-        self.assertIn("--data-seed=42", out)
-        self.assertIn("--lossless-packing", out)
-        self.assertIn("scripts.chat_sft", out)
-        self.assertIn("--val-every=-1", out)
-        self.assertIn("--save-every=48", out)
-        self.assertIn("--require-exact-steps", out)
-        self.assertIn("--load-optimizer=1", out)
-        self.assertIn("--require-optimizer-state", out)
+        for flag in (
+            "--depth=16",
+            "--aspect-ratio=48",
+            "--head-dim=128",
+            "--max-seq-len=1024",
+            "--window-pattern=L",
+            "--mlp-type=swiglu",
+            "--attn-res-blocks=8",
+            "--num-iterations=5100",
+            "--batch-size=512",
+            "--device-batch-size=32",
+            "--weight-decay=0.484807",
+            "--matrix-lr=0.02",
+            "--embedding-lr=0.3",
+            "--unembedding-lr=0.008",
+            "--scalar-lr=0.5",
+            "--warmup-steps=40",
+            "--muon-momentum-warmup-steps=400",
+            "--warmdown-ratio=0.65",
+            "--final-lr-frac=0.05",
+            "--lossless-packing",
+            "--mixture=fineweb_pt15:0.32,final_finemath_complement:0.285,final_finemath_checked:0.075,final_codeparrot_clean:0.32",
+            "--final-mixture=fineweb_pt15:0.1,final_finemath_complement:0.38,final_finemath_checked:0.2,final_codeparrot_clean:0.32",
+            "--final-mixture-start=0.8",
+            "--anneal-final-lr-frac=0.0",
+            "--seed=42",
+            "--data-seed=42",
+        ):
+            self.assertIn(flag, out_unq)
+        stage4 = out_unq.split("=== Stage 4: SFT", 1)[1].split("=== Stage 4b: Stage-2 SFT", 1)[0]
+        stage4b = out_unq.split("=== Stage 4b: Stage-2 SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        stage5 = out_unq.split("=== Stage 5:", 1)[1].split("=== Stage 6a:", 1)[0]
+        for flag in (
+            "--num-iterations=1280",
+            "--batch-size=128",
+            "--device-batch-size=32",
+            "--load-optimizer=0",
+            "--init-lr-frac=0.1",
+            "--warmup-ratio=0.05",
+            "--warmdown-ratio=0.5",
+            "--final-lr-frac=0.0",
+            "--weight-decay=0.1",
+            "--muon-momentum-warmup-steps=300",
+            "--doc-mask",
+            "--val-every=-1",
+            "--save-every=-1",
+            "--require-exact-steps",
+            "--mixture=final_tinygsm_qwen_full:1.8201,final_smoltalk_py_qwen_1def:2.194,final_magicoder_py_qwen_purebare:2.4974,final_gsm8k:7.1345,final_mbpp:7.1209",
+        ):
+            self.assertIn(flag, stage4)
+        self.assertNotIn("--require-optimizer-state", stage4)
+        for flag in (
+            "--source=sft",
+            "--model-tag=w6b_final_s42",
+            "--model-step=1280",
+            "--output-tag=w6b_final_s42_sft2",
+            "--num-iterations=96",
+            "--batch-size=128",
+            "--device-batch-size=32",
+            "--load-optimizer=0",
+            "--init-lr-frac=0.045",
+            "--warmup-ratio=0.05",
+            "--warmdown-ratio=0.5",
+            "--final-lr-frac=0.0",
+            "--weight-decay=0.05",
+            "--muon-momentum-warmup-steps=0",
+            "--doc-mask",
+            "--val-every=-1",
+            "--save-every=-1",
+            "--mixture=final_tinygsm_qwen_full:0.1043,final_gsm8k:1.2945,final_gsm8k_1_2call_clean:3.214,final_gsm8k_1call_clean:5.8976,final_smoltalk_py_b2c_bare:5.5435,final_magicoder_py_qwen_purebare:0.2688,final_mbpp:3.3333",
+        ):
+            self.assertIn(flag, stage4b)
+        for flag in (
+            "scripts.chat_rl",
+            "--source=sft",
+            "--model-tag=w6b_final_s42_sft2",
+            "--model-step=96",
+            "--output-tag=w6b_final_s42",
+            "--math-tokens=3000000",
+            "--code-tokens=3000000",
+            "--save-every=10000",
+        ):
+            self.assertIn(flag, stage5)
+        self.assertIn("scripts.evaluate --model rl:w6b_final_s42", out)
         self.assertIn(
-            "Resolved SFT mixture: final_gsm8k:8,final_mbpp:8,final_tinygsm_clean:@23000,"
-            "final_smoltalk_py_clean:@11850,final_magicoder_py_clean:@3650,final_metamath_arith:1",
+            "scripts.make_submission --model rl:w6b_final_s42 --runner runs/experiment.sh --out submission/w6b_final_s42 --data-card configs/data/data_card_stageC.json",
             out,
         )
-        self.assertIn(
-            "--mixture=final_gsm8k:8,final_mbpp:8,final_tinygsm_clean:@23000,"
-            "final_smoltalk_py_clean:@11850,final_magicoder_py_clean:@3650,final_metamath_arith:1",
-            out.replace("\\,", ","),
-        )
-        self.assertIn("scripts.chat_rl", out)
-        self.assertIn("scripts.evaluate --model rl:d12_final_s42", out)
-        self.assertIn("scripts.make_submission --model rl:d12_final_s42 --runner runs/experiment.sh", out)
 
-        # SKIP_RL=1 -> PRETRAIN_STEPS defaults to 7198, no --rl, FINAL_SPEC=sft:...
+        # Per-stage parallelism: PT_NPROC=4 SFT_NPROC=1 RL_NPROC=1
+        env_split = self._base_env()
+        env_split.update({"PT_NPROC": "4", "SFT_NPROC": "1", "RL_NPROC": "1"})
+        res_split = subprocess.run(
+            ["bash", str(EXPERIMENT_SCRIPT)],
+            cwd=str(REPO_ROOT),
+            env=env_split,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_split.returncode, 0, res_split.stderr)
+        s3_sp = res_split.stdout.split("=== Stage 3: Pretraining", 1)[1].split("=== Stage 4: SFT", 1)[0]
+        s4_sp = res_split.stdout.split("=== Stage 4: SFT", 1)[1].split("=== Stage 4b: Stage-2 SFT", 1)[0]
+        s4b_sp = res_split.stdout.split("=== Stage 4b: Stage-2 SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        s5_sp = res_split.stdout.split("=== Stage 5:", 1)[1].split("=== Stage 6a:", 1)[0]
+        self.assertIn("--nproc_per_node=4 -m scripts.base_train --", s3_sp)
+        self.assertNotIn("torchrun", s4_sp)
+        self.assertIn("-m scripts.chat_sft", s4_sp)
+        self.assertNotIn("torchrun", s4b_sp)
+        self.assertIn("-m scripts.chat_sft", s4b_sp)
+        self.assertNotIn("torchrun", s5_sp)
+        self.assertIn("-m scripts.chat_rl", s5_sp)
+
+        # SKIP_RL=1 -> no --rl, FINAL_SPEC=sft:w6b_final_s42_sft2, NPROC=8 auto-caps SFT device batch to 16
         env_no_rl = self._base_env()
         env_no_rl.update({"NPROC": "8", "SKIP_RL": "1"})
         res_no_rl = subprocess.run(
@@ -279,12 +421,12 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res_no_rl.returncode, 0, res_no_rl.stderr)
-        self.assertIn("--num-iterations=7198", res_no_rl.stdout)
+        self.assertIn("--num-iterations=5100", res_no_rl.stdout)
         self.assertIn("--device-batch-size=16", res_no_rl.stdout)  # min(32, 128/8) = 16
         self.assertIn("=== Stage 5: RL disabled", res_no_rl.stdout)
         stage5_onward = res_no_rl.stdout.split("=== Stage 5:", 1)[1]
         self.assertNotIn("scripts.chat_rl", stage5_onward)
-        self.assertIn("--model sft:d12_final_s42", res_no_rl.stdout)
+        self.assertIn("--model sft:w6b_final_s42_sft2", res_no_rl.stdout)
 
         # DATA_ONLY=1 exits before Stage 3
         env_data = self._base_env()
@@ -356,14 +498,14 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
 
     def test_downward_checkpoint_validator_skips_corrupted_and_empty_shards(self) -> None:
         base_dir = self.root / "resume_base"
-        ckpt_dir = base_dir / "base_checkpoints" / "d12_final_s42"
+        ckpt_dir = base_dir / "base_checkpoints" / "w6b_final_s42"
         ckpt_dir.mkdir(parents=True)
 
-        # Step 7294: exceeds PRETRAIN_STEPS=7146 -> must skip!
-        (ckpt_dir / "meta_007294.json").write_text(json.dumps({"step": 7294, "world_size": 2}), encoding="utf-8")
-        _write_fake_pt(ckpt_dir / "model_007294.pt")
+        # Step 5500: exceeds PRETRAIN_STEPS=5100 -> must skip!
+        (ckpt_dir / "meta_005500.json").write_text(json.dumps({"step": 5500, "world_size": 2}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_005500.pt")
         for r in range(2):
-            _write_fake_pt(ckpt_dir / f"optim_007294_rank{r}.pt")
+            _write_fake_pt(ckpt_dir / f"optim_005500_rank{r}.pt")
 
         # Step 2500: extra optimizer rank2 shard alongside NPROC=2 -> must skip (base_train exact rank roster)!
         (ckpt_dir / "meta_002500.json").write_text(json.dumps({"step": 2500, "world_size": 2}), encoding="utf-8")
@@ -414,11 +556,11 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("--resume-from-step=500", res.stdout)
 
-        # Now add valid terminal step 7146 -> must SKIP pretraining completely!
-        (ckpt_dir / "meta_007146.json").write_text(json.dumps({"step": 7146, "world_size": 2}), encoding="utf-8")
-        _write_fake_pt(ckpt_dir / "model_007146.pt")
+        # Now add valid terminal step 5100 -> must SKIP pretraining completely!
+        (ckpt_dir / "meta_005100.json").write_text(json.dumps({"step": 5100, "world_size": 2}), encoding="utf-8")
+        _write_fake_pt(ckpt_dir / "model_005100.pt")
         for r in range(2):
-            _write_fake_pt(ckpt_dir / f"optim_007146_rank{r}.pt")
+            _write_fake_pt(ckpt_dir / f"optim_005100_rank{r}.pt")
 
         res_done = subprocess.run(
             ["bash", str(EXPERIMENT_SCRIPT)],
@@ -461,7 +603,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         self.assertIn("FINAL_MIXTURE_START", res_anneal.stderr)
 
         env_half_anneal = self._base_env()
-        env_half_anneal.update({"FINAL_MIXTURE": "configs/mixtures/final_pt.json"})
+        env_half_anneal.update({"FINAL_MIXTURE": "configs/mixtures/final_pt.json", "FINAL_MIXTURE_START": ""})
         res_half = subprocess.run(
             ["bash", str(EXPERIMENT_SCRIPT)],
             cwd=str(REPO_ROOT),
@@ -603,16 +745,18 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         out = res.stdout
         self.assertIn("persistent raw shard cache", out)
         for pt_src in ("fineweb_pt15", "final_finemath_complement", "final_finemath_checked", "final_codeparrot_clean"):
-            self.assertIn(f"scripts.prepare_data --config configs/data/final_pt.json --only {pt_src} --num-workers 4", out)
+            self.assertIn(f"scripts.prepare_data --config configs/data/final_pt_stageC.json --only {pt_src} --num-workers 4", out)
         for sft_src in (
             "final_gsm8k",
+            "final_gsm8k_1_2call_clean",
+            "final_gsm8k_1call_clean",
             "final_mbpp",
-            "final_tinygsm_clean",
-            "final_smoltalk_py_clean",
-            "final_magicoder_py_clean",
-            "final_metamath_arith",
+            "final_tinygsm_qwen_full",
+            "final_smoltalk_py_b2c_bare",
+            "final_smoltalk_py_qwen_1def",
+            "final_magicoder_py_qwen_purebare",
         ):
-            self.assertIn(f"scripts.prepare_data --config configs/data/final_sft.json --only {sft_src} --num-workers 4", out)
+            self.assertIn(f"scripts.prepare_data --config configs/data/final_sft_stageC.json --only {sft_src} --num-workers 4", out)
         self.assertIn("scripts.prepare_data --rl --only ", out)
         self.assertNotIn("=== Stage 3: Pretraining", out)
 
@@ -928,6 +1072,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "SFT_LOAD_OPTIMIZER": "0",
             "SFT_WARMUP_RATIO": "0.05",
             "SFT_MIXTURE": "final_gsm8k:8,final_mbpp:8,final_tinygsm_clean:1",
+            "SFT2_STEPS": "0",
             "SKIP_RL": "1",
         })
         res = subprocess.run(
@@ -986,6 +1131,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "SFT_INIT_LR_FRAC": "0.1",
             "SFT_LOAD_OPTIMIZER": "0",
             "SFT_WARMUP_RATIO": "0.05",
+            "SFT2_STEPS": "0",
         })
         res_s2 = subprocess.run(
             ["bash", str(EXPERIMENT_SCRIPT)],
@@ -1025,6 +1171,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "SKIP_RL": "1",
             "SFT_ROSTER": "configs/sft/example_roster.json",
             "SFT_ROSTER_SHA256": roster_sha,
+            "SFT2_STEPS": "0",
         })
         res_roster = subprocess.run(
             ["bash", str(EXPERIMENT_SCRIPT)],
@@ -1228,7 +1375,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         # 3. Validation rejections for new Stage B.2 / Stage 4b knobs
         bad_b2_cases = [
             ({"ATTN_RES_BLOCKS": "-1"}, "ATTN_RES_BLOCKS"),
-            ({"ANNEAL_FINAL_LR_FRAC": "0.0"}, "ANNEAL_FINAL_LR_FRAC"),
+            ({"FINAL_MIXTURE": "", "FINAL_MIXTURE_START": "", "ANNEAL_FINAL_LR_FRAC": "0.0"}, "ANNEAL_FINAL_LR_FRAC"),
             ({"FINAL_MIXTURE": "configs/mixtures/final_pt.json", "FINAL_MIXTURE_START": "0.8", "ANNEAL_FINAL_LR_FRAC": "1.5"}, "ANNEAL_FINAL_LR_FRAC"),
             ({"SFT_EMBEDDING_LR": "0"}, "SFT_EMBEDDING_LR"),
             ({"SFT_UNEMBEDDING_LR": "-0.01"}, "SFT_UNEMBEDDING_LR"),
@@ -1321,6 +1468,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
                 "SFT_STEPS": "192",
                 "SFT_MIXTURE": "custom_sft_mix:8",
                 "SFT2_STEPS": "48",
+                "SFT2_MIXTURE": "",
                 "DRY_RUN": "0",
             })
             # Run 1: Stage 4 skips (ckpt exists); Stage 4b runs and MUST inherit SFT_MIXTURE!

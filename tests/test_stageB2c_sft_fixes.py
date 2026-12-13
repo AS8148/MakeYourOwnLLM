@@ -1278,10 +1278,16 @@ class ExperimentRunnerStageB2CKnobTests(unittest.TestCase):
         for flag in ("--doc-mask", "--weight-decay=0.02", "--muon-momentum-warmup-steps=10", "--swa-last-k=3", "--swa-start-frac=0.80"):
             self.assertIn(flag, stage4b)
 
-        # Defaults must omit all new flags and default SFT_DATA_CONFIG to configs/data/final_sft.json
+        # Stage C defaults enable doc-mask + WD + momentum warmup, omit SWA, and default SFT_DATA_CONFIG to final_sft_stageC.json
         self.assertEqual(res_def.returncode, 0, res_def.stderr)
-        self.assertIn("SFT=configs/data/final_sft.json", res_def.stdout)
-        for absent in ("--doc-mask", "--weight-decay=", "--muon-momentum-warmup-steps=", "--swa-last-k=", "--swa-start-frac="):
+        self.assertIn("SFT=configs/data/final_sft_stageC.json", res_def.stdout)
+        s4_def = res_def.stdout.split("=== Stage 4: SFT", 1)[1].split("=== Stage 4b: Stage-2 SFT", 1)[0]
+        s4b_def = res_def.stdout.split("=== Stage 4b: Stage-2 SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        for flag in ("--doc-mask", "--weight-decay=0.1", "--muon-momentum-warmup-steps=300"):
+            self.assertIn(flag, s4_def)
+        for flag in ("--doc-mask", "--weight-decay=0.05", "--muon-momentum-warmup-steps=0"):
+            self.assertIn(flag, s4b_def)
+        for absent in ("--swa-last-k=", "--swa-start-frac="):
             self.assertNotIn(absent, res_def.stdout)
 
         # SFT_SWA_START_FRAC / SFT2_SWA_START_FRAC omitted when SWA_LAST_K=0
