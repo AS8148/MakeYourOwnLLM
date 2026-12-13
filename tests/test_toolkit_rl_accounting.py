@@ -642,6 +642,279 @@ class FullRLAccountingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "stock dummy logging"):
             accounting._launch(self.launch | {"stock_run": "wandb"})
 
+    def test_default_budget_mode_does_not_mutate_launch_and_rejects_realized_cap_fields(self):
+        original = deepcopy(self.launch)
+        returned = accounting._launch(original)
+        self.assertEqual(original, self.launch)
+        self.assertEqual(returned, self.launch)
+        self.assertNotIn("budget_mode", original)
+        self.assertNotIn("realized_cap_flops", original)
+        self.assertEqual(accounting._budget_mode(original), ("upper_bound", None))
+
+        for bad_mode in ("bogus", "", None, 123, True):
+            with self.subTest(bad_mode=bad_mode), self.assertRaisesRegex(ValueError, "invalid RL budget_mode"):
+                accounting._launch(self.launch | {"budget_mode": bad_mode})
+
+        for bad_launch in (
+            self.launch | {"realized_cap_flops": accounting.CAP},
+            self.launch | {"realized_cap_flops": None},
+            self.launch | {"budget_mode": "upper_bound", "realized_cap_flops": accounting.CAP},
+        ):
+            with self.subTest(bad_launch=bad_launch), self.assertRaisesRegex(ValueError, "only allowed when budget_mode is realized_cap"):
+                accounting._launch(bad_launch)
+
+        for bad_cap in (0, -1, True, False, float(accounting.CAP), accounting.CAP + 1, "3000000000000000000"):
+            with self.subTest(bad_cap=bad_cap), self.assertRaisesRegex(ValueError, "invalid RL realized_cap_flops"):
+                accounting._launch(self.launch | {"budget_mode": "realized_cap", "realized_cap_flops": bad_cap})
+
+        for bad_budget in ({"math": 100.0, "code": 0}, {"math": 100, "code": 50.5}):
+            with self.subTest(bad_budget=bad_budget), self.assertRaisesRegex(ValueError, "budgets must be integers"):
+                accounting._launch(self.launch | {"budget_mode": "realized_cap", "budget": bad_budget,
+                                                  "data_fingerprints": {"gsm8k": "1" * 64} if bad_budget["code"] == 0 else self.data})
+
+        # Omitted realized_cap_flops under realized_cap defaults to CAP without mutating launch
+        rc_launch = deepcopy(self.launch | {"budget_mode": "realized_cap"})
+        rc_snapshot = deepcopy(rc_launch)
+        accounting._launch(rc_launch)
+        self.assertEqual(rc_launch, rc_snapshot)
+        self.assertNotIn("realized_cap_flops", rc_launch)
+        self.assertEqual(accounting._budget_mode(rc_launch), ("realized_cap", accounting.CAP))
+
+    def test_realized_cap_preflight_exact_1p75x_accept_and_reject(self):
+        from fractions import Fraction
+        import math as pymath
+
+        # Exact 1.75x F arithmetic on synthetic model
+        total_tokens = self.budget["math"] + self.budget["code"]
+        expected_est_rl = pymath.ceil(Fraction(total_tokens * self.UNIT * 175, 100))
+        # Make inherited huge so upper_bound > CAP while exact 1.75x fits realized_cap_flops!
+        bound_test = accounting._upper_bound(self.launch, self.extrema, self.model, 0)
+        self.assertGreater(bound_test["upper_lineage_flops"], expected_est_rl)
+        inherited = accounting.CAP - expected_est_rl - 10_000
+        exact_cap = inherited + expected_est_rl  # fits by 0 FLOPs!
+        self.assertLess(exact_cap, accounting.CAP)
+        self.assertGreater(inherited + bound_test["upper_lineage_flops"], accounting.CAP)
+
+        rc_launch = self.launch | {"budget_mode": "realized_cap", "realized_cap_flops": exact_cap}
+        rc_core = accounting._origin(rc_launch)
+        rc_launch_path = self.base / "rc_launch.json"
+        rc_launch_path.write_bytes(accounting._encode(rc_launch))
+
+        facts = {"extrema": self.extrema, "tokenizer_vocab_size": 32768}
+        model_with_vocab = deepcopy(self.model)
+        model_with_vocab["config"] = self.CONFIG | {"vocab_size": 32768}
+        args = NS(command="rl-accounting-preflight", run_id=rc_launch["run_id"], launch=rc_launch_path,
+                  extrema=None, extrema_sha256=None)
+
+        def run_preflight(launch_obj, inh):
+            core_obj = accounting._origin(launch_obj)
+            rc_launch_path.write_bytes(accounting._encode(launch_obj))
+            with patch.object(accounting, "_origin", return_value=core_obj), \
+                    patch.object(accounting, "_base_dir", return_value=self.base), \
+                    patch.object(accounting, "_read_parent", return_value=({}, {"train_flops": inh})), \
+                    patch.object(accounting, "_meta_graph", return_value=model_with_vocab), \
+                    patch.object(accounting, "_preflight_extrema", return_value=facts):
+                return core_obj, accounting._preflight(args)
+
+        core_ok, pf_ok = run_preflight(rc_launch, inherited)
+        self.assertEqual(pf_ok["status"], "ok")
+        self.assertEqual(pf_ok["budget_mode"], "realized_cap")
+        self.assertEqual(pf_ok["realized_cap_flops"], exact_cap)
+        self.assertEqual(pf_ok["realized_preflight"], {
+            "multiplier": "1.75",
+            "estimated_rl_flops": expected_est_rl,
+            "estimated_lineage_flops": exact_cap,
+            "cap_limit_flops": exact_cap,
+            "fits": True,
+        })
+        self.assertGreater(pf_ok["bound"]["upper_lineage_flops"], accounting.CAP)
+        checked = accounting._check_preflight(core_ok, pf_ok)
+        self.assertEqual(checked, pf_ok["bound"])
+
+        # 1 FLOP tighter cap -> preflight returns status="failed" and _check_preflight rejects!
+        rc_launch_tight = self.launch | {"budget_mode": "realized_cap", "realized_cap_flops": exact_cap - 1}
+        core_fail, pf_fail = run_preflight(rc_launch_tight, inherited)
+        self.assertEqual(pf_fail["status"], "failed")
+        self.assertFalse(pf_fail["realized_preflight"]["fits"])
+        with self.assertRaisesRegex(ValueError, "missing compliant preflight"):
+            accounting._check_preflight(core_fail, pf_fail)
+        # Forging status="ok" or fits=True still fails closed!
+        forged = deepcopy(pf_fail)
+        forged["status"] = "ok"
+        forged["realized_preflight"]["fits"] = True
+        with self.assertRaisesRegex(ValueError, "realized_cap RL preflight exceeds cap limit or is inconsistent"):
+            accounting._check_preflight(core_fail, forged)
+
+        # Unexpected realized_cap fields under default upper_bound preflight fail closed
+        forged_ub = deepcopy(self.preflight)
+        forged_ub["realized_preflight"] = pf_ok["realized_preflight"]
+        with self.assertRaisesRegex(ValueError, "unexpected realized_cap preflight fields"):
+            accounting._check_preflight(self.core, forged_ub)
+
+    def test_realized_cap_verify_lineage_and_release_compute_proof(self):
+        # Set up a full realized_cap capture where upper_lineage_flops > CAP,
+        # exact 1.75x preflight fits realized_cap_flops, and realized terminal_lineage_flops <= realized_cap_flops.
+        from fractions import Fraction
+        import math as pymath
+
+        total_tokens = self.budget["math"] + self.budget["code"]
+        est_1p75 = pymath.ceil(Fraction(total_tokens * self.UNIT * 175, 100))
+        realized_rl = self.rollout + self.policy
+        self.assertLessEqual(realized_rl, est_1p75)
+
+        # Raise inherited parent flops so upper_bound > CAP while realized_cap fits cleanly
+        parent_big = deepcopy(self.parent_meta)
+        # Choose stage FLOPs cleanly representable in binary64 (multiples of 2**10 at ~3e18 scale)
+        inherited_base = ((accounting.CAP - est_1p75 - 10_000_000) // 1024) * 1024
+        s0 = float(inherited_base)
+        s1 = float(1024 * 16)
+        s2 = float(1024 * 8)
+        parent_big["compute_ledger"]["stages"][0]["flops"] = s0
+        parent_big["compute_ledger"]["stages"][1]["flops"] = s1
+        parent_big["compute_ledger"]["stages"][2]["flops"] = s2
+        parent_big["compute_ledger"]["train_flops"] = (s0 + s1) + s2
+        inherited_big = int(parent_big["compute_ledger"]["train_flops"])
+        self.assertEqual(float(inherited_big), parent_big["compute_ledger"]["train_flops"])
+        self.parent_meta = parent_big
+        self.parent_meta_path.write_bytes(accounting._encode(self.parent_meta))
+
+        cap_limit = inherited_big + est_1p75 + 1_000_000
+        self.assertLess(cap_limit, accounting.CAP)
+
+        self.launch = {
+            **self.launch,
+            "parent_metadata_sha256": accounting.sha256_file(self.parent_meta_path),
+            "budget_mode": "realized_cap",
+            "realized_cap_flops": cap_limit,
+        }
+        self.traces = self.base / "capture_realized_cap"
+        self.traces.mkdir()
+        self.core = accounting._origin(self.launch)
+        bound = accounting._upper_bound(self.launch, self.extrema, self.model, inherited_big)
+        self.assertGreater(bound["upper_lineage_flops"], accounting.CAP)
+        rpf = accounting._realized_preflight(self.launch, self.model, inherited_big, cap_limit)
+        self.assertTrue(rpf["fits"])
+
+        self.preflight = {
+            "schema_version": 1, "tool": "rl-accounting-preflight", "status": "ok", "scope": accounting.PREFLIGHT_SCOPE,
+            "run_id": self.launch["run_id"], "launch_sha256": accounting._sha(accounting._encode(self.core)),
+            "source_revision": self.launch["source_revision"], "course_revision": self.core["course_revision"],
+            "editable_model_sha256": self.core["editable_model_sha256"],
+            "extrema": self.extrema, "model": self.model, "inherited_flops": inherited_big,
+            "bound": bound, "budget_mode": "realized_cap", "realized_cap_flops": cap_limit,
+            "realized_preflight": rpf,
+        }
+        self.launch_path.write_bytes(accounting._encode(self.launch))
+        self.preflight_path.write_bytes(accounting._encode(self.preflight))
+        self.origin = accounting._capture_origin(self.core, self.preflight, accounting.sha256_file(self.preflight_path))
+        (self.traces / "origin.json").write_bytes(accounting._encode(self.origin))
+        self.capture()
+        self.reseal()
+
+        # 1. verify_lineage accepts when terminal_lineage_flops <= realized_cap_flops <= CAP
+        proof = self.verify()
+        self.assertEqual(proof["status"], "ok")
+        self.assertEqual(proof["budget_mode"], "realized_cap")
+        self.assertEqual(proof["realized_cap_flops"], cap_limit)
+        self.assertLessEqual(proof["lineage_flops_using_inherited_ledger"], cap_limit)
+
+        # 2. release._compute_proof reconciles cleanly under realized_cap mode!
+        rel_proof = self.release_proof(self.STEPS)
+        self.assertEqual(rel_proof["status"], "ok")
+        self.assertEqual(rel_proof["flops"], self.rollout + self.policy)
+
+        # 3. Fail-closed reject when terminal_lineage_flops > realized_cap_flops (even if < CAP!)
+        # Construct a tighter cap_limit that still passes 1.75x? Wait: realized_rl < est_1p75 normally,
+        # so simulate a realized overshoot above cap_limit by patching _realized_preflight or setting
+        # realized_cap_flops between est_1p75 (with small est) and terminal_lineage_flops.
+        # Specifically: verify_lineage checks terminal_lineage_flops <= cap_limit even if preflight passed!
+        terminal_flops = inherited_big + self.rollout + self.policy
+        tighter_cap = terminal_flops - 1
+        self.assertLess(tighter_cap, accounting.CAP)
+        tight_launch = self.launch | {"realized_cap_flops": tighter_cap}
+        tight_core = accounting._origin(tight_launch)
+        fake_rpf = {
+            "multiplier": "1.75", "estimated_rl_flops": 1, "estimated_lineage_flops": inherited_big + 1,
+            "cap_limit_flops": tighter_cap, "fits": True,
+        }
+        tight_pf = deepcopy(self.preflight) | {
+            "launch_sha256": accounting._sha(accounting._encode(tight_core)),
+            "realized_cap_flops": tighter_cap,
+            "realized_preflight": fake_rpf,
+        }
+        tight_pf_path = self.base / "tight_pf.json"
+        tight_pf_path.write_bytes(accounting._encode(tight_pf))
+        tight_launch_path = self.base / "tight_launch.json"
+        tight_launch_path.write_bytes(accounting._encode(tight_launch))
+        tight_traces = self.base / "capture_tight"
+        tight_traces.mkdir()
+        with patch.object(accounting, "_realized_preflight", return_value=fake_rpf):
+            self.launch = tight_launch
+            self.launch_path = tight_launch_path
+            self.preflight = tight_pf
+            self.preflight_path = tight_pf_path
+            self.core = tight_core
+            self.traces = tight_traces
+            self.origin = accounting._capture_origin(self.core, self.preflight, accounting.sha256_file(self.preflight_path))
+            (self.traces / "origin.json").write_bytes(accounting._encode(self.origin))
+            self.capture()
+            self.reseal()
+            with self.assertRaisesRegex(ValueError, "exceeds realized_cap limit"):
+                self.verify()
+
+        # 4. Also fail closed when realized_cap_flops == CAP (omitted) and terminal_lineage_flops > CAP
+        over_cap_parent = deepcopy(self.parent_meta)
+        over_base = ((accounting.CAP - self.rollout - self.policy + 10_000_000) // 1024) * 1024
+        # Ensure over_base < CAP so inherited < CAP, while inherited + realized_rl > CAP
+        over_base = min(over_base, ((accounting.CAP - 1024 * 64) // 1024) * 1024)
+        self.assertGreater(over_base + self.rollout + self.policy, accounting.CAP)
+        s0_o, s1_o, s2_o = float(over_base - 1024 * 24), float(1024 * 16), float(1024 * 8)
+        over_cap_parent["compute_ledger"]["stages"][0]["flops"] = s0_o
+        over_cap_parent["compute_ledger"]["stages"][1]["flops"] = s1_o
+        over_cap_parent["compute_ledger"]["stages"][2]["flops"] = s2_o
+        over_cap_parent["compute_ledger"]["train_flops"] = (s0_o + s1_o) + s2_o
+        over_inh = int(over_cap_parent["compute_ledger"]["train_flops"])
+        self.assertLess(over_inh, accounting.CAP)
+        self.assertGreater(over_inh + self.rollout + self.policy, accounting.CAP)
+        self.parent_meta = over_cap_parent
+        self.parent_meta_path.write_bytes(accounting._encode(self.parent_meta))
+        over_launch = {k: v for k, v in self.launch.items() if k != "realized_cap_flops"} | {
+            "parent_metadata_sha256": accounting.sha256_file(self.parent_meta_path),
+            "budget_mode": "realized_cap",
+        }
+        over_core = accounting._origin(over_launch)
+        over_bound = accounting._upper_bound(over_launch, self.extrema, self.model, over_inh)
+        fake_rpf_cap = {
+            "multiplier": "1.75", "estimated_rl_flops": 1, "estimated_lineage_flops": over_inh + 1,
+            "cap_limit_flops": accounting.CAP, "fits": True,
+        }
+        over_pf = deepcopy(self.preflight) | {
+            "launch_sha256": accounting._sha(accounting._encode(over_core)),
+            "inherited_flops": over_inh,
+            "bound": over_bound,
+            "realized_cap_flops": accounting.CAP,
+            "realized_preflight": fake_rpf_cap,
+        }
+        over_pf_path = self.base / "over_pf.json"
+        over_pf_path.write_bytes(accounting._encode(over_pf))
+        over_launch_path = self.base / "over_launch.json"
+        over_launch_path.write_bytes(accounting._encode(over_launch))
+        over_traces = self.base / "capture_over_cap"
+        over_traces.mkdir()
+        with patch.object(accounting, "_realized_preflight", return_value=fake_rpf_cap):
+            self.launch = over_launch
+            self.launch_path = over_launch_path
+            self.preflight = over_pf
+            self.preflight_path = over_pf_path
+            self.core = over_core
+            self.traces = over_traces
+            self.origin = accounting._capture_origin(self.core, self.preflight, accounting.sha256_file(self.preflight_path))
+            (self.traces / "origin.json").write_bytes(accounting._encode(self.origin))
+            self.capture()
+            self.reseal()
+            with self.assertRaisesRegex(ValueError, "exceeds realized_cap limit"):
+                self.verify()
+
 
 class DevelopmentRLQualificationTest(unittest.TestCase):
     def setUp(self):

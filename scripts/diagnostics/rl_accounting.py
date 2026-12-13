@@ -58,6 +58,8 @@ SOURCES = {"math": ("gsm8k",), "code": ("tinygsm", "mbpp")}
 CHECKPOINT_DIRS = {"base": "base_checkpoints", "sft": "chatsft_checkpoints", "rl": "chatrl_checkpoints"}
 PROBLEMS, SAMPLES, TRAIN_ROWS, MAX_NEW = 16, 16, 32, 256
 CAP = 3 * 10**18
+BUDGET_MODES = ("upper_bound", "realized_cap")
+REALIZED_PREFLIGHT_NUM, REALIZED_PREFLIGHT_DEN = 175, 100
 MAX_RECORD = 16 * 1024
 FORMAT = "fixed-chat-rl-rank-v4"
 FULL_STREAM_SCOPE = "observed_fixed_rl_full_stream"
@@ -138,6 +140,21 @@ def _sha(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+def _budget_mode(launch):
+    mode = launch.get("budget_mode", "upper_bound")
+    _require(isinstance(mode, str) and mode in BUDGET_MODES, "invalid RL budget_mode")
+    if mode == "upper_bound":
+        _require("realized_cap_flops" not in launch,
+                 "realized_cap_flops is only allowed when budget_mode is realized_cap")
+        return mode, None
+    if "realized_cap_flops" in launch:
+        cap_limit = launch["realized_cap_flops"]
+        _require(_int(cap_limit, 1) and cap_limit <= CAP, "invalid RL realized_cap_flops")
+    else:
+        cap_limit = CAP
+    return mode, cap_limit
+
+
 def _launch(launch):
     _require(launch["schema_version"] == 1 and isinstance(launch["run_id"], str) and launch["run_id"].strip()
              and re.fullmatch(r"[0-9a-f]{40,64}", launch["source_revision"]), "invalid RL launch identity")
@@ -149,6 +166,10 @@ def _launch(launch):
     budget = launch["budget"]
     _require(set(budget) == set(DOMAINS) and all(_number(n) and n < 2**53 for n in budget.values())
              and 0 < sum(budget.values()) < 2**53, "invalid stock RL domain budget")
+    mode, _ = _budget_mode(launch)
+    if mode == "realized_cap":
+        _require(all(_int(n) for n in budget.values()),
+                 "realized_cap RL domain budgets must be integers")
     fingerprints = launch["data_fingerprints"]
     _require(set(fingerprints) == {name for d in DOMAINS if budget[d] for name in SOURCES[d]}
              and all(_digest(v) for v in fingerprints.values()), "RL launch source fingerprints do not match its domains")
@@ -412,6 +433,27 @@ def _preflight_extrema(args, base, core):
     return {key: receipt[key] for key in _EXTREMA_FIELDS} | {"extrema_sha256": pin}
 
 
+def _realized_preflight(launch, model, inherited, cap_limit):
+    _, unit = _geometry(model, model["config"])
+    _require(_number(inherited) and inherited == int(inherited),
+             "RL preflight has invalid inherited compute")
+    inherited_int = int(inherited)
+    budget = launch["budget"]
+    _require(all(_int(budget[d]) for d in DOMAINS),
+             "realized_cap RL domain budgets must be integers")
+    total_tokens = budget["math"] + budget["code"]
+    est_rl_flops = math.ceil(Fraction(total_tokens * unit * REALIZED_PREFLIGHT_NUM, REALIZED_PREFLIGHT_DEN))
+    est_lineage = inherited_int + est_rl_flops
+    fits = inherited_int < cap_limit <= CAP and est_lineage <= cap_limit
+    return {
+        "multiplier": "1.75",
+        "estimated_rl_flops": est_rl_flops,
+        "estimated_lineage_flops": est_lineage,
+        "cap_limit_flops": cap_limit,
+        "fits": fits,
+    }
+
+
 def _preflight(args):
     launch = _launch(_object(args.launch))
     _require(launch["run_id"] == args.run_id, "RL preflight run ID mismatch")
@@ -423,16 +465,30 @@ def _preflight(args):
         facts = _preflight_extrema(args, base, core)
     _require(facts["tokenizer_vocab_size"] == model["config"]["vocab_size"],
              "pinned tokenizer and parent model vocabulary differ")
+    mode, cap_limit = _budget_mode(launch)
     inherited = ledger["train_flops"]
     bound = _upper_bound(launch, facts["extrema"], model, inherited)
-    return _receipt(args, "ok" if bound["upper_lineage_flops"] <= CAP else "failed", PREFLIGHT_SCOPE,
+    if mode == "realized_cap":
+        realized_pf = _realized_preflight(launch, model, inherited, cap_limit)
+        status = "ok" if realized_pf["fits"] else "failed"
+        extra = {
+            "budget_mode": "realized_cap",
+            "realized_cap_flops": cap_limit,
+            "realized_preflight": realized_pf,
+        }
+    else:
+        status = "ok" if bound["upper_lineage_flops"] <= CAP else "failed"
+        extra = {}
+    return _receipt(args, status, PREFLIGHT_SCOPE,
                     source_revision=launch["source_revision"], course_revision=core["course_revision"],
                     editable_model_sha256=core["editable_model_sha256"],
-                    launch_sha256=_sha(_encode(core)), model=model, inherited_flops=inherited, bound=bound, **facts)
+                    launch_sha256=_sha(_encode(core)), model=model, inherited_flops=inherited, bound=bound,
+                    **extra, **facts)
 
 
 def _check_preflight(core, proof):
     launch = core["launch"]
+    mode, cap_limit = _budget_mode(launch)
     _require(proof["schema_version"] == 1 and proof["tool"] == "rl-accounting-preflight" and proof["status"] == "ok"
              and proof["scope"] == PREFLIGHT_SCOPE and proof["run_id"] == launch["run_id"]
              and proof.get("source_revision") == launch["source_revision"]
@@ -445,8 +501,20 @@ def _check_preflight(core, proof):
                  and proof.get("tokenizer_vocab_size") == proof["model"]["config"]["vocab_size"],
                  "missing shared RL prompt-extrema provenance")
     bound = _upper_bound(launch, proof["extrema"], proof["model"], proof["inherited_flops"])
-    _require(bound == proof["bound"] and bound["upper_lineage_flops"] <= CAP,
-             "conservative RL preflight bound exceeds the strict cap or is inconsistent")
+    if mode == "realized_cap":
+        _require(bound == proof["bound"], "conservative RL preflight bound is inconsistent")
+        realized_pf = _realized_preflight(launch, proof["model"], proof["inherited_flops"], cap_limit)
+        _require(proof.get("budget_mode") == "realized_cap"
+                 and proof.get("realized_cap_flops") == cap_limit
+                 and proof.get("realized_preflight") == realized_pf
+                 and realized_pf["fits"] is True,
+                 "realized_cap RL preflight exceeds cap limit or is inconsistent")
+    else:
+        _require("realized_preflight" not in proof and "realized_cap_flops" not in proof
+                 and proof.get("budget_mode", "upper_bound") == "upper_bound",
+                 "unexpected realized_cap preflight fields under upper_bound mode")
+        _require(bound == proof["bound"] and bound["upper_lineage_flops"] <= CAP,
+                 "conservative RL preflight bound exceeds the strict cap or is inconsistent")
     return bound
 
 
@@ -1323,8 +1391,14 @@ def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoin
              "RL capture did not finish its fixed schedule or lacks the selected save")
     inherited = int(parent["train_flops"])
     terminal_lineage_flops = inherited + rollout + padded * unit
-    _require(terminal_lineage_flops <= CAP and terminal_lineage_flops <= bound["upper_lineage_flops"],
-             "independent terminal RL charge with inherited ledger exceeds strict cap or conservative bound")
+    mode, cap_limit = _budget_mode(launch)
+    if mode == "realized_cap":
+        _require(terminal_lineage_flops <= cap_limit and terminal_lineage_flops <= CAP
+                 and terminal_lineage_flops <= bound["upper_lineage_flops"],
+                 "independent terminal RL charge with inherited ledger exceeds realized_cap limit, strict cap, or conservative bound")
+    else:
+        _require(terminal_lineage_flops <= CAP and terminal_lineage_flops <= bound["upper_lineage_flops"],
+                 "independent terminal RL charge with inherited ledger exceeds strict cap or conservative bound")
     rollout, padded, done = selected
     policy = padded * unit
     exact_lineage_flops = inherited + rollout + policy
@@ -1338,6 +1412,7 @@ def verify_lineage(manifest_path, *, manifest_sha256, source_revision, checkpoin
             "terminal_checkpoint_id": terminal[0], "terminal_steps": terminal_steps,
             "selected_checkpoint_is_terminal": steps == terminal_steps, "isolation": ISOLATION,
             "preflight_sha256": origin["preflight_sha256"],
+            **({"budget_mode": "realized_cap", "realized_cap_flops": cap_limit} if mode == "realized_cap" else {}),
             **({"extrema_sha256": proof["extrema_sha256"]} if "extrema_sha256" in proof else {}),
             **({"runtime_qualification_sha256": qualification_pin} if qualification_pin is not None else {}),
             "tokenizer_sha256": launch["tokenizer_sha256"],
