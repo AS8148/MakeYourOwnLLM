@@ -202,13 +202,25 @@ def execute_tinygsm_solution(response: str, *, timeout: float = 3.0) -> Fraction
     return None
 
 
+TINYGSM_EXEC_CACHE_SHA256 = "e6f1f48fcfb4d22a00b4024e1b071e12a39c32a62a928ab8209375b138c482d2"
+
+
 @cache
-def _load_exec_cache(path_str: str) -> dict[str, Fraction]:
+def _load_exec_cache(path_str: str, expected_sha256: str | None = None) -> dict[str, Fraction]:
+    raw_bytes = Path(path_str).read_bytes()
+    pin = expected_sha256
+    if pin is None and Path(path_str).name == "tinygsm_exec_cache.json.gz":
+        pin = TINYGSM_EXEC_CACHE_SHA256
+    if pin is not None:
+        if not isinstance(pin, str) or not pin.strip():
+            raise ValueError(f"Exec cache SHA-256 pin must be non-empty for {path_str}")
+        actual = sha256(raw_bytes).hexdigest()
+        if actual != pin:
+            raise ValueError(f"Exec cache SHA-256 mismatch for {path_str}: expected {pin}, got {actual}")
     if path_str.lower().endswith(".json.gz"):
-        with gzip.open(path_str, "rt", encoding="utf-8") as fh:
-            raw = json.load(fh)
+        raw = json.loads(gzip.decompress(raw_bytes).decode("utf-8"))
     else:
-        raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+        raw = json.loads(raw_bytes.decode("utf-8"))
     out: dict[str, Fraction] = {}
     for k, v in raw.items():
         try:
@@ -218,6 +230,19 @@ def _load_exec_cache(path_str: str) -> dict[str, Fraction]:
         except (ValueError, TypeError):
             continue
     return out
+
+
+def _load_env_exec_cache() -> dict[str, Fraction] | None:
+    """Load `CS433_TINYGSM_EXEC_CACHE` with fail-closed `CS433_TINYGSM_EXEC_CACHE_SHA256` verification."""
+    cache_path = os.environ.get("CS433_TINYGSM_EXEC_CACHE")
+    if not cache_path:
+        return None
+    sha_pin = os.environ.get("CS433_TINYGSM_EXEC_CACHE_SHA256", "")
+    if not sha_pin:
+        raise RuntimeError(
+            "CS433_TINYGSM_EXEC_CACHE requires CS433_TINYGSM_EXEC_CACHE_SHA256 SHA-256 pin"
+        )
+    return _load_exec_cache(cache_path, expected_sha256=sha_pin)
 
 
 def extract_tinygsm_return(
@@ -327,9 +352,9 @@ def keep_tinygsm_clean_pool(document: dict[str, Any], record: dict[str, Any] | N
         return False
     if extract_dual_static_return(resp) is not None:
         return True
-    cache_path = os.environ.get("CS433_TINYGSM_EXEC_CACHE")
-    if cache_path:
-        return doc_key(document) in _load_exec_cache(cache_path)
+    exec_map = _load_env_exec_cache()
+    if exec_map is not None:
+        return doc_key(document) in exec_map
     return execute_tinygsm_solution(resp) is not None
 
 
@@ -1591,69 +1616,77 @@ def _has_single_top_def(document: dict[str, Any]) -> bool:
     return info is not None and info["num_top_defs"] == 1
 
 
-def keep_gsm8k_1_2call_clean(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
-    """Deterministic GSM8K filter selecting clean 1- or 2-call calculator traces with zero mental-math bypass.
+def _gsm8k_clean_call_count(document: dict[str, Any], record: dict[str, Any] | None = None) -> int | None:
+    """Return exact count of verified binary-op calculator calls in a clean GSM8K trace, or None.
 
     Requires:
       - `keep_gsm8k(document, record)` (train split + zero same-context contradiction)
-      - 1 <= n_calls <= 2 structured `(python, python_output)` calculator calls
+      - >= 1 structured `(python, python_output)` calculator calls
       - Every calculator call is exact (`arithmetic(expr) == number(out)`) and a binary op (`_BINARY_OP`)
       - Single `#### <final>` marker with `final == last_out`
       - Zero uncalled binary equations inside assistant `"text"` parts (incl. Unicode `−`/`–` and `$`).
     """
     if not keep_gsm8k(document, record):
-        return False
+        return None
     msgs = document.get("messages")
     if not isinstance(msgs, list) or len(msgs) != 2 or not isinstance(msgs[1], dict):
-        return False
+        return None
     parts = msgs[1].get("content")
     if not isinstance(parts, list) or not parts or not isinstance(parts[-1], dict) or parts[-1].get("type") != "text":
-        return False
+        return None
     last_text = parts[-1].get("text")
     if not isinstance(last_text, str):
-        return False
+        return None
     label = _FINAL_LABEL.search(last_text)
     final = _sft_number(label[1]) if label else None
     if final is None:
-        return False
+        return None
     calls: list[tuple[str, str]] = []
     labels = 0
     for i, part in enumerate(parts):
         if not isinstance(part, dict):
-            return False
+            return None
         kind = part.get("type")
         if kind == "text":
             text = part.get("text")
             if not isinstance(text, str):
-                return False
+                return None
             labels += text.count("####")
             if _GSM8K_UNCALLED_BINOP_EQ_RE.search(text):
-                return False
+                return None
         elif kind == "python_output":
             if i == 0 or not isinstance(parts[i - 1], dict) or parts[i - 1].get("type") != "python":
-                return False
+                return None
         elif kind == "python":
             if i + 1 >= len(parts) or not isinstance(parts[i + 1], dict) or parts[i + 1].get("type") != "python_output":
-                return False
+                return None
             p_expr = part.get("text")
             p_out = parts[i + 1].get("text")
             if not isinstance(p_expr, str) or not isinstance(p_out, str):
-                return False
+                return None
             calls.append((p_expr, p_out))
         else:
-            return False
-    if labels != 1 or not (1 <= len(calls) <= 2):
-        return False
+            return None
+    if labels != 1 or not calls:
+        return None
     last_out = None
     for expr, out_text in calls:
         val = _sft_arithmetic(expr)
         out = _sft_number(out_text)
         if val is None or out is None or val != out:
-            return False
+            return None
         if _BINARY_OP.search(expr) is None:
-            return False
+            return None
         last_out = out
-    return final == last_out
+    if final != last_out:
+        return None
+    return len(calls)
+
+
+def keep_gsm8k_1_2call_clean(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """Deterministic GSM8K filter selecting clean 1- or 2-call calculator traces with zero mental-math bypass."""
+    n_calls = _gsm8k_clean_call_count(document, record)
+    return n_calls is not None and 1 <= n_calls <= 2
 
 
 def keep_gsm8k_1call_clean(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
@@ -1662,15 +1695,90 @@ def keep_gsm8k_1call_clean(document: dict[str, Any], record: dict[str, Any] | No
     Strict subset of `keep_gsm8k_1_2call_clean` requiring exact `n_calls == 1` structured
     `(python, python_output)` calculator call (0 uncalled text equations, 0 content edits).
     """
-    if not keep_gsm8k_1_2call_clean(document, record):
-        return False
-    parts = document["messages"][1]["content"]
-    n_calls = sum(1 for part in parts if isinstance(part, dict) and part.get("type") == "python")
-    return n_calls == 1
+    return _gsm8k_clean_call_count(document, record) == 1
+
+
+def keep_gsm8k_2call_clean(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """Deterministic GSM8K filter selecting clean exact-2-call calculator traces with zero mental-math bypass.
+
+    Strictly disjoint from `keep_gsm8k_1call_clean` and `keep_gsm8k_3plus_clean`;
+    satisfies `1call_clean U 2call_clean == 1_2call_clean` with zero content edits.
+    """
+    return _gsm8k_clean_call_count(document, record) == 2
+
+
+def keep_gsm8k_3plus_clean(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """Deterministic GSM8K filter selecting clean 3+-call calculator traces with zero mental-math bypass.
+
+    Strictly disjoint from `keep_gsm8k_1call_clean` and `keep_gsm8k_2call_clean` (zero content edits).
+    """
+    n_calls = _gsm8k_clean_call_count(document, record)
+    return n_calls is not None and n_calls >= 3
 
 
 MAX_SMOLTALK_1DEF_MBPP_USER_CHARS = 600
 MAX_SMOLTALK_1DEF_MBPP_ASST_CHARS = 500
+MAX_MAGICODER_1DEF_MBPP_ASST_CHARS = 750
+
+# Verified TinyGSM meta-prompt leak regexes ONLY.
+# Explicitly excludes `hint:` / `(hint` (preserves genuine geometry/discount hints)
+# and `Student: <problem>` (preserves legitimate TinyGSM prompts).
+_TINYGSM_META_PROMPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "poss_sample_q_prog",
+        re.compile(r"(?i)\b(?:poss(?:ible)?|sample)\b[^\n]{0,60}\bquestions?\s+and\s+(?:python\s+)?programs?\b"),
+    ),
+    (
+        "poss_sample_math_q",
+        re.compile(r"(?i)\b(?:poss(?:ible)?|sample)\b[^\n]{0,60}\bmath\s+questions?\b"),
+    ),
+    ("lead_dash", re.compile(r"^\s*-(?!\d)")),
+    ("sep_dump", re.compile(r"(?:={4,}|-{4,}|\*{4,}|#{4,})|^\s*_{10,}")),
+    ("note_meta", re.compile(r"(?im)(?:^|\n)\s*-?\s*note\s*:|\(\s*note\s*:")),
+    ("answer_num", re.compile(r"(?i)\banswer\s*:\s*-?\$?\d")),
+    ("make_sure_that", re.compile(r"(?i)\bmake\s+sure\s+that\s*:")),
+)
+
+
+def tinygsm_meta_prompt_leak_reason(question: str) -> str | None:
+    """Return verified TinyGSM meta-prompt leak category, or None if clean.
+
+    Explicitly preserves genuine `hint:` / `(hint` hints and `Student: <problem>` wrappers.
+    """
+    if not isinstance(question, str):
+        return "invalid_question"
+    for label, pat in _TINYGSM_META_PROMPT_PATTERNS:
+        if pat.search(question):
+            return label
+    return None
+
+
+def tinygsm_code_hygiene_defect_reason(response: str) -> str | None:
+    """Fast pure-AST check for TinyGSM code hygiene defects (`//`, `//=`, `int(a / b)`, `print(...)`)."""
+    if not isinstance(response, str):
+        return "invalid_response"
+    if response.startswith(PY_OPEN) and response.endswith(PY_CLOSE):
+        src = response[len(PY_OPEN) : -len(PY_CLOSE)]
+    else:
+        src = extract_program(response)
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return "syntax_error"
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.BinOp, ast.AugAssign)) and isinstance(node.op, ast.FloorDiv):
+            return "floor_div"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "print":
+                return "print_call"
+            if (
+                node.func.id == "int"
+                and len(node.args) >= 1
+                and isinstance(node.args[0], ast.BinOp)
+                and isinstance(node.args[0].op, ast.Div)
+            ):
+                return "int_div"
+    return None
 
 
 def _code_blocks_have_classdef(asst_text: str) -> bool:
@@ -1712,6 +1820,35 @@ def _is_mbpp_shaped_1def(document: dict[str, Any]) -> bool:
 def keep_tinygsm_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
     """prepare_data filter admitting ONLY deterministic-clean + Qwen-selected TinyGSM doc_keys."""
     return _check_env_allowlist(document, "CS433_TINYGSM_ALLOWLIST", "CS433_TINYGSM_ALLOWLIST_SHA256") and keep_tinygsm_clean_pool(document, record)
+
+
+def keep_tinygsm_qwen_hyg(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """Deterministic Wave 5 pure-selection hygiene subset of `keep_tinygsm_qwen_selected`.
+
+    Drops:
+      - ALL `ast.FloorDiv` (`//` and `//=`) via pure AST walk
+      - `int(a / b)` silent floor-truncation calls
+      - `print(...)` calls
+      - Negative returns (`return_val < 0`) via static AST + SHA-256 verified `tinygsm_exec_cache`
+      - Verified meta-prompt leaks ONLY (preserving genuine `hint:`/`(hint` and `Student:` prompts).
+    """
+    if not keep_tinygsm_qwen_selected(document, record):
+        return False
+    prompt = document["messages"][0]["content"]
+    resp = document["messages"][1]["content"]
+    question = prompt.removeprefix(_TINY_PREFIX).strip()
+    if tinygsm_meta_prompt_leak_reason(question) is not None:
+        return False
+    if tinygsm_code_hygiene_defect_reason(resp) is not None:
+        return False
+    exec_map = _load_env_exec_cache()
+    ret, _ = extract_tinygsm_return(
+        resp,
+        exec_return_map=exec_map,
+        doc_key_hex=doc_key(document),
+        allow_live_exec=(exec_map is None),
+    )
+    return ret is not None and ret >= 0
 
 
 def keep_smoltalk_py_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
@@ -1765,6 +1902,28 @@ def keep_magicoder_py_qwen_purebare(document: dict[str, Any], record: dict[str, 
         and _assistant_starts_with_python_fence(document)
         and keep_magicoder_python_synth(document, record)
     )
+
+
+def keep_magicoder_py_qwen_1def_mbpp(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """Deterministic Wave 5 concise MBPP-shaped single-top-def subset of `keep_magicoder_py_qwen_purebare`.
+
+    Enforces:
+      - `keep_magicoder_py_qwen_purebare(document, record)`
+      - Single top-level `def` (`_has_single_top_def`)
+      - Zero `ast.ClassDef` nodes (`not _code_blocks_have_classdef`)
+      - Single fenced code block (`not is_multi_block_python_response`)
+      - Concise assistant length (`len(asst_text) <= 750`).
+    """
+    if not keep_magicoder_py_qwen_purebare(document, record):
+        return False
+    asst_text = document["messages"][1]["content"]
+    if not isinstance(asst_text, str) or len(asst_text) > MAX_MAGICODER_1DEF_MBPP_ASST_CHARS:
+        return False
+    if is_multi_block_python_response(asst_text):
+        return False
+    if _code_blocks_have_classdef(asst_text):
+        return False
+    return _has_single_top_def(document)
 
 
 def keep_metamath_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
@@ -2239,5 +2398,71 @@ def build_stage_b2c_sft_data_config(
 def emit_stage_b2c_sft_data_config(out_path: str | Path, **kwargs: Any) -> dict[str, Any]:
     """Write Stage B.2C SFT data config JSON to `out_path` and return the config dict."""
     cfg = build_stage_b2c_sft_data_config(**kwargs)
+    Path(out_path).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return cfg
+
+
+def build_stage_b4_w5_sft_data_config(
+    *,
+    tinygsm_hyg_data_flops: int = STAGE_B2C_TINYGSM_FULL_DATA_FLOPS,
+    magicoder_1def_mbpp_data_flops: int = STAGE_B2C_MAGICODER_PY_DATA_FLOPS,
+    oversupplied_val_fraction: float = DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION,
+) -> dict[str, Any]:
+    """Build Stage B.4 Wave 5 `scripts/prepare_data.py` SFT config for the 4 pure-selection lanes.
+
+    Designed for additive `--only` builds without touching any existing SFT lanes on disk.
+    Top-level keys are strictly `{"comment", "sft"}` per fixed `scripts/prepare_data.py:195`.
+    """
+    for name, val in (
+        ("tinygsm_hyg_data_flops", tinygsm_hyg_data_flops),
+        ("magicoder_1def_mbpp_data_flops", magicoder_1def_mbpp_data_flops),
+    ):
+        if type(val) is not int or val < 0:
+            raise ValueError(f"{name} must be a non-negative integer (got {val!r})")
+    if not (0.0 < oversupplied_val_fraction <= 0.05):
+        raise ValueError(f"oversupplied_val_fraction must be in (0, 0.05]; got {oversupplied_val_fraction!r}")
+    return {
+        "comment": (
+            "Stage B.4 Wave 5 additive pure-selection SFT lanes (zero text edits). "
+            "Invoke scripts.prepare_data with --only to build only these 4 lanes without modifying existing lanes. "
+            "Scarce disjoint GSM8K lanes use val_fraction=0.0 and data_flops=0; "
+            f"Qwen-derived oversupplied lanes use val_fraction={oversupplied_val_fraction} with accurate metered data_flops."
+        ),
+        "sft": {
+            "final_gsm8k_3plus_clean": {
+                "registry": "gsm8k",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_3plus_clean",
+                "val_fraction": 0.0,
+                "data_flops": 0,
+                "notes": "Deterministic 3+-call exact binary-op GSM8K traces with zero uncalled text equations (disjoint from 1call_clean and 2call_clean)",
+            },
+            "final_gsm8k_2call_clean": {
+                "registry": "gsm8k",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_2call_clean",
+                "val_fraction": 0.0,
+                "data_flops": 0,
+                "notes": "Deterministic exact-2-call binary-op GSM8K traces with zero uncalled text equations (disjoint from 1call_clean and 3plus_clean)",
+            },
+            "final_tinygsm_qwen_hyg": {
+                "registry": "tinygsm",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_qwen_hyg",
+                "val_fraction": oversupplied_val_fraction,
+                "data_flops": tinygsm_hyg_data_flops,
+                "notes": "Pure-selection hygiene subset of final_tinygsm_qwen_full (drops FloorDiv // and //=, int(a/b), print(), return<0, verified meta-prompt leaks; preserves hint: and Student:)",
+            },
+            "final_magicoder_py_qwen_1def_mbpp": {
+                "registry": "magicoder",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_magicoder_py_qwen_1def_mbpp",
+                "val_fraction": oversupplied_val_fraction,
+                "data_flops": magicoder_1def_mbpp_data_flops,
+                "notes": "Pure-selection concise MBPP-shaped subset of final_magicoder_py_qwen_purebare (1 top def, no ClassDef, single fence block, len(assistant)<=750)",
+            },
+        },
+    }
+
+
+def emit_stage_b4_w5_sft_data_config(out_path: str | Path, **kwargs: Any) -> dict[str, Any]:
+    """Write Stage B.4 Wave 5 SFT data config JSON to `out_path` and return the config dict."""
+    cfg = build_stage_b4_w5_sft_data_config(**kwargs)
     Path(out_path).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     return cfg

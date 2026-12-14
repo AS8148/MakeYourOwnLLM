@@ -1,0 +1,33 @@
+{
+  "comment": "Stage B.4 Wave 5 additive pure-selection SFT lanes (zero text edits). Invoke scripts.prepare_data with --only to build only these 4 lanes without modifying existing lanes. Scarce disjoint GSM8K lanes use val_fraction=0.0 and data_flops=0; Qwen-derived oversupplied lanes use val_fraction=0.003 with accurate metered data_flops.",
+  "sft": {
+    "final_gsm8k_3plus_clean": {
+      "registry": "gsm8k",
+      "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_3plus_clean",
+      "val_fraction": 0.0,
+      "data_flops": 0,
+      "notes": "Deterministic 3+-call exact binary-op GSM8K traces with zero uncalled text equations (disjoint from 1call_clean and 2call_clean)"
+    },
+    "final_gsm8k_2call_clean": {
+      "registry": "gsm8k",
+      "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_2call_clean",
+      "val_fraction": 0.0,
+      "data_flops": 0,
+      "notes": "Deterministic exact-2-call binary-op GSM8K traces with zero uncalled text equations (disjoint from 1call_clean and 3plus_clean)"
+    },
+    "final_tinygsm_qwen_hyg": {
+      "registry": "tinygsm",
+      "filter": "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_qwen_hyg",
+      "val_fraction": 0.003,
+      "data_flops": 1317370964931379200,
+      "notes": "Pure-selection hygiene subset of final_tinygsm_qwen_full (drops FloorDiv // and //=, int(a/b), print(), return<0, verified meta-prompt leaks; preserves hint: and Student:)"
+    },
+    "final_magicoder_py_qwen_1def_mbpp": {
+      "registry": "magicoder",
+      "filter": "scripts.data_audit.reviewed_sft_clean:keep_magicoder_py_qwen_1def_mbpp",
+      "val_fraction": 0.003,
+      "data_flops": 43781304060975515,
+      "notes": "Pure-selection concise MBPP-shaped subset of final_magicoder_py_qwen_purebare (1 top def, no ClassDef, single fence block, len(assistant)<=750)"
+    }
+  }
+}
