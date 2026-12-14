@@ -1893,6 +1893,68 @@ _TINYGSM_SURG_META_PROMPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             r")"
         ),
     ),
+    (
+        "meta_example_header",
+        re.compile(
+            r"(?i)(?:"
+            r"^\s*-?\s*\**\s*(?:"
+            r"here\s+(?:is|are)\s+(?:an?\s+example(?:\s+format)?|some\s+(?:possible|examples))"
+            r"|below\s+(?:is|are)\s+(?:some\s+possible|a\s+detailed\s+example|\d+\s+examples?\s+of\s+math\s+questions?)"
+            r"|below\s+i\s+will\s+give\s+\d+\s+new\s+questions?"
+            r"|the\s+following\s+are\s+some\s+possible\s+questions?"
+            r"|following\s+is\s+an\s+example\s+solution"
+            r"|a\s+possible\s+(?:answer|solution)\s+for\s+the\s+original\s+question\s+is"
+            r"|example\s+(?:question\s+and\s+(?:code|program|solution|answer)|answer|for\s+the\s+original\s+question|of\s+(?:a\s+new\s+question|what\s+i\s+would\s+do))"
+            r"|example\s*:\s*question\s*:"
+            r"|another\s+example\s*:"
+            r"|see\s+this\s+example\s*:"
+            r"|sample\s+output\s*:"
+            r"|solution\s+to\s+the\s+original\s+question\s*:"
+            r"|question\s+\d+\s*\(\s*example\s*\)\s*:"
+            r"|possible\s+(?:questions?,\s*(?:python\s+)?programs?|python\s+programs?\s+to\s+solve)"
+            r")"
+            r"|^\s*-\s*(?:for\s+example\s*[:,]|q\d+\s*(?::|is\s+provided\s+as\s+an\s+example)|corrected\s*:|more\s+info\s+about\s+the\s+question\s*:|input\s*:\s*completed!)"
+            r")"
+        ),
+    ),
+    (
+        "meta_instr_leak",
+        re.compile(
+            r"(?i)(?:"
+            r"^\s*-?\s*\**\s*(?:"
+            r"do\s+not\s+(?:repeat|copy|summarize|change\s+the\s+format\s+of)\b[^\n]{0,60}\b(?:question|original|format|names?|numbers?|relations?|seed|comments?)"
+            r"|please\s+(?:do\s+not\s+use\s+the\s+same|use\s+different\s+names|refer\s+to\s+the\s+original\s+question|make\s+sure\s+each\s+question)"
+            r"|use\s+(?:different\s+(?:names?|variables?|fruit\s+names?)|meaningful(?:\s+and\s+descriptive)?\s+variable\s+names?|the\s+(?:same\s+)?variable\s+names?|simple\s+and\s+clear\s+variable\s+names?|proper\s+indentation|integers?\s+for\s+all\s+values|a\s+\*\*numbering\s+system\*\*|the\s+\*\*round\(\)\*\*\s+function|the\s+following\s+number\s+for\s+testing|['\"]?print(?:\(\))?['\"]?\s+to\s+print|similar\s+concepts\s+and\s+formats?\s+as\s+the\s+example\s+question)"
+            r"|put\s+each\s+(?:new\s+)?question\b"
+            r"|start\s+(?:each|the\s+first)\s+question\s+with\b"
+            r"|separate\s+each\s+question[- ]answer\s+pair\b"
+            r"|between\s+each\s+question\s+and\s+program\b"
+            r"|capitalize\s+the\s+first\s+letter\s+of\s+each\s+question\b"
+            r"|counting\s+begins\s+from\s+question\s+\d+"
+            r"|copy\s+and\s+paste\s+this\s+format\b"
+            r"|format\s+your\s+answer\s+as\s+follows\s*:"
+            r"|each\s+(?:new|of\s+your)\s+question\b[^\n]{0,40}\b(?:should|and\s+program)"
+            r"|the\s+(?:new\s+questions?|questions?\s+and\s+programs?|order\s+of\s+numbers\s+in\s+each\s+question|variables,\s+values,\s+and\s+discounts\s+in\s+the\s+new\s+questions?)\s+should\b"
+            r"|questions?\s+and\s+programs?\s+should\s+be\b"
+            r"|new\s+question\s+should\s+use\b"
+            r"|the\s+provided\s+question\s+has\s+been\b"
+            r"|for\s+each\s+question,\s+(?:ensure|make\s+sure)\b"
+            r"|avoid\s+using\s+(?:fancy|round\s+numbers?\s+in\s+your\s+questions?)"
+            r"|try\s+to\s+(?:use\s+different\s+numbers|change\s+the\s+\*\*context)"
+            r"|write\s+(?:down\s+the\s+solutions?\s+in\s+the\s+comments|your\s+questions?\s+in\s+your\s+own\s+words)"
+            r"|you\s+can\s+(?:use\s+(?:any\s+names|different\s+names|comments\s+to\s+explain)|\*\*use\s+variables\s+and\s+expressions\*\*|test\s+your\s+python\s+code\s+online)"
+            r"|as\s+much\s+as\s+possible,\s+use\s+different\s+units\b"
+            r"|it\s+is\s+required\s+to\s+make\s+the\s+units\s+of\s+quantities\s+consistent"
+            r"|note\s+that\s+python\s+code\s+for\s+each\s+question\b"
+            r"|suggestions?\s+for\s+different\s+question\s+topics\s*:"
+            r"|some\s+tips\s*:\s*1\."
+            r"|\(optional\)\s+in\s+the\s+comments\s+of\s+the\s+python\s+script"
+            r"|if\s+your\s+input\s+does\s+not\s+meet\s+the\s+requirements"
+            r")"
+            r"|\*\*make\s+sure\s+to\s+use\s+different\s+numbers"
+            r")"
+        ),
+    ),
 )
 
 

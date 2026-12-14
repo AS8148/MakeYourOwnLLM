@@ -62,6 +62,12 @@ class StageB4Wave5v2SurgicalTinyGsmTests(unittest.TestCase):
                 f"    daily = 7 * ({9 + i} + 0.5)\n    return daily * 2",
             )
         )
+        clean_nospace_bullet_doc = _find_train_partition_doc(
+            lambda i: _make_tg(
+                f"-Ben earns ${15 + i} per hour for working at a bookstore for 4 hours. How much does he earn?",
+                f"    total = ({15 + i}) * 4\n    return total",
+            )
+        )
         hint_paren_doc = _find_train_partition_doc(
             lambda i: _make_tg(
                 f"Find the area of a circle of radius {3 + i}. (Hint: Area of a circle = pi * radius^2)",
@@ -190,6 +196,30 @@ class StageB4Wave5v2SurgicalTinyGsmTests(unittest.TestCase):
                 f"    return 120 + 5 + {i}",
             )
         )
+        meta_example_code_doc = _find_train_partition_doc(
+            lambda i: _make_tg(
+                f"-Example question and code: Question: Stacy_{i} bought 6 items at $15 each.",
+                f"    return 6 * 15 + {i}",
+            )
+        )
+        meta_use_print_doc = _find_train_partition_doc(
+            lambda i: _make_tg(
+                f"-Use print() to print out the answer in **every single step**. Adam_{i} uses 600 g of flour and 250 g of chips.",
+                f"    return 600 + 250 + {i}",
+            )
+        )
+        meta_here_example_doc = _find_train_partition_doc(
+            lambda i: _make_tg(
+                f"Here is an example: Laura_{i} bought 15 bags of apples with 8 apples each.",
+                f"    return 15 * 8 + {i}",
+            )
+        )
+        meta_no_repeat_doc = _find_train_partition_doc(
+            lambda i: _make_tg(
+                f"-Do not repeat my seed question or any of the new questions. Amy_{i} has 5 flower pots and buys 3 more.",
+                f"    return 5 + 3 + {i}",
+            )
+        )
 
         # Ensure genuine_fdiv_doc actually has a non-zero remainder (1000 + i not divisible by 45)
         self.assertNotEqual((1000 + int(genuine_fdiv_doc["messages"][1]["content"].split("crates = ")[1].split(" //")[0]) - 1000) % 45, 0)
@@ -197,6 +227,7 @@ class StageB4Wave5v2SurgicalTinyGsmTests(unittest.TestCase):
         keep_docs = [
             clean_doc,
             clean_bullet_doc,
+            clean_nospace_bullet_doc,
             hint_paren_doc,
             hint_colon_doc,
             student_doc,
@@ -220,6 +251,10 @@ class StageB4Wave5v2SurgicalTinyGsmTests(unittest.TestCase):
             meta_gen_tokens_doc,
             meta_dash_label_doc,
             meta_dash_stem_doc,
+            meta_example_code_doc,
+            meta_use_print_doc,
+            meta_here_example_doc,
+            meta_no_repeat_doc,
         ]
         all_docs = keep_docs + drop_docs
         snaps = [copy.deepcopy(d) for d in all_docs]
