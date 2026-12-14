@@ -323,6 +323,41 @@ def tinygsm_has_cryptic_single_letter_vars(response: str) -> bool:
     return bool(non_boilerplate) and all(len(name) == 1 for name in non_boilerplate)
 
 
+def _keep_tinygsm_clean_pool_with_return(
+    document: dict[str, Any],
+    record: dict[str, Any] | None = None,
+) -> tuple[bool, Fraction | None, bool]:
+    """Single-pass deterministic TinyGSM pool filter returning `(ok, return_val, is_static)`.
+
+    Runs `extract_dual_static_return(resp)` at most once per row and preserves fail-closed
+    SHA-256 verification on `CS433_TINYGSM_EXEC_CACHE`.
+    """
+    if sft_partition(document) != "train":
+        return False, None, False
+    if tinygsm_reason(document, record, include_parity=True) is not None:
+        return False, None, False
+    prompt = document["messages"][0]["content"]
+    resp = document["messages"][1]["content"]
+    question = prompt.removeprefix(_TINY_PREFIX).strip()
+    if not question:
+        return False, None, False
+    if paid_domain_contradiction(question, resp) is not None:
+        return False, None, False
+    if tinygsm_hygiene_defect_reason(question, resp) is not None:
+        return False, None, False
+    if rendered_sft_token_length(document) > MAX_SFT_BPE_TOKENS:
+        return False, None, False
+    r_static = extract_dual_static_return(resp)
+    if r_static is not None:
+        return True, r_static, True
+    exec_map = _load_env_exec_cache()
+    if exec_map is not None:
+        val = exec_map.get(doc_key(document))
+        return (val is not None), val, False
+    val = execute_tinygsm_solution(resp)
+    return (val is not None), val, False
+
+
 def keep_tinygsm_clean_pool(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
     """Deterministic TinyGSM pool filter (0 FLOPs):
 
@@ -335,27 +370,8 @@ def keep_tinygsm_clean_pool(document: dict[str, Any], record: dict[str, Any] | N
       6. Non-static rows that fail `float(solution())` in `nanochat.execution` (6,292 crashing rows),
          while keeping all sandbox-verified finite-return complex Python rows.
     """
-    if sft_partition(document) != "train":
-        return False
-    if tinygsm_reason(document, record, include_parity=True) is not None:
-        return False
-    prompt = document["messages"][0]["content"]
-    resp = document["messages"][1]["content"]
-    question = (prompt[len(_TINY_PREFIX):] if prompt.startswith(_TINY_PREFIX) else prompt).strip()
-    if not question:
-        return False
-    if paid_domain_contradiction(question, resp) is not None:
-        return False
-    if tinygsm_hygiene_defect_reason(question, resp) is not None:
-        return False
-    if rendered_sft_token_length(document) > MAX_SFT_BPE_TOKENS:
-        return False
-    if extract_dual_static_return(resp) is not None:
-        return True
-    exec_map = _load_env_exec_cache()
-    if exec_map is not None:
-        return doc_key(document) in exec_map
-    return execute_tinygsm_solution(resp) is not None
+    ok, _, _ = _keep_tinygsm_clean_pool_with_return(document, record)
+    return ok
 
 
 # ---------------------------------------------------------------------------
@@ -1822,6 +1838,199 @@ def keep_tinygsm_qwen_selected(document: dict[str, Any], record: dict[str, Any] 
     return _check_env_allowlist(document, "CS433_TINYGSM_ALLOWLIST", "CS433_TINYGSM_ALLOWLIST_SHA256") and keep_tinygsm_clean_pool(document, record)
 
 
+# Surgical Wave 5 v2 TinyGSM meta-prompt leak regexes (100%-precision audited on RCP corpus).
+# Drops v1's blanket `lead_dash` (`^\s*-(?!\d)`) to preserve ~1,700 clean bulleted word problems,
+# while catching verified GPT-3.5 meta-instruction leaks and preserving genuine `hint:` / `Student:`.
+_TINYGSM_SURG_META_PROMPT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "poss_sample_q_prog",
+        re.compile(r"(?i)\b(?:poss(?:ible)?|sample)\b[^\n]{0,60}\bquestions?\s+and\s+(?:python\s+)?programs?\b"),
+    ),
+    (
+        "poss_sample_math_q",
+        re.compile(r"(?i)\b(?:poss(?:ible)?|sample)\b[^\n]{0,60}\bmath\s+questions?\b"),
+    ),
+    ("sep_dump", re.compile(r"(?:={4,}|-{4,}|\*{4,}|#{4,})|^\s*_{10,}")),
+    ("note_meta", re.compile(r"(?im)(?:^|\n)\s*-?\s*note\s*:|\(\s*note\s*:")),
+    ("answer_num", re.compile(r"(?i)\banswer\s*:\s*-?\$?\d")),
+    ("make_sure_that", re.compile(r"(?i)\bmake\s+sure\s+that\s*:")),
+    (
+        "meta_gen_instruction",
+        re.compile(
+            r"(?i)(?:"
+            r"\bwrite\s+(?:a\s+)?python\s+function\b"
+            r"|\bgenerate\b[^\n]{0,40}\b(?:new\s+|different\s+|similar\s+|more\s+|additional\s+|\d+\s+|ten\s+|math\s+)?questions?\b"
+            r"|\b(?:poss(?:ible)?|sample)\b[^\n]{0,60}\bquestions?\b"
+            r"(?:\s+and\s+(?:their\s+)?(?:corresponding\s+)?(?:python\s+)?(?:programs?|codes?|solutions?|answers?))?\s*(?::|\bare\b)"
+            r"|<\|(?:start|end)\|>"
+            r")"
+        ),
+    ),
+    (
+        "dash_meta_label",
+        re.compile(r"(?i)^\s*-\s*(?:example(?:\s+output)?|sample\s+format|solution|answer|questions?\s+\d+\s*[-–]\s*\d+)\s*:"),
+    ),
+    (
+        "dash_instr_stem",
+        re.compile(
+            r"(?i)^\s*-\s*(?:"
+            r"before\s+starting"
+            r"|follow\s+the\s+same\s+format"
+            r"|check\s+the\s+indentation"
+            r"|use\s+\*\*"
+            r"|make\s+sure"
+            r"|write\s+at\s+least"
+            r"|you\s+can\s+use\s+any\s+python"
+            r"|put\s+a\s+separator"
+            r"|maintain\s+a\s+consistent"
+            r"|each\s+question\s+should"
+            r"|pay\s+attention\s+to\s+the\s+units"
+            r"|skip\s+one\s+line"
+            r"|begin\s+enumerating"
+            r"|do\s+not\s+use\s+the\s+same"
+            r"|your\s+\d+\s+different\s+questions"
+            r"|in\s+total,\s+you\s+should\s+have\s+created"
+            r")"
+        ),
+    ),
+)
+
+
+def tinygsm_surg_meta_prompt_leak_reason(question: str) -> str | None:
+    r"""Return 100%-precision Wave 5 v2 TinyGSM meta-prompt leak category, or None if clean.
+
+    Explicitly preserves clean `^\s*-\s+` bulleted word problems, genuine `hint:` / `(hint` hints,
+    and `Student: <problem>` wrappers.
+    """
+    if not isinstance(question, str):
+        return "invalid_question"
+    for label, pat in _TINYGSM_SURG_META_PROMPT_PATTERNS:
+        if pat.search(question):
+            return label
+    return None
+
+
+class _FloorDivToDivTransformer(ast.NodeTransformer):
+    """Rewrite both `ast.BinOp(FloorDiv)` and `ast.AugAssign(FloorDiv)` to `ast.Div()`."""
+
+    def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.FloorDiv):
+            node.op = ast.Div()
+        return node
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> ast.AST:
+        self.generic_visit(node)
+        if isinstance(node.op, ast.FloorDiv):
+            node.op = ast.Div()
+        return node
+
+
+class _UnwrapIntDivTransformer(ast.NodeTransformer):
+    """Unwrap single-positional-arg `int(a / b)` calls (no keywords) to `a / b`."""
+
+    def visit_Call(self, node: ast.Call) -> ast.AST:
+        self.generic_visit(node)
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "int"
+            and len(node.args) == 1
+            and not node.keywords
+            and isinstance(node.args[0], ast.BinOp)
+            and isinstance(node.args[0].op, ast.Div)
+        ):
+            return node.args[0]
+        return node
+
+
+def _tinygsm_returns_match(r_orig: Fraction, r_alt: Fraction) -> bool:
+    """Exact Fraction match or relative float tolerance `<= 1e-6 * max(1, |r_orig|)`."""
+    if r_orig == r_alt:
+        return True
+    try:
+        f_orig = float(r_orig)
+        f_alt = float(r_alt)
+    except OverflowError:
+        return False
+    return math.isfinite(f_orig) and math.isfinite(f_alt) and abs(f_alt - f_orig) <= 1e-6 * max(1.0, abs(f_orig))
+
+
+def tinygsm_surg_code_hygiene_defect_reason(
+    response: str,
+    *,
+    r_orig: Fraction | None = None,
+    is_static: bool | None = None,
+) -> str | None:
+    """Surgical AST hygiene check for Wave 5 v2 TinyGSM:
+
+    Drops ONLY:
+      - `print` calls (`ast.Call` to `print`, including space-formatted `print (result)`)
+      - Gratuitous `FloorDiv` (`//` or `//=`) where rewriting to `/` yields an equal static return
+        (FAIL-SAFE KEEP whenever `r_orig` is non-static or `r_div is None`, preserving genuine `//`)
+      - Gratuitous `int(a / b)` (tested independently of `FloorDiv`, single positional arg, no keywords)
+        where unwrapping `int(...)` yields an equal static return (FAIL-SAFE KEEP if `r_unw is None`).
+    """
+    if not isinstance(response, str):
+        return "invalid_response"
+    # Safe token pre-screen: never use `"print("` because 95%+ are `print (result)`.
+    if "print" not in response and "//" not in response and not ("int" in response and "/" in response):
+        return None
+    if response.startswith(PY_OPEN) and response.endswith(PY_CLOSE):
+        src = response[len(PY_OPEN) : -len(PY_CLOSE)]
+    else:
+        src = extract_program(response)
+    try:
+        tree = ast.parse(src)
+    except (SyntaxError, ValueError):
+        return "syntax_error"
+
+    has_print = False
+    has_fdiv = False
+    has_intdiv = False
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.BinOp, ast.AugAssign)) and isinstance(node.op, ast.FloorDiv):
+            has_fdiv = True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "print":
+                has_print = True
+            elif (
+                node.func.id == "int"
+                and len(node.args) == 1
+                and not node.keywords
+                and isinstance(node.args[0], ast.BinOp)
+                and isinstance(node.args[0].op, ast.Div)
+            ):
+                has_intdiv = True
+
+    if has_print:
+        return "print_call"
+    if not has_fdiv and not has_intdiv:
+        return None
+
+    if is_static is None:
+        r_orig = extract_dual_static_return(response)
+        is_static = r_orig is not None
+    if not is_static or r_orig is None:
+        # Fail-safe KEEP for non-static rows with // or int(a/b)
+        return None
+
+    if has_fdiv:
+        t_div = _FloorDivToDivTransformer().visit(ast.parse(src))
+        ast.fix_missing_locations(t_div)
+        r_div = extract_dual_static_return(PY_OPEN + ast.unparse(t_div) + PY_CLOSE)
+        if r_div is not None and _tinygsm_returns_match(r_orig, r_div):
+            return "gratuitous_floor_div"
+
+    if has_intdiv:
+        t_unw = _UnwrapIntDivTransformer().visit(ast.parse(src))
+        ast.fix_missing_locations(t_unw)
+        r_unw = extract_dual_static_return(PY_OPEN + ast.unparse(t_unw) + PY_CLOSE)
+        if r_unw is not None and _tinygsm_returns_match(r_orig, r_unw):
+            return "gratuitous_int_div"
+
+    return None
+
+
 def keep_tinygsm_qwen_hyg(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
     """Deterministic Wave 5 pure-selection hygiene subset of `keep_tinygsm_qwen_selected`.
 
@@ -1849,6 +2058,33 @@ def keep_tinygsm_qwen_hyg(document: dict[str, Any], record: dict[str, Any] | Non
         allow_live_exec=(exec_map is None),
     )
     return ret is not None and ret >= 0
+
+
+def keep_tinygsm_qwen_surg(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
+    """Zero-starvation surgical Wave 5 v2 pure-selection subset of `keep_tinygsm_qwen_selected`.
+
+    Uses single-pass `_keep_tinygsm_clean_pool_with_return` so `extract_dual_static_return` runs once
+    per row, enforces fail-closed SHA-256 verification on `CS433_TINYGSM_EXEC_CACHE`, and drops ONLY:
+      - Verified 100%-precision meta-prompt leaks (NO blanket `lead_dash` FP; preserves clean bullets,
+        genuine `hint:` / `(hint`, and `Student:` prompts)
+      - `print` calls (`ast.Call` to `print`, including `print (result)`)
+      - Negative returns (`return_val < 0`, both static and SHA-verified exec cache)
+      - Gratuitous-only `FloorDiv` (`//` and `//=`) where rewriting to `/` gives an equal static return
+      - Gratuitous-only `int(a / b)` (tested independently) where unwrapping gives an equal static return.
+    """
+    if not _check_env_allowlist(document, "CS433_TINYGSM_ALLOWLIST", "CS433_TINYGSM_ALLOWLIST_SHA256"):
+        return False
+    # Enforce fail-closed exec-cache SHA-256 verification whenever env var is configured (even on static rows).
+    _load_env_exec_cache()
+    ok, r_orig, is_static = _keep_tinygsm_clean_pool_with_return(document, record)
+    if not ok or r_orig is None or r_orig < 0:
+        return False
+    prompt = document["messages"][0]["content"]
+    resp = document["messages"][1]["content"]
+    question = prompt.removeprefix(_TINY_PREFIX).strip()
+    if tinygsm_surg_meta_prompt_leak_reason(question) is not None:
+        return False
+    return tinygsm_surg_code_hygiene_defect_reason(resp, r_orig=r_orig, is_static=is_static) is None
 
 
 def keep_smoltalk_py_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
@@ -2464,5 +2700,49 @@ def build_stage_b4_w5_sft_data_config(
 def emit_stage_b4_w5_sft_data_config(out_path: str | Path, **kwargs: Any) -> dict[str, Any]:
     """Write Stage B.4 Wave 5 SFT data config JSON to `out_path` and return the config dict."""
     cfg = build_stage_b4_w5_sft_data_config(**kwargs)
+    Path(out_path).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return cfg
+
+
+def build_stage_b4_w5v2_sft_data_config(
+    *,
+    tinygsm_surg_data_flops: int = STAGE_B2C_TINYGSM_FULL_DATA_FLOPS,
+    oversupplied_val_fraction: float = DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION,
+) -> dict[str, Any]:
+    """Build Stage B.4 Wave 5 v2 `scripts/prepare_data.py` SFT config for `final_tinygsm_qwen_surg`.
+
+    Designed for additive `--only final_tinygsm_qwen_surg` builds without touching any existing lanes.
+    Top-level keys are strictly `{"comment", "sft"}` per fixed `scripts/prepare_data.py:195`.
+    """
+    if type(tinygsm_surg_data_flops) is not int or tinygsm_surg_data_flops < 0:
+        raise ValueError(f"tinygsm_surg_data_flops must be a non-negative integer (got {tinygsm_surg_data_flops!r})")
+    if not (0.0 < oversupplied_val_fraction <= 0.05):
+        raise ValueError(f"oversupplied_val_fraction must be in (0, 0.05]; got {oversupplied_val_fraction!r}")
+    return {
+        "comment": (
+            "Stage B.4 Wave 5 v2 additive surgical pure-selection TinyGSM SFT lane (zero text edits). "
+            "Invoke scripts.prepare_data with --only final_tinygsm_qwen_surg to build without modifying existing lanes. "
+            f"Uses val_fraction={oversupplied_val_fraction} with accurate metered data_flops."
+        ),
+        "sft": {
+            "final_tinygsm_qwen_surg": {
+                "registry": "tinygsm",
+                "filter": "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_qwen_surg",
+                "val_fraction": oversupplied_val_fraction,
+                "data_flops": tinygsm_surg_data_flops,
+                "notes": (
+                    "Zero-starvation surgical pure-selection subset of final_tinygsm_qwen_full "
+                    "(drops verified 100%-precision meta-prompt leaks without lead_dash FP, print calls including "
+                    "'print (x)', return<0, gratuitous-only FloorDiv // and //=, and gratuitous-only int(a/b); "
+                    "preserves genuine/non-static FloorDiv, clean bulleted word problems, hint:, and Student:)"
+                ),
+            },
+        },
+    }
+
+
+def emit_stage_b4_w5v2_sft_data_config(out_path: str | Path, **kwargs: Any) -> dict[str, Any]:
+    """Write Stage B.4 Wave 5 v2 SFT data config JSON to `out_path` and return the config dict."""
+    cfg = build_stage_b4_w5v2_sft_data_config(**kwargs)
     Path(out_path).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     return cfg
