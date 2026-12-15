@@ -1,6 +1,6 @@
 {
   "team": "CS-433 Option A — Compute-Limited Math & Code LLM",
-  "notes": "All training data is strictly pure row selection and deterministic filtering from the approved CS-433 catalog through nanochat/datapipe.py (exact dedup + mandatory n-gram decontamination against data/val; zero synthetic or rewritten text). Pretraining uses a 2-phase annealed mixture over 4 pools (FineWeb 15 shards, deterministic-clean CodeParrot 10 shards, and Qwen4-35B-A3B allowlist-selected FineMath CHECKED_ARITHMETIC + FineMath COMPLEMENT) with lossless document packing over 5,100 steps (2.67B tokens). Post-training uses 2-stage document-masked SFT across 8 sources (1,280 Stage-1 broad math+code steps followed by 96 Stage-2 precision polish steps emphasizing clean calculator traces and concise Python functions), followed by fixed on-policy RL (3M math + 3M code tokens) over the 3 standard RL problem pools (gsm8k, mbpp, tinygsm). Model-based selection compute (Qwen4-35B-A3B, 3B active parameters, 2 * N_active * tokens_scored) is metered exactly in the 5 Qwen-filtered manifests with zero double-counting (total C_data = 15,234,422,109,509,222,400 FLOPs, declared separately from B = 3.0e18 FLOPs). All 5 compressed allowlists and the TinyGSM sandbox execution cache are versioned in configs/allowlists/ with SHA-256 verification.",
+  "notes": "All training data is strictly pure row selection and deterministic filtering from the approved CS-433 catalog through nanochat/datapipe.py (exact dedup + mandatory n-gram decontamination against data/val; zero synthetic or rewritten text). Pretraining uses a 2-phase annealed mixture over 4 pools (FineWeb 15 shards, deterministic-clean CodeParrot 10 shards, and Qwen4-35B-A3B allowlist-selected FineMath CHECKED_ARITHMETIC + FineMath COMPLEMENT) with lossless document packing over 5,100 steps (2.67B tokens). Post-training uses 1-stage document-masked SFT (S4_1stg_Gsm485_Bal1280, 1,280 steps, SFT2_STEPS=0) across 5 active sources (TinyGSM Qwen-corroborated, bare-fence Magicoder Python, MBPP-shaped single-def SmolTalk Python, native MBPP, and native GSM8K), followed by fixed on-policy RL (RL_J2: 3.0M math + 3.0M code tokens) over the 3 standard RL problem pools (gsm8k, mbpp, tinygsm) for 12 total active sources. Model-based selection compute (Qwen4-35B-A3B, 3B active parameters, 2 * N_active * tokens_scored) is metered exactly in the 5 Qwen-filtered manifests with zero double-counting (total C_data = 15,234,422,109,509,222,400 FLOPs, declared separately from B = 3.0e18 FLOPs). All 5 compressed allowlists and the TinyGSM sandbox execution cache are versioned in configs/allowlists/ with SHA-256 verification.",
   "sources": [
     {
       "name": "fineweb_pt15",
@@ -25,42 +25,27 @@
     {
       "name": "final_tinygsm_qwen_full",
       "kind": "sft",
-      "how_used": "Primary Python-math SFT corpus (uncapped Qwen4-35B-A3B blind-corroborated and sandbox-verified TinyGSM subset; Stage-1 SFT weight 1.8201 and Stage-2 SFT retention weight 0.1043)."
-    },
-    {
-      "name": "final_smoltalk_py_qwen_1def",
-      "kind": "sft",
-      "how_used": "Concise single-function Python synthesis SFT corpus (single-top-def subset of Qwen4-35B-A3B allowlisted SmolTalk Python, C_data deduplicated on final_smoltalk_py_b2c_bare; Stage-1 SFT weight 2.194)."
-    },
-    {
-      "name": "final_smoltalk_py_b2c_bare",
-      "kind": "sft",
-      "how_used": "Bare-fence Python synthesis polish corpus (pre_prose == 0 subset of Qwen4-35B-A3B allowlisted SmolTalk Python carrying Lane-2 SmolTalk C_data; Stage-2 SFT weight 5.5435)."
+      "how_used": "Primary Python-math SFT corpus (uncapped Qwen4-35B-A3B blind-corroborated and sandbox-verified TinyGSM subset; 1-stage S4 SFT weight 1.9368 across 1,280 steps)."
     },
     {
       "name": "final_magicoder_py_qwen_purebare",
       "kind": "sft",
-      "how_used": "Algorithmic bare-fence Python synthesis SFT corpus (pre_prose == 0 subset of Qwen4-35B-A3B allowlisted Magicoder Python; Stage-1 SFT weight 2.4974 and Stage-2 SFT weight 0.2688)."
+      "how_used": "Algorithmic bare-fence Python synthesis SFT corpus (pre_prose == 0 subset of Qwen4-35B-A3B allowlisted Magicoder Python; 1-stage S4 SFT weight 2.0757 across 1,280 steps)."
     },
     {
-      "name": "final_gsm8k",
+      "name": "final_smoltalk_py_qwen_1def_mbpp",
       "kind": "sft",
-      "how_used": "Native GSM8K calculator-trace SFT pool (0-FLOP deterministic train split with contradiction guard and val_fraction=0.0; Stage-1 SFT weight 7.1345 and Stage-2 SFT weight 1.2945)."
-    },
-    {
-      "name": "final_gsm8k_1_2call_clean",
-      "kind": "sft",
-      "how_used": "Precision Stage-2 SFT math polish subset of GSM8K containing 1-2 exact binary-op calculator calls with zero uncalled text equations (0-FLOP deterministic filter; Stage-2 SFT weight 3.214)."
-    },
-    {
-      "name": "final_gsm8k_1call_clean",
-      "kind": "sft",
-      "how_used": "High-precision Stage-2 SFT math polish subset of GSM8K containing exact 1-call binary-op calculator traces with zero uncalled text equations (0-FLOP deterministic filter; Stage-2 SFT weight 5.8976)."
+      "how_used": "MBPP-shaped concise single-function Python synthesis SFT corpus (no ClassDef, short prompt/solution, single-top-def subset of Qwen4-35B-A3B allowlisted SmolTalk Python carrying Lane-2 SmolTalk C_data; 1-stage S4 SFT weight 3.6482 across 1,280 steps)."
     },
     {
       "name": "final_mbpp",
       "kind": "sft",
-      "how_used": "Native MBPP Python function-synthesis SFT pool (0-FLOP deterministic non-test splits with val_fraction=0.0; Stage-1 SFT weight 7.1209 and Stage-2 SFT weight 3.3333)."
+      "how_used": "Native MBPP Python function-synthesis SFT pool (0-FLOP deterministic non-test splits with val_fraction=0.0; 1-stage S4 SFT weight 6.7303 across 1,280 steps)."
+    },
+    {
+      "name": "final_gsm8k",
+      "kind": "sft",
+      "how_used": "Native GSM8K calculator-trace SFT pool (0-FLOP deterministic train split with contradiction guard and val_fraction=0.0; 1-stage S4 SFT weight 6.1013 across 1,280 steps)."
     },
     {
       "name": "gsm8k",

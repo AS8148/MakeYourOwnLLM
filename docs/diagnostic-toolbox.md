@@ -104,7 +104,7 @@ Check occupancy before attributing failure to the graph. Only the target layout 
 
 ## D02 Data and token exposure
 
-Verify the [focused recipe and built payload](../README.md#focused-math-and-python-corpus) before interpreting loader traces. Use the actual mixture and layout, including accumulation. This example traces two steps at accumulation four with at most nine microbatches per rank:
+Verify the [active Stage C corpus and archival focused payload](../README.md#active-stage-c-corpus--archival-reference-configs) before interpreting loader traces. Use the actual mixture and layout, including accumulation. This example traces two steps at accumulation four with at most nine microbatches per rank:
 
 ```bash
 python -m scripts.diagnostics --run-id "$RUN" --output "$EVIDENCE/pt-exposure.json" \
@@ -357,7 +357,7 @@ For a paired audit, add `attempt` and `attempt_sha256` to both trials' `origin` 
 
 The same-parent 127 vs 177 SFT comparison is valid on development, but the unequal paid positions prevent a same-position paired audit. Missing or invalid reference evidence likewise leaves development ranking intact with no paired audit; check `audit_reference_status` and `audit_reference_invalid_reason`. Mandatory selection evidence must be valid and pinned; selection uses the focused tokenizer and byte map, not D07.
 
-Attach `exposure_matches` where relevant and `examples`/`examples_sha256` for a loop slot. `after-round` ranks eligible checkpoints by exact development macro, ties by charged FLOPs and checkpoint ID, and gives `next_experiment` and `next_spend` for the [between-round review](experiment-plan.md#coordinator-led-run-loop). These are not launch approvals. For the authenticated audit pair, run `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` with the frozen launch options; pin the freeze in the audit pairs manifest. Do not reopen selection afterward.
+Attach `exposure_matches` where relevant and `examples`/`examples_sha256` for a loop slot. `after-round` ranks eligible checkpoints by exact development macro, ties by charged FLOPs and checkpoint ID, and emits `next_experiment` for between-round review *(note: the earlier `next_spend` / `spending` quote fields were retired from `scripts/diagnostics/decision.py` and are documented below for archival reference only)*. These are not launch approvals. For the authenticated audit pair, run `official-eval --panel audit --suite "$PANELS/audit" --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` with the frozen launch options; pin the freeze in the audit pairs manifest. Do not reopen selection afterward.
 
 For target-scale confirmation, `spending.ladder` names `cheap_rung_ids`, `anchor_rung_id`, `reference_candidate` and `candidate`. Each `spending.history` entry pins development `paired-eval` and `endpoints` by scored seed as `{seed, reference, candidate}`. Pin each arm's `result.json` with `receipt`/`receipt_sha256` and `attempt.json` with `attempt`/`attempt_sha256`. The ladder is separate from arena membership and completion.
 
@@ -365,9 +365,11 @@ The ladder uses charged schedules and fresh all-rank PT/SFT consumed hashes over
 
 With a weak interval, consider only an unused registered seed at that rung. With a missing adjacent rung, use only its registered seed-42 pair. An index gap between observed rungs, a seed-42 tie or reversal, or missing integrity receipts cannot be repaired by another anchor seed. Stop spending on that confirmation when two calibrated adjacent upper bounds fall below −1 point. The freeze still ranks eligible completed checkpoints independently.
 
-#### Receipt-backed spending quotes
+#### Receipt-backed spending quotes *(retired / archival)*
 
-`next_spend` prices the registered PT→V9 target-scale branches. Use the separate [arena quote](experiment-plan.md#architecture-arena) for the full roster, both fixed RL domains and both endpoint scores.
+> **Retirement note:** The automated `next_spend` / `spending` receipt-backed quote engine was retired from `scripts/diagnostics/decision.py` (which now emits `next_experiment` only). The schema below is retained solely as historical documentation for archival manifests.
+
+`next_spend` previously priced the registered PT→V9 target-scale branches. Use the separate arena planning budget (`scripts/plan_budget.py`) for active Stage C runs.
 
 Before inspecting scores, register `spending.actions`. Each action sets `kind` (`complete_rung`, `replicate`, or `higher_rung`), `rung_id`, `rung_index` and `seeds`. A replicate buys one unused seed at a time. A higher rung includes 42 and buys a strictly larger whole-update PT endpoint for both roles. You can register `additional_candidate` only on a same-rung replicate, matching the reference's nominal controls and paid positions and compute. It stays out of the two-role ladder estimate.
 
@@ -504,7 +506,7 @@ Use the accounting run ID and digest. Read valid and nonzero-credit targets and 
 
 ## D07 Packaging and reporting
 
-Follow the [sealed build order](../README.md#focused-math-and-python-corpus) and [final execution plan](experiment-plan.md#5-final-spend-execution-and-evidence). After development freeze, commit `runs/experiment.sh` for the frozen lineage. Keep `source_revision` as the archived development commit and pin the runner-bearing `release_revision` separately. D07 verifies that it descends from development and changes only `runs/experiment.sh`, the named release docs (README, experiment plan, toolbox), and `.json`, `.jsonl`, or `.log` evidence under `runs/release-evidence/`. Do not change training or evaluator code, model, configs, data pins or dependencies.
+Follow the [sealed build order](../README.md#active-stage-c-corpus--archival-reference-configs) and [final execution plan](experiment-plan.md#5-final-spend-execution-and-evidence). After development freeze, commit `runs/experiment.sh` for the frozen lineage. Keep `source_revision` as the archived development commit and pin the runner-bearing `release_revision` separately. D07 verifies that it descends from development and changes only `runs/experiment.sh`, the named release docs (README, experiment plan, toolbox), and `.json`, `.jsonl`, or `.log` evidence under `runs/release-evidence/`. Do not change training or evaluator code, model, configs, data pins or dependencies.
 
 Reserve separate jobs for original full-panel scoring, fresh full-panel scoring on that same layout and packaged A100 acceptance. If doing a paired audit, book both jobs before viewing audit scores. See the [spending quote](#receipt-backed-spending-quotes).
 

@@ -1,5 +1,5 @@
 {
-  "comment": "Stage C locked W6-B compute plan (A1_code_bal + R3_smol1def_1callS2 + J2_bal_6M) within B=3.0e18 FLOPs: d16 aspect_ratio=48 head_dim=128 swiglu window=L attn_res_blocks=8, 5,100 PT steps (bs=512, 2.674B tokens), 1,280 SFT1 steps (bs=128, 167.8M tokens), 96 SFT2 steps (bs=128, 12.6M tokens), and 3M math + 3M code fixed RL tokens (~93.72% of B=3.0e18). C_data is metered from the 5 Qwen4-35B-A3B selection manifests and declared separately (not in B).",
+  "comment": "Stage C locked W6-B 3-stage compute plan (PT5100 A1_code_bal + 1-stage S4_1stg_Gsm485_Bal1280 SFT + RL_J2) within B=3.0e18 FLOPs: d16 aspect_ratio=48 head_dim=128 swiglu window=L attn_res_blocks=8, 5,100 PT steps (bs=512, 2.674B tokens), 1,280 1-stage SFT steps (bs=128, 167.8M tokens, SFT2_STEPS=0), and 3.0M math + 3.0M code fixed RL tokens (~93.31% of B=3.0e18). C_data is metered from the 5 Qwen4-35B-A3B selection manifests across the 12 active sources and declared separately (not in B).",
   "models": {
     "policy": {
       "depth": 16,
@@ -14,14 +14,13 @@
   "train": [
     {"model": "policy", "stage": "pretraining", "steps": 5100, "batch_size": 512, "seed": 42},
     {"model": "policy", "stage": "sft", "steps": 1280, "batch_size": 128},
-    {"model": "policy", "stage": "sft", "steps": 96, "batch_size": 128},
     {"model": "policy", "stage": "rl", "math_tokens": 3000000, "code_tokens": 3000000}
   ],
   "data": [
     {"source": "final_finemath_checked (Lane 3 Qwen4-35B-A3B)", "flops": 2703070699479367680},
     {"source": "final_finemath_complement (Lane 4 Qwen4-35B-A3B)", "flops": 11031558344844410880},
     {"source": "final_tinygsm_qwen_full (Lane 1 Qwen4-35B-A3B)", "flops": 1317370964931379200},
-    {"source": "final_smoltalk_py_b2c_bare (Lane 2 SmolTalk Qwen4-35B-A3B)", "flops": 138640796193089125},
+    {"source": "final_smoltalk_py_qwen_1def_mbpp (Lane 2 SmolTalk Qwen4-35B-A3B)", "flops": 138640796193089125},
     {"source": "final_magicoder_py_qwen_purebare (Lane 2 Magicoder Qwen4-35B-A3B)", "flops": 43781304060975515}
   ]
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Stage C locked end-to-end experiment runner for CS-433 Option A (W6-B + A1_code_bal + R3_smol1def_1callS2 + J2_bal_6M).
-# Rebuilds data, tokenizer, pretraining, 2-stage SFT, fixed RL, evaluation, and submission
-# within the <=98% compute cap (B = 3.0e18 FLOPs; planned 93.72% B).
+# Stage C locked end-to-end experiment runner for CS-433 Option A (W6-B + A1_code_bal + S4_1stg_Gsm485_Bal1280 + RL_J2).
+# Rebuilds data, tokenizer, pretraining, 1-stage SFT (SFT2_STEPS=0), fixed RL, evaluation, and submission
+# within the <=98% compute cap (B = 3.0e18 FLOPs; planned ~93.31% B).
 #
 # Examples:
 #   NPROC=4 bash runs/experiment.sh                                             # full end-to-end on 4 GPUs
@@ -95,7 +95,7 @@ SFT_WEIGHT_DECAY="${SFT_WEIGHT_DECAY:-0.1}"
 SFT_MUON_MOMENTUM_WARMUP_STEPS="${SFT_MUON_MOMENTUM_WARMUP_STEPS:-300}"
 SFT_SWA_LAST_K="${SFT_SWA_LAST_K:-0}"
 SFT_SWA_START_FRAC="${SFT_SWA_START_FRAC:-}"
-SFT2_STEPS="${SFT2_STEPS:-96}"
+SFT2_STEPS="${SFT2_STEPS:-0}"
 SFT2_TAG="${SFT2_TAG:-}"
 SFT2_BATCH="${SFT2_BATCH:-${SFT2_BATCH_SIZE:-}}"
 SFT2_DEVICE_BATCH="${SFT2_DEVICE_BATCH:-${SFT2_DEVICE_BATCH_SIZE:-}}"
@@ -157,8 +157,8 @@ fi
 unset _DEFAULT_PT_FINAL_MIXTURE
 
 COMPILED_DIR="${COMPILED_DIR:-}"
-_DEFAULT_SFT_MIXTURE="final_tinygsm_qwen_full:1.8201,final_smoltalk_py_qwen_1def:2.194,final_magicoder_py_qwen_purebare:2.4974,final_gsm8k:7.1345,final_mbpp:7.1209"
-_DEFAULT_SFT2_MIXTURE="final_tinygsm_qwen_full:0.1043,final_gsm8k:1.2945,final_gsm8k_1_2call_clean:3.214,final_gsm8k_1call_clean:5.8976,final_smoltalk_py_b2c_bare:5.5435,final_magicoder_py_qwen_purebare:0.2688,final_mbpp:3.3333"
+_DEFAULT_SFT_MIXTURE="final_tinygsm_qwen_full:1.9368,final_magicoder_py_qwen_purebare:2.0757,final_smoltalk_py_qwen_1def_mbpp:3.6482,final_mbpp:6.7303,final_gsm8k:6.1013"
+_DEFAULT_SFT2_MIXTURE=""
 if [[ "${SFT_MIXTURE+x}" != "x" ]]; then
     if [[ -n "$COMPILED_DIR" ]]; then
         SFT_MIXTURE=""

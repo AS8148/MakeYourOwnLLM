@@ -1,25 +1,11 @@
 {
-  "comment": "Stage C locked 2-stage SFT data config (R3_smol1def_1callS2) with deduplicated Qwen4-35B-A3B C_data accounting across all 8 active SFT sources. Scarce native pools (final_gsm8k, final_gsm8k_1_2call_clean, final_gsm8k_1call_clean, final_mbpp) use val_fraction=0.0; oversupplied Qwen-selected pools use val_fraction=0.003. Lane-2 SmolTalk Python C_data is assigned once to final_smoltalk_py_b2c_bare and 0 to final_smoltalk_py_qwen_1def to prevent double-counting. Source configs/allowlists/allowlists.env before building.",
+  "comment": "Stage C locked 1-stage SFT data config (S4_1stg_Gsm485_Bal1280) with deduplicated Qwen4-35B-A3B C_data accounting across all 5 active SFT sources. Scarce native pools (final_gsm8k, final_mbpp) use val_fraction=0.0; oversupplied Qwen-selected pools use val_fraction=0.003. Lane-2 SmolTalk Python C_data is assigned to final_smoltalk_py_qwen_1def_mbpp so total C_data across the 12 active Stage C sources equals 15,234,422,109,509,222,400 exact. Source configs/allowlists/allowlists.env before building.",
   "sft": {
     "final_gsm8k": {
       "registry": "gsm8k",
       "filter": "scripts.data_audit.reviewed_sft:keep_gsm8k",
       "val_fraction": 0.0,
       "data_flops": 0
-    },
-    "final_gsm8k_1_2call_clean": {
-      "registry": "gsm8k",
-      "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_1_2call_clean",
-      "val_fraction": 0.0,
-      "data_flops": 0,
-      "notes": "Deterministic 1-2 call exact binary-op GSM8K traces with zero uncalled text equations"
-    },
-    "final_gsm8k_1call_clean": {
-      "registry": "gsm8k",
-      "filter": "scripts.data_audit.reviewed_sft_clean:keep_gsm8k_1call_clean",
-      "val_fraction": 0.0,
-      "data_flops": 0,
-      "notes": "Deterministic exact-1-call binary-op GSM8K traces with zero uncalled text equations (strict subset of final_gsm8k_1_2call_clean)"
     },
     "final_mbpp": {
       "registry": "mbpp",
@@ -34,19 +20,12 @@
       "registry": "tinygsm",
       "val_fraction": 0.003
     },
-    "final_smoltalk_py_b2c_bare": {
+    "final_smoltalk_py_qwen_1def_mbpp": {
       "registry": "smoltalk",
-      "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_py_qwen_bare",
+      "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_py_qwen_1def_mbpp",
       "val_fraction": 0.003,
       "data_flops": 138640796193089125,
-      "notes": "Stage B.2C bare-fence (pre_prose == 0) Qwen4-35B-A3B SmolTalk Python subset (carries Lane-2 SmolTalk C_data)"
-    },
-    "final_smoltalk_py_qwen_1def": {
-      "registry": "smoltalk",
-      "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_py_qwen_1def",
-      "val_fraction": 0.003,
-      "data_flops": 0,
-      "notes": "Single-top-def (num_top_defs == 1) concise Qwen4-35B-A3B SmolTalk Python subset (C_data deduplicated on final_smoltalk_py_b2c_bare)"
+      "notes": "MBPP-shaped (no ClassDef, len(user)<=600, len(assistant)<=500) single-top-def Qwen4-35B-A3B SmolTalk Python subset (carries Lane-2 SmolTalk C_data)"
     },
     "final_magicoder_py_qwen_purebare": {
       "registry": "magicoder",

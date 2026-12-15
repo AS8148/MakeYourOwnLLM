@@ -327,8 +327,8 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "--data-seed=42",
         ):
             self.assertIn(flag, out_unq)
-        stage4 = out_unq.split("=== Stage 4: SFT", 1)[1].split("=== Stage 4b: Stage-2 SFT", 1)[0]
-        stage4b = out_unq.split("=== Stage 4b: Stage-2 SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        self.assertNotIn("=== Stage 4b: Stage-2 SFT", out_unq)
+        stage4 = out_unq.split("=== Stage 4: SFT", 1)[1].split("=== Stage 5:", 1)[0]
         stage5 = out_unq.split("=== Stage 5:", 1)[1].split("=== Stage 6a:", 1)[0]
         for flag in (
             "--num-iterations=1280",
@@ -345,36 +345,15 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             "--val-every=-1",
             "--save-every=-1",
             "--require-exact-steps",
-            "--mixture=final_tinygsm_qwen_full:1.8201,final_smoltalk_py_qwen_1def:2.194,final_magicoder_py_qwen_purebare:2.4974,final_gsm8k:7.1345,final_mbpp:7.1209",
+            "--mixture=final_tinygsm_qwen_full:1.9368,final_magicoder_py_qwen_purebare:2.0757,final_smoltalk_py_qwen_1def_mbpp:3.6482,final_mbpp:6.7303,final_gsm8k:6.1013",
         ):
             self.assertIn(flag, stage4)
         self.assertNotIn("--require-optimizer-state", stage4)
         for flag in (
+            "scripts.chat_rl",
             "--source=sft",
             "--model-tag=w6b_final_s42",
             "--model-step=1280",
-            "--output-tag=w6b_final_s42_sft2",
-            "--num-iterations=96",
-            "--batch-size=128",
-            "--device-batch-size=32",
-            "--load-optimizer=0",
-            "--init-lr-frac=0.045",
-            "--warmup-ratio=0.05",
-            "--warmdown-ratio=0.5",
-            "--final-lr-frac=0.0",
-            "--weight-decay=0.05",
-            "--muon-momentum-warmup-steps=0",
-            "--doc-mask",
-            "--val-every=-1",
-            "--save-every=-1",
-            "--mixture=final_tinygsm_qwen_full:0.1043,final_gsm8k:1.2945,final_gsm8k_1_2call_clean:3.214,final_gsm8k_1call_clean:5.8976,final_smoltalk_py_b2c_bare:5.5435,final_magicoder_py_qwen_purebare:0.2688,final_mbpp:3.3333",
-        ):
-            self.assertIn(flag, stage4b)
-        for flag in (
-            "scripts.chat_rl",
-            "--source=sft",
-            "--model-tag=w6b_final_s42_sft2",
-            "--model-step=96",
             "--output-tag=w6b_final_s42",
             "--math-tokens=3000000",
             "--code-tokens=3000000",
@@ -399,19 +378,17 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(res_split.returncode, 0, res_split.stderr)
+        self.assertNotIn("=== Stage 4b: Stage-2 SFT", res_split.stdout)
         s3_sp = res_split.stdout.split("=== Stage 3: Pretraining", 1)[1].split("=== Stage 4: SFT", 1)[0]
-        s4_sp = res_split.stdout.split("=== Stage 4: SFT", 1)[1].split("=== Stage 4b: Stage-2 SFT", 1)[0]
-        s4b_sp = res_split.stdout.split("=== Stage 4b: Stage-2 SFT", 1)[1].split("=== Stage 5:", 1)[0]
+        s4_sp = res_split.stdout.split("=== Stage 4: SFT", 1)[1].split("=== Stage 5:", 1)[0]
         s5_sp = res_split.stdout.split("=== Stage 5:", 1)[1].split("=== Stage 6a:", 1)[0]
         self.assertIn("--nproc_per_node=4 -m scripts.base_train --", s3_sp)
         self.assertNotIn("torchrun", s4_sp)
         self.assertIn("-m scripts.chat_sft", s4_sp)
-        self.assertNotIn("torchrun", s4b_sp)
-        self.assertIn("-m scripts.chat_sft", s4b_sp)
         self.assertNotIn("torchrun", s5_sp)
         self.assertIn("-m scripts.chat_rl", s5_sp)
 
-        # SKIP_RL=1 -> no --rl, FINAL_SPEC=sft:w6b_final_s42_sft2, NPROC=8 auto-caps SFT device batch to 16
+        # SKIP_RL=1 -> no --rl, FINAL_SPEC=sft:w6b_final_s42, NPROC=8 auto-caps SFT device batch to 16
         env_no_rl = self._base_env()
         env_no_rl.update({"NPROC": "8", "SKIP_RL": "1"})
         res_no_rl = subprocess.run(
@@ -428,7 +405,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         self.assertIn("=== Stage 5: RL disabled", res_no_rl.stdout)
         stage5_onward = res_no_rl.stdout.split("=== Stage 5:", 1)[1]
         self.assertNotIn("scripts.chat_rl", stage5_onward)
-        self.assertIn("--model sft:w6b_final_s42_sft2", res_no_rl.stdout)
+        self.assertIn("--model sft:w6b_final_s42", res_no_rl.stdout)
 
         # DATA_ONLY=1 exits before Stage 3
         env_data = self._base_env()
@@ -750,12 +727,9 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
             self.assertIn(f"scripts.prepare_data --config configs/data/final_pt_stageC.json --only {pt_src} --num-workers 4", out)
         for sft_src in (
             "final_gsm8k",
-            "final_gsm8k_1_2call_clean",
-            "final_gsm8k_1call_clean",
             "final_mbpp",
             "final_tinygsm_qwen_full",
-            "final_smoltalk_py_b2c_bare",
-            "final_smoltalk_py_qwen_1def",
+            "final_smoltalk_py_qwen_1def_mbpp",
             "final_magicoder_py_qwen_purebare",
         ):
             self.assertIn(f"scripts.prepare_data --config configs/data/final_sft_stageC.json --only {sft_src} --num-workers 4", out)

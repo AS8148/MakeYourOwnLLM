@@ -97,16 +97,20 @@ class StageCArtifactIntegrityTests(unittest.TestCase):
 
         expected_sft_sources = {
             "final_gsm8k",
-            "final_gsm8k_1_2call_clean",
-            "final_gsm8k_1call_clean",
             "final_mbpp",
             "final_tinygsm_qwen_full",
-            "final_smoltalk_py_b2c_bare",
-            "final_smoltalk_py_qwen_1def",
+            "final_smoltalk_py_qwen_1def_mbpp",
             "final_magicoder_py_qwen_purebare",
         }
         self.assertEqual(set(sft_cfg["sft"]), expected_sft_sources)
-        self.assertNotIn("final_smoltalk_py_qwen_1def_mbpp", sft_cfg["sft"])
+        for obsolete in (
+            "final_gsm8k_1_2call_clean",
+            "final_gsm8k_1call_clean",
+            "final_smoltalk_py_b2c_bare",
+            "final_smoltalk_py_qwen_1def",
+        ):
+            self.assertNotIn(obsolete, sft_cfg["sft"])
+        self.assertEqual(sft_cfg["sft"]["final_smoltalk_py_qwen_1def_mbpp"]["data_flops"], 138_640_796_193_089_125)
         self.assertIn(
             "configs/allowlists/tinygsm_qwen_full_allowlist.json.gz",
             sft_cfg["sft"]["final_tinygsm_qwen_full"]["notes"],
@@ -117,7 +121,7 @@ class StageCArtifactIntegrityTests(unittest.TestCase):
         )
         self.assertEqual(total_cdata, EXPECTED_CDATA_FLOPS)
 
-    def test_stageC_data_card_has_all_15_lineage_sources_and_no_placeholders(self) -> None:
+    def test_stageC_data_card_has_all_12_lineage_sources_and_no_placeholders(self) -> None:
         raw_text = DATA_CARD.read_text(encoding="utf-8")
         self.assertNotIn("<", raw_text)
         self.assertNotIn(">", raw_text)
@@ -128,19 +132,16 @@ class StageCArtifactIntegrityTests(unittest.TestCase):
         self.assertTrue(isinstance(card.get("team"), str) and card["team"].strip())
         self.assertTrue(isinstance(card.get("notes"), str) and card["notes"].strip())
         sources = card["sources"]
-        self.assertEqual(len(sources), 15)
+        self.assertEqual(len(sources), 12)
         expected_keys = {
             ("pretrain", "fineweb_pt15"),
             ("pretrain", "final_finemath_complement"),
             ("pretrain", "final_finemath_checked"),
             ("pretrain", "final_codeparrot_clean"),
             ("sft", "final_gsm8k"),
-            ("sft", "final_gsm8k_1_2call_clean"),
-            ("sft", "final_gsm8k_1call_clean"),
             ("sft", "final_mbpp"),
             ("sft", "final_tinygsm_qwen_full"),
-            ("sft", "final_smoltalk_py_b2c_bare"),
-            ("sft", "final_smoltalk_py_qwen_1def"),
+            ("sft", "final_smoltalk_py_qwen_1def_mbpp"),
             ("sft", "final_magicoder_py_qwen_purebare"),
             ("rl", "gsm8k"),
             ("rl", "mbpp"),
@@ -211,6 +212,12 @@ class StageCArtifactIntegrityTests(unittest.TestCase):
         self.assertEqual(policy["mlp_type"], "swiglu")
         self.assertEqual(policy["attn_res_blocks"], 8)
 
+        self.assertEqual([st["stage"] for st in plan["train"]], ["pretraining", "sft", "rl"])
+        self.assertEqual(plan["train"][0]["steps"], 5100)
+        self.assertEqual(plan["train"][1]["steps"], 1280)
+        self.assertEqual(plan["train"][2]["math_tokens"], 3_000_000)
+        self.assertEqual(plan["train"][2]["code_tokens"], 3_000_000)
+
         report = plan_cost(plan)
         self.assertTrue(report["within"])
         ratio = report["total"] / report["budget"]
@@ -218,7 +225,7 @@ class StageCArtifactIntegrityTests(unittest.TestCase):
         self.assertLess(ratio, 0.945)
         self.assertEqual(sum(row[3] for row in report["data_rows"]), EXPECTED_CDATA_FLOPS)
 
-    def test_built_sources_accepts_all_15_stageC_sources_with_datapipe_float64_rounding(self) -> None:
+    def test_built_sources_accepts_all_12_stageC_sources_with_datapipe_float64_rounding(self) -> None:
         from nanochat.datapipe import PIPELINE_VERSION
         from nanochat.rl import PROBLEM_SOURCES
 
@@ -228,7 +235,7 @@ class StageCArtifactIntegrityTests(unittest.TestCase):
         how_used_by_name = {s["name"]: s["how_used"] for s in base_card["sources"]}
 
         # Confirm the exact >2^53 float64 rounding case is genuinely exercised
-        for big_name in ("final_smoltalk_py_b2c_bare", "final_magicoder_py_qwen_purebare"):
+        for big_name in ("final_smoltalk_py_qwen_1def_mbpp", "final_magicoder_py_qwen_purebare"):
             exact_int = sft_cfg["sft"][big_name]["data_flops"]
             self.assertNotEqual(float(exact_int), exact_int)
 
@@ -239,7 +246,7 @@ class StageCArtifactIntegrityTests(unittest.TestCase):
             all_specs.append(("sft", name, spec))
         for name, spec in PROBLEM_SOURCES.items():
             all_specs.append(("rl", name, spec))
-        self.assertEqual(len(all_specs), 15)
+        self.assertEqual(len(all_specs), 12)
 
         manifests = []
         required = {}
