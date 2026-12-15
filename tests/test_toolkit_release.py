@@ -100,7 +100,7 @@ class ReleaseTests(unittest.TestCase):
                            "lineage_flops": 1000, "eligible": True}]}
         self.freeze_path = self.base / "after-round.json"
         self._pin_freeze()
-        p = patch.object(r, "SEAL_SHA256", r.sha256(self.seal_path))
+        p = patch.object(r, "focused_lock_sha256", return_value=r.sha256(self.seal_path))
         q = patch.object(r, "build_partitions", return_value=({"panels": {
             "full": {"panel_sha256": self.panel}, "development": {"panel_sha256": self.development_panel}}}, {}))
         self.verify_source = r._verify_release_source
@@ -439,7 +439,7 @@ class ReleaseTests(unittest.TestCase):
         fresh_stage = dict(stage, checkpoint=str(fresh_model), metadata=str(fresh_meta), metadata_sha256=r.sha256(fresh_meta))
         self.config["fresh_reproduction"] = {"stages": [fresh_stage], "runner_log": str(runner_log),
             "runner_log_sha256": r.sha256(runner_log), "runner_sha256": self.config["files"]["experiment.sh"],
-            "seal_sha256": r.SEAL_SHA256, "source_revision": "release", "fresh_cache": True}
+            "seal_sha256": r.focused_lock_sha256(), "source_revision": "release", "fresh_cache": True}
         receipt = self._audit()
         self.assertTrue(receipt["reproduced"]["semantic_ledger_matches"])
         self.assertFalse(receipt["reproduced"]["official_parity_checked"])
@@ -511,7 +511,7 @@ class ReleaseTests(unittest.TestCase):
         log = fresh / "runner.log"
         log.write_text("independent synthetic runner\n", encoding="utf-8")
         self.config["fresh_reproduction"] = {"stages": [fresh_stage], "runner_log": str(log), "runner_log_sha256": r.sha256(log),
-            "runner_sha256": self.config["files"]["experiment.sh"], "seal_sha256": r.SEAL_SHA256,
+            "runner_sha256": self.config["files"]["experiment.sh"], "seal_sha256": r.focused_lock_sha256(),
             "source_revision": "release", "fresh_cache": True}
         result = self._audit()["reproduced"]
         self.assertTrue(result["semantic_ledger_matches"])
@@ -766,7 +766,7 @@ class ReleaseTests(unittest.TestCase):
                 log = directory / "runner.log"
                 log.write_text("independent fresh runner fixture\n", encoding="utf-8")
                 fresh = {"source_revision": "release", "fresh_cache": True, "runner_sha256": self.config["files"]["experiment.sh"],
-                         "runner_log": str(log), "runner_log_sha256": r.sha256(log), "seal_sha256": r.SEAL_SHA256,
+                         "runner_log": str(log), "runner_log_sha256": r.sha256(log), "seal_sha256": r.focused_lock_sha256(),
                          "stages": [{"checkpoint_id": self.ident, "checkpoint": str(model),
                                      "metadata": str(metadata), "metadata_sha256": r.sha256(metadata), "layout": self.layout}]}
                 if label == "wrong-path":
@@ -909,7 +909,7 @@ class ReleaseTests(unittest.TestCase):
         action = action or ("sft" if len(trail) > 1 else "train")
         name = terminal["checkpoint_id"].split(":")[1]
         protocol = {key: self.seal[key] for key in ("tokenizer_sha256", "token_bytes_sha256")}
-        binding = {"schema_version": 1, "action": action, "run_id": name, "source_revision": "rev", "lock_sha256": r.SEAL_SHA256,
+        binding = {"schema_version": 1, "action": action, "run_id": name, "source_revision": "rev", "lock_sha256": r.focused_lock_sha256(),
                    "seed": 42, "model_config": metadata["model_config"], "reference_checkpoint_id": reference, "selection_bound": True}
         binding.update(candidate="C0", layout={"device": "cpu", "dtype": "float32", "backend": "PyTorch SDPA", "world_size": 1})
         if model_treatment is not None:

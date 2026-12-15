@@ -8,7 +8,14 @@ import sys
 
 from .diagnostics.decision import count, digest, digest_json, number, require, text
 from .diagnostics.rl_accounting import DOMAINS, SOURCES
-from .diagnostics.spending import _validation_calls
+
+
+def _validation_calls(stage, index):
+    cfg = stage["user_config"]
+    every, steps = cfg.get("eval_every", 0), cfg["num_iterations"]
+    if every <= 0:
+        return int(index == 1)  # SFT still evaluates at its terminal boundary.
+    return 2 + (steps - 1) // every  # zero, periodic interior boundaries, terminal
 
 _CANDIDATES = tuple(f"C{i}" for i in range(12))
 _DEVELOPMENT_ITEMS = 480

@@ -659,7 +659,7 @@ def scalene(args, got):
 
 def signed_gcd_cycle(source, target, args):
     # Directly recognize the passive recursive reduction, not a question table.
-    from approved_catalog_contracts import _integer_gcd, _single_function
+    from ._mbpp_ast_helpers import _integer_gcd, _single_function
     ref = _single_function(source)
     if not ref or ref[0].name != target or len(ref[1]) != 2 or not _integer_gcd(ref[0], *ref[1]):
         return False

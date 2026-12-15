@@ -15,8 +15,7 @@ import pyarrow.parquet as pq
 
 from nanochat.datapipe import doc_key
 
-from scripts import profile_data_build
-from scripts.data_audit import built, pretrain, recipe
+from scripts.data_audit import built, pretrain
 from scripts.data_audit.gsm8k_filters import (
     keep_broad_arithmetic_v2,
     keep_worked_arithmetic,
@@ -654,144 +653,7 @@ class RawRepeatReportTests(unittest.TestCase):
         self.assertEqual(report["exact_repeats"]["status"], "partial")
 
 
-class ProfileScratchTests(unittest.TestCase):
-    def test_disappearing_directory_preserves_other_scratch_bytes(self):
-        with TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            vanished = root / "vanished"
-            vanished.mkdir()
-            live = root / "live"
-            live.mkdir()
-            payload = live / "part"
-            payload.write_bytes(b"content")
-            (root / "link").symlink_to(payload)
-            scandir = os.scandir
-
-            def scan(path):
-                if Path(path) == vanished:
-                    raise FileNotFoundError(path)
-                return scandir(path)
-
-            with patch.object(profile_data_build.os, "scandir", side_effect=scan):
-                self.assertEqual(profile_data_build.sample_bytes([root]), 7)
-
-
-class RecipePinTests(unittest.TestCase):
-    def test_shared_registry_uses_longest_ordered_prefix(self):
-        base = Path("cache")
-        urls = [
-            f"https://huggingface.co/api/datasets/HuggingFaceTB/finemath/parquet/finemath-4plus/train/{i}.parquet"
-            for i in range(2)
-        ]
-        pins = {"pretrain": {"finemath": [{"url": url, "sha256": "0" * 64} for url in urls]}, "sft": {}}
-        config = {"pretrain": {
-            "broad": {"registry": "finemath", "num_shards": 2},
-            "worked": {"registry": "finemath", "num_shards": 2},
-        }}
-        files = recipe._input_files(base, recipe._specs(config), pins)
-        root = base / "raw" / "HuggingFaceTB--finemath" / "finemath-4plus" / "train"
-        self.assertEqual(files, {
-            root / f"{i:05d}.parquet": {"catalog_url": url, "sha256": "0" * 64} for i, url in enumerate(urls)
-        })
-        config["pretrain"]["worked"]["num_shards"] = 1
-        self.assertEqual(recipe._input_files(base, recipe._specs(config), pins), files)
-        config["pretrain"]["worked"]["num_shards"] = 3
-        with self.assertRaisesRegex(ValueError, "finemath.*locked URL count must equal"):
-            recipe._input_files(base, recipe._specs(config), pins)
-
-    def test_repository_drift_fails_before_observing_raw_cache(self):
-        cases = (
-            ("scripts/data_audit/sft_filters.py", b"# benign selector comment\n",
-             "repository input SHA-256 mismatch", "scripts/data_audit/sft_filters.py"),
-            ("scripts/tok_train.py", b"# tokenizer writer changed\n",
-             "repository input SHA-256 mismatch", "scripts/tok_train.py"),
-            ("nanochat/tokenizer.py", b"# tokenizer reader changed\n",
-             "repository input SHA-256 mismatch", "nanochat/tokenizer.py"),
-            ("data/val/math_val.jsonl", b"{}\n{}\n",
-             "repository input SHA-256 mismatch", "data/val/math_val.jsonl"),
-            ("data/val/extra.jsonl", b"{}\n", "released suite file roster differs", None),
-            ("configs/data/focused.json", b'{"sft":{"tiny":{"registry":"tinygsm"}}}\n\n',
-             "repository input SHA-256 mismatch", "configs/data/focused.json"),
-            ("configs/data/copy.json", None, "--config must be the pinned checkout file", None),
-        )
-        for path, data, error, offending_path in cases:
-            with self.subTest(path=path), TemporaryDirectory() as directory:
-                root = Path(directory)
-                config = root / "configs/data/focused.json"
-                config_data = b'{"sft":{"tiny":{"registry":"tinygsm"}}}\n'
-                files = {}
-                for relative in recipe._REPOSITORY_FILES:
-                    file = root / relative
-                    file.parent.mkdir(parents=True, exist_ok=True)
-                    content = config_data if file == config else b"{}\n"
-                    file.write_bytes(content)
-                    files[relative] = sha256(content).hexdigest()
-                mixture = root / "mixture.json"
-                mixture.write_text("{}", encoding="utf-8")
-                lock = root / "lock.json"
-                lock.write_text(json.dumps({
-                    "tokenizer_sha256": "0" * 64,
-                    "token_bytes_sha256": "0" * 64,
-                    "sources": {"sft": {"tiny": "0" * 64}},
-                    "repository_inputs": {"config": "configs/data/focused.json", "files": files},
-                    "pretrain_mixture_sha256": sha256(b"{}").hexdigest(),
-                    "sft_mixture": {"spec": "tiny:1", "train_occurrences": 1, "validation_rows": 1},
-                    "raw_inputs": {"pretrain": {}, "sft": {"tinygsm": {}}},
-                }), encoding="utf-8")
-                cache = root / "cache"
-                cache.mkdir()
-                (cache / "untouched").write_bytes(b"existing cache content")
-                target = root / path
-                target.write_bytes(config_data if data is None else data)
-                args = Namespace(base_dir=cache, config=target if data is None else config, release_lock=lock,
-                                 pretrain_mixture=mixture, verify_exposure=True)
-                before = {file: file.read_bytes() for file in root.rglob("*") if file.is_file()}
-                with patch.object(recipe, "REPO_ROOT", root):
-                    report = recipe.audit(args)
-                self.assertEqual(report["status"], "failed")
-                self.assertEqual(report["repository_inputs"]["status"], "failed")
-                self.assertEqual(report["raw_inputs"]["status"], "not_observed")
-                self.assertEqual(report["exposure"]["status"], "not_observed")
-                self.assertEqual(len(report["errors"]), 1)
-                self.assertIn(error, report["errors"][0])
-                if offending_path:
-                    self.assertIn(offending_path, report["errors"][0])
-                self.assertEqual({file: file.read_bytes() for file in root.rglob("*") if file.is_file()}, before)
-
-    def test_recipe_requires_byte_map_pin_even_without_exposure(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            lock = root / "lock.json"
-            lock.write_text(json.dumps({k: {} for k in built.RECIPE_LOCK_FIELDS | {"repository_inputs"}}))
-            report = recipe.audit(Namespace(base_dir=root, release_lock=lock, verify_exposure=False))
-            self.assertEqual(report["status"], "failed")
-            self.assertIn("token_bytes_sha256", report["errors"][0])
-            self.assertEqual(report["raw_inputs"]["status"], "not_observed")
-
-    def test_exposure_checks_opaque_tokenizer_files(self):
-        with TemporaryDirectory() as directory:
-            root = Path(directory)
-            tokenizer = root / "tokenizer"
-            tokenizer.mkdir()
-            (tokenizer / "tokenizer.pkl").write_bytes(b"opaque tokenizer")
-            encoding_pin = sha256(b"opaque tokenizer").hexdigest()
-            bytes_pin = sha256(b"opaque byte map").hexdigest()
-            byte_map = tokenizer / "token_bytes.pt"
-            args = Namespace(base_dir=root, pretrain_mixture="mixture.json")
-            lock = {"sft_mixture": {"spec": "tiny:1", "train_occurrences": 1, "validation_rows": 1}}
-            with patch("nanochat.dataset.load_mixture", return_value=[]), \
-                 patch("tasks.registry.build_sft_mixture", return_value=([0], [0], "")) as load:
-                with self.assertRaisesRegex(FileNotFoundError, "token_bytes.pt"):
-                    recipe._exposure(args, {}, lock, encoding_pin, bytes_pin, {}, [], [])
-                byte_map.write_bytes(b"altered byte map")
-                with self.assertRaisesRegex(ValueError, "token bytes SHA-256 mismatch"):
-                    recipe._exposure(args, {}, lock, encoding_pin, bytes_pin, {}, [], [])
-                load.assert_not_called()
-                byte_map.write_bytes(b"opaque byte map")
-                report = recipe._exposure(args, {}, lock, encoding_pin, bytes_pin, {}, [], [])
-            self.assertEqual(report["token_bytes_sha256"], bytes_pin)
-            self.assertEqual(report["status"], "passed")
-
+class BuiltLockTests(unittest.TestCase):
     def test_built_byte_map_drift_stops_before_released_suite_scan(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

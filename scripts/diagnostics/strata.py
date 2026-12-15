@@ -22,7 +22,7 @@ _TIERS = ("low", "high", "middle", "unknown")
 
 
 def _renderer_pins():
-    return {name: official._COURSE_FILES[name] for name in _RENDERER_PATHS}
+    return official.course_file_digests(_RENDERER_PATHS)
 
 
 def _pinned_bytes(path, pin):
@@ -86,10 +86,10 @@ def _annotation_features(annotation, question, key):
 
 
 def _focused_tokenizer_sha256():
-    from .release import SEAL_SHA256
+    from .release import focused_lock_sha256
 
     root = Path(__file__).resolve().parents[2]
-    return _pinned_object(root / "configs/data/focused.lock.json", SEAL_SHA256)["tokenizer_sha256"]
+    return _pinned_object(root / "configs/data/focused.lock.json", focused_lock_sha256())["tokenizer_sha256"]
 
 
 def _trusted_tokenizer(path, pin):

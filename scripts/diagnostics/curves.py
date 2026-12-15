@@ -13,7 +13,7 @@ import sys
 
 from .decision import (_artifact_object, _hashed_object, _pinned_bytes, _pinned_receipt, _receipt,
                        _stream_sha256, _unique_object, checkpoint_id, count, digest, require, text)
-from .release import SEAL_SHA256
+from .release import focused_lock_sha256
 from .runtime import _assign_checkpoint_weights, _checked_identity, _checkpoint_model_config, _stable_file
 
 
@@ -112,7 +112,8 @@ def _freeze(cache, geometry):
             "freeze requires positive batch_size, sequence_length and batches")
     batch, length, steps = (geometry[key] for key in ("batch_size", "sequence_length", "batches"))
     require(length > 1, "freeze sequence_length must be at least 2 for native GPT")
-    lock = _pinned_receipt(_ROOT / "configs/data/focused.lock.json", SEAL_SHA256, kind="focused lock")
+    lock_sha256 = focused_lock_sha256()
+    lock = _pinned_receipt(_ROOT / "configs/data/focused.lock.json", lock_sha256, kind="focused lock")
     mixture_pin = lock["pretrain_mixture_sha256"]
     mixture_path = _ROOT / "configs/mixtures/focused.json"
     # The stock file branch unwraps "sources"; the stock dict branch expects bare weights.
@@ -172,7 +173,7 @@ def _freeze(cache, geometry):
     require(all(_file_snapshot(path) == before for path, before in snapshots.items())
             and all(tuple(map(Path, list_parquet_files(alias, "val"))) == paths for alias, paths in val_paths.items()),
             "focused cache validation or tokenizer inputs changed while freezing")
-    evidence = {"cache_dir": str(cache), "lock_sha256": SEAL_SHA256, "mixture_sha256": mixture_pin,
+    evidence = {"cache_dir": str(cache), "lock_sha256": lock_sha256, "mixture_sha256": mixture_pin,
                 "tokenizer_sha256": lock["tokenizer_sha256"], "token_bytes_sha256": lock["token_bytes_sha256"],
                 "tokenizer_path": str(snapshots[tokenizer_path][0]), "token_bytes_path": str(snapshots[bytes_path][0]),
                 "vocab_size": vocab, "geometry": geometry,

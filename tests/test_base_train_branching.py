@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
 
@@ -173,9 +174,13 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
 
     def test_02_parity_trajectory_1_a0_ctrl(self) -> None:
         tag = "cand_ctrl"
-        r_full = _run_base_train(self.base_single, self.common + ["--model-tag", tag])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_full = pool.submit(_run_base_train, self.base_single, self.common + ["--model-tag", tag])
+            f_branch = pool.submit(
+                _run_base_train, self.base_branch, self.common + ["--branch-from", "trunk:2", "--model-tag", tag]
+            )
+            r_full, r_branch = f_full.result(), f_branch.result()
         self.assertEqual(r_full.returncode, 0, msg=r_full.stderr)
-        r_branch = _run_base_train(self.base_branch, self.common + ["--branch-from", "trunk:2", "--model-tag", tag])
         self.assertEqual(r_branch.returncode, 0, msg=r_branch.stderr)
         # Branch must skip duplicate validation pass at step 2 (start_step) and run step 4 and step 6.
         self.assertNotIn("Step 00002 | Validation bpb:", r_branch.stdout)
@@ -201,15 +206,21 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
 
     def test_03_parity_trajectory_2_annealed_and_trajectory_3_preemption_resume(self) -> None:
         tag = "cand_anneal"
-        # Single-pass reference 0..6
-        r_full = _run_base_train(self.base_single, self.common + self.anneal_flags + ["--model-tag", tag])
+        # Run independent Trajectory 1 (single-pass), Trajectory 2 (branch), and Trajectory 3 (mid) in parallel.
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_full = pool.submit(_run_base_train, self.base_single, self.common + self.anneal_flags + ["--model-tag", tag])
+            f_branch = pool.submit(
+                _run_base_train,
+                self.base_branch,
+                self.common + self.anneal_flags + ["--branch-from", "trunk:2", "--model-tag", tag],
+            )
+            f_mid = pool.submit(
+                _run_base_train,
+                self.base_preempt,
+                self.common + self.anneal_flags + ["--branch-from", "trunk:2", "--stop-at-step", "4", "--model-tag", tag],
+            )
+            r_full, r_branch, r_mid = f_full.result(), f_branch.result(), f_mid.result()
         self.assertEqual(r_full.returncode, 0, msg=r_full.stderr)
-
-        # Trajectory 2: trunk(0..2) -> branch(2..6)
-        r_branch = _run_base_train(
-            self.base_branch,
-            self.common + self.anneal_flags + ["--branch-from", "trunk:2", "--model-tag", tag],
-        )
         self.assertEqual(r_branch.returncode, 0, msg=r_branch.stderr)
 
         dir_full = self.base_single / "base_checkpoints" / tag
@@ -257,36 +268,32 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
         self.assertIn("lrm: 0.25 |", r_branch.stdout)
 
         # Trajectory 3: trunk(0..2) -> branch(2..4, --stop-at-step 4) -> --resume-from-step 4 -> 6
-        r_mid = _run_base_train(
-            self.base_preempt,
-            self.common + self.anneal_flags + ["--branch-from", "trunk:2", "--stop-at-step", "4", "--model-tag", tag],
-        )
         self.assertEqual(r_mid.returncode, 0, msg=r_mid.stderr)
         dir_preempt = self.base_preempt / "base_checkpoints" / tag
         self.assertTrue((dir_preempt / "model_000004.pt").is_file())
         self.assertFalse((dir_preempt / "model_000006.pt").exists())
 
-        # Rejection check: resuming preempted annealed branch WITHOUT --anneal-final-lr-frac must fail!
+        # Rejection checks (read-only): wrong/missing resume flags must fail before writing.
         anneal_no_lr = [a for a in self.anneal_flags if a not in ("--anneal-final-lr-frac", "0.0")]
-        r_bad_resume = _run_base_train(
-            self.base_preempt,
-            self.common + anneal_no_lr + ["--resume-from-step", "4", "--model-tag", tag],
-        )
-        self.assertNotEqual(r_bad_resume.returncode, 0)
-        self.assertIn("anneal-final-lr-frac", r_bad_resume.stderr)
-
-        # Rejection check: resuming with wrong --anneal-final-lr-frac or wrong --warmdown-ratio / --embedding-lr must fail!
-        for bad_flags, err_token in (
+        bad_resume_cases = (
+            (anneal_no_lr, "anneal-final-lr-frac"),
             (anneal_no_lr + ["--anneal-final-lr-frac", "0.2"], "anneal-final-lr-frac"),
             (self.anneal_flags + ["--warmdown-ratio", "0.25"], "warmdown-ratio"),
             (self.anneal_flags + ["--embedding-lr", "0.1"], "embedding-lr"),
             (self.anneal_flags + ["--fp8"], "fp8"),
             (self.anneal_flags + ["--fp8-recipe", "rowwise"], "fp8-recipe"),
-        ):
-            r_bad = _run_base_train(
-                self.base_preempt,
-                self.common + bad_flags + ["--resume-from-step", "4", "--model-tag", tag],
+        )
+        with ThreadPoolExecutor(max_workers=min(6, os.cpu_count() or 4)) as pool:
+            bad_results = list(
+                pool.map(
+                    lambda item: _run_base_train(
+                        self.base_preempt,
+                        self.common + item[0] + ["--resume-from-step", "4", "--model-tag", tag],
+                    ),
+                    bad_resume_cases,
+                )
             )
+        for (bad_flags, err_token), r_bad in zip(bad_resume_cases, bad_results, strict=True):
             self.assertNotEqual(r_bad.returncode, 0, f"Expected failure for {bad_flags}")
             self.assertIn(err_token, r_bad.stderr)
 
@@ -427,17 +434,62 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
             ("stop_at_step <= branch_step", base_branch_cmd + ["--stop-at-step", "2"], "stop-at-step"),
         ]
 
-        for label, cmd_args, expected_err in bad_cases:
+        # Prepare independent tampered-metadata trunks before dispatching parallel subprocesses.
+        tampered_dir = self.base_branch / "base_checkpoints" / "trunk_bad_idx"
+        shutil.copytree(self.base_branch / "base_checkpoints" / "trunk", tampered_dir)
+        meta_path = tampered_dir / "meta_000002.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["dataloader_state_dict"]["by_rank"][0]["next_batch_index"] = 999
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        tampered_float_dir = self.base_branch / "base_checkpoints" / "trunk_float_idx"
+        shutil.copytree(self.base_branch / "base_checkpoints" / "trunk", tampered_float_dir)
+        meta_float_path = tampered_float_dir / "meta_000002.json"
+        meta_float = json.loads(meta_float_path.read_text(encoding="utf-8"))
+        meta_float["dataloader_state_dict"]["by_rank"][0]["next_batch_index"] = 4.0
+        meta_float_path.write_text(json.dumps(meta_float), encoding="utf-8")
+
+        tampered_flops_dir = self.base_branch / "base_checkpoints" / "trunk_bad_flops"
+        shutil.copytree(self.base_branch / "base_checkpoints" / "trunk", tampered_flops_dir)
+        meta_path2 = tampered_flops_dir / "meta_000002.json"
+        meta2 = json.loads(meta_path2.read_text(encoding="utf-8"))
+        meta2["compute_ledger"]["stages"][-1]["flops"] += 1.0
+        meta_path2.write_text(json.dumps(meta2), encoding="utf-8")
+
+        with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 8)) as pool:
+            bad_futures = [pool.submit(_run_base_train, self.base_branch, cmd_args) for _, cmd_args, _ in bad_cases]
+            f_ann_trunk = pool.submit(
+                _run_base_train,
+                self.base_branch,
+                self.common + self.anneal_flags + ["--stop-at-step", "3", "--model-tag", "ann_trunk"],
+            )
+            f_bad_idx = pool.submit(
+                _run_base_train,
+                self.base_branch,
+                self.common + ["--branch-from", "trunk_bad_idx:2", "--model-tag", "from_bad_idx"],
+            )
+            f_float_idx = pool.submit(
+                _run_base_train,
+                self.base_branch,
+                self.common + ["--branch-from", "trunk_float_idx:2", "--model-tag", "from_float_idx"],
+            )
+            f_bad_flops = pool.submit(
+                _run_base_train,
+                self.base_branch,
+                self.common + ["--branch-from", "trunk_bad_flops:2", "--model-tag", "from_bad_flops"],
+            )
+            results = [f.result() for f in bad_futures]
+            r_ann_trunk = f_ann_trunk.result()
+            r_bad_idx = f_bad_idx.result()
+            r_float_idx = f_float_idx.result()
+            r_bad_flops = f_bad_flops.result()
+
+        for (label, _cmd_args, expected_err), res in zip(bad_cases, results, strict=True):
             with self.subTest(case=label):
-                res = _run_base_train(self.base_branch, cmd_args)
                 self.assertNotEqual(res.returncode, 0, f"Expected failure for {label}, got rc=0")
                 self.assertIn(expected_err, res.stderr, f"Case {label}: missing {expected_err!r} in:\n{res.stderr}")
 
         # Branching from an already-annealed trunk must be rejected.
-        r_ann_trunk = _run_base_train(
-            self.base_branch,
-            self.common + self.anneal_flags + ["--stop-at-step", "3", "--model-tag", "ann_trunk"],
-        )
         self.assertEqual(r_ann_trunk.returncode, 0, msg=r_ann_trunk.stderr)
         r_from_ann = _run_base_train(
             self.base_branch,
@@ -446,41 +498,11 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
         self.assertNotEqual(r_from_ann.returncode, 0)
         self.assertIn("un-annealed", r_from_ann.stderr)
 
-        # Tampered next_batch_index in trunk metadata must be rejected.
-        tampered_dir = self.base_branch / "base_checkpoints" / "trunk_bad_idx"
-        shutil.copytree(self.base_branch / "base_checkpoints" / "trunk", tampered_dir)
-        meta_path = tampered_dir / "meta_000002.json"
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        meta["dataloader_state_dict"]["by_rank"][0]["next_batch_index"] = 999
-        meta_path.write_text(json.dumps(meta), encoding="utf-8")
-        r_bad_idx = _run_base_train(
-            self.base_branch,
-            self.common + ["--branch-from", "trunk_bad_idx:2", "--model-tag", "from_bad_idx"],
-        )
+        # Tampered next_batch_index (int & float) and tampered FLOPs in trunk metadata must be rejected.
         self.assertNotEqual(r_bad_idx.returncode, 0)
         self.assertIn("next_batch_index", r_bad_idx.stderr)
-
-        # Non-int (float) next_batch_index must also be rejected even though 4.0 == 4 in Python.
-        meta["dataloader_state_dict"]["by_rank"][0]["next_batch_index"] = 4.0
-        meta_path.write_text(json.dumps(meta), encoding="utf-8")
-        r_float_idx = _run_base_train(
-            self.base_branch,
-            self.common + ["--branch-from", "trunk_bad_idx:2", "--model-tag", "from_float_idx"],
-        )
         self.assertNotEqual(r_float_idx.returncode, 0)
         self.assertIn("next_batch_index", r_float_idx.stderr)
-
-        # Tampered ledger FLOPs in trunk metadata must be rejected.
-        tampered_flops_dir = self.base_branch / "base_checkpoints" / "trunk_bad_flops"
-        shutil.copytree(self.base_branch / "base_checkpoints" / "trunk", tampered_flops_dir)
-        meta_path2 = tampered_flops_dir / "meta_000002.json"
-        meta2 = json.loads(meta_path2.read_text(encoding="utf-8"))
-        meta2["compute_ledger"]["stages"][-1]["flops"] += 1.0
-        meta_path2.write_text(json.dumps(meta2), encoding="utf-8")
-        r_bad_flops = _run_base_train(
-            self.base_branch,
-            self.common + ["--branch-from", "trunk_bad_flops:2", "--model-tag", "from_bad_flops"],
-        )
         self.assertNotEqual(r_bad_flops.returncode, 0)
         self.assertIn("FLOPs", r_bad_flops.stderr)
 
@@ -551,9 +573,33 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
             "--eval-every", "-1",
             "--eval-tokens", "16",
         ]
-        r_sft2 = subprocess.run(
-            sft2_cmd, cwd=str(REPO_ROOT), env=_cpu_env(self.base_single), capture_output=True, text=True, check=False
-        )
+        sft2_noexp_tag = "sft2_inherited_cfg_noexp"
+        sft2_noexp_cmd = [
+            sys.executable, "-m", "scripts.chat_sft",
+            "--device-type", "cpu",
+            "--source", "sft",
+            "--model-tag", sft_tag,
+            "--model-step", "1",
+            "--output-tag", sft2_noexp_tag,
+            "--mixture", "sft_src:1",
+            "--data-seed", "43",
+            "--num-iterations", "1",
+            "--require-exact-steps",
+            "--load-optimizer", "0",
+            "--val-every", "-1",
+            "--eval-every", "-1",
+            "--eval-tokens", "16",
+        ]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_sft2 = pool.submit(
+                subprocess.run,
+                sft2_cmd, cwd=str(REPO_ROOT), env=_cpu_env(self.base_single), capture_output=True, text=True, check=False,
+            )
+            f_sft2_noexp = pool.submit(
+                subprocess.run,
+                sft2_noexp_cmd, cwd=str(REPO_ROOT), env=_cpu_env(self.base_single), capture_output=True, text=True, check=False,
+            )
+            r_sft2, r_sft2_noexp = f_sft2.result(), f_sft2_noexp.result()
         self.assertEqual(r_sft2.returncode, 0, msg=f"STDOUT:\n{r_sft2.stdout}\nSTDERR:\n{r_sft2.stderr}")
         self.assertTrue(exp_path.is_file(), "Expected --sft-exposure JSON to be written")
         exp_doc = json.loads(exp_path.read_text(encoding="utf-8"))
@@ -574,26 +620,6 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
         self.assertEqual(uc2["matrix_lr"], 0.015)
 
         # Matched run without --sft-exposure must produce identical training_inputs (up to output_tag)
-        sft2_noexp_tag = "sft2_inherited_cfg_noexp"
-        sft2_noexp_cmd = [
-            sys.executable, "-m", "scripts.chat_sft",
-            "--device-type", "cpu",
-            "--source", "sft",
-            "--model-tag", sft_tag,
-            "--model-step", "1",
-            "--output-tag", sft2_noexp_tag,
-            "--mixture", "sft_src:1",
-            "--data-seed", "43",
-            "--num-iterations", "1",
-            "--require-exact-steps",
-            "--load-optimizer", "0",
-            "--val-every", "-1",
-            "--eval-every", "-1",
-            "--eval-tokens", "16",
-        ]
-        r_sft2_noexp = subprocess.run(
-            sft2_noexp_cmd, cwd=str(REPO_ROOT), env=_cpu_env(self.base_single), capture_output=True, text=True, check=False
-        )
         self.assertEqual(r_sft2_noexp.returncode, 0, msg=f"STDOUT:\n{r_sft2_noexp.stdout}\nSTDERR:\n{r_sft2_noexp.stderr}")
         sft2_noexp_meta = json.loads(
             (self.base_single / "chatsft_checkpoints" / sft2_noexp_tag / "meta_000001.json").read_text(encoding="utf-8")
@@ -604,6 +630,7 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
 
     def test_07_adamw_strict_subset_and_sample_every_branch_parity(self) -> None:
         # 1. Strict-subset final_mixture (src_b:1.0) + sample_every=2 (divides branch_step=2) parity
+        # 2. AdamW matrix optimizer parity + mismatch rejection
         tag_sub = "cand_strict_sub"
         sub_common = [a if a != "-1" else "2" for a in self.common]  # --sample-every 2
         sub_anneal = [
@@ -611,14 +638,37 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
             "--final-mixture-start", str(2 / 6),
             "--anneal-final-lr-frac", "0.0",
         ]
-        r_sf = _run_base_train(self.base_single, sub_common + sub_anneal + ["--model-tag", tag_sub])
+        tag_aw = "cand_adamw"
+        aw_flags = ["--matrix-optimizer", "adamw", "--matrix-weight-decay", "0.01", "--matrix-lr", "0.001"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f_sf = pool.submit(_run_base_train, self.base_single, sub_common + sub_anneal + ["--model-tag", tag_sub])
+            f_st = pool.submit(_run_base_train, self.base_branch, sub_common + ["--stop-at-step", "2", "--model-tag", "trunk_samp"])
+            f_af = pool.submit(_run_base_train, self.base_single, self.common + aw_flags + ["--model-tag", tag_aw])
+            f_at = pool.submit(_run_base_train, self.base_branch, self.common + aw_flags + ["--stop-at-step", "2", "--model-tag", "trunk_aw"])
+            r_sf, r_st, r_af, r_at = f_sf.result(), f_st.result(), f_af.result(), f_at.result()
         self.assertEqual(r_sf.returncode, 0, msg=r_sf.stderr)
-        r_st = _run_base_train(self.base_branch, sub_common + ["--stop-at-step", "2", "--model-tag", "trunk_samp"])
         self.assertEqual(r_st.returncode, 0, msg=r_st.stderr)
-        r_sb = _run_base_train(
-            self.base_branch,
-            sub_common + sub_anneal + ["--branch-from", "trunk_samp:2", "--model-tag", tag_sub],
-        )
+        self.assertEqual(r_af.returncode, 0, msg=r_af.stderr)
+        self.assertEqual(r_at.returncode, 0, msg=r_at.stderr)
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            f_sb = pool.submit(
+                _run_base_train,
+                self.base_branch,
+                sub_common + sub_anneal + ["--branch-from", "trunk_samp:2", "--model-tag", tag_sub],
+            )
+            f_ab = pool.submit(
+                _run_base_train,
+                self.base_branch,
+                self.common + aw_flags + ["--branch-from", "trunk_aw:2", "--model-tag", tag_aw],
+            )
+            f_aw_bad = pool.submit(
+                _run_base_train,
+                self.base_branch,
+                self.common + ["--matrix-optimizer", "adamw", "--matrix-weight-decay", "0.02", "--matrix-lr", "0.001",
+                               "--branch-from", "trunk_aw:2", "--model-tag", "cand_aw_bad"],
+            )
+            r_sb, r_ab, r_aw_bad = f_sb.result(), f_ab.result(), f_aw_bad.result()
         self.assertEqual(r_sb.returncode, 0, msg=r_sb.stderr)
         # Single-pass samples at steps 2, 4, 6 (3 times); trunk samples at 2 (1 time); branch skips 2 and samples at 4, 6 (2 times).
         self.assertEqual(r_sf.stdout.count("The capital of France is"), 3)
@@ -634,26 +684,10 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
         release._assert_semantic(meta_sf, meta_sb)
         self.assertEqual(meta_sf["user_config"], meta_sb["user_config"])
 
-        # 2. AdamW matrix optimizer parity + mismatch rejection
-        tag_aw = "cand_adamw"
-        aw_flags = ["--matrix-optimizer", "adamw", "--matrix-weight-decay", "0.01", "--matrix-lr", "0.001"]
-        r_af = _run_base_train(self.base_single, self.common + aw_flags + ["--model-tag", tag_aw])
-        self.assertEqual(r_af.returncode, 0, msg=r_af.stderr)
-        r_at = _run_base_train(self.base_branch, self.common + aw_flags + ["--stop-at-step", "2", "--model-tag", "trunk_aw"])
-        self.assertEqual(r_at.returncode, 0, msg=r_at.stderr)
-        r_ab = _run_base_train(
-            self.base_branch,
-            self.common + aw_flags + ["--branch-from", "trunk_aw:2", "--model-tag", tag_aw],
-        )
         self.assertEqual(r_ab.returncode, 0, msg=r_ab.stderr)
         self._assert_weights_equal(
             self.base_single / "base_checkpoints" / tag_aw / "model_000006.pt",
             self.base_branch / "base_checkpoints" / tag_aw / "model_000006.pt",
-        )
-        r_aw_bad = _run_base_train(
-            self.base_branch,
-            self.common + ["--matrix-optimizer", "adamw", "--matrix-weight-decay", "0.02", "--matrix-lr", "0.001",
-                           "--branch-from", "trunk_aw:2", "--model-tag", "cand_aw_bad"],
         )
         self.assertNotEqual(r_aw_bad.returncode, 0)
         self.assertIn("matrix-weight-decay", r_aw_bad.stderr)

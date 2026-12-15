@@ -10,6 +10,7 @@ from pathlib import Path
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from nanochat.common import get_base_dir
 from nanochat.datapipe import load_filter
 from scripts.data_audit import qwen_fast_runner as fast_runner
 from scripts.data_audit import qwen_h100_benchmark as bench
@@ -768,7 +769,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 )
 
     def test_emit_check_exact_sha256_parity_with_canonical_builders(self):
-        base_dir = Path("~/.cache/nanochat").expanduser()
+        base_dir = Path(get_base_dir())
         if not (base_dir / "raw/HuggingFaceTB--finemath/finemath-4plus/train").exists():
             self.skipTest("local cached nanochat catalog not present")
         with tempfile.TemporaryDirectory() as tmp:
@@ -786,7 +787,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             emitted_fm_comp = json.loads((out_dir / "finemath_complement_check.json").read_text(encoding="utf-8"))
             emitted_mm = json.loads((out_dir / "metamath_check.json").read_text(encoding="utf-8"))
 
-            receipt_path = Path(__file__).resolve().parents[2] / "handoff" / "prepack-verification-receipt.json"
+            receipt_path = Path(__file__).resolve().parents[1] / "docs" / "prepack-verification-receipt.json"
             if receipt_path.exists():
                 receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
                 self.assertEqual(emitted_fm_chk["benchmark_sha256"], receipt["finemath_check"]["benchmark_sha256"])
@@ -883,7 +884,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             })
             self.assertTrue(probe_res["stopped_early"], "parquet 1 must hit worker_cap early to exercise reserve exhaustion")
 
-            live_base = Path("~/.cache/nanochat").expanduser()
+            live_base = Path(get_base_dir())
             has_tok = (live_base / "tokenizer" / "tokenizer.pkl").exists()
             bpe_modes = [False, True] if has_tok else [False]
 
@@ -974,7 +975,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
 
     def test_parallel_workers_bit_for_bit_parity_on_live_finemath_parquets(self):
         """--workers 4 vs --workers 1 is 100% bit-for-bit identical on live cached FineMath parquets (exact_bpe=True)."""
-        base_dir = Path("~/.cache/nanochat").expanduser()
+        base_dir = Path(get_base_dir())
         fm_dir = base_dir / "raw/HuggingFaceTB--finemath/finemath-4plus/train"
         parquets = sorted(fm_dir.glob("*.parquet"))
         if len(parquets) < 4 or not (base_dir / "tokenizer" / "tokenizer.pkl").exists():

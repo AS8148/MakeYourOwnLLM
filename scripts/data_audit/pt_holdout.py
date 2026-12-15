@@ -649,8 +649,7 @@ def _verify_plan(path, profile_sha256, doc, lock, arms):
     for entry in contract["replacements"].values():
         registry = entry["spec"]["registry"]
         if registry == "codeparrot":
-            from catalog_pt_code_election import FILENAME
-            _pin(base / FILENAME, lock["codeparrot_election_sha256"])
+            _pin(base / "catalog-pt-code-election.json", lock["codeparrot_election_sha256"])
         for i, pin in enumerate(entry["raw_inputs"]):
             if (registry, i) in verified_raw:
                 continue

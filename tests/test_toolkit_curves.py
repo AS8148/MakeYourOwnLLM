@@ -85,7 +85,7 @@ class CheckpointCurvesTest(unittest.TestCase):
         self.lock = {"sources": {"pretrain": self.fingerprints}, "tokenizer_sha256": sha256(self.tokenizer),
                      "token_bytes_sha256": sha256(self.map_path), "pretrain_mixture_sha256":
                          _json(root / "configs/mixtures/focused.json", {"sources": self.mixture})}
-        stack.enter_context(patch.object(curves, "SEAL_SHA256", _json(self.lock_path, self.lock)))
+        stack.enter_context(patch.object(curves, "focused_lock_sha256", return_value=_json(self.lock_path, self.lock)))
         self.geometry = {"batch_size": 2, "sequence_length": 6, "batches": 2}
         self.config = GPTConfig(sequence_len=8, n_layer=2, n_head=2, n_kv_head=1, n_embd=48,
                                 vocab_size=encoding.n_vocab, window_pattern="L")
@@ -323,7 +323,7 @@ class CheckpointCurvesTest(unittest.TestCase):
     def test_no_positive_bytes_is_failure(self):
         torch.save(torch.zeros_like(self.token_bytes), self.map_path)
         self.lock["token_bytes_sha256"] = sha256(self.map_path)
-        with patch.object(curves, "SEAL_SHA256", _json(self.lock_path, self.lock)):
+        with patch.object(curves, "focused_lock_sha256", return_value=_json(self.lock_path, self.lock)):
             with self.assertRaisesRegex(ValueError, "no positive-byte targets"):
                 curves._freeze(self.cache, self.geometry)
 

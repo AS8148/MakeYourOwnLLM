@@ -405,7 +405,7 @@ class CanonicalFreezeTests(unittest.TestCase):
             "checkpoint_id": self.ident,
             "metadata_sha256": self.snapshot["metadata"]["sha256"],
             "course_revision": decision.COURSE_REVISION,
-            "protected_course_sha256": {k: decision._COURSE_FILES[k] for k in decision.EVALUATOR_COURSE_PATHS},
+            "protected_course_sha256": decision.course_file_digests(decision.EVALUATOR_COURSE_PATHS),
             "isolation": {
                 "scope": "operator_attested_external_isolation",
                 "network_disabled": True,
@@ -460,7 +460,7 @@ class CanonicalFreezeTests(unittest.TestCase):
         self._pin_freeze()
 
         for patcher in (
-            patch.object(r, "SEAL_SHA256", r.sha256(self.seal_path)),
+            patch.object(r, "focused_lock_sha256", return_value=r.sha256(self.seal_path)),
             patch.object(
                 r,
                 "build_partitions",

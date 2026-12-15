@@ -129,7 +129,7 @@ class QwenPreflightTests(unittest.TestCase):
         held_pin = _json_file(self.hold, {"layout": "independent-fitted-layout", "held_exact_prompt": [
             _hash((held_question or "Another independent validation prompt").encode())], "held_families": [
             _family(held_family or "An unrelated held lexical family")]})
-        with patch.multiple(preflight, ROOT=self.base, SEAL_SHA256=lock_pin):
+        with patch.multiple(preflight, ROOT=self.base, focused_lock_sha256=lambda: lock_pin):
             data, receipt = preflight.build(self.base, self.baseline, baseline_pin, self.proposals, proposal_pin,
                                             [("independent-fitted-layout", self.hold, held_pin)])
         return json.loads(data), json.loads(receipt), data

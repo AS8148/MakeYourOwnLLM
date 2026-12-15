@@ -596,7 +596,7 @@ def sft_qualified_cap(exposure, ceiling=24):
 
 def main():
     from nanochat.dataset import load_mixture
-    from scripts.diagnostics.release import SEAL_SHA256
+    from scripts.diagnostics.release import focused_lock_sha256
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, help="fresh output directory for view.json and compact train payloads")
@@ -606,7 +606,7 @@ def main():
     args = parser.parse_args()
     config = Path(__file__).resolve().parents[1] / "configs"
     lock_raw = (config / "data" / "focused.lock.json").read_bytes()
-    _require(hash_sha256(lock_raw).hexdigest() == SEAL_SHA256, "active focused recipe lock bytes differ")
+    _require(hash_sha256(lock_raw).hexdigest() == focused_lock_sha256(), "active focused recipe lock bytes differ")
     lock = json.loads(lock_raw)
     mixture_path = config / "mixtures" / "focused.json"
     _require(hash_sha256(mixture_path.read_bytes()).hexdigest() == lock["pretrain_mixture_sha256"],

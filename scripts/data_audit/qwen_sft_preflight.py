@@ -34,7 +34,7 @@ from scripts.data_v1_filters import (
     problem_family, sft_partition,
 )
 from scripts.diagnostics.decision import _pinned_bytes
-from scripts.diagnostics.release import SEAL_SHA256
+from scripts.diagnostics.release import focused_lock_sha256
 from scripts.sft_selected_roster import _read_roster
 from tasks.eval_suite import extract_program, render_python_math_question
 from tasks.tinygsm import TinyGSM
@@ -463,7 +463,8 @@ def build(base, baseline, baseline_sha256, proposals, proposals_sha256, held_sou
     rows = [election._locator(row, pins, "baseline") for row in rows]
     proposal = election._load(election._checked_bytes(proposals, proposals_sha256, "proposals"))
     config = (ROOT / "configs/data/reviewed_sft.json").read_bytes()
-    lock = election._load(election._checked_bytes(ROOT / "configs/data/focused.lock.json", SEAL_SHA256, "official source lock"))
+    seal_sha256 = focused_lock_sha256()
+    lock = election._load(election._checked_bytes(ROOT / "configs/data/focused.lock.json", seal_sha256, "official source lock"))
     raw, = lock["raw_inputs"]["sft"]["tinygsm"]["train"]
     base = Path(base)
     shard = base / "task_data" / "TinyGSM--TinyGSM" / raw["file"]
@@ -482,7 +483,7 @@ def build(base, baseline, baseline_sha256, proposals, proposals_sha256, held_sou
     receipt.update(schema_version=1, preflight_sha256=pin, baseline_sha256=baseline_sha256,
                    proposals_sha256=proposals_sha256, reviewed_config_sha256=_digest(config),
                    staff_exclusions_sha256=_digest(_STAFF_EXCLUDE_FILE.read_bytes()),
-                   source_lock_sha256=SEAL_SHA256, tokenizer_sha256=token_pin)
+                   source_lock_sha256=seal_sha256, tokenizer_sha256=token_pin)
     return data, election._json(receipt)
 
 

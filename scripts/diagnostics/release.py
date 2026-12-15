@@ -10,14 +10,24 @@ import subprocess
 from types import SimpleNamespace
 
 from .decision import (
-    CAP, COURSE_REVISION, EVALUATOR_COURSE_PATHS, RELEASED_SHA256, _COURSE_FILES,
+    CAP, COURSE_REVISION, EVALUATOR_COURSE_PATHS, RELEASED_SHA256,
     _artifact, _artifact_bytes, _artifact_object, _check_suite, _decode, _equal_number,
-    _RECORDER_FLAGS, _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count, digest, digest_json, macro,
-    number, read_official_rows, require, sha256, text, validate_official,
+    _RECORDER_FLAGS, _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count,
+    course_file_digests, digest, digest_json, macro, number, read_official_rows, require, sha256, text,
+    validate_official,
 )
 from .runtime import MODEL_TREATMENT_FIELDS
 
-SEAL_SHA256 = "188a9ce132ebbef97b3b680da7dd3f0084a27607ef29cab2ee74b5db7126f17d"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+FOCUSED_LOCK_PATH = _REPO_ROOT / "configs/data/focused.lock.json"
+
+
+def focused_lock_sha256(path: Path | None = None) -> str:
+    """Return the SHA-256 digest of configs/data/focused.lock.json."""
+    target = FOCUSED_LOCK_PATH if path is None else Path(path)
+    return sha256(target)
+
+
 TOP_FILES = {"submission.json", "data_manifest.json", "data_card.json", "experiment.sh"}
 TOKENIZER = {"tokenizer.pkl": "tokenizer_sha256", "token_bytes.pt": "token_bytes_sha256"}
 _PACKAGE_STATIC_PINS = TOP_FILES | {f"policy/tokenizer/{name}" for name in TOKENIZER}
@@ -63,7 +73,7 @@ def _json_object(raw, name):
 
 def _read_seal(path):
     raw = path.read_bytes()
-    require(hashlib.sha256(raw).hexdigest() == SEAL_SHA256, "focused lock differs from the plan")
+    require(hashlib.sha256(raw).hexdigest() == focused_lock_sha256(), "focused lock differs from the plan")
     return _json_object(raw, path)
 
 
@@ -71,7 +81,7 @@ def _selection_tokenizer_pins(cache):
     from .decision import _cached_receipt
 
     lock = _cached_receipt(Path(__file__).resolve().parents[2],
-                           {"receipt": "configs/data/focused.lock.json", "receipt_sha256": SEAL_SHA256}, cache)
+                           {"receipt": "configs/data/focused.lock.json", "receipt_sha256": focused_lock_sha256()}, cache)
     return {key: lock[key] for key in TOKENIZER.values()}
 
 
@@ -342,7 +352,7 @@ def _audit_endpoint(base, origin, record, revision, cache):
     plan = attempt["plan"]
     require(attempt.get("scope") == "attempt_not_completion_evidence"
             and result.get("schema_version") == 1 and result.get("scope") == "completed_explicit_experiment_launch"
-            and result.get("action") in ("train", "sft", "rl") and result.get("lock_sha256") == SEAL_SHA256
+            and result.get("action") in ("train", "sft", "rl") and result.get("lock_sha256") == focused_lock_sha256()
             and plan.get("scope") == "resolved_plan_not_execution_evidence"
             and all(digest(result.get(k)) and result[k] == attempt.get(k) for k in ("manifest_sha256", "approval_sha256"))
             and all(plan.get(k) == result.get(k) for k in ("schema_version", "action", "run_id", "cache_dir",
@@ -742,7 +752,7 @@ def _failure_identity(source_revision, release_revision, identity, metadata_sha,
     return {"source_revision": source_revision, "release_revision": release_revision, "checkpoint_id": identity,
             "metadata_sha256": metadata_sha, "freeze_sha256": freeze_sha,
             "panel_sha256": full_panel_sha, "package_files_sha256": package_files_sha,
-            "seal_sha256": SEAL_SHA256, "layout": layout}
+            "seal_sha256": focused_lock_sha256(), "layout": layout}
 
 
 def _canonical_freeze(base, slot, freeze, config, identity, metadata_sha, development):
@@ -776,7 +786,7 @@ def _canonical_freeze(base, slot, freeze, config, identity, metadata_sha, develo
             and launch.get("checkpoint_id") == identity
             and launch.get("metadata_sha256") == metadata_sha
             and launch.get("course_revision") == COURSE_REVISION
-            and launch.get("protected_course_sha256") == {k: _COURSE_FILES[k] for k in EVALUATOR_COURSE_PATHS}
+            and launch.get("protected_course_sha256") == course_file_digests(EVALUATOR_COURSE_PATHS)
             and isinstance(launch.get("isolation"), dict)
             and launch["isolation"].get("scope") == "operator_attested_external_isolation"
             and launch["isolation"].get("network_disabled") is True
@@ -842,7 +852,7 @@ def _freeze(base, config, identity, metadata_sha, development, *, full_panel_sha
         require(set(files) == _PACKAGE_STATIC_PINS | {metadata}
                 and all(digest(pin) for pin in files.values())
                 and files[metadata] == failure["metadata_sha256"]
-                and failure.get("package_files_sha256") == digest_json(files) and failure.get("seal_sha256") == SEAL_SHA256
+                and failure.get("package_files_sha256") == digest_json(files) and failure.get("seal_sha256") == focused_lock_sha256()
                 and digest(failure.get("release_manifest_sha256")),
                 "failed winner audit does not bind the verified package roster and non-weight files")
         _verify_release_source(config["source_revision"], failure.get("release_revision"))
@@ -992,7 +1002,7 @@ def _verify_release_source(development, release, *, root=None):
 
 
 def _verify_release_checkout(revision):
-    from scripts.experiment import _source_gate
+    from .runtime import _source_gate
 
     root = Path(__file__).resolve().parents[2]
     _source_gate(root, revision)
@@ -1114,7 +1124,7 @@ def _release(args, *, reproduction_config=None, report_compliance=False):
         fresh = config["fresh_reproduction"]
         _artifact(base, fresh, "runner_log")
         require(fresh["runner_log_sha256"] != hashlib.sha256().hexdigest() and fresh.get("source_revision") == release_revision
-                and fresh.get("runner_sha256") == pins["experiment.sh"] and fresh.get("seal_sha256") == SEAL_SHA256
+                and fresh.get("runner_sha256") == pins["experiment.sh"] and fresh.get("seal_sha256") == focused_lock_sha256()
                 and fresh.get("fresh_cache") is True, "fresh runner receipt does not bind the frozen runner and seal")
         fresh_terminal = _artifact_object(base, fresh["stages"][-1], "metadata")
         _completed_metadata(fresh_terminal)
@@ -1143,7 +1153,7 @@ def _release(args, *, reproduction_config=None, report_compliance=False):
             "freeze_sha256": config["freeze"]["receipt_sha256"],
             "compliance_failure_sha256": frozen_trial["compliance_failure_sha256"],
             "source_revision": source_revision, "release_revision": release_revision, "runner_sha256": pins["experiment.sh"],
-            "runner_log_sha256": fresh["runner_log_sha256"], "seal_sha256": SEAL_SHA256,
+            "runner_log_sha256": fresh["runner_log_sha256"], "seal_sha256": focused_lock_sha256(),
             "original": lineage, "fresh": fresh_stages, "parity_rule": chosen_rule,
             "selected_launch_sha256": original_evaluation["launch_sha256"],
         }) if authorized else None

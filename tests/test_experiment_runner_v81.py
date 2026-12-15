@@ -13,6 +13,8 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from nanochat.common import get_base_dir
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPERIMENT_SCRIPT = REPO_ROOT / "runs" / "experiment.sh"
 PLAN_FILE = REPO_ROOT / "configs" / "plans" / "final_d12.json"
@@ -956,7 +958,7 @@ class ExperimentRunnerV81Tests(unittest.TestCase):
         # Real end-to-end DATA_ONLY=1 test against cached MBPP (when local task_data exists) proving:
         # 1) source builds on local stage, syncs atomically to REAL_BASE_DIR, and cleans up stage dir;
         # 2) second run skips already-built source immediately without rebuilding.
-        local_td = Path.home() / ".cache" / "nanochat" / "task_data"
+        local_td = Path(get_base_dir()) / "task_data"
         if not (local_td / "google-research-datasets--mbpp" / "full").is_dir():
             self.skipTest("Local MBPP task_data cache not present")
 

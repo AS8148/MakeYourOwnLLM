@@ -16,6 +16,17 @@ from unittest.mock import patch
 from .decision import _stat_identity, require
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+SOURCE_PATHS = ("scripts", "nanochat", "tasks", "solvers")
+
+
+def _source_gate(root, revision):
+    require(source_revision() == revision, "checkout revision changed after resolving the plan")
+    # Check all files under SOURCE_PATHS. Manifests and run logs outside those paths can be dirty.
+    changed = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all", "--", *SOURCE_PATHS], cwd=root)
+    require(not changed, "launch requires a committed, clean executable source tree")
+
+
 # The real T1024 short window has left distance 256 (257 retained keys).
 # Ragged parity seeds its longer row at length - 2, so observing an omitted
 # old key in that row's first measured decode requires length >= 259.
@@ -1337,7 +1348,6 @@ def _run_fa3_window(args):
         from nanochat.common import COMPUTE_DTYPE
         from nanochat.flash_attention import HAS_FA3, USE_FA3
         from .decision import _official_layout
-        from scripts.experiment import ROOT, _source_gate
 
         if not HAS_FA3 or not USE_FA3 or COMPUTE_DTYPE != torch.bfloat16:
             raise ValueError("FA3 qualification requires stock BF16 CUDA FA3 from a local kernel; SDPA is not a qualification fallback")
@@ -1347,7 +1357,7 @@ def _run_fa3_window(args):
         revision = source_revision()
         if revision is None:
             raise ValueError("Cannot bind FA3 qualification to the source revision")
-        _source_gate(ROOT, revision)
+        _source_gate(_REPO_ROOT, revision)
         kernel_sha256 = fa3_kernel_identity()
         device = torch.device("cuda", 0)
         model = provision_model(config, device, seed=42)

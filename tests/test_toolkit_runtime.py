@@ -498,8 +498,7 @@ class RuntimeTests(unittest.TestCase):
                     patch("nanochat.common.COMPUTE_DTYPE", torch.bfloat16), \
                     patch("scripts.diagnostics.decision._official_layout"), \
                     patch("scripts.diagnostics.runtime.source_revision", return_value=revision), \
-                    patch("scripts.experiment.source_revision", return_value=revision), \
-                    patch("scripts.experiment.subprocess.check_output", return_value=b" M scripts/base_train.py\n") as status, \
+                    patch("scripts.diagnostics.runtime.subprocess.check_output", return_value=b" M scripts/base_train.py\n") as status, \
                     patch("scripts.diagnostics.runtime.fa3_kernel_identity") as identity, \
                     patch("scripts.diagnostics.runtime.provision_model") as provision:
                 with self.assertRaisesRegex(ValueError, "committed, clean executable source"):

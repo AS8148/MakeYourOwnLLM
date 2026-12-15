@@ -343,7 +343,7 @@ class DecisionTests(unittest.TestCase):
         self.assertNotIn("training_seed_binding", diagnostic["seeds"][0]["candidate"])
 
     def test_native_seed_binding_follows_fork_to_pinned_pt_metadata(self):
-        from scripts.diagnostics.release import SEAL_SHA256
+        from scripts.diagnostics.release import focused_lock_sha256
 
         model_config = {"sequence_len": 8}
         pt = self._arm("native-pt", lambda *_: False,
@@ -360,7 +360,7 @@ class DecisionTests(unittest.TestCase):
         def origin(action, arm, records, stages, parent=None, parent_origin=None, seed=137, *, arena=False):
             launch = d.read_object(Path(arm["launch"]["receipt"]))
             shared = {"action": action, "run_id": arm["run_id"], "source_revision": REVISION, "schema_version": 1,
-                      "lock_sha256": SEAL_SHA256, "cache_dir": str(self.root), "seed": seed, "model_config": model_config}
+                      "lock_sha256": focused_lock_sha256(), "cache_dir": str(self.root), "seed": seed, "model_config": model_config}
             if arena:
                 shared.update(candidate="C0", mini={"head_dim": 32})
             pins = {"manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
@@ -583,7 +583,7 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(d._failure(dict(code, over_allowance=True)), "over_allowance")
 
     def _round_origin(self, arm, ref, **overrides):
-        from scripts.diagnostics.release import SEAL_SHA256
+        from scripts.diagnostics.release import focused_lock_sha256
 
         run = arm["run_id"]
         stage = arm["checkpoint_id"].split(":", 1)[0]
@@ -591,7 +591,7 @@ class DecisionTests(unittest.TestCase):
         model_config = d.read_object(Path(arm["metadata"])).get("model_config")
         origin = {"schema_version": 1, "scope": "completed_explicit_experiment_launch",
                   "action": "rl" if stage == "rl" else "train", "run_id": run, "source_revision": REVISION,
-                  "lock_sha256": SEAL_SHA256, "seed": 42, "checkpoints": [pin],
+                  "lock_sha256": focused_lock_sha256(), "seed": 42, "checkpoints": [pin],
                   "manifest_sha256": "a" * 64, "approval_sha256": "b" * 64}
         origin["model_config"] = model_config
         if stage != "rl":
@@ -745,317 +745,6 @@ class DecisionTests(unittest.TestCase):
                                                  consumed_receipt=consumed, run_id=run, expect="difference" if divergence else "match"))
         self.assertEqual(result["status"], "ok" if capture else "partial")
         return result, artifact
-
-    def test_spending_calibrates_only_from_bound_completed_ladder_without_changing_freeze(self):
-        from scripts.diagnostics.exposure import Layout
-        from scripts.diagnostics.release import SEAL_SHA256
-
-        self._fixture_panels(self.root / "ladder-fixture", (40, 5, 6, 7))
-        training_layout = {"device": "cuda", "dtype": "bfloat16", "backend": "PyTorch SDPA", "world_size": 2}
-        observed_training = {"device_type": "cuda", "dtype": "torch.bfloat16", "backend": "PyTorch SDPA", "world_size": 2,
-                             "device": "fixture dual GPU", "torch_version": "fixture", "batch_size": 256}
-
-        def compare_round(receipt, arms, **extra):
-            return self._round(receipt, arms, extra=extra, training_world_size=training_layout["world_size"])
-
-        def rung(name, index, cap, direction, *, variant="shared", seeds=(42,)):
-            def build_pair(seed):
-                ends, slots = {}, {"seed": seed}
-                for role, recipe, price in (("reference", "C0", 5), ("candidate", "C1", 6)):
-                    tag = f"{name}-{direction}-{variant}-{recipe}-{seed}"
-                    context = 16 if role == "candidate" and variant == "context" else 8
-                    sft_sequence = 4 if variant == "short_sft" or (role == "candidate" and variant == "sft_length") else 8
-                    model_config = {"n_layer": price, "sequence_len": context}
-                    pt_batch = 32
-                    pt_rows = pt_batch // context
-                    pt_cost, sft_cost = price * pt_batch, price * 4 * sft_sequence
-                    pt_steps = cap // pt_cost
-                    flops = pt_steps * pt_cost + 2 * sft_cost
-                    parent_id = f"base:{tag}-pt:{pt_steps}"
-                    sft_data = {"sft": {"v9": "a" * 64}}
-                    different_lr = role == "candidate" and variant == "lr"
-                    micro = 2 if role == "candidate" and variant == "sft_layout" else 1
-                    sft_accumulation = 2 // micro
-                    metadata = self._base_meta(tag, flops)
-                    pt_data = metadata["compute_ledger"]["stages"][0]["data"]
-                    pt = metadata["compute_ledger"]["stages"][0]
-                    pt.update(model_tag=f"{tag}-pt", step=pt_steps, flops=pt_steps * pt_cost, tokens=pt_steps * pt_batch)
-                    metadata["compute_ledger"]["stages"].append(
-                        {"stage": "sft", "model_tag": tag, "step": 2, "flops": 2 * sft_cost, "data": sft_data,
-                         "tokens": 8 * sft_sequence, "parent": parent_id, "mixture": "v9:1"})
-                    metadata.update(model_config=model_config, max_seq_len=sft_sequence, batch_size=4,
-                                    device_batch_size=micro, total_batch_size=4 * sft_sequence,
-                                    user_config={"mixture": "v9:1", "num_iterations": 2, "max_seq_len": sft_sequence,
-                                                 "batch_size": 4, "device_batch_size": micro})
-                    correct_role = "candidate" if direction > 0 else "reference" if direction < 0 else None
-                    ends[role] = arm = self._arm(
-                        tag, lambda s, j: role == correct_role and s == "math/arithmetic" and (variant != "noisy" or j == 0),
-                        stage="sft", metadata=metadata)
-                    stages = [
-                        {"checkpoint_id": parent_id, "positions": pt_steps * pt_batch, "flops": pt_steps * pt_cost,
-                         "accumulation": pt_rows // 2, "data": pt_data, "parent": None,
-                         "user_config": {"matrix_lr": .01 if different_lr else .02,
-                                         "weight_decay": .28 if role == "reference" else .31,
-                                         "batch_size": pt_rows, "device_batch_size": 1,
-                                         "model_tag": f"{tag}-pt", "num_iterations": pt_steps, "seed": seed}},
-                        {"checkpoint_id": arm["checkpoint_id"], "positions": 8 * sft_sequence, "flops": 2 * sft_cost,
-                         "accumulation": sft_accumulation, "data": sft_data, "parent": parent_id,
-                         "user_config": {"source": "base", "model_tag": f"{tag}-pt", "model_step": pt_steps, "output_tag": tag,
-                                         "num_iterations": 2, "max_seq_len": sft_sequence, "batch_size": 4,
-                                         "device_batch_size": micro, "mixture": "v9:1"}},
-                    ]
-                    fields = {"schema_version": 1, "action": "train", "source_revision": REVISION, "lock_sha256": SEAL_SHA256,
-                              "run_id": tag, "cache_dir": str(self.root), "candidate": recipe, "seed": seed,
-                              "layout": training_layout, "model_config": model_config}
-                    launch = d.read_object(Path(arm["launch"]["receipt"]))
-                    plan = dict(fields, scope="resolved_plan_not_execution_evidence", stages=stages, effective_pt_cap_flops=cap,
-                                flops_per_position=price, planned_lineage_flops=flops,
-                                **{f"{key}_sha256": launch["before"][key]["sha256"] for key in ("tokenizer", "token_bytes")})
-                    pins = {"manifest_sha256": d.digest_json(plan), "approval_sha256": "e" * 64}
-                    folder = Path(arm["checkpoint"]).parent
-                    pt_folder = folder / "parent"
-                    pt_folder.mkdir()
-                    pt_weights = pt_folder / f"model_{pt_steps:06d}.pt"
-                    pt_weights.write_bytes(parent_id.encode())
-                    pt_meta = write_json(pt_folder / f"meta_{pt_steps:06d}.json", {
-                        "step": pt_steps, "model_config": model_config,
-                        "user_config": stages[0]["user_config"] | {"resume_from_step": -1, "init_from": None},
-                        "compute_ledger": {"train_flops": pt["flops"], "stages": [pt]},
-                    })
-                    checkpoints = [
-                        {"checkpoint_id": parent_id, "lineage_flops": pt_steps * pt_cost,
-                         "metadata_sha256": d.sha256(pt_meta)},
-                        {k: arm[k] for k in ("checkpoint_id", "metadata_sha256")} | {"lineage_flops": flops},
-                    ]
-                    for kind, ck, stage in zip(("base", "sft"), checkpoints, stages):
-                        layout = Layout(context if kind == "base" else sft_sequence,
-                                        stage["user_config"]["device_batch_size"], 2, stage["accumulation"])
-                        step = stage["user_config"]["num_iterations"]
-                        ck["consumed_receipts"] = []
-                        for rank in range(layout.world_size):
-                            changed_arm = seed == 137 and role == "candidate" and kind == "sft" and rank == 1
-                            capture = self._native_rank_capture(layout, kind, rank, step, tag, d.digest_json(stage["data"]),
-                                                                ck["metadata_sha256"],
-                                                                change=changed_arm and variant == "mismatch")
-                            path = write_json(folder / f"consumed_{kind}_{step:06d}_rank{rank}.json", capture)
-                            ck["consumed_receipts"].append({"path": str(path), "sha256": d.sha256(path)})
-                            if changed_arm and variant == "missing":
-                                path.unlink()  # The completed result retains the pin, but this archived file is absent.
-                    result = dict(fields, **pins, scope="completed_explicit_experiment_launch",
-                                  runtime_layout=observed_training, checkpoints=checkpoints)
-                    result_path = write_json(folder / "result.json", result)
-                    attempt_path = write_json(folder / "attempt.json", dict(pins, scope="attempt_not_completion_evidence", plan=plan))
-                    slots[role] = {"receipt": str(result_path), "receipt_sha256": d.sha256(result_path),
-                                   "attempt": str(attempt_path), "attempt_sha256": d.sha256(attempt_path)}
-                    arm["origin"] = slots[role] | {"stages": [
-                        checkpoints[0] | {"checkpoint": str(pt_weights), "metadata": str(pt_meta)},
-                    ]}
-                return ends, slots
-
-            pairs = {seed: build_pair(seed) for seed in seeds}
-            receipt = self._pair([{"seed": seed, **pairs[seed][0]} for seed in seeds], contrast_id="shape", rung_id=name)
-            if len(seeds) > 1:
-                self.assertEqual(receipt["comparison"]["training_seed_provenance"], "verified_native_ancestry")
-            path = write_json(self.root / f"ladder-{name}-{direction}-{variant}.json", receipt)
-            return ({"rung_id": name, "rung_index": index, "receipt": str(path), "receipt_sha256": d.sha256(path),
-                     "endpoints": [slots for _, slots in pairs.values()]}, receipt, pairs[42][0])
-
-        cheap, _, _ = rung("cheap", 0, 800, 1)
-        middle, _, _ = rung("middle", 1, 1600, 1)
-        anchor, receipt, ends = rung("anchor", 2, 3200, 1)
-        reversed_middle, _, _ = rung("middle", 1, 1600, -1)
-        tied_middle, _, _ = rung("middle", 1, 1600, 0)
-        arms = [(ends["candidate"], ends["reference"]), (ends["reference"], ends["candidate"])]
-        spending = {
-            "contrast_id": "shape", "planned_seeds": [42, 137],
-            "ladder": {"cheap_rung_ids": ["cheap", "middle"], "anchor_rung_id": "anchor",
-                       "reference_candidate": "C0", "candidate": "C1"},
-            "manual_estimate": {"gpu_hours": 3, "calendar_hours": 5},
-            "actions": [{"kind": "replicate", "rung_id": "anchor", "rung_index": 2, "seeds": [137]}],
-        }
-        for history, status, branch in (
-            ([cheap, middle], "missing", "spending_unresolved"),
-            ([cheap, middle, dict(anchor, calibrated=True, endpoints=[])], "missing", "spending_unresolved"),
-            ([cheap, reversed_middle, anchor], "reversed", "spending_ladder_reversed"),
-            ([cheap, tied_middle, anchor], "unresolved", "spending_unresolved"),
-            ([cheap, middle, anchor], "supported", "spending_unresolved"),
-        ):
-            with self.subTest(calibration=status, branch=branch):
-                report = compare_round(receipt, arms, spending=dict(spending, history=history))
-                self.assertEqual(report["selected_checkpoint"], ends["candidate"]["checkpoint_id"])
-                self.assertIsNone(report["audit_reference"])
-                self.assertEqual(report["spending_evidence"]["calibration"]["status"], status)
-                self.assertEqual(report["next_spend"]["branch"], branch)
-                if status == "supported":
-                    route = report["next_spend"]
-                    self.assertEqual(route["unapproved_actions"][0]["proposal"]["seeds"], [137])
-                    self.assertEqual(route["unapproved_actions"][0]["quote"]["status"], "unpriced")
-                    self.assertEqual(report["spending_evidence"]["manual_estimates_only"]["scope"],
-                                     "not_executable_spending_evidence")
-                    latest = report["spending_evidence"]["history"][-1]
-                    self.assertEqual(latest["receipt_sha256"], anchor["receipt_sha256"])
-                    self.assertEqual(latest["endpoints"][42]["candidate"]["training_layout"], observed_training)
-                    self.assertEqual(receipt["seeds"][0]["candidate"]["layout"]["world_size"], 1)
-                    exposure = report["spending_evidence"]["history"][0]["consumed_exposures"][42]
-                    self.assertEqual(exposure["base"]["common_prefix"]["result"], "match")
-                    self.assertEqual(exposure["base"]["charge_delta"], -32)
-                    self.assertEqual(exposure["base"]["positions_after_common_prefix"], {"reference": 32, "candidate": 0})
-                    self.assertEqual(exposure["sft"]["common_prefix"]["result"], "match")
-                    self.assertEqual(exposure["sft"]["position_delta"], 0)
-                    self.assertEqual(exposure["sft"]["charge_delta"], 64)
-                    self.assertEqual(exposure["sft"]["arms"]["candidate"]["realized_charge"], 384)
-                    self.assertEqual(exposure["sft"]["arms"]["candidate"]["expected_charge"], 384)
-        noisy_cheap, early_receipt, _ = rung("cheap", 0, 800, 1, variant="noisy")
-        noisy_middle, noisy_receipt, _ = rung("middle", 1, 1600, 1, variant="noisy")
-        repeated_anchor, _, _ = rung("anchor", 2, 3200, 1, variant="replicated", seeds=(42, 137))
-        noisy = noisy_receipt["comparison"]["macro"]
-        self.assertGreater(noisy["delta"], 0)
-        self.assertLess(noisy["delta"], .01)
-        self.assertLessEqual(noisy["item_interval_95"][0], 0)
-        self.assertEqual(early_receipt["comparison"]["macro"]["item_interval_95"], noisy["item_interval_95"])
-        promotion = dict(spending, actions=[
-            *spending["actions"],
-            {"kind": "replicate", "rung_id": "middle", "rung_index": 1, "seeds": [137]},
-            {"kind": "higher_rung", "rung_id": "higher", "rung_index": 3, "seeds": [42, 137]},
-        ])
-        for history, status, expected_rung in (
-            ([cheap, noisy_middle, repeated_anchor], "directional_only", "middle"),
-            ([cheap, noisy_middle, anchor], "directional_only", "middle"),
-            ([noisy_cheap, middle, repeated_anchor], "supported", "higher"),
-        ):
-            with self.subTest(uncertainty=status, rung=expected_rung):
-                report = compare_round(receipt, arms, spending=dict(promotion, history=history))
-                self.assertEqual(report["selected_checkpoint"], ends["candidate"]["checkpoint_id"])
-                self.assertIsNone(report["audit_reference"])
-                self.assertEqual(report["next_spend"]["branch"], "spending_unresolved")
-                calibration = report["spending_evidence"]["calibration"]
-                self.assertEqual(calibration["status"], status)
-                self.assertEqual(calibration["direction"], "candidate_gain")
-                self.assertEqual(set(calibration["calibration_pair_item_intervals_95"]), {"middle", "anchor"})
-                self.assertEqual(calibration["unresolved_rung_ids"], ["middle"] if status == "directional_only" else [])
-                actions = report["next_spend"]["unapproved_actions"]
-                self.assertEqual([a["proposal"]["rung_id"] for a in actions], [expected_rung])
-        more_seeds = dict(spending, planned_seeds=[42, 137, 271], history=[cheap, noisy_middle, repeated_anchor],
-                          actions=[{"kind": "replicate", "rung_id": "anchor", "rung_index": 2, "seeds": [271]}])
-        unresolved = compare_round(receipt, arms, spending=more_seeds)
-        self.assertEqual(unresolved["next_spend"]["branch"], "spending_unresolved")
-        self.assertEqual(unresolved["next_spend"]["discriminating_action"]["rung_ids"], ["middle"])
-        self.assertEqual(unresolved["next_spend"]["unapproved_actions"], [])
-        nonadjacent = compare_round(receipt, arms, spending=dict(
-            promotion, history=[cheap, middle, dict(repeated_anchor, rung_index=3)]))
-        self.assertEqual(nonadjacent["next_spend"]["branch"], "spending_unresolved")
-        self.assertEqual(nonadjacent["next_spend"]["blocker_rung_ids"], ["middle", "anchor"])
-        self.assertEqual(nonadjacent["spending_evidence"]["calibration"]["reasons"], ["last_cheap_and_anchor_not_adjacent"])
-        for variant, status, key in (("missing", "missing", "missing_exposure"),
-                                     ("mismatch", "unresolved", "nonmatching_exposure")):
-            with self.subTest(extra_seed_exposure=variant):
-                repeated_anchor, _, _ = rung("anchor", 2, 3200, 1, variant=variant, seeds=(42, 137))
-                report = compare_round(receipt, arms, spending=dict(spending, history=[cheap, middle, repeated_anchor]))
-                self.assertEqual(report["selected_checkpoint"], ends["candidate"]["checkpoint_id"])
-                self.assertEqual(report["next_spend"]["branch"], "spending_unresolved")
-                evidence = report["spending_evidence"]
-                self.assertEqual(evidence["calibration"]["status"], status)
-                self.assertEqual(evidence["calibration"][key], {"anchor": {137: ["sft"]}})
-                common = evidence["history"][-1]["consumed_exposures"][137]["sft"]["common_prefix"]
-                if variant == "mismatch":
-                    self.assertEqual(common["first_mismatch"], {"batch": 1, "rank": 1, "fields": ["y", "mask"]})
-                else:
-                    self.assertEqual(common["result"], "missing_capture")
-        wrong = dict(anchor, endpoints=[dict(anchor["endpoints"][0], candidate=middle["endpoints"][0]["candidate"])])
-        with self.assertRaisesRegex(ValueError, "realized lineage differs from the scored terminal checkpoint"):
-            compare_round(receipt, arms, spending=dict(spending, history=[cheap, middle, wrong]))
-        pair = anchor["endpoints"][0]
-        endpoint = pair["candidate"]
-        completed = d.read_object(Path(endpoint["receipt"]))
-        attempt = d.read_object(Path(endpoint["attempt"]))
-        attempt["plan"]["flops_per_position"] += 1
-        unpriced = write_json(self.root / "altered-pricing-attempt.json", attempt)
-        wrong_charge = dict(anchor, endpoints=[dict(pair, candidate=dict(
-            endpoint, attempt=str(unpriced), attempt_sha256=d.sha256(unpriced)))])
-        with self.assertRaisesRegex(ValueError, "stage charge differ from the resolved pricing"):
-            compare_round(receipt, arms, spending=dict(spending, history=[cheap, middle, wrong_charge]))
-
-        def anchor_with_layout(**changes):
-            alternate = write_json(self.root / "alternate-training-layout.json",
-                                   dict(completed, runtime_layout=observed_training | changes))
-            return dict(anchor, endpoints=[dict(pair, candidate=dict(
-                endpoint, receipt=str(alternate), receipt_sha256=d.sha256(alternate)))])
-
-        invalid_layout = anchor_with_layout(world_size=1)
-        with self.assertRaisesRegex(ValueError, "training runtime layout differs from its planned layout"):
-            compare_round(receipt, arms, spending=dict(spending, history=[cheap, middle, invalid_layout]))
-        changed_device = anchor_with_layout(device="different fixture GPUs")
-        unmatched = compare_round(receipt, arms, spending=dict(spending, history=[cheap, middle, changed_device]))
-        self.assertEqual(unmatched["spending_evidence"]["calibration"]["reasons"], ["training_runtime_layout_differs"])
-        self.assertEqual(unmatched["next_spend"]["branch"], "spending_unresolved")
-        self.assertEqual(unmatched["selected_checkpoint"], ends["candidate"]["checkpoint_id"])
-        for variant, reason in (("lr", "pt_nominal_controls_differ"), ("sft_layout", "sft_readout_controls_differ")):
-            with self.subTest(mismatched_control=variant):
-                varied_cheap, _, _ = rung("cheap", 0, 800, 1, variant=variant)
-                varied_middle, _, _ = rung("middle", 1, 1600, 1, variant=variant)
-                varied_anchor, varied_receipt, varied_ends = rung("anchor", 2, 3200, 1, variant=variant)
-                varied_arms = [(varied_ends["candidate"], varied_ends["reference"]),
-                               (varied_ends["reference"], varied_ends["candidate"])]
-                baseline = compare_round(varied_receipt, varied_arms)
-                varied = compare_round(varied_receipt, varied_arms,
-                                       spending=dict(spending, history=[varied_cheap, varied_middle, varied_anchor]))
-                calibration = varied["spending_evidence"]["calibration"]
-                self.assertEqual(calibration["status"], "unresolved")
-                reasons = [reason] if variant == "lr" else [reason, "unmatched_consumed_stage_exposure"]
-                self.assertEqual(calibration["reasons"], reasons)
-                self.assertEqual(varied["next_spend"]["branch"], "spending_unresolved")
-                self.assertNotIn("quote", varied["next_spend"])
-                self.assertNotIn("proposal", varied["next_spend"])
-                self.assertEqual(baseline["selected_checkpoint"], varied_ends["candidate"]["checkpoint_id"])
-                for field in ("selected_checkpoint", "audit_reference", "eligible_order"):
-                    self.assertEqual(varied[field], baseline[field])
-        for variant, expected in (("context", "different_model_context"),
-                                  ("sft_length", "different_sft_sequence_length"), ("short_sft", "match")):
-            with self.subTest(geometry=variant):
-                low, _, _ = rung("cheap", 0, 800, 1, variant=variant)
-                mid, _, _ = rung("middle", 1, 1600, 1, variant=variant)
-                high, scores, endpoints = rung("anchor", 2, 3200, 1, variant=variant)
-                compared = compare_round(scores, [(endpoints["candidate"], endpoints["reference"]),
-                                                  (endpoints["reference"], endpoints["candidate"])],
-                                         spending=dict(spending, history=[low, mid, high]))
-                self.assertEqual(compared["selected_checkpoint"], endpoints["candidate"]["checkpoint_id"])
-                self.assertIsNone(compared["audit_reference"])
-                self.assertIsNone(compared["compliance_fallback_checkpoint"])
-                self.assertEqual([row["model_context_tokens"] for row in compared["trials"]],
-                                 [16 if variant == "context" else 8, 8])
-                self.assertEqual([row["training_sequence_tokens"] for row in compared["trials"]],
-                                 [8 if variant == "context" else 4, 4 if variant == "short_sft" else 8])
-                self.assertEqual([row["checkpoint_layout"] for row in compared["trials"]], [LAYOUT, LAYOUT])
-                evidence = compared["spending_evidence"]
-                self.assertEqual(evidence["calibration"]["status"], "supported" if expected == "match" else "unresolved")
-                stages = evidence["history"][-1]["consumed_exposures"][42]
-                for stage in stages.values():
-                    self.assertEqual(stage["common_prefix"]["result"], expected)
-                sft = stages["sft"]
-                self.assertEqual(sft["position_delta"], -32 if variant == "sft_length" else 0)
-                self.assertEqual(sft["charge_delta"], {"context": 64, "sft_length": -128, "short_sft": 32}[variant])
-                if variant == "context":
-                    with self.assertRaisesRegex(ValueError, "origin model context differs from the scored metadata"):
-                        self._round(scores, [(endpoints["candidate"], endpoints["reference"])], training_world_size=2,
-                                    origin_overrides={endpoints["candidate"]["run_id"]: {"model_config": {"sequence_len": 8}}})
-        other_anchor, _, _ = rung("anchor", 2, 3200, 1, variant="different")
-        bad = lambda run, tool, doc: doc.update(status="failed") if (run, tool) == (
-            ends["reference"]["run_id"], "runtime") else None
-        extra = {"diagnose_checkpoint": ends["reference"]["checkpoint_id"]}
-        with patch("scripts.diagnostics.spending.quote_action", return_value={"status": "affordable"}) as quote:
-            report = self._round(receipt, arms, bad, training_world_size=2, extra={
-                **extra, "spending": dict(spending, history=[cheap, middle, other_anchor])})
-        self.assertEqual(report["selected_checkpoint"], ends["candidate"]["checkpoint_id"])
-        self.assertEqual(report["next_experiment"]["branch"], "parity_failure")
-        self.assertEqual(report["next_spend"]["branch"], "matched_replication")
-        self.assertEqual(report["next_spend"]["proposal"]["rung_id"], "anchor")
-        quote.assert_called_once()
-        with patch("scripts.diagnostics.spending.quote_action") as quote:
-            report = self._round(receipt, arms, bad, training_world_size=2, extra={
-                **extra, "spending": dict(spending, history=[cheap, middle, anchor])})
-        self.assertEqual(report["next_experiment"]["branch"], "parity_failure")
-        self.assertEqual(report["next_spend"]["blocker_checkpoints"], [ends["reference"]["checkpoint_id"]])
-        quote.assert_not_called()
 
     def test_item_typed_assertion_and_format_observations_route_differently(self):
         a = self._arm("model", lambda subset, i: subset.startswith("math/"))
@@ -1480,3 +1169,16 @@ class DecisionTests(unittest.TestCase):
                 d._capture_eval(SimpleNamespace(execute=True, isolated_offline=True, world_size=1, panel="development",
                                                 checkpoint_id=None, submission=None))
         launch.assert_not_called()
+
+    def test_course_file_digests_resolve_from_git_and_fail_closed(self):
+        verified = d.check_course_files(d.EVALUATOR_COURSE_PATHS)
+        self.assertEqual(set(verified), set(d.EVALUATOR_COURSE_PATHS))
+        with self.assertRaisesRegex(ValueError, "no protected course pin"):
+            d.course_file_sha256("tasks/registry.py")
+        d.course_file_sha256.cache_clear()
+        try:
+            with patch.object(d, "_REPO_ROOT", self.root):
+                with self.assertRaisesRegex(ValueError, "cannot resolve protected course blob"):
+                    d.course_file_sha256("scripts/evaluate.py")
+        finally:
+            d.course_file_sha256.cache_clear()

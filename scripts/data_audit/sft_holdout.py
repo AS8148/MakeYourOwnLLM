@@ -14,11 +14,8 @@ from pathlib import Path
 import re
 from tempfile import TemporaryDirectory
 
-from approved_metamath_inverse import _AGE, _DOZEN, _RAFFLE
 from nanochat.datapipe import _doc_digest, sha256_file
 from tasks.eval_suite import render_python_math_question
-from v28_magicoder_closed import CALENDAR, STRING
-from v28_metamath_closed import MARKERS, ROOMS
 
 from scripts.diagnostics.curves import _load_model, _stable_file
 from scripts.diagnostics.decision import _decode_object, _hashed_object, _pinned_bytes, _pinned_receipt
@@ -29,6 +26,42 @@ from .catalog_contracts import (
 )
 from .mbpp_families import _family_key as mbpp_key, _intent as mbpp_intent
 from .tinygsm_full import family_key as tinygsm_key
+
+
+_INV_I = r"[1-9][0-9]{0,5}"
+_INV_N = r"[0-9]{1,6}(?:\.[0-9]{1,5})?"
+_INV_NAME = r"[A-Z][a-z]+"
+_INV_TAIL = rf"\s+If we know the answer to the above question is (?P<total>{_INV_N}), what is the value of unknown variable x\?"
+_AGE = re.compile(rf"(?P<name>{_INV_NAME}) was (?P<age>{_INV_I}) years old (?P<ago>{_INV_I}) years ago\. How old will (?P<pro>she|he) be x years from now\?" + _INV_TAIL)
+_DOZEN = re.compile(rf"(?P<name>{_INV_NAME}) buys x dozen (?P<item>[a-z]+)\.\s+(?P<pro>He|She) eats (?P<n>{_INV_I})\.\s+How many (?P=item) does (?P<lower>he|she) have left\?" + _INV_TAIL)
+_RAFFLE = re.compile(rf"(?P<name>{_INV_NAME}) won a \$x raffle\.\s+(?P<pro>He|She) gave away (?P<pct>{_INV_I})% to (?P<poss>his|her) friend\.\s+How much did (?P<lower>he|she) keep\?" + _INV_TAIL)
+CALENDAR = re.compile(
+    r"You are tasked with creating a Python function that determines whether a given year is a leap year or not\. "
+    r"A leap year is a year that is exactly divisible by (?P<a>[0-9]+), except for years that are exactly divisible by (?P<b>[0-9]+) but not by (?P<c>[0-9]+)\. "
+    r"For example, the year (?P<yes>[0-9]+) was a leap year, but the years (?P<no1>[0-9]+), (?P<no2>[0-9]+), and (?P<no3>[0-9]+) were not\.\n\n"
+    r"Write a Python function `(?P<fn>\w+)\((?P<var>\w+)\)` that takes an integer `(?P=var)` as input and returns `True` if the year is a leap year, and `False` otherwise\.\n\n"
+    r"The function should adhere to the following rules:\n- If the year is divisible by (?P=a), it is a leap year, unless:\n"
+    r"  - The year is divisible by (?P=b) but not by (?P=c), in which case it is not a leap year\.\n\n"
+    r"You should implement the function according to the following signature:\n```python\n"
+    r"def (?P=fn)\((?P=var)\):\n    # Your implementation\n```\n\nExample:\n(?P<examples>```python\n[\s\S]+\n```)",
+    re.ASCII,
+)
+STRING = re.compile(
+    r"You are tasked with creating a Python function that replaces a placeholder `(?P<marker><[A-Z_]+>)` in a given string with a user-provided name\. "
+    r"The function should also check if a specific substring is present in the modified string and return a boolean value based on the presence of the substring\.\n\n"
+    r"Write a Python function `(?P<fn>\w+)` that takes three parameters:\n"
+    r"- `(?P<s>\w+)` \(string\): A string containing the placeholder `(?P=marker)`\.\n"
+    r"- `(?P<n>\w+)` \(string\): The name to replace the placeholder `(?P=marker)` in the `(?P=s)`\.\n"
+    r"- `(?P<t>\w+)` \(string\): The substring to check for in the modified string\.\n\n"
+    r"The function should replace the `(?P=marker)` placeholder in the `(?P=s)` with the provided `(?P=n)`, and then check if the `(?P=t)` is present in the modified string\. "
+    r"If the `(?P=t)` is present, the function should return `True`; otherwise, it should return `False`\.\n\n"
+    r"Example:\n(?P<examples>```python\n[\s\S]+\n```)",
+    re.ASCII,
+)
+_MM_I = r"[1-9][0-9]{0,6}"
+_MM_P = r"[A-Z][a-z]+"
+MARKERS = re.compile(rf"If (?P<p>Mr\. {_MM_P}) initially had (?P<a>{_MM_I}) markers in his classroom and now has (?:a total of )?(?P<b>{_MM_I}) markers after purchasing new boxes(?: of markers)?, (?P<rate>where each box contains|each containing|with) (?P<c>{_MM_I}) markers(?P<each> in each box)?, [Hh]ow many new boxes did (?P=p) buy\?")
+ROOMS = re.compile(rf"If (?P<p>{_MM_P})'s apartment has (?P<a>{_MM_I}) rooms and (?P<q>{_MM_P})'s apartment has (?P<b>{_MM_I}) times as many rooms as (?P=p)'s apartment, then (?P<r>{_MM_P})'s apartment has 1/(?P<c>{_MM_I}) the number of rooms as (?P=q)'s apartment\. How many rooms does (?P=r)'s apartment have\?")
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -378,10 +411,10 @@ def _rows(root, counts, files, split, observed, pin=None):
 
 
 def _roster(base):
-    from scripts.diagnostics.release import SEAL_SHA256
+    from scripts.diagnostics.release import focused_lock_sha256
 
     config, config_pin = snapshot_object(ROOT / "configs/data/focused.json")
-    lock, lock_pin = snapshot_object(ROOT / "configs/data/focused.lock.json", SEAL_SHA256)
+    lock, lock_pin = snapshot_object(ROOT / "configs/data/focused.lock.json", focused_lock_sha256())
     specs, pins = config["sft"], lock["sources"]["sft"]
     active = [part.split(":", 1)[0] for part in lock["sft_mixture"]["spec"].split(",")]
     require(len(active) == len(set(active)) and set(specs) == set(pins) == {*active, OPTIONAL} and OPTIONAL not in active,

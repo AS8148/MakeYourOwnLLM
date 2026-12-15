@@ -130,7 +130,7 @@ def _assert_distinct_receipt_paths(named_paths: list[tuple[str, Path | None]]) -
 
 
 # ---------------------------------------------------------------------------
-# Canonical Deterministic Benchmark Source Builders (Shared with verify_prepack_design.py)
+# Canonical Deterministic Benchmark Source Builders
 # ---------------------------------------------------------------------------
 
 def collect_canonical_finemath_benchmark_sources(
@@ -138,9 +138,9 @@ def collect_canonical_finemath_benchmark_sources(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Collect the exact deterministic source docs for Lanes 3 & 4 check suites.
 
-    Mirrors `verify_prepack_design.audit_pt_filters_live` and `GSM8K` train-minus-1
-    bit-for-bit so `qwen_prepack_cli.py emit-check` reproduces the EXACT `benchmark_sha256`
-    recorded in `handoff/prepack-verification-receipt.json`.
+    Samples all 64 FineMath parquets and GSM8K train-minus-1 deterministically so
+    `qwen_prepack_cli.py emit-check` reproduces the exact `benchmark_sha256`
+    recorded in `docs/prepack-verification-receipt.json`.
     """
     import pyarrow.parquet as pq
 
@@ -348,7 +348,7 @@ def build_canonical_tinygsm_check_benchmark(
     from scripts.data_audit import reviewed_pretrain
     from scripts.data_audit.qwen_tinygsm_check import build_tinygsm_check_benchmark
     from scripts.data_audit.reviewed_sft import keep_gsm8k
-    from scripts.data_audit.verify_prepack_design import _prescan_raw_tinygsm_chunk
+    from scripts.data_audit._qwen_prepack_workers import _prescan_raw_tinygsm_chunk
     from tasks.gsm8k import GSM8K
     from tasks.tinygsm import TinyGSM
 
@@ -421,7 +421,7 @@ def emit_tinygsm_candidates_jsonl(
     from scripts.data_audit.qwen_tinygsm_prepack import extract_tinygsm_candidate
     from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
     from scripts.data_audit.reviewed_sft_clean import MAX_SFT_BPE_TOKENS
-    from scripts.data_audit.verify_prepack_design import _exec_tinygsm_worker
+    from scripts.data_audit._qwen_prepack_workers import _exec_tinygsm_worker
     from scripts.data_v1_filters import sft_partition
     from tasks.tinygsm import TinyGSM
 
@@ -553,7 +553,7 @@ def build_canonical_python_synth_benchmark_and_candidates(
         is_trivial_constant_return_stub,
         is_unit_test_writing_prompt,
     )
-    from scripts.data_audit.verify_prepack_design import (
+    from scripts.data_audit._qwen_prepack_workers import (
         V5_AUDITED_MAGICODER_CLEAN_POS_INDICES,
         V5_AUDITED_SMOLTALK_CLEAN_POS_INDICES,
         _detect_bug_worker,

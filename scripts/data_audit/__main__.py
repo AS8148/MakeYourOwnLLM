@@ -43,12 +43,6 @@ def main(argv: list[str] | None = None) -> int:
     pretrain = stages.add_parser("pretrain", parents=[scan], help="audit raw pretraining sources")
     sft = stages.add_parser("sft", parents=[scan], help="audit raw SFT sources")
     built = stages.add_parser("built", parents=[scan], help="audit built training data")
-    recipe = stages.add_parser("recipe", parents=[common], help="verify the locked recipe against local cache inputs")
-    recipe.add_argument("--release-lock", required=True, type=Path, help="release lock including recipe pins")
-    recipe.add_argument("--pretrain-mixture", required=True, type=Path, help="locked pretraining mixture JSON file")
-    recipe.add_argument(
-        "--verify-exposure", action="store_true", help="also check built manifests, tokenizer and official mixture lengths"
-    )
     built.add_argument(
         "--pretrain-mixture",
         help="pretraining mixture: JSON file, inline JSON, or source:weight,... (default: equal-weight diagnostic)",
@@ -63,23 +57,21 @@ def main(argv: list[str] | None = None) -> int:
             help="parallel scan workers (default: %(default)s; 1 runs serially)",
         )
     args = parser.parse_args(argv)
-    if args.stage != "recipe":
-        if args.sample_size < 0:
-            parser.error("--sample-size must be nonnegative")
-        if args.max_seq_len < 1:
-            parser.error("--max-seq-len must be positive")
-        if args.scan_workers < 1:
-            parser.error("--scan-workers must be positive")
+    if args.sample_size < 0:
+        parser.error("--sample-size must be nonnegative")
+    if args.max_seq_len < 1:
+        parser.error("--max-seq-len must be positive")
+    if args.scan_workers < 1:
+        parser.error("--scan-workers must be positive")
 
     args.base_dir = (
         args.base_dir or Path(os.environ.get("NANOCHAT_BASE_DIR") or Path.home() / ".cache" / "nanochat")
     ).expanduser().resolve()
-    if args.stage != "recipe":
-        if args.scratch_dir is None:
-            args.scratch_dir = Path(gettempdir())
-        else:
-            args.scratch_dir = args.scratch_dir.expanduser()
-            args.scratch_dir.mkdir(parents=True, exist_ok=True)
+    if args.scratch_dir is None:
+        args.scratch_dir = Path(gettempdir())
+    else:
+        args.scratch_dir = args.scratch_dir.expanduser()
+        args.scratch_dir.mkdir(parents=True, exist_ok=True)
 
     os.environ["NANOCHAT_BASE_DIR"] = str(args.base_dir)
     # Send helper output to stderr so stdout contains only the JSON report.
