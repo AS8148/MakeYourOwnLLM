@@ -22,6 +22,7 @@ import math
 import random
 import re
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -56,6 +57,8 @@ _HOST_RE = re.compile(r"^[a-z]+://([^/]+)", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class FineMathCandidate:
+    """Pre-packing FineMath candidate metadata record used for stratified token-budget selection."""
+
     doc_id: str
     host: str
     token_count: int
@@ -68,6 +71,7 @@ class FineMathCandidate:
 
 
 def extract_host(url: str | None) -> str:
+    """Extract a normalized lowercase hostname from `url`, or `'unknown'` when missing."""
     if not url:
         return "unknown"
     m = _HOST_RE.match(url.strip())
@@ -77,6 +81,7 @@ def extract_host(url: str | None) -> str:
 
 
 def length_bucket(token_count: int) -> str:
+    """Map a document's BPE token count into its canonical stratification length bucket."""
     if token_count < 600:
         return "short_lt600"
     if token_count < 2000:
@@ -576,6 +581,294 @@ def price_four_lane_qwen_budget(
     }
 
 
+def _compute_host_cap_shares(
+    hosts: set[str],
+    base_host_toks: Counter,
+    base_toks: int,
+    *,
+    max_host_share_floor: float,
+    max_host_multiplier: float,
+    max_host_share_ceiling: float,
+) -> dict[str, float]:
+    """Compute per-host maximum token share caps relative to the uniform baseline."""
+    cap_shares: dict[str, float] = {}
+    denom = max(1, base_toks)
+    for host in hosts:
+        base_share = base_host_toks[host] / denom
+        if base_share >= max_host_share_ceiling:
+            cap_share = base_share + 0.01
+        else:
+            cap_share = min(max_host_share_ceiling, max(max_host_share_floor, max_host_multiplier * base_share))
+        cap_shares[host] = cap_share
+    return cap_shares
+
+
+class _SelectionState:
+    """Mutable selection accumulator enforcing per-host token caps and host-diverse fills."""
+
+    __slots__ = ("backfill_abstain_toks", "docs", "host_caps", "host_toks", "ids", "len_toks", "toks")
+
+    def __init__(
+        self,
+        host_caps: dict[str, int],
+        *,
+        seed_docs: Sequence[FineMathCandidate] = (),
+        seed_ids: set[str] | None = None,
+        seed_host_toks: Counter | None = None,
+        seed_len_toks: Counter | None = None,
+        seed_toks: int = 0,
+    ) -> None:
+        self.host_caps = host_caps
+        self.docs: list[FineMathCandidate] = list(seed_docs)
+        self.ids: set[str] = set(seed_ids) if seed_ids is not None else set()
+        self.host_toks: Counter = Counter(seed_host_toks) if seed_host_toks is not None else Counter()
+        self.len_toks: Counter = Counter(seed_len_toks) if seed_len_toks is not None else Counter()
+        self.toks = seed_toks
+        self.backfill_abstain_toks = 0
+
+    def add(self, cand: FineMathCandidate, *, is_abstain: bool = False) -> None:
+        self.docs.append(cand)
+        self.ids.add(cand.doc_id)
+        self.host_toks[cand.host] += cand.token_count
+        self.len_toks[cand.length_bucket] += cand.token_count
+        self.toks += cand.token_count
+        if is_abstain:
+            self.backfill_abstain_toks += cand.token_count
+
+    def try_fill(
+        self,
+        pool: list[FineMathCandidate],
+        bucket_budget: int,
+        *,
+        is_abstain: bool = False,
+        unseen_hosts_only: bool = False,
+        global_limit: int | None = None,
+    ) -> int:
+        added = 0
+        for c in pool:
+            if added >= bucket_budget:
+                break
+            if global_limit is not None and self.toks >= global_limit:
+                break
+            if c.doc_id in self.ids:
+                continue
+            if unseen_hosts_only and c.host in self.host_toks:
+                continue
+            if self.host_toks[c.host] + c.token_count > self.host_caps[c.host]:
+                continue
+            self.add(c, is_abstain=is_abstain)
+            added += c.token_count
+        return added
+
+    def fill_host_diverse(
+        self,
+        pool: list[FineMathCandidate],
+        budget: int,
+        *,
+        is_abstain: bool = False,
+        global_limit: int | None = None,
+    ) -> int:
+        got_local = self.try_fill(
+            pool,
+            budget,
+            is_abstain=is_abstain,
+            unseen_hosts_only=True,
+            global_limit=global_limit,
+        )
+        if got_local < budget and (global_limit is None or self.toks < global_limit):
+            got_local += self.try_fill(
+                pool,
+                budget - got_local,
+                is_abstain=is_abstain,
+                unseen_hosts_only=False,
+                global_limit=global_limit,
+            )
+        return got_local
+
+
+def _balanced_bucket_topoff(
+    state: _SelectionState,
+    *,
+    target_toks: int,
+    base_len_toks: Counter,
+    high_by_bucket: dict[str, list[FineMathCandidate]],
+    med_by_bucket: dict[str, list[FineMathCandidate]],
+) -> None:
+    """Top off `state` up to `target_toks` by picking the lowest fill-ratio bucket (`high` before `medium`)."""
+    if state.toks < target_toks:
+        buckets_sorted = sorted(base_len_toks.keys())
+        tier_pools = (high_by_bucket, med_by_bucket)
+        unseen_ptrs = [dict.fromkeys(buckets_sorted, 0) for _ in tier_pools]
+        any_ptrs = [dict.fromkeys(buckets_sorted, 0) for _ in tier_pools]
+
+        def _peek_feasible(t_idx: int, bucket: str, unseen_only: bool) -> FineMathCandidate | None:
+            pool = tier_pools[t_idx][bucket]
+            ptrs = unseen_ptrs[t_idx] if unseen_only else any_ptrs[t_idx]
+            p = ptrs[bucket]
+            n_pool = len(pool)
+            while p < n_pool:
+                c = pool[p]
+                if c.doc_id in state.ids or (state.host_toks[c.host] + c.token_count > state.host_caps[c.host]):
+                    p += 1
+                    continue
+                if unseen_only and c.host in state.host_toks:
+                    p += 1
+                    continue
+                ptrs[bucket] = p
+                return c
+            ptrs[bucket] = n_pool
+            return None
+
+        while state.toks < target_toks:
+            chosen: FineMathCandidate | None = None
+            for t_idx in range(len(tier_pools)):
+                best_key: tuple[float, str] | None = None
+                best_cand: FineMathCandidate | None = None
+                for b in buckets_sorted:
+                    cand = _peek_feasible(t_idx, b, unseen_only=True)
+                    if cand is None:
+                        cand = _peek_feasible(t_idx, b, unseen_only=False)
+                    if cand is None:
+                        continue
+                    ratio = state.len_toks[b] / max(1, base_len_toks[b])
+                    k = (ratio, b)
+                    if best_key is None or k < best_key:
+                        best_key = k
+                        best_cand = cand
+                if best_cand is not None:
+                    chosen = best_cand
+                    break
+            if chosen is None:
+                break
+            state.add(chosen)
+
+    if state.toks < target_toks:
+        extra_buckets = sorted((set(high_by_bucket) | set(med_by_bucket)) - set(base_len_toks))
+        for b in extra_buckets:
+            if state.toks >= target_toks:
+                break
+            state.fill_host_diverse(high_by_bucket[b], target_toks - state.toks, global_limit=target_toks)
+            if state.toks < target_toks:
+                state.fill_host_diverse(med_by_bucket[b], target_toks - state.toks, global_limit=target_toks)
+
+
+def _solve_adaptive_build_allowlist(
+    sel_state: _SelectionState,
+    *,
+    base_toks: int,
+    base_len_toks: Counter,
+    high_by_bucket: dict[str, list[FineMathCandidate]],
+    med_by_bucket: dict[str, list[FineMathCandidate]],
+    unscored_oversize: list[FineMathCandidate],
+    host_cap_shares: dict[str, float],
+    target_tokens: int,
+    build_target_tokens: int,
+    min_zero_wrap_tokens: int,
+    max_length_tvd: float,
+) -> tuple[_SelectionState, int, float]:
+    """Solve fixed-point host-capped stratified zero-wrap build allowlist with adaptive TVD pullback."""
+    admitted_host_toks: Counter = Counter(sel_state.host_toks)
+    for b_map in (high_by_bucket, med_by_bucket):
+        for pool in b_map.values():
+            for c in pool:
+                if c.doc_id not in sel_state.ids:
+                    admitted_host_toks[c.host] += c.token_count
+    total_admitted_tokens = sum(admitted_host_toks.values())
+
+    def _fill_stratified_build(cap_scale: int, target_fill_tokens: int) -> _SelectionState:
+        caps: dict[str, int] = {
+            host: max(sel_state.host_toks[host], math.floor(cap_share * cap_scale))
+            for host, cap_share in host_cap_shares.items()
+        }
+        b_state = _SelectionState(
+            caps,
+            seed_docs=sel_state.docs,
+            seed_ids=sel_state.ids,
+            seed_host_toks=sel_state.host_toks,
+            seed_len_toks=sel_state.len_toks,
+            seed_toks=sel_state.toks,
+        )
+        # Pass B1: stratified fill proportional to baseline length shares (`high` before `medium`, unseen hosts first)
+        for bucket in sorted(base_len_toks.keys()):
+            b_quota = round(target_fill_tokens * (base_len_toks[bucket] / max(1, base_toks)))
+            extra_need = max(0, b_quota - b_state.len_toks[bucket])
+            if extra_need <= 0:
+                continue
+            got = b_state.fill_host_diverse(high_by_bucket[bucket], extra_need)
+            if got < extra_need:
+                got += b_state.fill_host_diverse(med_by_bucket[bucket], extra_need - got)
+            if bucket == "oversize_gt16384" and got < extra_need and unscored_oversize:
+                b_state.fill_host_diverse(unscored_oversize, extra_need - got)
+
+        # Pass B2: if proportional fill fell short of 1.25x zero-wrap floor, top off balanced to `min_zero_wrap_tokens`.
+        _balanced_bucket_topoff(
+            b_state,
+            target_toks=min_zero_wrap_tokens,
+            base_len_toks=base_len_toks,
+            high_by_bucket=high_by_bucket,
+            med_by_bucket=med_by_bucket,
+        )
+        return b_state
+
+    def _solve_fixed_point_build(target_fill_tokens: int) -> _SelectionState:
+        cap_scale = min(target_fill_tokens, max(target_tokens, total_admitted_tokens))
+        for _ in range(16):
+            capped_total = sum(
+                max(sel_state.host_toks[h], min(toks, math.floor(host_cap_shares[h] * cap_scale)))
+                for h, toks in admitted_host_toks.items()
+            )
+            next_scale = min(target_fill_tokens, max(target_tokens, capped_total))
+            if next_scale >= cap_scale:
+                break
+            cap_scale = next_scale
+        res = _fill_stratified_build(cap_scale, target_fill_tokens)
+        for _ in range(8):
+            next_cap_scale = min(cap_scale, max(target_tokens, res.toks))
+            if next_cap_scale >= cap_scale:
+                break
+            cap_scale = next_cap_scale
+            res = _fill_stratified_build(cap_scale, target_fill_tokens)
+        return res
+
+    effective_build_target = build_target_tokens
+    build_state = _solve_fixed_point_build(build_target_tokens)
+    build_len_tvd = _total_variation_distance(base_len_toks, build_state.len_toks)
+
+    # Adaptive quota pullback: if a supply-limited bucket caused `build_target_tokens` (> 1.25x) to
+    # over-fill surplus buckets past `max_length_tvd`, smoothly pull `effective_build_target` down
+    # toward `min_zero_wrap_tokens` (1.25x) to recover the highest-headroom stratified allowlist
+    # that satisfies BOTH `headroom >= 1.25` AND `length_tvd_vs_baseline <= max_length_tvd`.
+    if build_state.toks > min_zero_wrap_tokens and build_len_tvd > max_length_tvd and build_target_tokens > min_zero_wrap_tokens:
+        floor_res = _solve_fixed_point_build(min_zero_wrap_tokens)
+        floor_tvd = _total_variation_distance(base_len_toks, floor_res.len_toks)
+        if floor_res.toks >= min_zero_wrap_tokens and floor_tvd <= max_length_tvd:
+            lo = min_zero_wrap_tokens
+            hi = build_target_tokens
+            best_res = floor_res
+            best_target = min_zero_wrap_tokens
+            for _ in range(6):
+                mid = (lo + hi) // 2
+                if mid <= lo or mid >= hi:
+                    break
+                mid_res = _solve_fixed_point_build(mid)
+                mid_tvd = _total_variation_distance(base_len_toks, mid_res.len_toks)
+                if mid_res.toks >= min_zero_wrap_tokens and mid_tvd <= max_length_tvd:
+                    best_res = mid_res
+                    best_target = mid
+                    lo = mid
+                else:
+                    hi = mid
+            build_state = best_res
+            effective_build_target = best_target
+            build_len_tvd = _total_variation_distance(base_len_toks, build_state.len_toks)
+        elif floor_res.toks >= min_zero_wrap_tokens and floor_tvd < build_len_tvd:
+            build_state = floor_res
+            effective_build_target = min_zero_wrap_tokens
+            build_len_tvd = floor_tvd
+
+    return build_state, effective_build_target, build_len_tvd
+
+
 def select_finemath_checked_prepack(
     candidates: list[FineMathCandidate],
     qwen_replies: dict[str, dict[str, Any]],
@@ -690,55 +983,16 @@ def select_finemath_checked_prepack(
         # 'reject' never enters training.
 
     # Host caps (in tokens): prevent a single host from growing past ceiling or doubling uncontrollably
-    host_cap_tokens: dict[str, int] = {}
-    for host in {c.host for c in shuffled}:
-        base_share = base_host_toks[host] / max(1, base_toks)
-        if base_share >= max_host_share_ceiling:
-            cap_share = base_share + 0.01
-        else:
-            cap_share = min(max_host_share_ceiling, max(max_host_share_floor, max_host_multiplier * base_share))
-        host_cap_tokens[host] = math.ceil(cap_share * target_tokens)
-
-    selected: list[FineMathCandidate] = []
-    selected_ids: set[str] = set()
-    sel_host_toks: Counter = Counter()
-    sel_len_toks: Counter = Counter()
-    sel_toks = 0
-    backfill_abstain_toks = 0
-
-    def _try_fill(
-        pool: list[FineMathCandidate],
-        bucket_budget: int,
-        *,
-        is_abstain: bool = False,
-        unseen_hosts_only: bool = False,
-    ) -> int:
-        nonlocal sel_toks, backfill_abstain_toks
-        added = 0
-        for c in pool:
-            if added >= bucket_budget or sel_toks >= target_tokens:
-                break
-            if c.doc_id in selected_ids:
-                continue
-            if unseen_hosts_only and c.host in sel_host_toks:
-                continue
-            if sel_host_toks[c.host] + c.token_count > host_cap_tokens[c.host]:
-                continue
-            selected.append(c)
-            selected_ids.add(c.doc_id)
-            sel_host_toks[c.host] += c.token_count
-            sel_len_toks[c.length_bucket] += c.token_count
-            sel_toks += c.token_count
-            added += c.token_count
-            if is_abstain:
-                backfill_abstain_toks += c.token_count
-        return added
-
-    def _fill_host_diverse(pool: list[FineMathCandidate], budget: int, *, is_abstain: bool = False) -> int:
-        got_local = _try_fill(pool, budget, is_abstain=is_abstain, unseen_hosts_only=True)
-        if got_local < budget and sel_toks < target_tokens:
-            got_local += _try_fill(pool, budget - got_local, is_abstain=is_abstain, unseen_hosts_only=False)
-        return got_local
+    host_cap_shares = _compute_host_cap_shares(
+        {c.host for c in shuffled},
+        base_host_toks,
+        base_toks,
+        max_host_share_floor=max_host_share_floor,
+        max_host_multiplier=max_host_multiplier,
+        max_host_share_ceiling=max_host_share_ceiling,
+    )
+    host_cap_tokens = {host: math.ceil(cap_share * target_tokens) for host, cap_share in host_cap_shares.items()}
+    sel_state = _SelectionState(host_cap_tokens)
 
     # Pass 1: preserve length-bucket proportions from ADMITTED pools ONLY (`high` before `medium`,
     # unseen hosts first). Never backfill `abstain` inside Pass 1 when a small bucket (such as
@@ -747,80 +1001,37 @@ def select_finemath_checked_prepack(
     # supply across ALL buckets cannot reach `target_tokens`.
     for bucket in sorted(base_len_toks.keys()):
         b_budget = round(target_tokens * (base_len_toks[bucket] / max(1, base_toks)))
-        got = _fill_host_diverse(high_by_bucket[bucket], b_budget)
+        got = sel_state.fill_host_diverse(high_by_bucket[bucket], b_budget, global_limit=target_tokens)
         if got < b_budget:
-            got += _fill_host_diverse(med_by_bucket[bucket], b_budget - got)
+            got += sel_state.fill_host_diverse(med_by_bucket[bucket], b_budget - got, global_limit=target_tokens)
         if bucket == "oversize_gt16384" and got < b_budget and unscored_oversize:
-            _fill_host_diverse(unscored_oversize, b_budget - got)
+            sel_state.fill_host_diverse(unscored_oversize, b_budget - got, global_limit=target_tokens)
 
     # Pass 2: top off remaining tokens to reach exact target_tokens from cross-bucket admitted pools
     # FIRST (dynamically picking the non-exhausted bucket with smallest fill ratio, `high` before
     # `medium`, unseen hosts first, respecting host caps) so small-bucket deficits never pull in
     # `abstain` docs or skew a single length bucket. Only fall back to `abstain_by_bucket` if total
     # host-capped admitted supply across ALL buckets is below `target_tokens`.
-    if sel_toks < target_tokens:
-        p2_buckets = sorted(base_len_toks.keys())
-        p2_tiers = (high_by_bucket, med_by_bucket)
-        p2_unseen_ptrs = [dict.fromkeys(p2_buckets, 0) for _ in p2_tiers]
-        p2_any_ptrs = [dict.fromkeys(p2_buckets, 0) for _ in p2_tiers]
+    _balanced_bucket_topoff(
+        sel_state,
+        target_toks=target_tokens,
+        base_len_toks=base_len_toks,
+        high_by_bucket=high_by_bucket,
+        med_by_bucket=med_by_bucket,
+    )
 
-        def _peek_p2_feasible(t_idx: int, bucket: str, unseen_only: bool) -> FineMathCandidate | None:
-            pool = p2_tiers[t_idx][bucket]
-            ptrs = p2_unseen_ptrs[t_idx] if unseen_only else p2_any_ptrs[t_idx]
-            p = ptrs[bucket]
-            n_pool = len(pool)
-            while p < n_pool:
-                c = pool[p]
-                if c.doc_id in selected_ids or (sel_host_toks[c.host] + c.token_count > host_cap_tokens[c.host]):
-                    p += 1
-                    continue
-                if unseen_only and c.host in sel_host_toks:
-                    p += 1
-                    continue
-                ptrs[bucket] = p
-                return c
-            ptrs[bucket] = n_pool
-            return None
-
-        while sel_toks < target_tokens:
-            chosen_p2: FineMathCandidate | None = None
-            for t_idx in range(len(p2_tiers)):
-                best_key: tuple[float, str] | None = None
-                best_cand: FineMathCandidate | None = None
-                for b in p2_buckets:
-                    cand = _peek_p2_feasible(t_idx, b, unseen_only=True)
-                    if cand is None:
-                        cand = _peek_p2_feasible(t_idx, b, unseen_only=False)
-                    if cand is None:
-                        continue
-                    ratio = sel_len_toks[b] / max(1, base_len_toks[b])
-                    k = (ratio, b)
-                    if best_key is None or k < best_key:
-                        best_key = k
-                        best_cand = cand
-                if best_cand is not None:
-                    chosen_p2 = best_cand
-                    break
-            if chosen_p2 is None:
-                break
-            selected.append(chosen_p2)
-            selected_ids.add(chosen_p2.doc_id)
-            sel_host_toks[chosen_p2.host] += chosen_p2.token_count
-            sel_len_toks[chosen_p2.length_bucket] += chosen_p2.token_count
-            sel_toks += chosen_p2.token_count
-
-    if sel_toks < target_tokens:
-        extra_p2_buckets = sorted((set(high_by_bucket) | set(med_by_bucket)) - set(base_len_toks))
-        for b in extra_p2_buckets:
-            if sel_toks >= target_tokens:
-                break
-            _fill_host_diverse(high_by_bucket[b], target_tokens - sel_toks)
-            if sel_toks < target_tokens:
-                _fill_host_diverse(med_by_bucket[b], target_tokens - sel_toks)
-
-    if sel_toks < target_tokens:
+    if sel_state.toks < target_tokens:
         flat_abstain = [c for b in sorted(abstain_by_bucket) for c in abstain_by_bucket[b]]
-        _fill_host_diverse(flat_abstain, target_tokens - sel_toks, is_abstain=True)
+        sel_state.fill_host_diverse(
+            flat_abstain, target_tokens - sel_state.toks, is_abstain=True, global_limit=target_tokens
+        )
+
+    selected = sel_state.docs
+    selected_ids = sel_state.ids
+    sel_host_toks = sel_state.host_toks
+    sel_len_toks = sel_state.len_toks
+    sel_toks = sel_state.toks
+    backfill_abstain_toks = sel_state.backfill_abstain_toks
 
     if sel_toks < target_tokens:
         raise ValueError(
@@ -858,228 +1069,26 @@ def select_finemath_checked_prepack(
     high_ids = {c.doc_id for pool in high_by_bucket.values() for c in pool}
     selected_high_share = sum(c.token_count for c in selected if c.doc_id in high_ids) / max(1, sel_toks)
 
-    # Separate zero-wrap PT build allowlist emission:
-    # Fill each length bucket proportionally to baseline length shares up to `build_target_tokens`
-    # (`target_tokens * build_headroom_multiplier`, default `1.35x >= 1.25x` zero-wrap headroom),
-    # prioritizing `educational_substance == "high"` (unseen hosts first, deterministic seed) before
-    # `medium` (never `reject` or extra `abstain`), under exact fixed-point host-cap enforcement
-    # against the REALIZED `build_toks`. This ensures `datapipe.py:339` uniform shuffling preserves BOTH
-    # length-bucket stratification (`length_tvd_vs_baseline <= 0.05`) and `high`-substance prioritization.
-    admitted_host_toks: Counter = Counter(sel_host_toks)
-    for b_map in (high_by_bucket, med_by_bucket):
-        for pool in b_map.values():
-            for c in pool:
-                if c.doc_id not in selected_ids:
-                    admitted_host_toks[c.host] += c.token_count
-    host_cap_shares: dict[str, float] = {}
-    for host in {c.host for c in shuffled}:
-        base_share = base_host_toks[host] / max(1, base_toks)
-        if base_share >= max_host_share_ceiling:
-            cap_share = base_share + 0.01
-        else:
-            cap_share = min(max_host_share_ceiling, max(max_host_share_floor, max_host_multiplier * base_share))
-        host_cap_shares[host] = cap_share
-
+    # Separate zero-wrap PT build allowlist emission under exact fixed-point host-cap enforcement.
     build_target_tokens = round(target_tokens * build_headroom_multiplier)
     min_zero_wrap_tokens = math.ceil(1.25 * target_tokens)
-    total_admitted_tokens = sum(admitted_host_toks.values())
-
-    def _fill_stratified_build(
-        cap_scale: int,
-        target_fill_tokens: int,
-    ) -> tuple[list[FineMathCandidate], set[str], Counter, Counter, int]:
-        caps: dict[str, int] = {
-            host: max(sel_host_toks[host], math.floor(cap_share * cap_scale))
-            for host, cap_share in host_cap_shares.items()
-        }
-        b_docs: list[FineMathCandidate] = list(selected)
-        b_ids: set[str] = set(selected_ids)
-        b_host_toks: Counter = Counter(sel_host_toks)
-        b_len_toks: Counter = Counter(sel_len_toks)
-        b_toks = sel_toks
-
-        def _try_build_fill(
-            pool: list[FineMathCandidate],
-            budget: int,
-            *,
-            unseen_hosts_only: bool = False,
-            global_limit: int | None = None,
-        ) -> int:
-            nonlocal b_toks
-            added = 0
-            for c in pool:
-                if added >= budget:
-                    break
-                if global_limit is not None and b_toks >= global_limit:
-                    break
-                if c.doc_id in b_ids:
-                    continue
-                if unseen_hosts_only and c.host in b_host_toks:
-                    continue
-                if b_host_toks[c.host] + c.token_count > caps[c.host]:
-                    continue
-                b_docs.append(c)
-                b_ids.add(c.doc_id)
-                b_host_toks[c.host] += c.token_count
-                b_len_toks[c.length_bucket] += c.token_count
-                b_toks += c.token_count
-                added += c.token_count
-            return added
-
-        def _fill_build_host_diverse(
-            pool: list[FineMathCandidate],
-            budget: int,
-            *,
-            global_limit: int | None = None,
-        ) -> int:
-            got_local = _try_build_fill(pool, budget, unseen_hosts_only=True, global_limit=global_limit)
-            if got_local < budget and (global_limit is None or b_toks < global_limit):
-                got_local += _try_build_fill(
-                    pool, budget - got_local, unseen_hosts_only=False, global_limit=global_limit
-                )
-            return got_local
-
-        # Pass B1: stratified fill proportional to baseline length shares (`high` before `medium`, unseen hosts first)
-        for bucket in sorted(base_len_toks.keys()):
-            b_quota = round(target_fill_tokens * (base_len_toks[bucket] / max(1, base_toks)))
-            extra_need = max(0, b_quota - b_len_toks[bucket])
-            if extra_need <= 0:
-                continue
-            got = _fill_build_host_diverse(high_by_bucket[bucket], extra_need)
-            if got < extra_need:
-                got += _fill_build_host_diverse(med_by_bucket[bucket], extra_need - got)
-            if bucket == "oversize_gt16384" and got < extra_need and unscored_oversize:
-                _fill_build_host_diverse(unscored_oversize, extra_need - got)
-
-        # Pass B2: if proportional fill fell short of the 1.25x zero-wrap floor (e.g. one length bucket
-        # had higher rejection), top off ONLY to `min_zero_wrap_tokens` dynamically one doc at a time
-        # from whichever non-exhausted bucket currently has the smallest fill ratio (`high` before
-        # `medium`, unseen hosts first), keeping remaining surplus buckets balanced in O(N) total time.
-        if b_toks < min_zero_wrap_tokens:
-            buckets_sorted = sorted(base_len_toks.keys())
-            tier_pools = (high_by_bucket, med_by_bucket)
-            unseen_ptrs = [dict.fromkeys(buckets_sorted, 0) for _ in tier_pools]
-            any_ptrs = [dict.fromkeys(buckets_sorted, 0) for _ in tier_pools]
-
-            def _peek_next_feasible(t_idx: int, bucket: str, unseen_only: bool) -> FineMathCandidate | None:
-                pool = tier_pools[t_idx][bucket]
-                ptrs = unseen_ptrs[t_idx] if unseen_only else any_ptrs[t_idx]
-                p = ptrs[bucket]
-                n_pool = len(pool)
-                while p < n_pool:
-                    c = pool[p]
-                    if c.doc_id in b_ids or (b_host_toks[c.host] + c.token_count > caps[c.host]):
-                        p += 1
-                        continue
-                    if unseen_only and c.host in b_host_toks:
-                        p += 1
-                        continue
-                    ptrs[bucket] = p
-                    return c
-                ptrs[bucket] = n_pool
-                return None
-
-            while b_toks < min_zero_wrap_tokens:
-                chosen: FineMathCandidate | None = None
-                for t_idx in range(len(tier_pools)):
-                    best_key: tuple[float, str] | None = None
-                    best_cand: FineMathCandidate | None = None
-                    for b in buckets_sorted:
-                        cand = _peek_next_feasible(t_idx, b, unseen_only=True)
-                        if cand is None:
-                            cand = _peek_next_feasible(t_idx, b, unseen_only=False)
-                        if cand is None:
-                            continue
-                        ratio = b_len_toks[b] / max(1, base_len_toks[b])
-                        k = (ratio, b)
-                        if best_key is None or k < best_key:
-                            best_key = k
-                            best_cand = cand
-                    if best_cand is not None:
-                        chosen = best_cand
-                        break
-                if chosen is None:
-                    break
-                b_docs.append(chosen)
-                b_ids.add(chosen.doc_id)
-                b_host_toks[chosen.host] += chosen.token_count
-                b_len_toks[chosen.length_bucket] += chosen.token_count
-                b_toks += chosen.token_count
-
-        if b_toks < min_zero_wrap_tokens:
-            extra_b_buckets = sorted((set(high_by_bucket) | set(med_by_bucket)) - set(base_len_toks))
-            for b in extra_b_buckets:
-                if b_toks >= min_zero_wrap_tokens:
-                    break
-                _fill_build_host_diverse(
-                    high_by_bucket[b], min_zero_wrap_tokens - b_toks, global_limit=min_zero_wrap_tokens
-                )
-                if b_toks < min_zero_wrap_tokens:
-                    _fill_build_host_diverse(
-                        med_by_bucket[b], min_zero_wrap_tokens - b_toks, global_limit=min_zero_wrap_tokens
-                    )
-
-        return b_docs, b_ids, b_host_toks, b_len_toks, b_toks
-
-    def _solve_fixed_point_build(
-        target_fill_tokens: int,
-    ) -> tuple[list[FineMathCandidate], set[str], Counter, Counter, int]:
-        cap_scale = min(target_fill_tokens, max(target_tokens, total_admitted_tokens))
-        for _ in range(16):
-            capped_total = sum(
-                max(sel_host_toks[h], min(toks, math.floor(host_cap_shares[h] * cap_scale)))
-                for h, toks in admitted_host_toks.items()
-            )
-            next_scale = min(target_fill_tokens, max(target_tokens, capped_total))
-            if next_scale >= cap_scale:
-                break
-            cap_scale = next_scale
-        res = _fill_stratified_build(cap_scale, target_fill_tokens)
-        for _ in range(8):
-            next_cap_scale = min(cap_scale, max(target_tokens, res[4]))
-            if next_cap_scale >= cap_scale:
-                break
-            cap_scale = next_cap_scale
-            res = _fill_stratified_build(cap_scale, target_fill_tokens)
-        return res
-
-    effective_build_target = build_target_tokens
-    build_docs, build_ids, build_host_toks, build_len_toks, build_toks = _solve_fixed_point_build(
-        build_target_tokens
+    build_state, effective_build_target, build_len_tvd = _solve_adaptive_build_allowlist(
+        sel_state,
+        base_toks=base_toks,
+        base_len_toks=base_len_toks,
+        high_by_bucket=high_by_bucket,
+        med_by_bucket=med_by_bucket,
+        unscored_oversize=unscored_oversize,
+        host_cap_shares=host_cap_shares,
+        target_tokens=target_tokens,
+        build_target_tokens=build_target_tokens,
+        min_zero_wrap_tokens=min_zero_wrap_tokens,
+        max_length_tvd=max_length_tvd,
     )
-    build_len_tvd = _total_variation_distance(base_len_toks, build_len_toks)
-
-    # Adaptive quota pullback: if a supply-limited bucket caused `build_target_tokens` (> 1.25x) to
-    # over-fill surplus buckets past `max_length_tvd`, smoothly pull `effective_build_target` down
-    # toward `min_zero_wrap_tokens` (1.25x) to recover the highest-headroom stratified allowlist
-    # that satisfies BOTH `headroom >= 1.25` AND `length_tvd_vs_baseline <= max_length_tvd`.
-    if build_toks > min_zero_wrap_tokens and build_len_tvd > max_length_tvd and build_target_tokens > min_zero_wrap_tokens:
-        floor_res = _solve_fixed_point_build(min_zero_wrap_tokens)
-        floor_tvd = _total_variation_distance(base_len_toks, floor_res[3])
-        if floor_res[4] >= min_zero_wrap_tokens and floor_tvd <= max_length_tvd:
-            lo = min_zero_wrap_tokens
-            hi = build_target_tokens
-            best_res = floor_res
-            best_target = min_zero_wrap_tokens
-            for _ in range(6):
-                mid = (lo + hi) // 2
-                if mid <= lo or mid >= hi:
-                    break
-                mid_res = _solve_fixed_point_build(mid)
-                mid_tvd = _total_variation_distance(base_len_toks, mid_res[3])
-                if mid_res[4] >= min_zero_wrap_tokens and mid_tvd <= max_length_tvd:
-                    best_res = mid_res
-                    best_target = mid
-                    lo = mid
-                else:
-                    hi = mid
-            build_docs, build_ids, build_host_toks, build_len_toks, build_toks = best_res
-            effective_build_target = best_target
-            build_len_tvd = _total_variation_distance(base_len_toks, build_len_toks)
-        elif floor_res[4] >= min_zero_wrap_tokens and floor_tvd < build_len_tvd:
-            build_docs, build_ids, build_host_toks, build_len_toks, build_toks = floor_res
-            effective_build_target = min_zero_wrap_tokens
-            build_len_tvd = floor_tvd
+    build_docs = build_state.docs
+    build_ids = build_state.ids
+    build_host_toks = build_state.host_toks
+    build_toks = build_state.toks
 
     build_max_host_share = max((v / max(1, build_toks)) for v in build_host_toks.values()) if build_host_toks else 0.0
     build_unique_host_retention = len(build_host_toks) / max(1, len(base_host_toks))

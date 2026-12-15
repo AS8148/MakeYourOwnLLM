@@ -1,3 +1,5 @@
+"""Unit tests for `scripts.data_audit.tinygsm_paid_domain` impossible-domain contradiction rules."""
+
 import pytest
 
 from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction

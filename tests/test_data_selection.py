@@ -1,11 +1,8 @@
 """Consumer regressions for read-only selection hooks; fixtures are not training data."""
 
-import ast
 import json
-import os
 import unittest
 from argparse import Namespace
-from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -15,360 +12,10 @@ import pyarrow.parquet as pq
 
 from nanochat.datapipe import doc_key
 from scripts.data_audit import built, pretrain
-from scripts.data_audit.gsm8k_filters import (
-    keep_broad_arithmetic_v2,
-    keep_worked_arithmetic,
-    keep_worked_arithmetic_v2,
-)
-from scripts.data_audit.mbpp_semantics import (
-    has_visible_count_contract_defect,
-    has_visible_structure_contract_defect,
-)
 from scripts.data_audit.pretrain_filters import (
     keep_codeparrot_source_v2,
     keep_finemath_provenance_v4,
 )
-from scripts.data_audit.pretrain_quality import (
-    keep_codeparrot_broad_v4,
-    keep_codeparrot_examples_v4,
-)
-from scripts.data_audit.tinygsm_bounds import has_bound_defect
-from scripts.data_audit.tinygsm_count_savings import has_count_savings_defect
-from scripts.data_audit.tinygsm_delivery import has_nested_fence_delivery_defect
-from scripts.data_audit.tinygsm_families import (
-    _family_index,
-    _raw_path,
-    keep_family_broad_v10,
-    keep_family_broad_v11,
-    keep_family_broad_v12,
-    keep_family_broad_v13,
-    keep_family_broad_v15,
-    keep_family_fraction_v13,
-    keep_family_geometry_v10,
-    keep_family_verified_v10,
-)
-from scripts.data_audit.tinygsm_train_arithmetic import has_train_arithmetic_defect
-from tasks.eval_suite import extract_program
-from tasks.gsm8k import GSM8K
-from tasks.tinygsm import TinyGSM
-
-
-class TinyGSMSelectionTests(unittest.TestCase):
-    def setUp(self):
-        temporary = TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        cache_env = patch.dict(os.environ, {"NANOCHAT_BASE_DIR": temporary.name})
-        cache_env.start()
-        self.addCleanup(cache_env.stop)
-        for cached in (_family_index, _raw_path):
-            cached.cache_clear()
-            self.addCleanup(cached.cache_clear)
-        self.shard = Path(temporary.name) / "task_data" / "TinyGSM--TinyGSM" / "00000.parquet"
-        self.shard.parent.mkdir(parents=True)
-
-    def routes(self, rows, *extra_hooks):
-        table = pa.table({"question": [q for q, _ in rows], "code": [f"def solution():\n    return {a}" for _, a in rows]})
-        pq.write_table(table, self.shard, row_group_size=1)
-        task = TinyGSM.__new__(TinyGSM)
-        task.table = table
-        hooks = (keep_family_verified_v10, keep_family_geometry_v10, keep_family_broad_v10, *extra_hooks)
-        result = []
-        for i in range(len(rows)):
-            document = task.get_example(i)
-            result.append(tuple(hook(document, document) for hook in hooks))
-        return result
-
-    def test_later_verified_geometry_wins_equivalent_family(self):
-        original = "A rectangle has a length of 12 cm and a width of 8 cm. What is the perimeter of the rectangle?"
-        alternate = "Student: A rectangle has a length of 12 centimeters and a width of 8 centimeters. What is the perimeter of this rectangle?"
-        self.assertEqual(self.routes([(original, "round(40)"), (alternate, "2 * (12 + 8)")]),
-                         [(False, False, False), (False, True, False)])
-
-    def test_geometry_units_operands_and_intent_remain_independent(self):
-        original = "A rectangle has a length of 12 cm and a width of 8 cm. What is the perimeter of the rectangle?"
-        rows = [
-            (original, "40"),
-            (original.replace("8 cm", "9 cm"), "42"),
-            (original.replace(" cm", " inches"), "40"),
-            (original.replace("perimeter", "area"), "96"),
-        ]
-        self.assertEqual(self.routes(rows), [(False, True, False)] * len(rows))
-
-    def test_verified_nongeometry_and_unknown_are_separate_routes(self):
-        rows = [
-            ("A car travels 120 miles in 2 hours. What is its average speed in miles per hour?", "120 / 2"),
-            ("Mira has a jar of beads. How many beads are blue?", "count_blue_beads()"),
-        ]
-        self.assertEqual(self.routes(rows), [(True, False, False), (False, False, True)])
-
-    def test_v11_broad_removes_wrong_discount_but_abstains_on_per_item_rounding(self):
-        discount = (
-            "Mira has a pile of 6 shirts. Each shirt cost ${price}. "
-            "After discounts, each shirt was discounted by 10%. How much did Mira save in total?"
-        )
-        rows = [
-            (discount.format(price="20"), "240"),
-            (discount.format(price="0.20"), "0.12"),
-            (discount.format(price="0.15"), "0.12"),
-        ]
-        self.assertEqual(
-            self.routes(rows, keep_family_broad_v11),
-            [(False, False, True, False), (False, False, True, True), (False, False, True, True)],
-        )
-
-    def test_v13_recipe_elects_one_exact_variant_without_rounding_unit_prices(self):
-        rows = [
-            ("A recipe calls for 3/4 cup of flour to make 24 cookies. How much flour is needed to make 36 cookies?",
-             "1.12"),
-            ("A recipe calls for 0.75 cups of flour to make 24 cookies. How many cups of flour are needed to make 36 cookies?",
-             "9 / 8"),
-            ("If 6 pencils cost $2.50, how much would 18 pencils cost?", "7.5"),
-            ("If 8 pens cost $5, how much would 3 pens cost?", "1.875"),
-        ]
-        actual = self.routes(rows, keep_family_fraction_v13, keep_family_broad_v13)
-        self.assertEqual([r[-2:] for r in actual], [(False, False), (True, False), (False, True), (False, True)])
-
-    def test_v15_rejects_only_closed_role_contradictions(self):
-        rows = [
-            ("A bus travels 100 miles in 2 hours. What is its average speed in miles per hour?", "3000"),
-            ("A truck drives 100 miles in 2 hours. What is its average speed in miles per hour?", "50"),
-            ("A plane travels 100 miles in 2 hours. What is its average speed in miles per hour?", "50.002"),
-            ("A bicycle moves 100 miles in 2 hours. What is its average speed in miles per hour?", "unknown()"),
-            ("If a bag costs $0.15 and is on sale for 10% off, what is the sale price?", "0.14"),
-        ]
-        actual = self.routes(rows, keep_family_broad_v12, keep_family_broad_v15)
-        self.assertEqual([r[-2:] for r in actual], [(True, False)] + [(True, True)] * 4)
-
-
-class TinyGSMBoundsTests(unittest.TestCase):
-    @staticmethod
-    def document(question, statements):
-        return {"messages": [
-            {"role": "user", "content": "Write solution().\n" + question},
-            {"role": "assistant", "content": "```python\ndef solution():\n    " + "\n    ".join(statements) + "\n```"},
-        ]}
-
-    def test_commission_negative_bound_requires_exact_def_use(self):
-        question = (
-            "Mira needs to buy a new gaming console which costs $100. She already has $10 saved and delivers "
-            "groceries for the neighborhood for $2 per trip and 5% of the price of the groceries. "
-            "If she has saved up enough for the console after completing 10 trips, then how many dollars' "
-            "worth of groceries did she deliver?"
-        )
-        body = ["n = 10", "sum_ = 0", "for i in range(n):", "    sum_ += 0.05 * i",
-                "earned = sum_ + (2 * n) + 10", "result = earned - 100", "return result"]
-        self.assertTrue(has_bound_defect(self.document(question, body)))
-        self.assertFalse(has_bound_defect(self.document(question, body[:-2] + ["return 1400"])))
-        self.assertFalse(has_bound_defect(self.document(question, body[:3] + ["    sum_ += 0.05 * n"] + body[4:])))
-        self.assertFalse(has_bound_defect(self.document(question.replace("$100", "$32.25"),
-                                                        body[:-2] + ["result = earned - 32.25", "return result"])))
-
-    def test_shared_stock_bound_requires_returned_aggregate(self):
-        question = (
-            "Ben is a carpenter. He makes 6 types of furniture. He sells each piece of furniture for $50. "
-            "He has 24 planks of wood, 24 nails, 12 screws, 24 hinges, 24 knobs, and 24 handles. "
-        )
-        ordinals = ["first", "second", "third", "fourth", "fifth", "sixth"]
-        kinds = ["table", "chair", "shelf", "cabinet", "dresser", "drawer"]
-        extras = ["", "", "", ", and 2 hinges", ", 2 hinges, and 2 knobs", ", 2 hinges, and 1 handle"]
-        for ordinal, kind, extra in zip(ordinals, kinds, extras):
-            question += f"The {ordinal} type of furniture is a {kind} that requires 2 planks of wood, 2 nails, and 6 screws{extra}. "
-        question += "How many pieces of furniture of each type can Ben make with his materials? How much money can he make with his furniture?"
-        resources = ["wood", "nails", "screws", "hinges", "knobs", "handles"]
-        body = ["price = 50", *(f"{name} = {n}" for name, n in zip(resources, (24, 24, 12, 24, 24, 24)))]
-        vectors = [(2, 2, 6, 0, 0, 0)] * 3 + [(2, 2, 6, 2, 0, 0), (2, 2, 6, 2, 2, 0), (2, 2, 6, 2, 0, 1)]
-        body.extend(f"bill{i} = {vector}" for i, vector in enumerate(vectors))
-        for i, vector in enumerate(vectors):
-            limits = ", ".join(f"{resources[j]} // bill{i}[{j}]" for j, n in enumerate(vector) if n)
-            body.append(f"count{i} = min({limits})")
-        counts = [f"count{i}" for i in range(6)]
-        body += ["pieces = " + " + ".join(counts), "money = pieces * price",
-                 "result = (" + ", ".join([*counts, "money"]) + ")", "return result"]
-        self.assertTrue(has_bound_defect(self.document(question, body)))
-        for variant in (
-            body[:-4] + [body[-4] + " + 1", *body[-3:]],
-            body[:-2] + [body[-2].replace("money)", "price)"), body[-1]],
-            body[:-4] + ["pieces = 2", *body[-3:]],
-        ):
-            self.assertFalse(has_bound_defect(self.document(question, variant)))
-        self.assertFalse(has_bound_defect(self.document(question.replace("He has", "After each purchase he has"), body)))
-
-
-class TinyGSMCountSavingsTests(unittest.TestCase):
-    def test_savings_requires_positive_same_quantity_comparison(self):
-        q = ("A package of 8 candles costs $29.50, while a single candle costs $4.25. "
-             "If you buy the package of 8 candles, how much money do you save compared to buying 8 individual candles?")
-        wrong = ["return 29.50 - 8 * 4.25"]
-        self.assertTrue(has_count_savings_defect(TinyGSMBoundsTests.document(q, wrong)))
-        for question, statements in (
-            (q, ["return 8 * 4.25 - 29.50"]),
-            (q, ["return -0.001"]),
-            (q.replace("$29.50", "$34"), wrong),
-            (q.replace("$29.50", "$35"), wrong),
-            (q.replace("$29.50", "$4.25", 1).replace("single candle costs $4.25", "single candle costs $29.50"),
-             ["return 8 * 29.50 - 4.25"]),
-            (q.replace("buying 8 individual", "buying 9 individual"), wrong),
-            (q.replace("how much money do you save", "what is the signed price difference"), wrong),
-            (q, ["if True:", "    return -4.50", "return 0"]),
-        ):
-            with self.subTest(question=question, statements=statements):
-                self.assertFalse(has_count_savings_defect(TinyGSMBoundsTests.document(question, statements)))
-
-    def test_literal_headcount_does_not_infer_marginals(self):
-        q = ("A researcher surveyed 80 participants about their favorite sports and hobbies. "
-             "25% of the participants chose basketball and cooking as their two answers, "
-             "while 10% said they prefer baseball and painting. How many participants prefer basketball over baseball?")
-        wrong = ["total = 80", "return 0.25 * total - 0.10 * total * 0.25 - 0.5"]
-        self.assertTrue(has_count_savings_defect(TinyGSMBoundsTests.document(q, wrong)))
-        for question, statements in (
-            (q, ["return 20"]),  # No unique integer value can be derived from these joint cells.
-            (q, ["return 12"]),
-            (q, ["return 12.999"]),
-            (q.replace("25%", "25"), wrong),
-            (q.replace("basketball and cooking as their two answers", "basketball"), wrong),
-            (q.replace("How many participants", "What percent of participants"), wrong),
-            (q.replace("How many participants", "What is the weighted estimated number of participants who"), wrong),
-            (q.replace("How many participants", "What is the expected number of participants who"), wrong),
-            (q, ["if True:", "    return 17.5", "return 0"]),
-        ):
-            with self.subTest(question=question, statements=statements):
-                self.assertFalse(has_count_savings_defect(TinyGSMBoundsTests.document(question, statements)))
-
-
-class TinyGSMV20Tests(unittest.TestCase):
-    def test_delivery_rejects_only_invalid_official_extraction(self):
-        broken = TinyGSMBoundsTests.document("How many?", ['"""Example:', "```", '"""', "return 2"])
-        valid = TinyGSMBoundsTests.document("How many?", ["return 2  # Example fence: ```"])
-        broken_response = broken["messages"][1]["content"]
-        valid_response = valid["messages"][1]["content"]
-        with self.assertRaises(SyntaxError):
-            ast.parse(extract_program(broken_response))
-        self.assertTrue(has_nested_fence_delivery_defect(broken_response))
-        ast.parse(extract_program(valid_response))
-        self.assertFalse(has_nested_fence_delivery_defect(valid_response))
-
-    def test_train_arithmetic_requires_closed_contract_and_wrong_result(self):
-        packs = (
-            "Maya is buying drinks for her party. She and her friends will each drink 3 cans of soda. "
-            "There are 5 of them in total. It costs $3.50 to buy a pack of 4 cans. "
-            "How much will it cost to buy all the soda?"
-        )
-        coffee = (
-            "Lena has been drinking coffee lately. In the past week, she only drank 4 ounces of coffee on "
-            "3 of the days and on the remaining days she only drank 50% of the recommended 8 ounces. "
-            "How many ounces of coffee did she drink this week?"
-        )
-        rectangle = (
-            "A rectangle has a perimeter of 42 cm. If the length of the rectangle is 3 "
-            "cm longer than twice its width, calculate the area of the rectangle."
-        )
-        sales = (
-            "A company made a total of 30 sales in the last 3 months. In the first month, they made "
-            "1/3 of the sales. In the second month, they made 1/4 of the sales. "
-            "In the third month, they made the remaining sales. How many sales did the company make in the third month?"
-        )
-        for label, question, wrong, supported, correct, alternate in (
-            ("packs", packs, "10.50", packs, "14",
-             packs.replace("all the soda", "exactly 3 packs")),
-            ("coffee", coffee, "20", coffee, "28",
-             coffee.replace("recommended 8 ounces", "recommended 8 cups")),
-            ("rectangle", rectangle, "702", rectangle, "90",
-             rectangle.replace("3 cm longer", "3 meters longer")),
-            # A quarter of 30 sales is fractional. Use 36 for the integral control.
-            ("sales", sales, "12.5", sales.replace("30 sales", "36 sales"), "15",
-             sales.replace("How many sales", "What is the expected number of sales")),
-        ):
-            for variant, prompt, answer, reject in (
-                ("wrong", question, wrong, True),
-                ("correct", supported, correct, False),
-                ("alternate", alternate, wrong, False),
-            ):
-                with self.subTest(contract=label, variant=variant):
-                    document = TinyGSMBoundsTests.document(prompt, [f"return {answer}"])
-                    self.assertIs(has_train_arithmetic_defect(document), reject)
-
-
-class GSM8KSelectionTests(unittest.TestCase):
-    @staticmethod
-    def formatted(answer):
-        task = GSM8K.__new__(GSM8K)
-        task.ds = [{
-            "question": "There are 4 rows of 8 seats and 3 reservations. How many seats remain?",
-            "answer": answer,
-        }]
-        return task.get_example(0)
-
-    def test_v2_worked_drops_only_if_both_groupings_fail(self):
-        trace = (
-            "\nThere are 4 rows of 8 seats, so <<4*8=32>>32 seats."
-            "\nAfter 3 reservations, <<32-3=29>>29 seats remain.\n#### 29"
-        )
-        for stated, retain in ((200, False), (50, True), (1250, True)):
-            with self.subTest(stated=stated):
-                document = self.formatted(f"500/ 2/5 = {stated} seats are already taken." + trace)
-                self.assertTrue(keep_worked_arithmetic(document, document))
-                self.assertIs(keep_worked_arithmetic_v2(document, document), retain)
-                self.assertFalse(keep_broad_arithmetic_v2(document, document))
-
-    def test_v2_broad_ignores_calculator_fragments_and_other_units(self):
-        assertion = "500/ 2/5 = 200 seats are already taken."
-        for text, retain in (
-            (assertion, False),
-            ("Earlier output: <<20+1=21>>" + assertion, True),
-            ("Earlier output: <<20+1=21>>\n" + assertion, False),
-            (assertion + "<<20+1=21>>", True),
-            ("500/ 2/5 = 200 centimeters long.", True),
-        ):
-            with self.subTest(text=text):
-                document = self.formatted(text + "\n#### 21")
-                self.assertIs(keep_broad_arithmetic_v2(document, document), retain)
-
-
-class MBPPSelectionTests(unittest.TestCase):
-    def test_visible_literals_must_agree_with_requested_counts(self):
-        jumps = ("Write a function to check for the number of jumps required of given length "
-                 "to reach a point of form (d, 0) from origin in a 2d plane.")
-        distinct = "Write a function to count the number of unique lists within a list."
-        cases = (
-            (jumps, "assert jumps(3, 4, 11) == 3.5", True),
-            (jumps, "assert jumps(3, 4, 11) == 3", False),
-            (jumps, "assert jumps(3, 4, 11) == 3.0", False),
-            (jumps.replace("check for", "estimate"), "assert jumps(3, 4, 11) == 3.5", False),
-            (distinct, "assert count([[1], [1], [2]]) == {(1,): 2, (2,): 1}", True),
-            (distinct, "assert count([[1], [1], [2]]) == 2", False),
-            (distinct[:-1] + " and return a frequency map.",
-             "assert count([[1], [1], [2]]) == {(1,): 2, (2,): 1}", False),
-            (distinct, "assert count([[1], [2]]) == len({(1,): 1, (2,): 1})", False),
-        )
-        for prose, assertion, defect in cases:
-            with self.subTest(prose=prose, assertion=assertion):
-                self.assertIs(has_visible_count_contract_defect(f"{prose}\nYour code should pass this test:\n{assertion}"),
-                              defect)
-
-    def test_visible_literals_must_agree_with_explicit_shapes_and_order(self):
-        nested = "Write a function to concatenate the given two tuples to a nested tuple."
-        matrix = ("Write a function to flatten the given tuple matrix into the tuple list "
-                  "with each tuple representing each column.")
-        trend = "Write a python function to check whether a sequence of numbers has a decreasing trend or not."
-        cases = (
-            (nested, "assert f((3, 4), (5, 6)) == (3, 4, 5, 6)", True),
-            (nested, "assert f((3, 4), (5, 6)) == ((3, 4), (5, 6))", False),
-            (nested.replace("nested tuple", "tuple"), "assert f((3, 4), (5, 6)) == (3, 4, 5, 6)", False),
-            (matrix, "assert f([[(1, 2), (3, 4)]]) == '[(1, 3), (2, 4)]'", True),
-            (matrix, "assert f([[(1, 2), (3, 4)]]) == [(1, 3), (2, 4)]", False),
-            (matrix[:-1] + " and return its string representation.",
-             "assert f([[(1, 2), (3, 4)]]) == '[(1, 3), (2, 4)]'", False),
-            (trend, "assert f([-4, -3, -2, -1]) == True", True),
-            (trend, "assert f([3, 2, 1]) == False", True),
-            (trend, "assert f([3, 2, 1]) == True", False),
-            (trend, "assert f([3, 3, 2]) == False", False),
-            (trend, "assert f([3]) == True", False),
-            (trend, "assert f(seq) == True", False),
-        )
-        for prose, assertion, defect in cases:
-            with self.subTest(prose=prose, assertion=assertion):
-                prompt = f"{prose}\nYour code should pass this test:\n{assertion}"
-                self.assertIs(has_visible_structure_contract_defect(prompt), defect)
 
 
 class PretrainSelectionTests(unittest.TestCase):
@@ -389,8 +36,6 @@ class PretrainSelectionTests(unittest.TestCase):
             with self.subTest(marker=marker):
                 document = conflict.replace(marker, block + marker)
                 self.assertFalse(keep_codeparrot_source_v2(document, {}))
-                self.assertFalse(keep_codeparrot_broad_v4(document, {}))
-                self.assertFalse(keep_codeparrot_examples_v4(document, {}))
 
     def test_codeparrot_conflict_gate_keeps_conservative_marker_scope(self):
         conflict = "<<<<<<< HEAD\nvalue = 1\n=======\nvalue = 2\n>>>>>>> topic\n"
@@ -417,64 +62,6 @@ class PretrainSelectionTests(unittest.TestCase):
         html = "<!DOCTYPE html>\n<html><body><p>Example</p></body></html>\n"
         self.assertFalse(keep_codeparrot_source_v2(html, {}))
         self.assertTrue(keep_codeparrot_source_v2(f"PAGE = {html!r}\n", {}))
-
-    def test_codeparrot_v4_holds_attributed_legacy_problem_without_solver(self):
-        document = (
-            '"""Problem 23 from Project Euler\n'
-            'In this exercise a list gives all the positive integers below a fixed limit.\n'
-            'Find the sum of all integers in the list below 300.\n"""\n'
-            'print "legacy syntax"\n'
-        )
-        self.assertTrue(keep_codeparrot_source_v2(document, {}))
-        self.assertFalse(keep_codeparrot_broad_v4(document, {}))
-        self.assertFalse(keep_codeparrot_examples_v4(document, {}))
-
-    def test_codeparrot_v4_keeps_title_and_number_without_problem_text(self):
-        document = '"""Project Euler problem 3 notes."""\nnumber = 600851475143\n'
-        self.assertTrue(keep_codeparrot_broad_v4(document, {}))
-        self.assertFalse(keep_codeparrot_examples_v4(document, {}))
-
-    def test_codeparrot_rejects_euler_attribution_in_comments_and_prose(self):
-        for header in (
-            "# problem 41_variant\n# Project Euler\n",
-            ('"""This script solves the Project Euler problem "Counting sums".\n'
-            'The problem is: How many sums can be constructed\nfrom 100 different values?"""\n'),
-            ('"""Project Euler solution\n\nProblem 41: Counting sums\n'
-            'A sequence of integers is given below.\n"""\n'),
-            ("# https://projecteuler.net/problem=41\n"
-            "# A sequence of integers is given.\n"
-            "# How many terms appear in the first 1000 positions?\n"),
-        ):
-            with self.subTest(header=header):
-                self.assertFalse(keep_codeparrot_broad_v4(header + "def f(x):\n    return sum(x)\n", {}))
-        notes = "# Project Euler links\n# https://projecteuler.net/problem=41\n"
-        self.assertTrue(keep_codeparrot_broad_v4(notes + "def f(x):\n    return sum(x)\n", {}))
-
-    def test_codeparrot_v4_recognizes_nonoverlapping_and_wrapped_euler_requests(self):
-        for statement in (
-            ("Project Euler problem 1\nOverview: What follows is the original problem. "
-            "Find the sum of all the multiples of 3 or 5 below 1000."),
-            ("The integers 1 to 10 can all divide the example number without remainder.\n\n"
-            "What is the smallest positive integer divisible by all the numbers from 1 to 20?\n\n"
-            "https://projecteuler.net/problem=5"),
-            ("Project Euler Problem 56: https://projecteuler.net/problem=56\n\n"
-            "Considering powers with natural bases and exponents below 100,\n"
-            "what is the maximum digital sum?"),
-        ):
-            with self.subTest(statement=statement):
-                document = f'"""{statement}"""\n\ndef f(x):\n    return x + 1\n'
-                self.assertFalse(keep_codeparrot_broad_v4(document, {}))
-
-    def test_codeparrot_v4_keeps_related_reading_and_setup_comments(self):
-        for prefix in ("Related reading: ", ""):
-            with self.subTest(prefix=prefix):
-                document = (
-                    f"# {prefix}https://projecteuler.net/problem=10\n"
-                    "# To run these generic utilities:\n"
-                    "# Find the Python 3 interpreter in your current virtual environment.\n"
-                    "def triangle(n):\n    return n * (n + 1) // 2\n"
-                )
-                self.assertTrue(keep_codeparrot_broad_v4(document, {}))
 
     def test_finemath_rejects_dated_contest_problem_headings(self):
         for date in ("2021 Fall ", "2021\u00a0"):
@@ -661,38 +248,17 @@ class RawRepeatReportTests(unittest.TestCase):
         self.assertEqual(report["exact_repeats"]["status"], "partial")
 
 
-class BuiltLockTests(unittest.TestCase):
-    def test_built_byte_map_drift_stops_before_released_suite_scan(self):
+class BuiltAuditSmokeTests(unittest.TestCase):
+    def test_built_audit_reports_missing_manifest_cleanly(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
-            tokenizer = root / "tokenizer"
-            tokenizer.mkdir()
-            (tokenizer / "tokenizer.pkl").write_bytes(b"opaque tokenizer")
             config = root / "config.json"
-            config.write_text('{"sft":{"tiny":{"registry":"tinygsm"}}}')
-            lock = root / "lock.json"
-            legacy = {"tokenizer_sha256": sha256(b"opaque tokenizer").hexdigest(),
-                      "sources": {"sft": {"tiny": "0" * 64}}}
-            byte_pin = sha256(b"opaque byte map").hexdigest()
-            self.assertEqual(built._release_pins(legacy, [("sft", "tiny")]), (
-                legacy["tokenizer_sha256"], None, {("sft", "tiny"): "0" * 64},
-            ))
-            args = Namespace(base_dir=root, config=config, release_lock=lock, sources=None,
-                             seed=1337, sample_size=0, max_seq_len=1024)
-            with patch.object(built, "load_suite") as suite:
-                for digest, content in [(byte_pin, None), (byte_pin, b"altered byte map"), (None, None)]:
-                    with self.subTest(digest=digest, content=content):
-                        path = tokenizer / "token_bytes.pt"
-                        path.unlink(missing_ok=True)
-                        if content is not None:
-                            path.write_bytes(content)
-                        lock.write_text(json.dumps({**legacy, "token_bytes_sha256": digest}))
-                        report = built.audit(args)
-                        self.assertEqual(report["status"], "failed")
-                        self.assertEqual(report["release_lock"]["token_bytes_status"],
-                                         "failed" if digest else "not_observed")
-                        self.assertIn("token bytes" if content else "token_bytes", report["errors"][0])
-                suite.assert_not_called()
+            config.write_text('{"sft":{"tiny":{"registry":"tinygsm"}}}', encoding="utf-8")
+            args = Namespace(base_dir=root, scratch_dir=root, config=config, sources=None, seed=1337, sample_size=0, max_seq_len=1024)
+            with patch.object(built, "load_suite", return_value=[]):
+                report = built.audit(args)
+            self.assertEqual(report["status"], "failed")
+            self.assertTrue(report["errors"])
 
 
 if __name__ == "__main__":

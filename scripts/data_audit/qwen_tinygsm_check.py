@@ -29,22 +29,31 @@ from __future__ import annotations
 import ast
 import copy
 import json
-import math
 import random
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass
 from fractions import Fraction
-from hashlib import sha256
 from typing import Any
 
+from scripts.data_audit._qwen_common import (
+    build_usage_summary,
+    clopper_pearson_lower,  # noqa: F401
+    clopper_pearson_upper,  # noqa: F401
+    json_canonical,
+    rate_block,
+    resolve_active_params,
+    sha256_text,
+    write_worker_queue,
+)
 from scripts.data_audit._tinygsm_static import (
     PY_CLOSE,
     PY_OPEN,
+    _close,
+    _number,
+    _unbound_pi_comparison,
     extract_dual_static_return,
 )
-from scripts.data_audit.qwen_sft_preflight import _unbound_pi_comparison
-from scripts.data_audit.qwen_sft_selection import _close, _number
 from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
 from scripts.data_audit.reviewed_sft_tiny_age import prompt_proof as age_prompt_proof
 from scripts.data_audit.reviewed_sft_tiny_fusion import (
@@ -393,21 +402,13 @@ DEFAULT_THRESHOLDS: dict[str, float] = {
 }
 
 
-def _json_canonical(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
-
-
-def _sha256_text(text: str) -> str:
-    return sha256(text.encode("utf-8")).hexdigest()
-
-
 def make_blind_question_prompt(question: str) -> str:
     """Build a strictly code-blind Qwen prompt containing only the raw question."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("question must be a non-empty string")
     if "def solution(" in question or "```python" in question:
         raise ValueError("blind question prompt must never contain Python solution code")
-    return BLIND_RUBRIC + _json_canonical({"question": question.strip()})
+    return BLIND_RUBRIC + json_canonical({"question": question.strip()})
 
 
 def parse_qwen_answer(reply: dict[str, Any] | None) -> tuple[str, Fraction | None]:
@@ -482,18 +483,6 @@ def detect_specific_unit(text: str | None) -> tuple[str, str] | None:
     return None
 
 
-def detect_unit_dimensions(text: str | None) -> set[str]:
-    """Return the set of convertible measurement dimensions explicitly present in `text`."""
-    if not isinstance(text, str) or not text.strip():
-        return set()
-    if _COMPOUND_RATE_RE.search(text):
-        return set()
-    dims = {dim for _, dim, rx in SPECIFIC_UNIT_PATTERNS if rx.search(text) is not None}
-    if "area" in dims and "length" in dims:
-        dims.discard("length")
-    return dims
-
-
 _WINDOW_QUANTIFIER_RE = re.compile(
     r"(?i)\b(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|a|an|the"
     r"|her|his|their|my|our|each|every|first|second|third|next|last|that|this|half|quarter)\b"
@@ -553,12 +542,6 @@ def detect_question_ask_unit(question: str | None) -> tuple[str, str] | None:
     return None
 
 
-def detect_question_ask_dimension(question: str | None) -> str | None:
-    """Return the single requested measurement dimension in the interrogative ask clause, or None."""
-    au = detect_question_ask_unit(question)
-    return au[1] if au is not None else None
-
-
 def has_convertible_unit(unit: str | None, question: str | None = None) -> bool:
     """Return True iff `unit` (or, ONLY when unit is None, the question's ask clause) has an atomic convertible unit."""
     if isinstance(unit, str) and unit.strip():
@@ -607,62 +590,6 @@ def classify_qwen_vs_code(
     if not _close(r_qwen, r_code, multiplier=2):
         return "contradicted"
     return "borderline"
-
-
-# ---------------------------------------------------------------------------
-# Exact Clopper-Pearson one-sided binomial confidence bounds (pure stdlib)
-# ---------------------------------------------------------------------------
-
-def _binom_cdf_le(k: int, n: int, p: float) -> float:
-    """Exact P(Bin(n, p) <= k) using log-space summation."""
-    if k < 0:
-        return 0.0
-    if k >= n:
-        return 1.0
-    if p <= 0.0:
-        return 1.0
-    if p >= 1.0:
-        return 0.0
-    log_p = math.log(p)
-    log_q = math.log1p(-p)
-    log_n_fact = math.lgamma(n + 1)
-    logs = [
-        log_n_fact - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * log_p + (n - i) * log_q
-        for i in range(k + 1)
-    ]
-    m = max(logs)
-    return min(1.0, math.exp(m) * sum(math.exp(x - m) for x in logs))
-
-
-def clopper_pearson_lower(k: int, n: int, alpha: float = 0.05) -> float:
-    """Exact one-sided (1 - alpha) lower confidence bound for k/n."""
-    if n <= 0 or k <= 0:
-        return 0.0
-    lo, hi = 0.0, 1.0
-    for _ in range(60):
-        mid = 0.5 * (lo + hi)
-        # Need P(Bin(n, p) >= k) = 1 - P(Bin(n, p) <= k - 1) <= alpha
-        tail_ge = 1.0 - _binom_cdf_le(k - 1, n, mid)
-        if tail_ge < alpha:
-            lo = mid
-        else:
-            hi = mid
-    return lo
-
-
-def clopper_pearson_upper(k: int, n: int, alpha: float = 0.05) -> float:
-    """Exact one-sided (1 - alpha) upper confidence bound for k/n."""
-    if n <= 0 or k >= n:
-        return 1.0
-    lo, hi = 0.0, 1.0
-    for _ in range(60):
-        mid = 0.5 * (lo + hi)
-        # Need P(Bin(n, p) <= k) <= alpha
-        if _binom_cdf_le(k, n, mid) > alpha:
-            lo = mid
-        else:
-            hi = mid
-    return hi
 
 
 # ---------------------------------------------------------------------------
@@ -822,6 +749,8 @@ def _mutate_dropped_step(question: str, source: str, orig_return: Fraction) -> t
 
 @dataclass(frozen=True)
 class CheckCase:
+    """Single calibration case in the blind TinyGSM pre-selection check suite."""
+
     case_id: str
     channel: str
     subtype: str
@@ -1278,7 +1207,7 @@ def build_tinygsm_check_benchmark(
         "natural_semantic_reasons_covered": dict(Counter(r for _, _, _, r in nat_wrong_sem)),
         "cases": [asdict(c) for c in cases],
     }
-    payload["benchmark_sha256"] = _sha256_text(_json_canonical(payload["cases"]))
+    payload["benchmark_sha256"] = sha256_text(json_canonical(payload["cases"]))
     return payload
 
 
@@ -1324,13 +1253,7 @@ def evaluate_tinygsm_check(
     diagnostics: dict[str, Any] = {}
 
     def _rate_block(hits: int, total: int, *, bound_kind: str) -> dict[str, Any]:
-        rate = hits / total if total else 0.0
-        bound = (
-            clopper_pearson_lower(hits, total, alpha)
-            if bound_kind == "lower"
-            else clopper_pearson_upper(hits, total, alpha)
-        )
-        return {"hits": hits, "total": total, "rate": round(rate, 4), f"cp95_{bound_kind}": round(bound, 4)}
+        return rate_block(hits, total, bound_kind=bound_kind, alpha=alpha)
 
     # Mode 1: Planted defects (overall + per mutation class, gated on point rate AND cp95_lower!)
     planted = by_channel.get("planted_defect", [])
@@ -1576,35 +1499,16 @@ def write_tinygsm_worker_queue(
     enable_thinking: bool = True,
 ) -> dict[str, Any]:
     """Write a pinned qwen_selection_worker.py JSONL queue for blind TinyGSM scoring."""
-    from pathlib import Path
-
-    path = Path(out_path)
-    lines: list[bytes] = []
-    seen: set[str] = set()
-    for case_id, question in items:
-        if case_id in seen:
-            raise ValueError(f"duplicate TinyGSM queue case_id: {case_id}")
-        seen.add(case_id)
-        row = {
-            "id": case_id,
-            "prompt": make_blind_question_prompt(question),
-            "type": "tinygsm",
-            "mode": PROMPT_MODE,
-            "max_prompt_tokens": int(max_prompt_tokens),
-            "max_completion_tokens": int(max_completion_tokens),
-            "enable_thinking": bool(enable_thinking),
-        }
-        lines.append((_json_canonical(row) + "\n").encode("utf-8"))
-    payload = b"".join(lines)
-    path.write_bytes(payload)
-    return {
-        "path": str(path),
-        "queue_sha256": sha256(payload).hexdigest(),
-        "case_count": len(lines),
-        "enable_thinking": bool(enable_thinking),
-        "max_prompt_tokens_total": len(lines) * int(max_prompt_tokens),
-        "max_completion_tokens_total": len(lines) * int(max_completion_tokens),
-    }
+    return write_worker_queue(
+        ((case_id, make_blind_question_prompt(question)) for case_id, question in items),
+        out_path,
+        case_type="tinygsm",
+        mode=PROMPT_MODE,
+        label="TinyGSM",
+        max_prompt_tokens=max_prompt_tokens,
+        max_completion_tokens=max_completion_tokens,
+        enable_thinking=enable_thinking,
+    )
 
 
 def load_tinygsm_replies_from_receipt(
@@ -1616,23 +1520,10 @@ def load_tinygsm_replies_from_receipt(
     """Parse a qwen_selection_worker.py receipt JSONL into blind TinyGSM replies + metered C_data."""
     from pathlib import Path
 
-    from scripts.data_audit.reviewed_sft_clean import (
-        REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B,
-        load_active_params_from_snapshot_config,
+    resolved_params, params_source, config_sha256 = resolve_active_params(
+        active_params=active_params,
+        snapshot_config_path=snapshot_config_path,
     )
-
-    params_source = "reference_estimate"
-    config_sha256 = None
-    if snapshot_config_path is not None:
-        info = load_active_params_from_snapshot_config(snapshot_config_path)
-        resolved_params = info["active_params"]
-        params_source = info["source"]
-        config_sha256 = info["config_sha256"]
-    elif active_params is not None:
-        resolved_params = int(active_params)
-        params_source = "explicit_caller"
-    else:
-        resolved_params = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
 
     replies: dict[str, dict[str, Any]] = {}
     prompt_tokens = 0
@@ -1664,17 +1555,14 @@ def load_tinygsm_replies_from_receipt(
         else:
             replies[cid] = {"status": "abstain"}
             unusable_count += 1
-    total_tokens = prompt_tokens + completion_tokens
-    usage_summary = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-        "active_params": resolved_params,
-        "active_params_source": params_source,
-        "snapshot_config_sha256": config_sha256,
-        "c_data_flops": 2 * resolved_params * total_tokens,
-        "scored": scored_count,
-        "abstained": abstained_count,
-        "unusable": unusable_count,
-    }
+    usage_summary = build_usage_summary(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        active_params=resolved_params,
+        active_params_source=params_source,
+        snapshot_config_sha256=config_sha256,
+        scored=scored_count,
+        abstained=abstained_count,
+        unusable=unusable_count,
+    )
     return replies, usage_summary

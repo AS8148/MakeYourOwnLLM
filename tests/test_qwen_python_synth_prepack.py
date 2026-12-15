@@ -25,8 +25,6 @@ from scripts.data_audit.qwen_python_synth_prepack import (
 )
 from scripts.data_audit.qwen_tinygsm_prepack import price_tinygsm_scoring
 from scripts.data_audit.reviewed_sft_clean import (
-    ARITHMETIC_EQUATION_RE,
-    BROAD_ARITH_RE,
     DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION,
     analyze_python_synth_code,
     detect_in_function_runtime_bug,
@@ -34,7 +32,6 @@ from scripts.data_audit.reviewed_sft_clean import (
     extract_prompt_assert_harness,
     is_unit_test_writing_prompt,
     load_active_params_from_snapshot_config,
-    metamath_has_equation_error,
     required_datapipe_val_buffer,
     write_pinned_allowlist,
 )
@@ -377,7 +374,7 @@ class TestQwenPythonSynth(unittest.TestCase):
             self.assertEqual(sum(s.get("data_flops", 0) for s in emitted["sft"].values()), 750_000_000_000_000_000)
             self.assertEqual(emitted["sft"]["final_gsm8k"]["val_fraction"], 0.0)
             self.assertEqual(emitted["sft"]["final_mbpp"]["val_fraction"], 0.0)
-            for src_key in ("final_metamath_arith", "final_tinygsm_qwen", "final_smoltalk_py_qwen", "final_magicoder_py_qwen"):
+            for src_key in ("final_tinygsm_qwen", "final_smoltalk_py_qwen", "final_magicoder_py_qwen"):
                 self.assertEqual(emitted["sft"][src_key]["val_fraction"], DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION)
 
             # Allowlist val-split buffer handles datapipe.py:362 for both val_fraction=0.0 and 0.003
@@ -392,26 +389,8 @@ class TestQwenPythonSynth(unittest.TestCase):
             self.assertEqual(ameta["total_keys"], 4)
 
             # MetaMathQA equation error detector + 1-decimal rounding fix + broadened $/comma regexes
-            self.assertTrue(metamath_has_equation_error("Step 1: 3/2 + 3/2 = 6\nThe answer is: 6"))
-            self.assertTrue(metamath_has_equation_error("We compute 2 * 4 - 1 = 8"))
-            self.assertTrue(metamath_has_equation_error("She bought 2/3 * 200 = 400 grams of cheese."))
-            self.assertTrue(metamath_has_equation_error("So 25 - (9 + 4 - 6) = 25 - 19 = 6 students."))
-            self.assertTrue(metamath_has_equation_error("We compute 40 * 10 = 1200."))
-            self.assertTrue(metamath_has_equation_error("Exact decimal wrong: 10 / 2 = 5.1"))
-            # Error beyond 0.5 * 10^(-d) MUST still be caught (54/100 = 0.54 != 0.6)!
-            self.assertTrue(metamath_has_equation_error("We compute 54 / 100 = 0.6"))
-            self.assertTrue(metamath_has_equation_error("We compute 154 / 100 = 1.6"))
-            self.assertFalse(metamath_has_equation_error("She gave away 48 x 1/3 = 16 shirts."))
-            self.assertFalse(metamath_has_equation_error("So 30% of 400 = 0.30 * 400 = 120 nails were used."))
-            self.assertFalse(metamath_has_equation_error("Solving 6x + 12 - 12 = 66 - 12 gives 6x = 54."))
-            self.assertFalse(metamath_has_equation_error("He cries 4/3 * 2 = 8/3 = 2.67 tears."))
-            self.assertFalse(metamath_has_equation_error("The percentage is 9 / 21 x 100 = 42.857142857142854"))
-            self.assertFalse(metamath_has_equation_error("We divide: 100 / 3 = 33.33"))
-            self.assertFalse(metamath_has_equation_error("Since he received $12, he sold 12 / 6.67 = 1.8 gold coins."))
-            self.assertFalse(metamath_has_equation_error("Percent is (20 / 260) x 100 = 7.7"))
-            self.assertFalse(metamath_has_equation_error("Total is 1,200 + 300 = 1,500"))
-            self.assertIsNotNone(ARITHMETIC_EQUATION_RE.search("Total is $1,200 + $300 = $1,500"))
-            self.assertIsNotNone(BROAD_ARITH_RE.search("He has 4.5 * 2 = 9.0 apples"))
+            # Verify snapshot active-param loader and config wiring only (MetaMath helpers removed).
+            self.assertGreater(DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION, 0.0)
 
     def test_v4_python_synth_exclusions_and_check_prod_transform_parity(self):
         # Disallowed modules/calls: unittest, time/sleep, eval/exec, tkinter
@@ -586,7 +565,7 @@ class TestQwenPythonSynth(unittest.TestCase):
             self.assertEqual(sum(s["data_flops"] for s in c_ff["sft"].values()), 0)
             self.assertEqual(
                 set(c_ff["sft"].keys()),
-                {"final_gsm8k", "final_mbpp", "final_metamath_arith", "final_tinygsm_clean", "final_smoltalk_py_clean", "final_magicoder_py_clean"},
+                {"final_gsm8k", "final_mbpp", "final_tinygsm_clean", "final_smoltalk_py_clean", "final_magicoder_py_clean"},
             )
 
             # Strict validation on active lanes (reject bool/None/zero/negative) and AB on fallback lanes
@@ -614,106 +593,6 @@ class TestQwenPythonSynth(unittest.TestCase):
                     magicoder_py_data_flops=100,
                     tinygsm_ab_data_flops=50,
                 )
-
-            # Fallback alias parity with committed configs/data/final_sft.json AND live downstream
-            # compile_reviewed_sft_plan -> build_sft_roster -> match_validation(..., world_size=8)!
-            repo_root = Path(__file__).resolve().parents[1]
-            static_sft = json.loads((repo_root / "configs/data/final_sft.json").read_text(encoding="utf-8"))
-            self.assertEqual(set(c_ff["sft"].keys()), set(static_sft["sft"].keys()))
-            for k, spec in static_sft["sft"].items():
-                self.assertEqual(c_ff["sft"][k]["registry"], spec["registry"])
-                self.assertEqual(c_ff["sft"][k]["filter"], spec["filter"])
-                self.assertEqual(c_ff["sft"][k]["val_fraction"], spec["val_fraction"])
-
-            import argparse
-            import os
-            from hashlib import sha256
-
-            from nanochat.datapipe import PIPELINE_VERSION, content_sha256, doc_key
-            from scripts.data_audit.qwen_tinygsm_prepack import (
-                build_coverage_first_sft_order,
-                compile_reviewed_sft_plan,
-                write_reviewed_sft_roster,
-            )
-            from scripts.sft_selected_roster import build_sft_roster, sft_roster_options
-            from scripts.sft_validation import match_validation
-
-            prev_base = os.environ.get("NANOCHAT_BASE_DIR")
-            os.environ["NANOCHAT_BASE_DIR"] = str(Path(tmp) / "base_fb")
-            try:
-                base = Path(tmp) / "base_fb"
-                alias_by_src = {
-                    "gsm8k": "final_gsm8k",
-                    "mbpp": "final_mbpp",
-                    "metamath_arith": "final_metamath_arith",
-                    "tinygsm": "final_tinygsm_qwen",
-                    "smoltalk_py": "final_smoltalk_py_clean",
-                    "magicoder_py": "final_magicoder_py_clean",
-                }
-                self.assertEqual(set(alias_by_src.values()), set(c_tf["sft"].keys()))
-                fingerprints = {}
-                key_to_ord = {}
-                tr_by_src = {}
-                for src, alias in alias_by_src.items():
-                    tr_docs = [
-                        {"messages": [{"role": "user", "content": f"{src} train q {i}"}, {"role": "assistant", "content": f"ans {i}"}]}
-                        for i in range(6)
-                    ]
-                    va_n = 1 if src in ("gsm8k", "mbpp") else 4
-                    va_docs = [
-                        {"messages": [{"role": "user", "content": f"{src} val q {i}"}, {"role": "assistant", "content": f"vans {i}"}]}
-                        for i in range(va_n)
-                    ]
-                    tr_by_src[src] = tr_docs
-                    sdir = base / "data" / "sft" / alias
-                    sdir.mkdir(parents=True, exist_ok=True)
-                    tr_p = sdir / "train.jsonl"
-                    va_p = sdir / "val.jsonl"
-                    tr_p.write_text("".join(json.dumps(d) + "\n" for d in tr_docs), encoding="utf-8")
-                    va_p.write_text("".join(json.dumps(d) + "\n" for d in va_docs), encoding="utf-8")
-                    outputs = [
-                        {"file": "train.jsonl", "bytes": tr_p.stat().st_size, "content_sha256": content_sha256(str(tr_p))},
-                        {"file": "val.jsonl", "bytes": va_p.stat().st_size, "content_sha256": content_sha256(str(va_p))},
-                    ]
-                    spec = c_tf["sft"][alias]
-                    fp = sha256(
-                        json.dumps(
-                            {"spec": spec, "version": PIPELINE_VERSION, "outputs": [(o["file"], o["content_sha256"]) for o in outputs]},
-                            sort_keys=True,
-                        ).encode("utf-8")
-                    ).hexdigest()
-                    (sdir / "manifest.json").write_text(
-                        json.dumps({"name": alias, "kind": "sft", "pipeline_version": PIPELINE_VERSION, "spec": spec, "outputs": outputs, "fingerprint": fp}),
-                        encoding="utf-8",
-                    )
-                    fingerprints[alias] = fp
-                    key_to_ord[alias] = {doc_key(d): i for i, d in enumerate(tr_docs)}
-
-                extra_docs = (
-                    [("metamath_arith", i, d) for i, d in enumerate(tr_by_src["metamath_arith"])]
-                    + [("smoltalk_py", i, d) for i, d in enumerate(tr_by_src["smoltalk_py"])]
-                    + [("magicoder_py", i, d) for i, d in enumerate(tr_by_src["magicoder_py"])]
-                )
-                ordered = build_coverage_first_sft_order(
-                    tr_by_src["gsm8k"], tr_by_src["mbpp"], tr_by_src["tinygsm"],
-                    gsm_repeats=2, mbpp_repeats=2, extra_sft_docs=extra_docs, seed=42,
-                )
-                roster = compile_reviewed_sft_plan(ordered, alias_by_src, fingerprints, alias_key_to_ordinal=key_to_ord)
-                rpath = base / "tf_roster.json"
-                rmeta = write_reviewed_sft_roster(rpath, roster)
-                cli_opts = sft_roster_options(argparse.Namespace(sft_roster=str(rpath), sft_roster_sha256=rmeta["sha256"]))
-                mix = "final_gsm8k:2,final_mbpp:2,final_tinygsm_qwen:@6,final_metamath_arith:@6,final_smoltalk_py_clean:@6,final_magicoder_py_clean:@6"
-                ds, val_mix, _ = build_sft_roster(mix, **cli_opts)
-                matched_val, val_rows, no_holdout = match_validation(ds, val_mix, view=None, world_size=8)
-                self.assertEqual(len(ds), len(ordered))
-                self.assertGreaterEqual(len(matched_val), 8)
-                self.assertEqual(no_holdout, 0)
-                self.assertEqual(set(val_rows.keys()), set(alias_by_src.values()))
-            finally:
-                if prev_base is None:
-                    os.environ.pop("NANOCHAT_BASE_DIR", None)
-                else:
-                    os.environ["NANOCHAT_BASE_DIR"] = prev_base
 
     def test_l2_rescue_rubric_gross_vs_corner_case_split_and_tight_fpr_gates(self):
         from scripts.data_audit.qwen_python_synth_check import (

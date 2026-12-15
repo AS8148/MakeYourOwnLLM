@@ -1,7 +1,6 @@
 """Seven reviewed TinyGSM semantic scopes and the explicit parity extension.
 
-Composition follows the fresh controls in cs433-tiny-missed-defects/measure_new.py;
-unsupported prompts or returns are not answer labels.
+Unsupported prompts or returns are not treated as answer labels.
 """
 
 import math

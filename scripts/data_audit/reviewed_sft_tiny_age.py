@@ -4,9 +4,12 @@ from dataclasses import dataclass
 from fractions import Fraction as F
 
 from scripts.data_audit.tinygsm_other_age import age_claim as _old_claim
-from scripts.data_audit.tinygsm_source_proofs import norm as _old_normalize
 
 from .reviewed_sft_tiny_fusion import classify_reference as _classify_return
+
+
+def _old_normalize(q: str) -> str:
+    return " ".join(q.split()).removeprefix("Student: ")
 
 _WORD_NUMBERS = {w: i for i, w in enumerate(
     ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'])}

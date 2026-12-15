@@ -1,3 +1,5 @@
+"""Regression tests for default model architecture flags and checkpoint metadata parity."""
+
 import argparse
 import unittest
 from contextlib import ExitStack

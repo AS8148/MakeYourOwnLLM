@@ -804,45 +804,93 @@ def _pretrain_replay(args, result, requested, sources, tokenizer, tokenizer_reas
     return result
 
 
-RECIPE_LOCK_FIELDS = {"raw_inputs", "pretrain_mixture_sha256", "sft_mixture"}
+def _load_released_suite(errors):
+    try:
+        items = load_suite(SUITE_DIR)
+        families = dict(Counter(item["family"] for item in items))
+        if set(families) != {"math", "code"}:
+            raise ValueError("released validation suite must include math and code")
+        suite_sig = suite_signature([str(SUITE_DIR)])
+        suite_index = build_index(items, NGRAM, NGRAM_SHORT)
+        return suite_sig, suite_index, {
+            "status": "loaded", "path": str(SUITE_DIR), "items_by_family": families,
+            "signatures": suite_sig, "ngram": NGRAM, "ngram_short": NGRAM_SHORT,
+        }
+    except (OSError, AssertionError, ValueError, KeyError) as exc:
+        errors.append(f"released validation suite unavailable: {exc}")
+        return None, None, _not_observed(str(exc))
 
 
-def _release_pins(lock, selected):
-    required = {"tokenizer_sha256", "sources"}
-    legacy_recipe = required | RECIPE_LOCK_FIELDS
-    optional_digests = {"token_bytes_sha256", "codeparrot_election_sha256"}
-    if not isinstance(lock, dict) or (lock.keys() - optional_digests) not in (
-        required, legacy_recipe, legacy_recipe | {"repository_inputs"},
-    ):
-        raise ValueError("expected tokenizer_sha256 and sources, with optional digest and complete recipe pins")
-    tokenizer = lock["tokenizer_sha256"]
-    if not _hash_string(tokenizer):
-        raise ValueError("tokenizer_sha256 must be a lowercase SHA-256 digest")
-    token_bytes = lock.get("token_bytes_sha256")
-    if "token_bytes_sha256" in lock and not _hash_string(token_bytes):
-        raise ValueError("token_bytes_sha256 must be a lowercase SHA-256 digest")
-    if "codeparrot_election_sha256" in lock and not _hash_string(lock["codeparrot_election_sha256"]):
-        raise ValueError("codeparrot_election_sha256 must be a lowercase SHA-256 digest")
-    sources = lock["sources"]
-    if not isinstance(sources, dict) or any(
-        kind not in ("pretrain", "sft", "rl") or not isinstance(pins, dict)
-        or any(not _hash_string(pin) for pin in pins.values())
-        for kind, pins in sources.items()
-    ):
-        raise ValueError("expected source fingerprints by kind and alias")
-    pins = {}
-    for kind, name in selected:
-        if name not in sources.get(kind, {}):
-            raise ValueError(f"missing fingerprint for {kind}/{name}")
-        pins[kind, name] = sources[kind][name]
-    return tokenizer, token_bytes, pins
+def _load_audit_tokenizer(tokenizer_path: Path):
+    reason = f"official tokenizer artifact missing at {tokenizer_path}"
+    if not tokenizer_path.is_file():
+        return None, reason, _not_observed(reason)
+    try:
+        from nanochat.tokenizer import RustBPETokenizer
+
+        candidate = RustBPETokenizer.from_directory(str(tokenizer_path.parent))
+        if candidate.get_vocab_size() != CURRICULUM_VOCAB_SIZE:
+            raise ValueError(f"vocab {candidate.get_vocab_size()} does not match curriculum vocab {CURRICULUM_VOCAB_SIZE}")
+        digest = sha256_file(tokenizer_path)
+        info = {
+            "status": "loaded", "path": str(tokenizer_path), "vocab_size": candidate.get_vocab_size(),
+            "sha256": digest, "provenance": "curriculum-sized cache artifact; training history not embedded",
+        }
+        return candidate, None, info
+    except (ImportError, OSError, ValueError, EOFError, pickle.UnpicklingError) as exc:
+        reason = f"official tokenizer could not be loaded: {exc}"
+        return None, reason, _not_observed(reason)
 
 
-def _read_release_lock(path, selected):
-    return _release_pins(json.loads(path.read_text(encoding="utf-8")), selected)
+def _collect_source_metadata(base_dir: Path, selected: dict, suite_sig, report: dict) -> dict:
+    metadata = {}
+    for (kind, name), spec in selected.items():
+        root = base_dir / "data" / name if kind == "pretrain" else base_dir / "data" / kind / name
+        paths = _files(root, kind)
+        source_errors = []
+        manifest, declared, expected_counts = _manifest(root, kind, name, spec, suite_sig, paths, source_errors)
+        catalog = (
+            _catalog_declaration(kind, name, manifest.get("spec"), manifest.get("inputs"))
+            if manifest is not None
+            else _not_observed("manifest unavailable")
+        )
+        if catalog["status"] == "failed":
+            source_errors.append(f"{kind}/{name}: manifest catalog declaration invalid: {catalog['reason']}")
+        summary = {
+            "manifest_path": str(root / "manifest.json"),
+            "registry": spec.get("registry"),
+            "declared_counts": {key: manifest.get("counts", {}).get(key) for key in COUNT_FIELDS}
+            if manifest and isinstance(manifest.get("counts"), dict) else None,
+            "required_counts_from_declared_survivors": expected_counts,
+            "declared_fingerprint": manifest.get("fingerprint") if manifest else None,
+            "declared_output_files": len(declared),
+            "catalog_input_declaration": catalog,
+            "raw_revision_and_row_membership": _not_observed("built outputs and manifest declarations do not independently verify raw inputs"),
+        }
+        report["sources"].setdefault(kind, {})[name] = summary
+        metadata[kind, name] = (root, paths, manifest, declared, source_errors, summary)
+    return metadata
+
+
+def _summarize_overlap_coverage(sources_by_kind: dict) -> dict:
+    coverage = {}
+    for kind, sources in sources_by_kind.items():
+        indexed = [name for name, source in sources.items() if source["val"]["valid_records"]]
+        compared = [name for name, source in sources.items() if indexed and source["train"]["valid_records"]]
+        incomplete_val = [name for name, source in sources.items() if not source["val"]["coverage_complete"]]
+        incomplete_train = [name for name, source in sources.items() if not source["train"]["coverage_complete"]]
+        coverage[kind] = {
+            "status": ("partial" if incomplete_val or incomplete_train else "observed") if compared else "not_observed",
+            "validation_sources_indexed": indexed,
+            "validation_sources_incomplete": incomplete_val,
+            "training_sources_compared": compared,
+            "training_sources_incomplete": incomplete_train,
+        }
+    return coverage
 
 
 def audit(args: argparse.Namespace) -> dict:
+    """Audit built pretraining and SFT parquet shards against manifests, context limits, and decontamination."""
     errors = []
     report = {
         "errors": errors, "sources": {},
@@ -892,108 +940,9 @@ def audit(args: argparse.Namespace) -> dict:
         report["status"] = "failed"
         return report
 
-    release_path = getattr(args, "release_lock", None)
-    release_pins = None
-    tokenizer_path = args.base_dir / "tokenizer" / "tokenizer.pkl"
-    digest = None
-    if release_path is not None:
-        report["release_lock"] = release = {
-            "path": str(release_path), "status": "failed",
-            "scope": "selected built fingerprints and pinned tokenizer artifacts; verify raw inputs and mixture pins with recipe",
-            "token_bytes_status": "not_observed",
-        }
-        try:
-            expected_digest, expected_token_bytes, release_pins = _read_release_lock(release_path, selected)
-            release["expected_tokenizer_sha256"] = expected_digest
-            digest = sha256_file(tokenizer_path)
-            release["observed_tokenizer_sha256"] = digest
-            if digest != expected_digest:
-                raise ValueError(f"tokenizer SHA-256 mismatch at {tokenizer_path}")
-            if expected_token_bytes is not None:
-                release["token_bytes_status"] = "failed"
-                release["expected_token_bytes_sha256"] = expected_token_bytes
-                token_bytes_path = tokenizer_path.with_name("token_bytes.pt")
-                observed_token_bytes = sha256_file(token_bytes_path)
-                release["observed_token_bytes_sha256"] = observed_token_bytes
-                if observed_token_bytes != expected_token_bytes:
-                    raise ValueError(f"token bytes SHA-256 mismatch at {token_bytes_path}")
-                release["token_bytes_status"] = "passed"
-        except (OSError, ValueError) as exc:
-            errors.append(f"release lock {release_path}: {exc}")
-        if errors:
-            report["status"] = "failed"
-            return report
-        release["status"] = "not_observed"
-
-    suite_sig = suite_index = None
-    try:
-        items = load_suite(SUITE_DIR)
-        families = dict(Counter(item["family"] for item in items))
-        if set(families) != {"math", "code"}:
-            raise ValueError("released validation suite must include math and code")
-        suite_sig = suite_signature([str(SUITE_DIR)])
-        suite_index = build_index(items, NGRAM, NGRAM_SHORT)
-        report["released_suite"] = {"status": "loaded", "path": str(SUITE_DIR), "items_by_family": families,
-                                    "signatures": suite_sig, "ngram": NGRAM, "ngram_short": NGRAM_SHORT}
-    except (OSError, AssertionError, ValueError, KeyError) as exc:
-        errors.append(f"released validation suite unavailable: {exc}")
-        report["released_suite"] = _not_observed(str(exc))
-
-    tokenizer = None
-    tokenizer_reason = f"official tokenizer artifact missing at {tokenizer_path}"
-    if tokenizer_path.is_file():
-        try:
-            from nanochat.tokenizer import RustBPETokenizer
-
-            candidate = RustBPETokenizer.from_directory(str(tokenizer_path.parent))
-            if candidate.get_vocab_size() != CURRICULUM_VOCAB_SIZE:
-                raise ValueError(f"vocab {candidate.get_vocab_size()} does not match curriculum vocab {CURRICULUM_VOCAB_SIZE}")
-            if digest is None:
-                digest = sha256_file(tokenizer_path)
-            tokenizer, tokenizer_reason = candidate, None
-        except (ImportError, OSError, ValueError, EOFError, pickle.UnpicklingError) as exc:
-            tokenizer_reason = f"official tokenizer could not be loaded: {exc}"
-    report["tokenizer"] = (_not_observed(tokenizer_reason) if tokenizer is None else
-                           {"status": "loaded", "path": str(tokenizer_path), "vocab_size": tokenizer.get_vocab_size(),
-                            "sha256": digest, "provenance": "curriculum-sized cache artifact; training history not embedded"})
-
-    metadata = {}
-    for (kind, name), spec in selected.items():
-        root = args.base_dir / "data" / name if kind == "pretrain" else args.base_dir / "data" / kind / name
-        paths = _files(root, kind)
-        source_errors = []
-        manifest, declared, expected_counts = _manifest(root, kind, name, spec, suite_sig, paths, source_errors)
-        catalog = (_catalog_declaration(kind, name, manifest.get("spec"), manifest.get("inputs")) if manifest is not None
-                   else _not_observed("manifest unavailable"))
-        if catalog["status"] == "failed":
-            source_errors.append(f"{kind}/{name}: manifest catalog declaration invalid: {catalog['reason']}")
-        summary = {
-            "manifest_path": str(root / "manifest.json"), "registry": spec.get("registry"),
-            "declared_counts": {key: manifest.get("counts", {}).get(key) for key in COUNT_FIELDS}
-            if manifest and isinstance(manifest.get("counts"), dict) else None,
-            "required_counts_from_declared_survivors": expected_counts,
-            "declared_fingerprint": manifest.get("fingerprint") if manifest else None,
-            "declared_output_files": len(declared),
-            "catalog_input_declaration": catalog,
-            "raw_revision_and_row_membership": _not_observed("built outputs and manifest declarations do not independently verify raw inputs"),
-        }
-        if release_pins is not None:
-            expected = release_pins[kind, name]
-            summary["release_fingerprint"] = expected
-            if summary["declared_fingerprint"] != expected:
-                source_errors.append(f"{kind}/{name}: declared fingerprint does not match release lock: "
-                                     f"expected {expected}, found {summary['declared_fingerprint']}")
-        report["sources"].setdefault(kind, {})[name] = summary
-        metadata[kind, name] = (root, paths, manifest, declared, source_errors, summary)
-
-    if release_pins is not None:
-        if tokenizer is None:
-            errors.append(tokenizer_reason)
-        for entry in metadata.values():
-            errors.extend(entry[4])
-        if errors:
-            report["status"] = release["status"] = "failed"
-            return report
+    suite_sig, suite_index, report["released_suite"] = _load_released_suite(errors)
+    tokenizer, tokenizer_reason, report["tokenizer"] = _load_audit_tokenizer(args.base_dir / "tokenizer" / "tokenizer.pkl")
+    metadata = _collect_source_metadata(args.base_dir, selected, suite_sig, report)
 
     args.scratch_dir.mkdir(parents=True, exist_ok=True)
     workers = getattr(args, "scan_workers", 1)
@@ -1001,11 +950,9 @@ def audit(args: argparse.Namespace) -> dict:
         temp = Path(stack.enter_context(TemporaryDirectory(prefix="built-audit-", dir=args.scratch_dir)))
         pool = None
         if workers > 1 and suite_index is not None and any(any(entry[1].values()) for entry in metadata.values()):
-            # Pass a path so the parent does not block writing the index into each launch pipe.
             index_path = temp / "suite-index.json"
             with index_path.open("w", encoding="utf-8") as index_file:
                 json.dump(suite_index, index_file, separators=(",", ":"))
-            # Do not fork the scanning process after loading native libraries.
             pool = stack.enter_context(ProcessPoolExecutor(
                 max_workers=workers, mp_context=get_context("forkserver" if sys.platform == "linux" else "spawn"),
                 initializer=_init_decontam_worker, initargs=(index_path,),
@@ -1049,11 +996,8 @@ def audit(args: argparse.Namespace) -> dict:
                     computed = _fingerprint(manifest.get("spec"), manifest.get("pipeline_version"),
                                             {file: hashes[file] for file in declared})
                     summary["observed_fingerprint"] = computed
-                    expected = manifest.get("fingerprint") if release_pins is None else release_pins[kind, name]
-                    if computed != expected:
-                        detail = ("observed output fingerprint does not match release lock" if release_pins is not None
-                                  else "observed output fingerprint mismatch")
-                        source_errors.append(f"{kind}/{name}: {detail}")
+                    if computed != manifest.get("fingerprint"):
+                        source_errors.append(f"{kind}/{name}: observed output fingerprint mismatch")
                 if chars != manifest.get("train_chars"):
                     source_errors.append(f"{kind}/{name}: train character count mismatch, observed {chars}")
                 for split in ("train", "val"):
@@ -1061,11 +1005,7 @@ def audit(args: argparse.Namespace) -> dict:
                     counts = summary["declared_counts"]
                     if counts is not None and _integer(counts[split]) and counts[split] != (observed or 0):
                         source_errors.append(f"{kind}/{name}/{split}: declared {counts[split]} records, observed {observed or 0}")
-            if release_pins is not None and summary["observed_fingerprint"] is None:
-                source_errors.append(f"{kind}/{name}: release fingerprint could not be verified from observed output")
             summary["output_hashes_observed"] = len(hashes)
-            if release_pins is not None:
-                summary["observed_output_sha256"] = hashes
             if train["exact_train_matches"]:
                 source_errors.append(f"{kind}/{name}: {train['exact_train_matches']} exact training records also in built validation")
             train["normalized_only_train_matches"] = (
@@ -1091,25 +1031,9 @@ def audit(args: argparse.Namespace) -> dict:
             summary["integrity_status"] = "failed" if source_errors else "passed"
             errors.extend(source_errors)
 
-    report["train_val_overlap_coverage"] = {}
-    for kind, sources in report["sources"].items():
-        indexed = [name for name, source in sources.items() if source["val"]["valid_records"]]
-        compared = [name for name, source in sources.items() if indexed and source["train"]["valid_records"]]
-        incomplete_val = [name for name, source in sources.items() if not source["val"]["coverage_complete"]]
-        incomplete_train = [name for name, source in sources.items() if not source["train"]["coverage_complete"]]
-        report["train_val_overlap_coverage"][kind] = {
-            "status": ("partial" if incomplete_val or incomplete_train else "observed") if compared else "not_observed",
-            "validation_sources_indexed": indexed, "validation_sources_incomplete": incomplete_val,
-            "training_sources_compared": compared, "training_sources_incomplete": incomplete_train,
-        }
-
+    report["train_val_overlap_coverage"] = _summarize_overlap_coverage(report["sources"])
     report["pretrain_replay"] = _pretrain_replay(
         args, pretrain_request, weights, report["sources"].get("pretrain", {}), tokenizer, tokenizer_reason, errors,
     )
     report["status"] = "failed" if errors else "completed"
-    if release_pins is not None:
-        release["status"] = "passed" if all(
-            report["sources"][kind][name]["observed_fingerprint"] == expected
-            for (kind, name), expected in release_pins.items()
-        ) else "failed"
     return report

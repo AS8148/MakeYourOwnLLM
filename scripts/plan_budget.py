@@ -10,7 +10,7 @@ The script uses the same FLOP formulas as the training scripts (the estimate_* m
 nanochat/gpt.py, and nanochat/compute.py), on a model built on the "meta" device: no GPU, no memory, no
 checkpoint needed. You supply the design: model size, token counts, steps.
 
-Examples (run from starter_kit/):
+Examples (run from the repository root):
     python -m scripts.plan_budget                                    # the baseline: d12, 12 tokens/param, SFT
     python -m scripts.plan_budget --depth 16 --tokens-per-param 8
     python -m scripts.plan_budget --depth 14 --fill                  # pretrain on everything that is left
@@ -79,6 +79,7 @@ def default_batch_size(model, spec):
 
 
 def describe(model):
+    """Format a one-line architecture, parameter count, and FLOP/token summary for `model`."""
     c = model.config
     return (f"d{c.n_layer}: {c.n_layer} slots, width {c.n_embd}, {c.n_head}Q/{c.n_kv_head}KV heads, "
             f"{c.mlp_type}{', mid-depth read' if c.mid_depth_read else ''}, context {c.sequence_len} | "
@@ -140,6 +141,7 @@ def stage_term(stage):
 
 
 def cost(plan, budget=TOTAL_BUDGET_FLOPS):
+    """Compute per-stage training FLOPs, declared `C_data`, and budget compliance for `plan`."""
     stages = [_resolve_counts(stage) for stage in plan.get("train", [])]
     models = {name: build_model(spec) for name, spec in plan["models"].items()}
     rows = [] # (part, label, description, flops)
@@ -219,6 +221,7 @@ def training_flags(plan, report):
 
 
 def print_report(plan, report):
+    """Print the formatted budget breakdown and projected trainer flags for `plan`."""
     b = report["budget"]
     print("Models")
     for name, model in report["models"].items():
@@ -248,6 +251,7 @@ def print_report(plan, report):
 # -----------------------------------------------------------------------------
 
 def plan_from_args(args):
+    """Build a plan dictionary from CLI architecture, training, and data-cost arguments."""
     model = {k: getattr(args, k, MODEL_DEFAULTS[k]) for k in MODEL_DEFAULTS} # vocab_size: fixed (no flag)
     pretraining = {"model": "policy", "stage": "pretraining"}
     if args.seed is not None:
@@ -272,6 +276,7 @@ def plan_from_args(args):
 
 
 def main():
+    """Parse CLI flags and print a single plan report or depth sweep table."""
     parser = argparse.ArgumentParser(description="Plan C_total = C_pretrain + C_SFT + C_RL of an experiment design")
     parser.add_argument("--plan", type=str, default=None, help="a plan file (json): several models, stages, data sources (see configs/plans/)")
     parser.add_argument("--print-plan", action="store_true", help="print the plan built from the flags (json) and exit")

@@ -1,3 +1,5 @@
+"""Unit tests for `nanochat.loss_eval.evaluate_bpb` masked and unmasked BPB math."""
+
 import math
 import unittest
 

@@ -1,3 +1,5 @@
+"""Unit tests for `scripts.count_error_types` error categorization and table export."""
+
 import csv
 import json
 import tempfile

@@ -27,21 +27,22 @@ import json
 import random
 from collections import Counter
 from dataclasses import asdict, dataclass
-from hashlib import sha256
 from typing import Any
 
 from nanochat.execution import execute_code
-from scripts.data_audit.qwen_tinygsm_check import (
-    clopper_pearson_lower,
-    clopper_pearson_upper,
+from scripts.data_audit._qwen_common import (
+    build_usage_summary,
+    json_canonical,
+    rate_block,
+    resolve_active_params,
+    sha256_text,
+    write_worker_queue,
 )
 from scripts.data_audit.reviewed_sft_clean import (
-    REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B,
     analyze_python_synth_code,
     is_docstring_only_prompt,
     is_trivial_constant_return_stub,
     is_unit_test_writing_prompt,
-    load_active_params_from_snapshot_config,
 )
 
 PYTHON_SYNTH_CHECK_SCHEMA = "qwen-python-synth-prepack-check-v1"
@@ -175,14 +176,6 @@ def classify_static_proof_case(case: dict[str, Any]) -> tuple[str, str, str | No
     return "static_corner_case", "unknown_static_proof", fam
 
 
-def _json_canonical(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
-
-
-def _sha256_text(text: str) -> str:
-    return sha256(text.encode("utf-8")).hexdigest()
-
-
 def strip_top_level_asserts(code: str) -> str:
     """Remove top-level asserts, `def test_*()` unit-test functions, `unittest.TestCase` classes,
     `if __name__=='__main__'` test blocks, and bare top-level calls to those test functions so
@@ -253,7 +246,7 @@ def make_python_synth_prompt(user_prompt: str, code: str) -> str:
         raise ValueError("user_prompt must be a non-empty string")
     if not isinstance(code, str) or not code.strip():
         raise ValueError("code must be a non-empty string")
-    return PYTHON_SYNTH_RUBRIC + _json_canonical({
+    return PYTHON_SYNTH_RUBRIC + json_canonical({
         "problem": user_prompt.strip(),
         "python_code": code.strip(),
     })
@@ -594,6 +587,8 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
 
 @dataclass(frozen=True)
 class PythonSynthCheckCase:
+    """Single calibration case in the Python function-synthesis pre-selection benchmark."""
+
     case_id: str
     channel: str  # 'planted_defect', 'natural_unit_test_fail', 'natural_static_proof_defect', 'clean_positive'
     subtype: str
@@ -810,7 +805,7 @@ def build_python_synth_check_benchmark(
         "clean_positive_by_source": dict(Counter(c.source_dataset for c in cases if c.channel == "clean_positive")),
         "cases": [asdict(c) for c in cases],
     }
-    payload["benchmark_sha256"] = _sha256_text(_json_canonical(payload["cases"]))
+    payload["benchmark_sha256"] = sha256_text(json_canonical(payload["cases"]))
     return payload
 
 
@@ -843,13 +838,7 @@ def evaluate_python_synth_check(
     diagnostics: dict[str, Any] = {}
 
     def _rate(hits: int, total: int, *, bound_kind: str) -> dict[str, Any]:
-        rate = hits / total if total else 0.0
-        bound = (
-            clopper_pearson_lower(hits, total, alpha)
-            if bound_kind == "lower"
-            else clopper_pearson_upper(hits, total, alpha)
-        )
-        return {"hits": hits, "total": total, "rate": round(rate, 4), f"cp95_{bound_kind}": round(bound, 4)}
+        return rate_block(hits, total, bound_kind=bound_kind, alpha=alpha)
 
     # Mode 1: Planted sandbox-verified AST defects (overall + per class, point + CP95 lower!)
     planted = by_channel.get("planted_defect", [])
@@ -1007,35 +996,16 @@ def write_python_synth_worker_queue(
     enable_thinking: bool = True,
 ) -> dict[str, Any]:
     """Write a pinned qwen_selection_worker.py JSONL queue for Python-synth spec+logic audits."""
-    from pathlib import Path
-
-    path = Path(out_path)
-    lines: list[bytes] = []
-    seen: set[str] = set()
-    for case_id, problem, code in items:
-        if case_id in seen:
-            raise ValueError(f"duplicate Python-synth queue case_id: {case_id}")
-        seen.add(case_id)
-        row = {
-            "id": case_id,
-            "prompt": make_python_synth_prompt(problem, code),
-            "type": "python_synth",
-            "mode": PYTHON_SYNTH_PROMPT_MODE,
-            "max_prompt_tokens": int(max_prompt_tokens),
-            "max_completion_tokens": int(max_completion_tokens),
-            "enable_thinking": bool(enable_thinking),
-        }
-        lines.append((_json_canonical(row) + "\n").encode("utf-8"))
-    payload = b"".join(lines)
-    path.write_bytes(payload)
-    return {
-        "path": str(path),
-        "queue_sha256": sha256(payload).hexdigest(),
-        "case_count": len(lines),
-        "enable_thinking": bool(enable_thinking),
-        "max_prompt_tokens_total": len(lines) * int(max_prompt_tokens),
-        "max_completion_tokens_total": len(lines) * int(max_completion_tokens),
-    }
+    return write_worker_queue(
+        ((case_id, make_python_synth_prompt(problem, code)) for case_id, problem, code in items),
+        out_path,
+        case_type="python_synth",
+        mode=PYTHON_SYNTH_PROMPT_MODE,
+        label="Python-synth",
+        max_prompt_tokens=max_prompt_tokens,
+        max_completion_tokens=max_completion_tokens,
+        enable_thinking=enable_thinking,
+    )
 
 
 def load_python_synth_replies_from_receipt(
@@ -1047,18 +1017,10 @@ def load_python_synth_replies_from_receipt(
     """Parse a qwen_selection_worker.py receipt JSONL into Python-synth verdicts + metered C_data."""
     from pathlib import Path
 
-    params_source = "reference_estimate"
-    config_sha256 = None
-    if snapshot_config_path is not None:
-        info = load_active_params_from_snapshot_config(snapshot_config_path)
-        resolved_params = info["active_params"]
-        params_source = info["source"]
-        config_sha256 = info["config_sha256"]
-    elif active_params is not None:
-        resolved_params = int(active_params)
-        params_source = "explicit_caller"
-    else:
-        resolved_params = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
+    resolved_params, params_source, config_sha256 = resolve_active_params(
+        active_params=active_params,
+        snapshot_config_path=snapshot_config_path,
+    )
 
     replies: dict[str, dict[str, Any]] = {}
     prompt_tokens = 0
@@ -1090,17 +1052,14 @@ def load_python_synth_replies_from_receipt(
         else:
             replies[cid] = {"status": "abstain"}
             unusable_count += 1
-    total_tokens = prompt_tokens + completion_tokens
-    usage_summary = {
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-        "active_params": resolved_params,
-        "active_params_source": params_source,
-        "snapshot_config_sha256": config_sha256,
-        "c_data_flops": 2 * resolved_params * total_tokens,
-        "scored": scored_count,
-        "abstained": abstained_count,
-        "unusable": unusable_count,
-    }
+    usage_summary = build_usage_summary(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        active_params=resolved_params,
+        active_params_source=params_source,
+        snapshot_config_sha256=config_sha256,
+        scored=scored_count,
+        abstained=abstained_count,
+        unusable=unusable_count,
+    )
     return replies, usage_summary

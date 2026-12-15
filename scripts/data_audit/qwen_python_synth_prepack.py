@@ -44,11 +44,12 @@ from tasks.eval_suite import extract_program
 PYTHON_SYNTH_PREPACK_SCHEMA = "qwen-python-synth-prepack-selection-v1"
 DEFAULT_SMOLTALK_TARGET = 11_850
 DEFAULT_MAGICODER_TARGET = 3_650
-DEFAULT_PYTHON_SYNTH_DOSE = DEFAULT_SMOLTALK_TARGET + DEFAULT_MAGICODER_TARGET
 
 
 @dataclass(frozen=True)
 class PythonSynthCandidate:
+    """Pre-packing Python function-synthesis candidate from SmolTalk or Magicoder."""
+
     row_id: str
     doc_key: str
     source: str  # 'smoltalk' or 'magicoder'

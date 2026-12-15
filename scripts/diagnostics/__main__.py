@@ -20,6 +20,7 @@ from . import (
 
 
 def main(argv=None):
+    """Parse CLI arguments, dispatch the selected diagnostic command, and emit its v1 JSON receipt."""
     parser = argparse.ArgumentParser(prog="python -m scripts.diagnostics")
     parser.add_argument("--run-id", required=True, help="recorded launch or comparison ID")
     parser.add_argument("--output", type=Path, help="write a new JSON receipt to this path instead of stdout")

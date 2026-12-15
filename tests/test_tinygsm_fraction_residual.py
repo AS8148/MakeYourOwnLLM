@@ -1,3 +1,5 @@
+"""Unit tests for `scripts.data_audit.tinygsm_fraction_residual` exact rational residual proofs."""
+
 import unittest
 from fractions import Fraction as F
 

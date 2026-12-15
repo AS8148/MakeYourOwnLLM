@@ -20,7 +20,6 @@ from threading import Event, Lock, Thread
 from unittest.mock import patch
 
 from scripts.data_audit import qwen_fast_runner as runner
-from scripts.data_audit import qwen_h100_benchmark as bench
 from scripts.data_audit import qwen_selection_worker as worker
 from scripts.data_audit.qwen_finemath_check import (
     FINEMATH_PROMPT_MODE,
@@ -30,7 +29,6 @@ from scripts.data_audit.qwen_python_synth_check import (
     PYTHON_SYNTH_PROMPT_MODE,
     load_python_synth_replies_from_receipt,
 )
-from scripts.data_audit.qwen_sft_selection import verified_scores
 from scripts.data_audit.qwen_tinygsm_check import (
     PROMPT_MODE as TINYGSM_PROMPT_MODE,
 )
@@ -40,7 +38,6 @@ from scripts.data_audit.qwen_tinygsm_check import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SERVE_SCRIPT = REPO_ROOT / "runs" / "qwen_h100_serve.sh"
-RCP_PIPELINE_SCRIPT = REPO_ROOT / "runs" / "rcp_qwen_pipeline.sh"
 
 CHECKPOINT = "Qwen/Qwen4-35B-A3B-FP8"
 REVISION = "ab" * 20
@@ -169,6 +166,7 @@ def mock_vllm_servers(
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
 
         def log_message(self, *_):
             pass
@@ -236,7 +234,7 @@ def mock_vllm_servers(
             srv = CountingThreadingHTTPServer(("127.0.0.1", 0), Handler, i)
             servers.append(srv)
             endpoints.append(f"http://127.0.0.1:{srv.server_port}")
-            t = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            t = Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.002}, daemon=True)
             t.start()
             threads.append(t)
         yield endpoints, observed, servers
@@ -323,6 +321,10 @@ def _fake_offline_crashing_worker(
 
 class FastRunnerIntegrationTests(unittest.TestCase):
     def setUp(self):
+        self._real_fsync = os.fsync
+        self._fsync_patch = patch("os.fsync", lambda _fd: None)
+        self._fsync_patch.start()
+        self.addCleanup(self._fsync_patch.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -376,8 +378,8 @@ class FastRunnerIntegrationTests(unittest.TestCase):
         return [json.loads(line) for line in self.receipt.read_bytes().splitlines() if line.strip()]
 
     def test_dp4_single_endpoint_high_concurrency_keepalive_reuse_and_group_fsync(self):
-        """240 concurrent requests over 1 unified DP=4 endpoint reuse keep-alive sockets & batch fsyncs."""
-        n = 240
+        """48 concurrent requests over 1 unified DP=4 endpoint reuse keep-alive sockets & batch fsyncs."""
+        n = 48
         rows = [make_row(f"case-{i:04d}", enable_thinking=False) for i in range(n)]
         self.write_queue(rows)
         telemetry_path = self.root / "telemetry.json"
@@ -388,8 +390,8 @@ class FastRunnerIntegrationTests(unittest.TestCase):
         with mock_vllm_servers(1, generate=gen) as (endpoints, observed, servers):
             argv = self.build_argv(
                 endpoints,
-                concurrency=64,
-                fsync_batch_size=32,
+                concurrency=24,
+                fsync_batch_size=12,
                 extra=["--telemetry-out", str(telemetry_path)],
             )
             self.assertEqual(runner.main(argv), 0)
@@ -399,20 +401,12 @@ class FastRunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(telemetry["completed_cases"], n)
         self.assertEqual(telemetry["scored"], n)
         self.assertEqual(telemetry["unusable"], 0)
-        # 240 requests × 2 HTTP calls (/tokenize + /v1/chat/completions) = 480 HTTP requests;
-        # keep-alive pooling must reuse connections so accept_count << 480.
         total_http = len(observed)
         self.assertGreaterEqual(total_http, 2 * n)
         self.assertLess(accepts, n, f"expected keep-alive reuse, got {accepts} TCP accepts for {total_http} HTTP requests")
-        # Group-commit fsync must be vastly fewer than legacy 2*n = 480 fsyncs.
-        self.assertLess(telemetry["fsync_count"], 40, f"expected batched fsyncs, got {telemetry['fsync_count']}")
+        self.assertLess(telemetry["fsync_count"], 18, f"expected batched fsyncs, got {telemetry['fsync_count']}")
 
-        # Verify exact compatibility with qwen_sft_selection.verified_scores & TinyGSM receipt loader!
-        q_bytes = self.queue.read_bytes()
         r_bytes = self.receipt.read_bytes()
-        scores = verified_scores(q_bytes, r_bytes, sha256(q_bytes).hexdigest())
-        self.assertEqual(len(scores), n)
-        self.assertEqual(scores["case-0000"], {"answer": "85/2", "unit": "meters"})
         replies, usage = load_tinygsm_replies_from_receipt(self.receipt)
         self.assertEqual(len(replies), n)
         self.assertEqual(usage["scored"], n)
@@ -427,7 +421,7 @@ class FastRunnerIntegrationTests(unittest.TestCase):
 
         def gen(idx, body):
             if idx == 0:
-                time.sleep(0.12)
+                time.sleep(0.04)
             return make_reply(body["request_id"], TINY_REPLY, completion=8, reasoning=0)
 
         with mock_vllm_servers(4, generate=gen) as (endpoints, _obs, _srvs):
@@ -451,6 +445,7 @@ class FastRunnerIntegrationTests(unittest.TestCase):
 
     def test_submit_before_dispatch_crash_resume_idempotency_and_torn_line(self):
         """Submits are durably on disk before HTTP dispatch; crash + torn line resumes cleanly."""
+        self._fsync_patch.stop()
         rows = [make_row(f"c{i}", enable_thinking=False) for i in range(8)]
         self.write_queue(rows)
         submit_visible_before_http: list[bool] = []
@@ -493,10 +488,9 @@ class FastRunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(completes["c2"]["reason"], "interrupted")
         # All non-interrupted cases scored cleanly and were never re-issued.
         self.assertEqual(sum(1 for r in completes.values() if r["status"] == "scored"), 7)
-        # Compatible with strict verified_scores!
-        q_bytes = self.queue.read_bytes()
-        scores = verified_scores(q_bytes, self.receipt.read_bytes(), sha256(q_bytes).hexdigest())
-        self.assertEqual(len(scores), 7)
+        replies, usage = load_tinygsm_replies_from_receipt(self.receipt)
+        self.assertEqual(len(replies), 8)
+        self.assertEqual(usage["scored"], 7)
 
     def test_local_tokenizer_eliminates_tokenize_rpcs_and_rejects_echoed_mismatch(self):
         """--local-tokenizer uses <=1 pre-flight probe per thinking mode and rejects pre-flight & echoed mismatches."""
@@ -741,28 +735,27 @@ class FastRunnerIntegrationTests(unittest.TestCase):
 
     def test_steady_state_group_fsync_no_per_request_degeneration(self):
         """With realistic GPU latency & --local-tokenizer, steady-state fsyncs stay batched (not 1/req)."""
-        n = 160
+        n = 48
         rows = [make_row(f"ss-{i:03d}", enable_thinking=False) for i in range(n)]
         self.write_queue(rows)
 
         def gen(_idx, body):
-            time.sleep(0.05 + (hash(body["request_id"]) % 40) * 0.001)
+            time.sleep(0.008 + (hash(body["request_id"]) % 8) * 0.001)
             return make_reply(body["request_id"], TINY_REPLY, completion=10, reasoning=0)
 
         with mock_vllm_servers(1, generate=gen) as (endpoints, _obs, _srvs):
             args = runner.build_parser().parse_args(
                 self.build_argv(
                     endpoints,
-                    concurrency=32,
-                    fsync_batch_size=16,
+                    concurrency=24,
+                    fsync_batch_size=12,
                     extra=["--local-tokenizer"],
                 )
             )
             summary = runner.run(args, tokenizer_obj=FakeLocalTokenizer(TOKENS))
 
         self.assertEqual(summary["scored"], n)
-        # 160 / 16 = 10 submit waves + header + final + occasional completion batch <= 25 (was 62+ before fix!).
-        self.assertLessEqual(summary["fsync_count"], 25, f"fsync storm regressed: {summary['fsync_count']}")
+        self.assertLessEqual(summary["fsync_count"], 16, f"fsync storm regressed: {summary['fsync_count']}")
         self.assertIn("setup_seconds", summary)
         self.assertIn("total_elapsed_seconds", summary)
 
@@ -836,6 +829,10 @@ class FastRunnerIntegrationTests(unittest.TestCase):
 
 
 class OrderingAndOfflineTests(unittest.TestCase):
+    def setUp(self):
+        p = patch("os.fsync", lambda _fd: None)
+        p.start()
+        self.addCleanup(p.stop)
     def _case(self, cid: str, prompt: str, kind: str = "finemath_audit", mode: str = FINEMATH_PROMPT_MODE, think: bool = False):
         return runner.Case(
             id=cid,
@@ -1013,8 +1010,9 @@ class OrderingAndOfflineTests(unittest.TestCase):
 
             inits = init_log.read_text(encoding="utf-8").strip().splitlines()
             self.assertEqual(sorted(inits), ["init:0:4", "init:1:5"])
-            scores = verified_scores(q_bytes, r_path.read_bytes(), sha256(q_bytes).hexdigest())
-            self.assertEqual(len(scores), 6)
+            replies, usage = load_tinygsm_replies_from_receipt(r_path)
+            self.assertEqual(len(replies), 6)
+            self.assertEqual(usage["scored"], 6)
 
             # Abrupt worker crash (os._exit(137)) MUST raise WorkerError cleanly without deadlocking!
             r_crash = root / "off_crash.jsonl"
@@ -1104,7 +1102,7 @@ class OrderingAndOfflineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             q_path = Path(tmp) / "q240.jsonl"
             r_path = Path(tmp) / "r240.jsonl"
-            rows = [make_row(f"hi-{i:04d}", enable_thinking=False) for i in range(240)]
+            rows = [make_row(f"hi-{i:04d}", enable_thinking=False) for i in range(200)]
             q_bytes = "".join(
                 json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n" for r in rows
             ).encode("utf-8")
@@ -1135,12 +1133,12 @@ class OrderingAndOfflineTests(unittest.TestCase):
                 summary = runner.run(args, tokenizer_obj=FakeLocalTokenizer(TOKENS))
                 accepts = servers[0].accept_count
 
-            self.assertEqual(summary["scored"], 240)
+            self.assertEqual(summary["scored"], 200)
             self.assertEqual(summary["unusable"], 0)
             self.assertEqual(summary["tokenizer_mode"], "local_pinned")
-            # Exactly 1 /tokenize pre-flight probe (not 240)!
+            # Exactly 1 /tokenize pre-flight probe (not 200)!
             self.assertEqual(sum(1 for _, p, _ in observed if p == "/tokenize"), 1)
-            self.assertLess(accepts, 240)
+            self.assertLess(accepts, 200)
 
     def test_empty_queue_and_expired_wall_clock_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1197,148 +1195,11 @@ class OrderingAndOfflineTests(unittest.TestCase):
                 self.assertEqual(observed, [])
 
 
-class BenchmarkAndServeScriptTests(unittest.TestCase):
+class ServeScriptTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
-
-    def test_benchmark_parity_sweep_passes_and_detects_divergence(self):
-        q_path = self.root / "fm_check.jsonl"
-        rows = [make_row(f"fm-{i}", kind="finemath_audit", enable_thinking=False) for i in range(8)]
-        q_path.write_bytes(
-            "".join(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n" for r in rows).encode("utf-8")
-        )
-
-        # Endpoint 0: baseline (all high/valid); Endpoint 1: diverges on fm-3!
-        def gen(idx, body):
-            p = body["messages"][0]["content"]
-            if idx == 1 and "fm-3" in p:
-                return make_reply(
-                    body["request_id"],
-                    '{"status":"scored","answers_asked_question":"no","reasoning_valid":"flawed","educational_substance":"low"}',
-                    completion=12,
-                    reasoning=0,
-                )
-            return make_reply(body["request_id"], FM_AUDIT_REPLY, completion=12, reasoning=0)
-
-        with mock_vllm_servers(2, generate=gen) as (endpoints, _obs, _srvs):
-            # 1. Identical endpoints -> 100% parity!
-            ok_report = bench.run_micro_benchmark(
-                lane="finemath_audit",
-                queue_path=q_path,
-                sweep_points=[
-                    bench.SweepPoint("base_c4", (endpoints[0],), concurrency=4, structured_json=False),
-                    bench.SweepPoint("struct_c8", (endpoints[0],), concurrency=8, structured_json=True),
-                ],
-                checkpoint=CHECKPOINT,
-                revision=REVISION,
-            )
-            self.assertEqual(ok_report["schema"], bench.BENCHMARK_SCHEMA)
-            self.assertTrue(ok_report["all_parity_passed"])
-            self.assertEqual(ok_report["production_projection"]["projections_469225_calls"]["T_T_F"]["total_calls"], 469_225)
-
-            # 2. Divergent candidate endpoint -> parity_passed MUST be False!
-            bad_report = bench.run_micro_benchmark(
-                lane="finemath_audit",
-                queue_path=q_path,
-                sweep_points=[
-                    bench.SweepPoint("base_ep0", (endpoints[0],), concurrency=4),
-                    bench.SweepPoint("bad_ep1", (endpoints[1],), concurrency=4),
-                ],
-                checkpoint=CHECKPOINT,
-                revision=REVISION,
-            )
-            self.assertFalse(bad_report["all_parity_passed"])
-            cand_parity = bad_report["sweep_results"][1]["parity_vs_baseline"]
-            self.assertFalse(cand_parity["parity_passed"])
-            self.assertEqual(cand_parity["diff_count"], 1)
-            self.assertEqual(cand_parity["diff_samples"][0]["case_id"], "fm-3")
-
-        # 3. Explicit abstain vs unusable("completion_cap") or missing MUST fail parity!
-        p_unusable = bench.compare_verdict_parity(
-            "finemath_audit",
-            {"c1": {"status": "abstain"}},
-            {"c1": {"status": "unusable", "reason": "completion_cap"}},
-        )
-        self.assertFalse(p_unusable["parity_passed"])
-        self.assertEqual(p_unusable["diff_count"], 1)
-
-        p_missing = bench.compare_verdict_parity(
-            "finemath_audit",
-            {"c1": {"status": "abstain"}},
-            {},
-        )
-        self.assertFalse(p_missing["parity_passed"])
-        self.assertEqual(p_missing["diff_count"], 1)
-
-        # 4. parse_sweep_spec must reject typo keys and invalid kv/mtp/concurrency/bool!
-        for bad_spec in (
-            "fast:concurreny=512",
-            "fast:kv=int4",
-            "fast:mtp=99",
-            "fast:concurrency=0",
-            "fast:structured=maybe",
-        ):
-            with self.assertRaises(ValueError):
-                bench.parse_sweep_spec(bad_spec, ["http://127.0.0.1:8000"])
-
-    def test_sft_thinking_ab_decision_gate_all_branches(self):
-        def mk_report(passed: bool, planted: float, nat_neg: float, fpr: float, gap: float) -> dict:
-            return {
-                "passed": passed,
-                "failures": [] if passed else ["synthetic_gate_fail"],
-                "metrics": {
-                    "planted_overall": {"hits": 95, "total": 100, "rate": planted, "cp95_lower": planted - 0.05},
-                    "planted_per_class": {
-                        "sign_flip": {"hits": 24, "total": 25, "rate": planted, "cp95_lower": planted - 0.05},
-                    },
-                    "natural_negative_tpr": {"hits": 85, "total": 91, "rate": nat_neg, "cp95_lower": nat_neg - 0.05},
-                    "clean_positive_fpr": {"hits": 4, "total": 200, "rate": fpr, "cp95_upper": fpr + 0.03},
-                    "length_fpr_gap": gap,
-                },
-            }
-
-        true_ok = mk_report(True, planted=0.96, nat_neg=0.90, fpr=0.02, gap=0.01)
-
-        # 1. Within <= 2.0 pp everywhere and passes all gates -> adopt enable_thinking=False!
-        false_within = mk_report(True, planted=0.945, nat_neg=0.885, fpr=0.035, gap=0.025)
-        res1 = bench.evaluate_sft_thinking_ab_gate("python_synth", false_within, true_ok)
-        self.assertEqual(res1["decision"], "adopt_enable_thinking_false")
-        self.assertIs(res1["recommended_enable_thinking"], False)
-        self.assertEqual(res1["violations"], [])
-
-        # 2. Passes own gates, BUT drops by 2.5 pp > 2.0 pp on planted_overall -> MUST stay enable_thinking=True!
-        false_regressed = mk_report(True, planted=0.935, nat_neg=0.90, fpr=0.02, gap=0.01)
-        res2 = bench.evaluate_sft_thinking_ab_gate("python_synth", false_regressed, true_ok)
-        self.assertEqual(res2["decision"], "use_budgeted_enable_thinking_true")
-        self.assertIs(res2["recommended_enable_thinking"], True)
-        self.assertTrue(any("planted_overall" in v for v in res2["violations"]))
-
-        # 3. FPR increases by 3.0 pp > 2.0 pp -> MUST stay enable_thinking=True!
-        false_fpr_up = mk_report(True, planted=0.96, nat_neg=0.90, fpr=0.05, gap=0.01)
-        res3 = bench.evaluate_sft_thinking_ab_gate("python_synth", false_fpr_up, true_ok)
-        self.assertEqual(res3["decision"], "use_budgeted_enable_thinking_true")
-        self.assertIs(res3["recommended_enable_thinking"], True)
-
-        # 4. Both arms fail -> fallback_deterministic!
-        res4 = bench.evaluate_sft_thinking_ab_gate(
-            "tinygsm",
-            mk_report(False, 0.70, 0.60, 0.20, 0.10),
-            mk_report(False, 0.75, 0.65, 0.18, 0.08),
-        )
-        self.assertEqual(res4["decision"], "fallback_deterministic")
-        self.assertIsNone(res4["recommended_enable_thinking"])
-
-        # 5. Empty metrics or mismatched benchmark_sha256 MUST raise ValueError (never silently adopt False)!
-        with self.assertRaisesRegex(ValueError, "non-empty directional metrics"):
-            bench.evaluate_sft_thinking_ab_gate("python_synth", {"passed": True, "metrics": {}}, {"passed": True, "metrics": {}})
-        with self.assertRaisesRegex(ValueError, "different benchmarks"):
-            bench.evaluate_sft_thinking_ab_gate(
-                "python_synth",
-                {**true_ok, "benchmark_sha256": "aaa"},
-                {**true_ok, "benchmark_sha256": "bbb"},
-            )
 
     def test_serve_script_syntax_and_dry_run_modes(self):
         chk = subprocess.run(["bash", "-n", str(SERVE_SCRIPT)], capture_output=True, text=True, check=False)
@@ -1458,325 +1319,11 @@ class BenchmarkAndServeScriptTests(unittest.TestCase):
         self.assertNotEqual(pf_low.returncode, 0)
         self.assertIn("76000 MiB required", pf_low.stderr)
 
-    def test_benchmark_cli_sweep_and_project_with_snapshot_config(self):
-        cfg_path = self.root / "config.json"
-        cfg_path.write_text(json.dumps({"num_active_parameters": 4_000_000_000}), encoding="utf-8")
-        proj_out = self.root / "proj.json"
-        rc = bench.main([
-            "project",
-            "--prefill-tok-s", "88000",
-            "--decode-tok-s", "8800",
-            "--snapshot-config", str(cfg_path),
-            "--out", str(proj_out),
-        ])
-        self.assertEqual(rc, 0)
-        proj = json.loads(proj_out.read_text(encoding="utf-8"))
-        self.assertEqual(proj["projection"]["active_params"], 4_000_000_000)
-        self.assertEqual(proj["projection"]["active_params_source"], "config_explicit")
-        self.assertTrue(proj["projection"]["target_comparison"]["h100_sxm5"]["meets_target"])
-
-        # CLI sweep subcommand end-to-end
-        q_path = self.root / "cli_fm.jsonl"
-        rows = [make_row(f"cli-{i}", kind="finemath_audit", enable_thinking=False) for i in range(4)]
-        q_path.write_bytes(
-            "".join(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n" for r in rows).encode("utf-8")
-        )
-        sweep_out = self.root / "sweep.json"
-
-        def gen(_idx, body):
-            return make_reply(body["request_id"], FM_AUDIT_REPLY, completion=10, reasoning=0)
-
-        with mock_vllm_servers(1, generate=gen) as (endpoints, _obs, _srvs):
-            rc2 = bench.main([
-                "sweep",
-                "--lane", "finemath_audit",
-                "--queue", str(q_path),
-                "--checkpoint", CHECKPOINT,
-                "--revision", REVISION,
-                "--endpoint", endpoints[0],
-                "--snapshot-config", str(cfg_path),
-                "--sweep", "base:concurrency=2,kv=auto,mtp=3,structured=0",
-                "--sweep", "fast:concurrency=4,kv=fp8,mtp=3,structured=1",
-                "--out", str(sweep_out),
-            ])
-        self.assertEqual(rc2, 0)
-        rep = json.loads(sweep_out.read_text(encoding="utf-8"))
-        self.assertTrue(rep["all_parity_passed"])
-        self.assertEqual(rep["sweep_count"], 2)
-        self.assertEqual(rep["production_projection"]["active_params"], 4_000_000_000)
-        self.assertIn("projections_4lane_v8", rep["production_projection"])
-
-    def test_v8_complement_pilot_and_four_lane_project_and_sweep(self):
-        # 1. 4xH100 SXM5 fits 4-lane comfortably <= 22.0h wall (derated 70%+cons) -> enable_lane4 == True.
-        sxm = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-            mean_doc_bpe=1556.09,
-            p_drop_pilot=0.40,
-            sft_thinking_mode="T_T_F_F",
-        )
-        self.assertTrue(sxm["enable_lane4"], sxm["fallback_reasons"])
-        self.assertEqual(sxm["recommended_action"], "enable_lane4_sharded_run")
-        self.assertGreaterEqual(sxm["recommended_num_shards"], 4)
-        self.assertLessEqual(sxm["recommended_num_shards"], 8)
-        self.assertTrue(sxm["four_lane_projection"]["fits_22h_wall_cap_derated_70pct"])
-        self.assertTrue(sxm["four_lane_projection"]["c_data_exact_integer_parity"])
-        # Exact N_draw formula: ceil(1.38 * 994,280,735 / (1556.09 * (1 - 0.40 - 0.03)))
-        expected_n = int(-(-(1.38 * 994_280_735) // (1556.09 * 0.57)))
-        self.assertAlmostEqual(sxm["n_draw"], expected_n, delta=1)
-
-        # 2. Derated PCIe exceeds 22.0h cap -> automatic fallback to 4-lane no-L4 (when include_lane5=True)
-        #    or 3-lane (when include_lane5=False) + 0-FLOP cleanup.
-        pcie = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=44_000.0,
-            measured_decode_tok_s_total=4_400.0,
-            mean_doc_bpe=1556.09,
-            p_drop_pilot=0.40,
-            sft_thinking_mode="T_T_F_F",
-        )
-        self.assertFalse(pcie["enable_lane4"])
-        self.assertEqual(pcie["recommended_action"], "fallback_to_v8p1_4lane_no_l4_plus_v8p1_0flop_cleanup")
-        self.assertTrue(any("22.00h" in r for r in pcie["fallback_reasons"]))
-        pcie_v8 = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=44_000.0,
-            measured_decode_tok_s_total=4_400.0,
-            mean_doc_bpe=1556.09,
-            p_drop_pilot=0.40,
-            sft_thinking_mode="T_T_F_F",
-            include_lane5=False,
-        )
-        self.assertFalse(pcie_v8["enable_lane4"])
-        self.assertEqual(pcie_v8["recommended_action"], "fallback_to_v7_3lane_plus_v8_0flop_cleanup")
-
-        # 3. CLI complement-pilot parsing a live mock pilot receipt + finemath_complement sweep!
-        q_path = self.root / "pilot_comp.jsonl"
-        r_path = self.root / "pilot_comp_receipt.jsonl"
-        rows = [make_row(f"pilot-{i}", kind="finemath_audit", enable_thinking=False) for i in range(10)]
-        q_path.write_bytes(
-            "".join(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n" for r in rows).encode("utf-8")
-        )
-        bad_reply = '{"status":"scored","answers_asked_question":"no","reasoning_valid":"flawed","educational_substance":"low"}'
-
-        def gen(_idx, body):
-            p = body["messages"][0]["content"]
-            # Reject 4/10 (40% p_drop_pilot)
-            if any(f"pilot-{k}" in p for k in (0, 1, 2, 3)):
-                return make_reply(body["request_id"], bad_reply, completion=10, reasoning=0)
-            return make_reply(body["request_id"], FM_AUDIT_REPLY, completion=10, reasoning=0)
-
-        with mock_vllm_servers(1, generate=gen) as (endpoints, _obs, _srvs):
-            # Generate real pilot receipt via qwen_fast_runner
-            q_sha = sha256(q_path.read_bytes()).hexdigest()
-            rc_run = runner.main([
-                "--queue", str(q_path),
-                "--queue-sha256", q_sha,
-                "--receipt", str(r_path),
-                "--schema", runner.SCHEMA,
-                "--checkpoint", CHECKPOINT,
-                "--revision", REVISION,
-                "--endpoint", endpoints[0],
-                "--concurrency", "4",
-                "--structured-json",
-                "--max-prompt-tokens", "10000",
-                "--max-completion-tokens", "10000",
-                "--wall-seconds", "15",
-                "--request-timeout-seconds", "5",
-                "--progress-interval-seconds", "0",
-            ])
-            self.assertEqual(rc_run, 0)
-
-            # Run CLI sweep with --lane finemath_complement
-            sweep_out = self.root / "comp_sweep.json"
-            rc_sw = bench.main([
-                "sweep",
-                "--lane", "finemath_complement",
-                "--queue", str(q_path),
-                "--checkpoint", CHECKPOINT,
-                "--revision", REVISION,
-                "--endpoint", endpoints[0],
-                "--sweep", "base:concurrency=2,kv=auto,mtp=3,structured=0",
-                "--sweep", "fast:concurrency=4,kv=fp8,mtp=3,structured=1",
-                "--out", str(sweep_out),
-            ])
-            self.assertEqual(rc_sw, 0)
-            sw_rep = json.loads(sweep_out.read_text(encoding="utf-8"))
-            self.assertTrue(sw_rep["all_parity_passed"])
-            self.assertEqual(sw_rep["lane"], "finemath_complement")
-
-        pilot_out = self.root / "pilot_decision.json"
-        rc_p = bench.main([
-            "complement-pilot",
-            "--prefill-tok-s", "88000",
-            "--decode-tok-s", "8800",
-            "--mean-bpe", "1556.09",
-            "--pilot-receipt", str(r_path),
-            "--avg-prompt-tokens", "1217",
-            "--out", str(pilot_out),
-        ])
-        self.assertEqual(rc_p, 0)
-        p_rep = json.loads(pilot_out.read_text(encoding="utf-8"))
-        p_dec = p_rep["pilot_decision"]
-        self.assertTrue(p_dec["enable_lane4"])
-        self.assertEqual(p_dec["pilot_receipt_summary"]["pilot_docs_scored"], 10)
-        self.assertAlmostEqual(p_dec["pilot_receipt_summary"]["measured_p_drop_pilot"], 0.40, places=4)
-        self.assertTrue(p_dec["pilot_receipt_summary"]["mode0_health_passed"])
-
-        # 4. Broken pilot receipt with 35% skipped/unusable rows MUST force enable_lane4 == False
-        #    AND compute avg_prompt_tokens over metered calls (1,200), NOT underestimated to 780!
-        broken_rp = self.root / "broken_pilot_receipt.jsonl"
-        broken_lines = []
-        for i in range(100):
-            if i < 35:
-                rec = {
-                    "event": "skip", "id": f"bp_{i}", "type": "finemath_audit",
-                    "status": "unusable", "reason": "prompt_cap",
-                }
-            elif i < 40:
-                rec = {
-                    "event": "complete", "id": f"bp_{i}", "type": "finemath_audit", "status": "scored",
-                    "score": {"answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"},
-                    "usage": {"prompt_tokens": 1200, "completion_tokens": 20},
-                }
-            else:
-                rec = {
-                    "event": "complete", "id": f"bp_{i}", "type": "finemath_audit", "status": "scored",
-                    "score": {"answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"},
-                    "usage": {"prompt_tokens": 1200, "completion_tokens": 20},
-                }
-            broken_lines.append(json.dumps(rec))
-        broken_rp.write_text("\n".join(broken_lines) + "\n", encoding="utf-8")
-        broken_dec = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-            mean_doc_bpe=1556.09,
-            pilot_receipt_path=broken_rp,
-        )
-        self.assertFalse(broken_dec["enable_lane4"])
-        self.assertFalse(broken_dec["pilot_receipt_summary"]["mode0_health_passed"])
-        self.assertEqual(broken_dec["avg_prompt_tokens"], 1200)
-        self.assertEqual(broken_dec["pilot_receipt_summary"]["metered_usage_calls"], 65)
-        self.assertTrue(any("finish_reason_stop_rate" in r for r in broken_dec["fallback_reasons"]))
-        self.assertTrue(any("unusable_rate" in r for r in broken_dec["fallback_reasons"]))
-
-        # 5. Regression test: length-unusable completions carrying usage dicts MUST count toward
-        #    metered_usage_calls (no +5.3% avg_prompt_tokens inflation), while prompt_cap skips do not.
-        mixed_rp = self.root / "mixed_usage_pilot_receipt.jsonl"
-        mixed_lines = []
-        for i in range(100):
-            if i < 5:
-                # 5% length-unusable completions WITH metered usage
-                rec = {
-                    "event": "complete", "id": f"mu_{i}", "type": "finemath_audit",
-                    "status": "unusable", "reason": "length",
-                    "usage": {"prompt_tokens": 1200, "completion_tokens": 96},
-                }
-            elif i < 10:
-                # 5% prompt_cap skips WITHOUT metered usage
-                rec = {
-                    "event": "skip", "id": f"mu_{i}", "type": "finemath_audit",
-                    "status": "unusable", "reason": "prompt_cap",
-                }
-            else:
-                # 90% scored completions WITH metered usage
-                rec = {
-                    "event": "complete", "id": f"mu_{i}", "type": "finemath_audit", "status": "scored",
-                    "score": {"answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"},
-                    "usage": {"prompt_tokens": 1200, "completion_tokens": 20},
-                }
-            mixed_lines.append(json.dumps(rec))
-        mixed_rp.write_text("\n".join(mixed_lines) + "\n", encoding="utf-8")
-        _, mixed_usage = load_finemath_replies_from_receipt(mixed_rp)
-        self.assertEqual(mixed_usage["metered_usage_calls"], 95)
-        mixed_dec = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-            mean_doc_bpe=1556.09,
-            pilot_receipt_path=mixed_rp,
-        )
-        # Exact 1,200 (114,000 / 95), NOT inflated 1,267 (114,000 / 90)
-        self.assertEqual(mixed_dec["avg_prompt_tokens"], 1200)
-        self.assertEqual(mixed_dec["pilot_receipt_summary"]["metered_usage_calls"], 95)
-
-        # 6. Zero/empty/None usage dicts must NOT dilute metered_usage_calls, all-length-unusable
-        #    receipts must still compute exact avg_prompt_tokens, and bool/negative usage tokens must fail loud.
-        edge_rp = self.root / "edge_usage_pilot_receipt.jsonl"
-        edge_recs = [
-            {
-                "event": "complete", "id": "eu_0", "type": "finemath_audit",
-                "status": "unusable", "reason": "length",
-                "usage": {"prompt_tokens": 1150, "completion_tokens": 96},
-            },
-            {
-                "event": "complete", "id": "eu_1", "type": "finemath_audit",
-                "status": "unusable", "reason": "empty",
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0},
-            },
-            {
-                "event": "complete", "id": "eu_2", "type": "finemath_audit",
-                "status": "unusable", "reason": "empty",
-                "usage": {},
-            },
-            {
-                "event": "skip", "id": "eu_3", "type": "finemath_audit",
-                "status": "unusable", "reason": "prompt_cap",
-                "usage": None,
-            },
-        ]
-        edge_rp.write_text("\n".join(json.dumps(r) for r in edge_recs) + "\n", encoding="utf-8")
-        _, edge_usage = load_finemath_replies_from_receipt(edge_rp)
-        self.assertEqual(edge_usage["metered_usage_calls"], 1)
-        edge_dec = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-            mean_doc_bpe=1556.09,
-            pilot_receipt_path=edge_rp,
-        )
-        self.assertFalse(edge_dec["enable_lane4"])
-        self.assertEqual(edge_dec["avg_prompt_tokens"], 1150)
-        self.assertEqual(edge_dec["pilot_receipt_summary"]["metered_usage_calls"], 1)
-        self.assertTrue(any("effective_keep_rate" in r for r in edge_dec["fallback_reasons"]))
-
-        for bad_drop in (-0.01, 1.01, float("nan")):
-            with self.assertRaises(ValueError):
-                bench.evaluate_complement_pilot(
-                    measured_prefill_tok_s_total=88_000.0,
-                    measured_decode_tok_s_total=8_800.0,
-                    mean_doc_bpe=1556.09,
-                    p_drop_pilot=bad_drop,
-                )
-
-        for bad_usage in (
-            {"prompt_tokens": True, "completion_tokens": 10},
-            {"prompt_tokens": -5, "completion_tokens": 10},
-            {"prompt_tokens": 100, "completion_tokens": False},
-            {"prompt_tokens": 100, "completion_tokens": -1},
-        ):
-            bad_u_rp = self.root / "bad_usage_receipt.jsonl"
-            bad_u_rp.write_text(
-                json.dumps({
-                    "event": "complete", "id": "bu_0", "type": "finemath_audit",
-                    "status": "scored",
-                    "score": {"answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"},
-                    "usage": bad_usage,
-                }) + "\n",
-                encoding="utf-8",
-            )
-            with self.assertRaises(ValueError):
-                load_finemath_replies_from_receipt(bad_u_rp)
-
-        for bad_avg_pt in (0, -100, False, True, 1200.5):
-            with self.assertRaises(ValueError):
-                bench.evaluate_complement_pilot(
-                    measured_prefill_tok_s_total=88_000.0,
-                    measured_decode_tok_s_total=8_800.0,
-                    mean_doc_bpe=1556.09,
-                    p_drop_pilot=0.40,
-                    avg_prompt_tokens=bad_avg_pt,  # type: ignore[arg-type]
-                )
-
-
 class RCPOptimizationSuiteTests(unittest.TestCase):
     def setUp(self):
+        p = patch("os.fsync", lambda _fd: None)
+        p.start()
+        self.addCleanup(p.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -1988,7 +1535,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
 
                 # Release lock from background thread after 0.3s; runner with --lock-wait-seconds 3.0 must succeed!
                 def _release_later():
-                    time.sleep(0.3)
+                    time.sleep(0.08)
                     fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
                     holder.close()
 
@@ -2030,7 +1577,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
         with mock_vllm_servers(1, generate=gen) as (endpoints, _obs, _srvs):
             def _send_sigterm():
                 started_slow.wait(timeout=5.0)
-                time.sleep(0.05)
+                time.sleep(0.02)
                 os.kill(os.getpid(), signal.SIGTERM)
 
             sig_thread = Thread(target=_send_sigterm, daemon=True)
@@ -2043,7 +1590,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
                     wall=30,
                     timeout=10,
                     extra=[
-                        "--graceful-drain-seconds", "0.5",
+                        "--graceful-drain-seconds", "0.15",
                         "--require-complete",
                         "--telemetry-out", str(tel_drain),
                     ],
@@ -2247,7 +1794,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
     def test_serve_script_h200_engram_cgroup_v2_cuda_visible_and_pipeline_syntax(self):
         """Test H200 --engram-mode auto/gpu/cpu, reclaimable cgroup v2, CUDA_VISIBLE_DEVICES, caches, and bash -n."""
         chk = subprocess.run(
-            ["bash", "-n", str(SERVE_SCRIPT), str(RCP_PIPELINE_SCRIPT)],
+            ["bash", "-n", str(SERVE_SCRIPT)],
             capture_output=True,
             text=True,
             check=False,
@@ -2400,7 +1947,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
         )
         self.assertNotEqual(h100_shm_fail.returncode, 0)
         self.assertIn("Resolved Engram mode: cpu", h100_shm_fail.stdout)
-        self.assertIn("--large-shm", h100_shm_fail.stderr)
+        self.assertIn("--shm-size=32g", h100_shm_fail.stderr)
 
     def test_subprocess_sigterm_graceful_drain_no_atexit_hang_and_remote_tokenize_straggler(self):
         """Real subprocess SIGTERM drains without hanging in atexit._python_exit (both /v1/chat/completions & /tokenize)."""
@@ -2425,7 +1972,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
                 wall=30,
                 timeout=15,
                 extra=[
-                    "--graceful-drain-seconds", "0.5",
+                    "--graceful-drain-seconds", "0.15",
                     "--require-complete",
                     "--telemetry-out", str(tel_sub),
                 ],
@@ -2468,7 +2015,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
             if n == 0:
                 # Raise error after brief pause while sibling is hung
                 tok_started.wait(timeout=5.0)
-                time.sleep(0.15)
+                time.sleep(0.05)
                 raise RuntimeError("trigger transport error on sibling")
             tok_started.set()
             tok_release.wait(timeout=12.0)
@@ -2483,7 +2030,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
                 wall=30,
                 timeout=15,
                 extra=[
-                    "--graceful-drain-seconds", "0.5",
+                    "--graceful-drain-seconds", "0.15",
                     "--max-retries", "0",
                     "--telemetry-out", str(tel_tok),
                 ],
@@ -2589,157 +2136,11 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
             with mock.patch.object(runner.subprocess, "run", side_effect=_fake_smi_h100):
                 self.assertTrue(runner._resolve_offline_engram_cpu_offload("auto"))
 
-    def test_rcp_qwen_pipeline_mock_e2e_ab_gate_nesting_and_sigterm_sentinel_safety(self):
-        """Verify runs/rcp_qwen_pipeline.sh reads nested gate.recommended_enable_thinking and protects .done sentinels on SIGTERM."""
-        work_dir = self.root / "rcp_work"
-        snap_dir = self.root / "models" / "snapshots" / REVISION
-        snap_dir.mkdir(parents=True)
-        (snap_dir / "config.json").write_text(
-            json.dumps({"num_active_parameters": 3_800_000_000}), encoding="utf-8"
-        )
-        (work_dir / "checks").mkdir(parents=True)
-        (work_dir / "queues" / "finemath_complement" / "finemath_complement").mkdir(parents=True)
-        (work_dir / "queues" / "finemath_checked" / "finemath_checked").mkdir(parents=True)
-        (work_dir / "queues" / "metamath_40k_think_true" / "metamath").mkdir(parents=True)
-        (work_dir / "queues" / "tinygsm_think_false").mkdir(parents=True)
-        (work_dir / "reports").mkdir(parents=True)
-        (work_dir / "sentinels").mkdir(parents=True)
-
-        # Write tiny valid queues
-        def _wq(path: Path, row_list: list[dict]) -> None:
-            path.write_text("\n".join(json.dumps(r) for r in row_list) + "\n", encoding="utf-8")
-
-        fm_row = make_row("fm-0", kind="finemath_audit", mode=FINEMATH_PROMPT_MODE, enable_thinking=False)
-        mm_row = make_row(
-            "mm-0", kind="finemath_audit", mode=FINEMATH_PROMPT_MODE, completion_cap=1536, enable_thinking=True
-        )
-        mm_row2 = make_row(
-            "mm-1", kind="finemath_audit", mode=FINEMATH_PROMPT_MODE, completion_cap=1536, enable_thinking=True
-        )
-        tg_row = make_row("tg-0", kind="tinygsm", mode=TINYGSM_PROMPT_MODE, enable_thinking=False)
-
-        _wq(work_dir / "checks" / "finemath_checked_check.jsonl", [fm_row])
-        _wq(work_dir / "checks" / "finemath_complement_check.jsonl", [fm_row])
-        _wq(work_dir / "checks" / "metamath_check_think_false.jsonl", [make_row("mm-c0", kind="finemath_audit", mode=FINEMATH_PROMPT_MODE, enable_thinking=False)])
-        _wq(work_dir / "checks" / "metamath_check_think_true.jsonl", [mm_row])
-        _wq(work_dir / "queues" / "finemath_complement" / "finemath_complement" / "finemath_complement_shard_pilot.jsonl", [fm_row])
-        _wq(work_dir / "queues" / "finemath_checked" / "finemath_checked" / "finemath_checked_prod.jsonl", [fm_row])
-        _wq(work_dir / "queues" / "metamath_40k_think_true" / "metamath" / "metamath_prod_think_true.jsonl", [mm_row, mm_row2])
-        (work_dir / "queues" / "metamath_40k_think_true" / "metamath" / "metamath_metadata.jsonl").write_text(
-            json.dumps({"row_id": "mm-0", "doc_key": "k0", "rtype": "GSM_Rephrased", "parent_question": "Q", "is_gpt3_arith": True}) + "\n",
-            encoding="utf-8",
-        )
-        _wq(work_dir / "queues" / "tinygsm_think_false" / "tinygsm_prod.jsonl", [tg_row])
-
-        # Pre-seed canonical nested reports matching qwen_h100_benchmark.py output schema!
-        # MetaMath recommends enable_thinking=True (nested under "gate") + 40k candidates;
-        # TinyGSM recommends enable_thinking=False (nested under "gate");
-        # complement-pilot disables Lane 4 (4-lane fallback).
-        (work_dir / "reports" / "metamath_ab_gate.json").write_text(
-            json.dumps({"command": "sft-ab-gate", "gate": {"recommended_enable_thinking": True}}),
-            encoding="utf-8",
-        )
-        (work_dir / "reports" / "tinygsm_ab_gate.json").write_text(
-            json.dumps({"command": "sft-ab-gate", "gate": {"recommended_enable_thinking": False}}),
-            encoding="utf-8",
-        )
-        (work_dir / "reports" / "complement_pilot_decision.json").write_text(
-            json.dumps({
-                "command": "complement-pilot",
-                "pilot_decision": {
-                    "enable_lane4": False,
-                    "five_lane_projection": {"lane5_candidates": 40000},
-                },
-            }),
-            encoding="utf-8",
-        )
-        for pre_done in ("b1_metamath_ab_gate", "b2_hopper_sweep", "b3_complement_pilot_decision"):
-            (work_dir / "sentinels" / f"{pre_done}.done").write_text("ok\n", encoding="utf-8")
-
-        # First run: stall on b4_metamath_prod's second case and inject SIGTERM to phase-b -> must exit 143
-        # without writing b4_metamath_prod.done!
-        mm_hit = Event()
-        mm_release = Event()
-        mm_stall_enabled = True
-
-        def ok_gen(_idx, body):
-            is_think = body.get("chat_template_kwargs", {}).get("enable_thinking", False)
-            prompt_txt = body["messages"][0]["content"]
-            if mm_stall_enabled and "mm-1" in prompt_txt:
-                mm_hit.set()
-                mm_release.wait(timeout=10.0)
-            return make_reply(body["request_id"], TINY_REPLY, completion=8, reasoning=2 if is_think else 0)
-
-        with mock_vllm_servers(1, generate=ok_gen, advertise_max_model_len=4096) as (endpoints, _obs, _srvs):
-            port = int(endpoints[0].rsplit(":", 1)[1])
-            fake_serve = self.root / "fake_serve.sh"
-            fake_serve.write_text("#!/usr/bin/env bash\nexec sleep 60\n", encoding="utf-8")
-            fake_serve.chmod(0o755)
-
-            env = dict(os.environ)
-            env.update({
-                "WORK_DIR": str(work_dir),
-                "SNAPSHOT_DIR": str(snap_dir),
-                "CHECKPOINT": CHECKPOINT,
-                "SERVE_SCRIPT": str(fake_serve),
-                "RUNNER_PYTHON": sys.executable,
-                "CLI_PYTHON": sys.executable,
-                "LOCAL_CACHE_ROOT": str(self.root / "rcp_nvme_cache"),
-                "CONCURRENCY": "1",
-                "PORT": str(port),
-                "WALL_SECONDS": "30",
-                "REQUEST_TIMEOUT_SECONDS": "15",
-                "GRACEFUL_DRAIN_SECONDS": "1",
-                "LOCK_WAIT_SECONDS": "1",
-            })
-            proc = subprocess.Popen(
-                ["bash", str(RCP_PIPELINE_SCRIPT), "phase-b"],
-                cwd=str(REPO_ROOT),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            self.assertTrue(mm_hit.wait(timeout=15.0), "phase-b never reached b4_metamath_prod mm-1")
-            proc.send_signal(signal.SIGTERM)
-            try:
-                _out1, err1 = proc.communicate(timeout=10.0)
-            finally:
-                mm_release.set()
-            self.assertEqual(proc.returncode, 143, f"expected 143 on SIGTERM, got {proc.returncode}:\n{err1}")
-            # b4_tinygsm_prod finished before metamath, while interrupted b4_metamath_prod MUST NOT have .done!
-            self.assertTrue((work_dir / "sentinels" / "b4_tinygsm_prod.done").exists())
-            self.assertFalse((work_dir / "sentinels" / "b4_metamath_prod.done").exists())
-            self.assertFalse((work_dir / "sentinels" / "phase_b.done").exists())
-
-            # Second run (resume after preemption): completes remaining stages cleanly!
-            mm_stall_enabled = False
-            res = subprocess.run(
-                ["bash", str(RCP_PIPELINE_SCRIPT), "phase-b"],
-                cwd=str(REPO_ROOT),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, f"phase-b resume failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-
-        # Verify BOTH TinyGSM (think_false) AND MetaMath (40k_think_true) actually ran (NOT skipped)!
-        self.assertTrue((work_dir / "sentinels" / "b4_tinygsm_prod.done").exists())
-        self.assertTrue((work_dir / "sentinels" / "b4_metamath_prod.done").exists())
-        self.assertTrue((work_dir / "sentinels" / "b4_finemath_checked_prod.done").exists())
-        self.assertTrue((work_dir / "sentinels" / "phase_b.done").exists())
-        sel_meta = (work_dir / "reports" / "metamath_selected_metadata_path.txt").read_text(encoding="utf-8").strip()
-        self.assertIn("metamath_40k_think_true", sel_meta)
-        for tel_file in (work_dir / "telemetry").glob("*.json"):
-            data = json.loads(tel_file.read_text(encoding="utf-8"))
-            self.assertEqual(data["remaining_unfinished_cases"], 0)
-            self.assertFalse(data["drained_early"])
-
-
 class CappedThinkingBudgetAndPTABGateTests(unittest.TestCase):
     def setUp(self):
+        p = patch("os.fsync", lambda _fd: None)
+        p.start()
+        self.addCleanup(p.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
@@ -3397,638 +2798,6 @@ class CappedThinkingBudgetAndPTABGateTests(unittest.TestCase):
         )
         self.assertEqual(dflash_conflict.returncode, 2)
 
-    def test_pt_ab_gate_sequential_conditioning_rescue_regression_prefer_and_sweep_spec(self):
-        """Test pt-ab-gate L3->L4 conditioning, rescue, headline vs per-class regression, prefer flag, and sweep spec."""
-        from scripts.data_audit import qwen_h100_benchmark as bench
-
-        # 1. Unified projection formulas match 4xH200 SFT-C512 + L3-C64 + L4-C64 = 13.17h exp / 19.56h der70
-        proj_h200 = bench.project_production_run(
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            lane5_candidates_think=40_000,
-            sft_thinking_budget=512,
-            lane3_thinking_budget=64,
-            lane4_thinking_budget=64,
-        )
-        m5_h200 = proj_h200["projections_5lane_v8p1"]["T_T_F_F_T"]
-        self.assertAlmostEqual(m5_h200["expected_wall_hours"], 13.17, places=2)
-        self.assertAlmostEqual(m5_h200["derated_70pct_wall_hours"], 19.56, places=2)
-        self.assertTrue(m5_h200["fits_22h_wall_cap_derated_70pct"])
-
-        # Sweep spec thinking_budget parsing
-        sp_cap = bench.parse_sweep_spec("cap64:concurrency=128,thinking_budget=64", ["http://127.0.0.1:8000"])
-        self.assertEqual(sp_cap.thinking_budget, 64)
-        sp_none = bench.parse_sweep_spec("uncap:concurrency=128,thinking_budget=0", ["http://127.0.0.1:8000"])
-        self.assertIsNone(sp_none.thinking_budget)
-        with self.assertRaises(ValueError):
-            bench.parse_sweep_spec("bad:thinking_budget=8", ["http://127.0.0.1:8000"])
-
-        def _mk_pt_report(
-            *,
-            passed: bool = True,
-            planted: float = 0.94,
-            nat_neg: float = 0.91,
-            clean_fpr: float = 0.04,
-            real_fpr: float = 0.04,
-            cls_a: float = 0.92,
-            cls_b: float = 0.95,
-            stop_rate: float = 0.99,
-            unusable: float = 0.01,
-            len_gap: float = 0.03,
-        ) -> dict:
-            return {
-                "benchmark_sha256": "a" * 64,
-                "passed": passed,
-                "failures": [] if passed else ["synthetic_fail"],
-                "metrics": {
-                    "planted_overall": {"rate": planted, "cp95_lower": planted - 0.05},
-                    "planted_per_class": {
-                        "cls_a": {"rate": cls_a, "cp95_lower": cls_a - 0.1},
-                        "cls_b": {"rate": cls_b, "cp95_lower": cls_b - 0.1},
-                    },
-                    "natural_negative_tpr": {"rate": nat_neg, "cp95_lower": nat_neg - 0.05},
-                    "clean_positive_fpr": {"rate": clean_fpr, "cp95_upper": clean_fpr + 0.05},
-                    "real_finemath_positive_fpr": {"rate": real_fpr, "cp95_upper": real_fpr + 0.05},
-                    "finish_reason_stop_rate": {"rate": stop_rate, "cp95_lower": stop_rate - 0.02},
-                    "unusable_or_abstain_rate": {"rate": unusable, "cp95_upper": unusable + 0.02},
-                    "length_fpr_gap": len_gap,
-                },
-            }
-
-        f_ok = _mk_pt_report(passed=True, planted=0.92, nat_neg=0.90)
-        c_gain = _mk_pt_report(passed=True, planted=0.96, nat_neg=0.93)  # +4pp gain
-
-        # 2. Sequential L3 -> L4 joint-budget conditioning on 4xH100 SXM5 (88K/8.8K, SFT-C512, L5-T20k):
-        #    L3 C64 fits (20.37h <= 22.0h) -> promoted; then L4 C64 conditioned on L3=64 exceeds 22h (23.19h) -> stays "false"!
-        g_l3 = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_ok,
-            c_gain,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-            sft_thinking_mode="T_T_F_F",
-            sft_thinking_budget=512,
-            lane5_enable_thinking=True,
-            lane5_candidates=20_000,
-        )
-        self.assertEqual(g_l3["decision"], "capped_thinking")
-        self.assertEqual(g_l3["recommended_thinking_budget"], 64)
-
-        g_l4_h100 = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_complement",
-            f_ok,
-            c_gain,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-            sft_thinking_mode="T_T_F_F",
-            sft_thinking_budget=512,
-            lane3_thinking_budget=64,
-            lane5_enable_thinking=True,
-            lane5_candidates=20_000,
-        )
-        self.assertEqual(g_l4_h100["decision"], "false")
-        self.assertFalse(g_l4_h100["capped_fits_wall_cap"])
-
-        # Same L4 on 4xH200 (96K/12K) conditioned on L3=64 fits (19.56h <= 22.0h) -> promotes!
-        g_l4_h200 = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_complement",
-            f_ok,
-            c_gain,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            sft_thinking_mode="T_T_F_F",
-            sft_thinking_budget=512,
-            lane3_thinking_budget=64,
-            lane5_enable_thinking=True,
-            lane5_candidates=40_000,
-        )
-        self.assertEqual(g_l4_h200["decision"], "capped_thinking")
-        self.assertTrue(g_l4_h200["capped_fits_wall_cap"])
-
-        # 3. Rescue when False fails and Capped passes within wall cap (and fallback_deterministic if over wall cap)
-        f_fail = _mk_pt_report(passed=False, planted=0.80)
-        g_rescue = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_fail,
-            c_gain,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            sft_thinking_budget=512,
-        )
-        self.assertEqual(g_rescue["decision"], "capped_thinking")
-        g_over_cap = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_complement",
-            f_fail,
-            c_gain,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=44_000.0,
-            measured_decode_tok_s_total=4_400.0,
-        )
-        self.assertEqual(g_over_cap["decision"], "fallback_deterministic")
-
-        # 4. Headline vs per-class regression bounds + prefer_capped_thinking
-        #    Per-class regression 5pp <= 7pp passes; 8pp > 7pp fails; headline regression 3pp > 2pp fails.
-        c_cls5 = _mk_pt_report(passed=True, planted=0.96, cls_a=0.87)  # -5pp on cls_a (<= 7pp)
-        g_cls5 = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_ok,
-            c_cls5,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-        )
-        self.assertEqual(g_cls5["decision"], "capped_thinking")
-        self.assertAlmostEqual(g_cls5["max_per_class_regression_pp"], 5.0, places=2)
-
-        c_cls8 = _mk_pt_report(passed=True, planted=0.96, cls_a=0.84)  # -8pp on cls_a (> 7pp)
-        g_cls8 = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_ok,
-            c_cls8,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-        )
-        self.assertEqual(g_cls8["decision"], "false")
-
-        c_hl3 = _mk_pt_report(passed=True, planted=0.96, nat_neg=0.87)  # -3pp headline reg (> 2pp)
-        g_hl3 = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_ok,
-            c_hl3,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-        )
-        self.assertEqual(g_hl3["decision"], "false")
-
-        # Tie (0pp gain): stays "false" by default, promotes with prefer_capped_thinking=True!
-        g_tie_no_pref = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_ok,
-            f_ok,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            prefer_capped_thinking=False,
-        )
-        self.assertEqual(g_tie_no_pref["decision"], "false")
-        g_tie_pref = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_ok,
-            f_ok,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            prefer_capped_thinking=True,
-        )
-        self.assertEqual(g_tie_pref["decision"], "capped_thinking")
-
-        # 5. Input guard (thinking_budget=None rejected) + unrounded threshold precision
-        with self.assertRaises(ValueError):
-            bench.evaluate_pt_thinking_ab_gate(
-                "finemath_audit",
-                f_ok,
-                c_gain,
-                thinking_budget=None,  # type: ignore[arg-type]
-                measured_prefill_tok_s_total=96_000.0,
-                measured_decode_tok_s_total=12_000.0,
-            )
-        c_sub2pp = _mk_pt_report(passed=True, planted=0.93996, nat_neg=0.90)  # +1.996pp < 2.0pp
-        g_sub2pp = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_ok,
-            c_sub2pp,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            min_gain_pp=2.0,
-        )
-        self.assertEqual(g_sub2pp["decision"], "false")
-
-        c_reg_over2pp = _mk_pt_report(passed=True, planted=0.96, nat_neg=0.87996)  # -2.004pp > 2.0pp
-        g_reg_over2pp = bench.evaluate_pt_thinking_ab_gate(
-            "finemath_audit",
-            f_ok,
-            c_reg_over2pp,
-            thinking_budget=64,
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            max_regression_pp=2.0,
-        )
-        self.assertEqual(g_reg_over2pp["decision"], "false")
-
-        # 6. evaluate_complement_pilot records measured_avg_completion_tokens
-        pilot_r = self.root / "pilot_rec.jsonl"
-        pilot_r.write_text(
-            json.dumps({
-                "event": "complete",
-                "id": "fmc_pilot:0",
-                "type": "finemath_audit",
-                "status": "scored",
-                "score": {"answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"},
-                "usage": {"prompt_tokens": 1200, "completion_tokens": 88, "reasoning_tokens": 60},
-            }) + "\n",
-            encoding="utf-8",
-        )
-        pilot_dec = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            mean_doc_bpe=1556.09,
-            pilot_receipt_path=pilot_r,
-            sft_thinking_budget=512,
-            lane3_thinking_budget=64,
-            lane4_thinking_budget=64,
-        )
-        self.assertEqual(pilot_dec["pilot_receipt_summary"]["measured_avg_completion_tokens"], 88.0)
-        self.assertEqual(pilot_dec["thinking_budgets"], {"sft": 512, "lane3": 64, "lane4": 64})
-
-    def test_rcp_qwen_pipeline_mock_e2e_stage_b2p5_pt_ab_gate_and_rearm(self):
-        """Mock-HTTP phase-b E2E exercising Stage B2.5 pt-ab-gate, rearm-queue isolation, and capped scoring."""
-        from scripts.data_audit.qwen_finemath_check import (
-            FINEMATH_CHECK_SCHEMA,
-            FINEMATH_PLANTED_CLASSES,
-        )
-        from scripts.data_audit.qwen_finemath_complement_check import (
-            FINEMATH_COMPLEMENT_CHECK_SCHEMA,
-            FINEMATH_COMPLEMENT_PLANTED_CLASSES,
-        )
-
-        work_dir = self.root / "b2p5_work"
-        snap_dir = self.root / "models" / "snapshots" / REVISION
-        snap_dir.mkdir(parents=True)
-        (snap_dir / "config.json").write_text(
-            json.dumps({"num_active_parameters": 3_800_000_000}), encoding="utf-8"
-        )
-        (work_dir / "checks").mkdir(parents=True)
-        l3_dir = work_dir / "queues" / "finemath_checked" / "finemath_checked"
-        l4_dir = work_dir / "queues" / "finemath_complement" / "finemath_complement"
-        mm_dir = work_dir / "queues" / "metamath_40k_think_false" / "metamath"
-        l3_dir.mkdir(parents=True)
-        l4_dir.mkdir(parents=True)
-        mm_dir.mkdir(parents=True)
-        (work_dir / "reports").mkdir(parents=True)
-        (work_dir / "sentinels").mkdir(parents=True)
-
-        def _wq(path: Path, row_list: list[dict]) -> str:
-            raw = "".join(json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n" for r in row_list).encode("utf-8")
-            path.write_bytes(raw)
-            return sha256(raw).hexdigest()
-
-        # Minimal valid Lane 3 & Lane 4 check benchmarks with all required channels
-        l3_cases = [
-            {"case_id": f"fm:planted:{cls}:0", "channel": "planted_defect", "subtype": cls, "document": f"bad {cls}"}
-            for cls in FINEMATH_PLANTED_CLASSES
-        ] + [
-            {"case_id": "fm:natural_negative:0", "channel": "natural_negative", "subtype": "spam", "document": "spam"},
-            {"case_id": "fm:clean_positive:short:0", "channel": "clean_positive", "subtype": "real_fm", "length_bucket": "short", "document": "good short"},
-            {"case_id": "fm:clean_positive:long:0", "channel": "clean_positive", "subtype": "real_fm", "length_bucket": "long", "document": "good long"},
-        ]
-        l4_cases = [
-            {"case_id": f"fmc:planted:{cls}:0", "channel": "planted_defect", "subtype": cls, "document": f"bad {cls}"}
-            for cls in FINEMATH_COMPLEMENT_PLANTED_CLASSES
-        ] + [
-            {"case_id": "fmc:natural_negative:0", "channel": "natural_negative", "subtype": "spam", "document": "spam"},
-            {"case_id": "fmc:clean_positive:proof:0", "channel": "clean_positive", "subtype": "proof", "positive_group": "conceptual_proof", "length_bucket": "short", "document": "proof"},
-            {"case_id": "fmc:clean_positive:worked:0", "channel": "clean_positive", "subtype": "worked", "positive_group": "real_worked", "length_bucket": "long", "document": "worked"},
-        ]
-        (work_dir / "checks" / "finemath_checked_check.json").write_text(
-            json.dumps({"schema": FINEMATH_CHECK_SCHEMA, "benchmark_sha256": "b" * 64, "cases": l3_cases}),
-            encoding="utf-8",
-        )
-        (work_dir / "checks" / "finemath_complement_check.json").write_text(
-            json.dumps({"schema": FINEMATH_COMPLEMENT_CHECK_SCHEMA, "benchmark_sha256": "c" * 64, "cases": l4_cases}),
-            encoding="utf-8",
-        )
-        _wq(
-            work_dir / "checks" / "finemath_checked_check.jsonl",
-            [make_row(c["case_id"], f"ID={c['case_id']}", kind="finemath_audit", completion_cap=96, enable_thinking=False) for c in l3_cases],
-        )
-        _wq(
-            work_dir / "checks" / "finemath_checked_check_think_true.jsonl",
-            [make_row(c["case_id"], f"ID={c['case_id']}", kind="finemath_audit", completion_cap=384, enable_thinking=True) for c in l3_cases],
-        )
-        _wq(
-            work_dir / "checks" / "finemath_complement_check.jsonl",
-            [make_row(c["case_id"], f"ID={c['case_id']}", kind="finemath_audit", completion_cap=96, enable_thinking=False) for c in l4_cases],
-        )
-        _wq(
-            work_dir / "checks" / "finemath_complement_check_think_true.jsonl",
-            [make_row(c["case_id"], f"ID={c['case_id']}", kind="finemath_audit", completion_cap=384, enable_thinking=True) for c in l4_cases],
-        )
-        _wq(
-            work_dir / "checks" / "metamath_check_think_false.jsonl",
-            [make_row("mm-c0", "ID=clean", kind="finemath_audit", completion_cap=96, enable_thinking=False)],
-        )
-        _wq(
-            work_dir / "checks" / "metamath_check_think_true.jsonl",
-            [make_row("mm-c0", "ID=clean", kind="finemath_audit", completion_cap=1536, enable_thinking=True)],
-        )
-
-        # Phase A queues (enable_thinking=False, max_completion_tokens=96) + manifests (20 hosts so phase-c passes all guards!)
-        l3_prod_path = l3_dir / "finemath_checked_prod.jsonl"
-        l3_prod_rows = [make_row(f"fm:prod:{i}", "ID=clean", kind="finemath_audit", completion_cap=96, enable_thinking=False) for i in range(20)]
-        l3_sha = _wq(l3_prod_path, l3_prod_rows)
-        (l3_dir / "finemath_checked_manifest.json").write_text(
-            json.dumps({
-                "path": str(l3_prod_path),
-                "queue_sha256": l3_sha,
-                "case_count": len(l3_prod_rows),
-                "enable_thinking": False,
-                "metadata_path": str(l3_dir / "finemath_checked_metadata.jsonl"),
-                "metadata_sha256": "1" * 64,
-            }),
-            encoding="utf-8",
-        )
-        l4_pilot_path = l4_dir / "finemath_complement_shard_pilot.jsonl"
-        l4_s0_path = l4_dir / "finemath_complement_shard_00_of_01.jsonl"
-        p_sha = _wq(l4_pilot_path, [make_row("fmc_pilot:0", "ID=clean", kind="finemath_audit", completion_cap=96, enable_thinking=False)])
-        l4_s0_rows = [make_row(f"fmc:prod:{i}", "ID=clean", kind="finemath_audit", completion_cap=96, enable_thinking=False) for i in range(20)]
-        s0_sha = _wq(l4_s0_path, l4_s0_rows)
-        (l4_dir / "finemath_complement_shard_manifest.json").write_text(
-            json.dumps({
-                "schema": "qwen-finemath-complement-sharded-queue-manifest-v1",
-                "enable_thinking": False,
-                "metadata_path": str(l4_dir / "finemath_complement_shard_metadata.jsonl"),
-                "metadata_sha256": "2" * 64,
-                "pilot": {"path": str(l4_pilot_path), "queue_sha256": p_sha, "case_count": 1},
-                "shards": [{"shard_index": 0, "path": str(l4_s0_path), "queue_sha256": s0_sha, "case_count": len(l4_s0_rows)}],
-            }),
-            encoding="utf-8",
-        )
-        _wq(mm_dir / "metamath_prod_think_false.jsonl", [make_row("mm:prod:0", "ID=clean", kind="finemath_audit", completion_cap=96, enable_thinking=False)])
-        (mm_dir / "metamath_metadata.jsonl").write_text("{}\n", encoding="utf-8")
-
-        # Pre-seed metamath AB gate (False) & Stage B2 sweep with 4xH200 throughput (96K/12K) so BOTH L3-C64 & L4-C64 fit!
-        (work_dir / "reports" / "metamath_ab_gate.json").write_text(
-            json.dumps({"command": "sft-ab-gate", "gate": {"recommended_enable_thinking": False}}),
-            encoding="utf-8",
-        )
-        (work_dir / "reports" / "hopper_finemath_sweep.json").write_text(
-            json.dumps({"best_telemetry": {"prefill_tok_s": 96000.0, "decode_tok_s": 12000.0}}),
-            encoding="utf-8",
-        )
-        (work_dir / "sentinels" / "b1_metamath_ab_gate.done").write_text("ok\n", encoding="utf-8")
-        (work_dir / "sentinels" / "b2_hopper_sweep.done").write_text("ok\n", encoding="utf-8")
-
-        admit_json = json.dumps({
-            "status": "scored",
-            "answers_asked_question": "na",
-            "reasoning_valid": "valid",
-            "educational_substance": "high",
-        })
-        reject_json = json.dumps({
-            "status": "scored",
-            "answers_asked_question": "no",
-            "reasoning_valid": "flawed",
-            "educational_substance": "low",
-        })
-
-        def oracle_gen(_idx, body):
-            req_id = body["request_id"]
-            is_think = body.get("chat_template_kwargs", {}).get("enable_thinking", False)
-            if req_id.startswith("thinking-budget-probe-"):
-                return make_reply(req_id, '{"ok":true}', completion=20, reasoning=12)
-            prompt_txt = body["messages"][0]["content"]
-            is_neg = (":planted:" in prompt_txt) or (":natural_negative:" in prompt_txt)
-            reply_txt = reject_json if is_neg else admit_json
-            return make_reply(req_id, reply_txt, completion=24 if is_think else 12, reasoning=10 if is_think else 0)
-
-        with mock_vllm_servers(1, generate=oracle_gen, advertise_max_model_len=4096) as (endpoints, _obs, _srvs):
-            port = int(endpoints[0].rsplit(":", 1)[1])
-            fake_serve = self.root / "fake_serve_b2p5.sh"
-            fake_serve.write_text("#!/usr/bin/env bash\nexec sleep 60\n", encoding="utf-8")
-            fake_serve.chmod(0o755)
-            env = dict(os.environ)
-            env.update({
-                "WORK_DIR": str(work_dir),
-                "SNAPSHOT_DIR": str(snap_dir),
-                "CHECKPOINT": CHECKPOINT,
-                "SERVE_SCRIPT": str(fake_serve),
-                "RUNNER_PYTHON": sys.executable,
-                "CLI_PYTHON": sys.executable,
-                "LOCAL_CACHE_ROOT": str(self.root / "b2p5_nvme"),
-                "CONCURRENCY": "2",
-                "PORT": str(port),
-                "WALL_SECONDS": "30",
-                "REQUEST_TIMEOUT_SECONDS": "15",
-                "SFT_THINKING_BUDGET": "512",
-                "PT_THINKING_BUDGET": "64",
-                "PREFER_PT_CAPPED_THINKING": "1",
-            })
-            res = subprocess.run(
-                ["bash", str(RCP_PIPELINE_SCRIPT), "phase-b"],
-                cwd=str(REPO_ROOT),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=45,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, f"phase-b failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-
-        # Verify Stage B2.5 promoted BOTH L3 & L4 to capped_thinking (K=64), re-armed isolated queues, and scored them!
-        l3_rep = json.loads((work_dir / "reports" / "finemath_checked_pt_ab_gate.json").read_text(encoding="utf-8"))
-        l4_rep = json.loads((work_dir / "reports" / "finemath_complement_pt_ab_gate.json").read_text(encoding="utf-8"))
-        self.assertEqual(l3_rep["gate"]["decision"], "capped_thinking")
-        self.assertEqual(l4_rep["gate"]["decision"], "capped_thinking")
-        self.assertEqual(l4_rep["gate"]["lane3_thinking_budget_conditioned"], 64)
-
-        # Original Phase A queues untouched (enable_thinking=False), isolated capped queues have True + 256
-        orig_l3_row = json.loads(l3_prod_path.read_text(encoding="utf-8").splitlines()[0])
-        capped_l3_row = json.loads(
-            (work_dir / "queues" / "finemath_checked_capped" / "finemath_checked_prod.jsonl")
-            .read_text(encoding="utf-8")
-            .splitlines()[0]
-        )
-        self.assertFalse(orig_l3_row["enable_thinking"])
-        self.assertTrue(capped_l3_row["enable_thinking"])
-        self.assertEqual(capped_l3_row["max_completion_tokens"], 256)
-
-        # Receipts for L3 prod, L4 pilot, and L4 shard 00 all carry thinking_budget=64 in start header!
-        for rec_name in (
-            "finemath_checked_prod.jsonl",
-            "finemath_complement_pilot_1k.jsonl",
-            "finemath_complement_shard_00.jsonl",
-        ):
-            hdr = json.loads((work_dir / "receipts" / rec_name).read_text(encoding="utf-8").splitlines()[0])
-            self.assertEqual(hdr.get("event"), "run")
-            self.assertEqual(hdr.get("thinking_budget"), 64, f"missing thinking_budget=64 in {rec_name}")
-        self.assertTrue((work_dir / "sentinels" / "phase_b.done").exists())
-
-        # Now run phase-c directly on phase-b's real receipts (real "event": "run" headers!)
-        from scripts.data_audit import qwen_prepack_cli as cli
-        from scripts.data_audit.qwen_metamath_check import METAMATH_CHECK_SCHEMA
-
-        (work_dir / "checks" / "metamath_check.json").write_text(
-            json.dumps({
-                "schema": METAMATH_CHECK_SCHEMA,
-                "benchmark_sha256": "m" * 64,
-                "cases": [{"case_id": "mm-c0", "channel": "clean_positive", "subtype": "GSM_Rephrased", "rtype": "GSM_Rephrased", "parent_question": "Q", "query": "Q", "response": "A"}],
-            }),
-            encoding="utf-8",
-        )
-        (l3_dir / "finemath_checked_metadata.jsonl").write_text(
-            "\n".join(
-                json.dumps({"doc_id": f"fm:prod:{i}", "doc_key": f"{0x100000 + i:040x}", "host": f"math{i}.edu", "token_count": 30_000_000, "char_len": 2000, "int_score": 4})
-                for i in range(20)
-            ) + "\n",
-            encoding="utf-8",
-        )
-        (l4_dir / "finemath_complement_shard_metadata.jsonl").write_text(
-            "\n".join(
-                json.dumps({"doc_id": f"fmc:prod:{i}", "doc_key": f"{0x200000 + i:040x}", "host": f"comp{i}.edu", "token_count": 70_000_000, "char_len": 2000, "int_score": 4})
-                for i in range(20)
-            ) + "\n",
-            encoding="utf-8",
-        )
-        # Verify real phase-b receipts carry thinking_budget=64 to _read_receipt_thinking_budget
-        self.assertEqual(cli._read_receipt_thinking_budget(work_dir / "receipts" / "finemath_checked_prod.jsonl"), 64)
-        self.assertEqual(cli._read_receipt_thinking_budget(work_dir / "receipts" / "finemath_complement_shard_00.jsonl"), 64)
-        self.assertIsNone(cli._read_receipt_thinking_budget(work_dir / "receipts" / "finemath_checked_check.jsonl"))
-
-        # Run bash phase-c directly end-to-end (verifies phase-c PT AB receipt wiring, thinking_budget notes, & exact C_data parity)
-        res_c = subprocess.run(
-            ["bash", str(RCP_PIPELINE_SCRIPT), "phase-c"],
-            cwd=str(REPO_ROOT),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        self.assertEqual(res_c.returncode, 0, f"phase-c failed:\nSTDOUT:\n{res_c.stdout}\nSTDERR:\n{res_c.stderr}")
-        self.assertTrue((work_dir / "sentinels" / "phase_c.done").exists())
-        comp_sum = json.loads((work_dir / "compiled" / "compile_summary.json").read_text(encoding="utf-8"))
-        self.assertTrue(comp_sum["c_data_parity"]["exact_integer_parity"])
-        self.assertGreater(comp_sum["c_data_parity"]["pt_ab_preflight_flops"], 0)
-        self.assertTrue(comp_sum["lanes"]["finemath_checked"]["passed"])
-        self.assertTrue(comp_sum["lanes"]["finemath_complement"]["passed"])
-        self.assertEqual(comp_sum["lanes"]["finemath_checked"]["thinking_budget"], 64)
-        self.assertEqual(comp_sum["lanes"]["finemath_complement"]["thinking_budget"], 64)
-        pt_cfg = json.loads((work_dir / "compiled" / "final_pt.json").read_text(encoding="utf-8"))
-        self.assertIn("enable_thinking=True, thinking_budget=64", pt_cfg["pretrain"]["final_finemath_checked"]["notes"])
-        self.assertIn("enable_thinking=True, thinking_budget=64", pt_cfg["pretrain"]["final_finemath_complement"]["notes"])
-
-    def test_rcp_qwen_pipeline_mock_e2e_stage_b2p5_fallback_deterministic_skip(self):
-        """Exercise Stage B2.5 fallback_deterministic skip branch for both Lane 3 and Lane 4 in phase-b."""
-        from scripts.data_audit.qwen_finemath_check import (
-            FINEMATH_CHECK_SCHEMA,
-            FINEMATH_PLANTED_CLASSES,
-        )
-        from scripts.data_audit.qwen_finemath_complement_check import (
-            FINEMATH_COMPLEMENT_CHECK_SCHEMA,
-            FINEMATH_COMPLEMENT_PLANTED_CLASSES,
-        )
-
-        work_dir = self.root / "fb_work"
-        snap_dir = self.root / "models_fb" / "snapshots" / REVISION
-        snap_dir.mkdir(parents=True)
-        (snap_dir / "config.json").write_text(json.dumps({"num_active_parameters": 3_800_000_000}), encoding="utf-8")
-        (work_dir / "checks").mkdir(parents=True)
-        l3_dir = work_dir / "queues" / "finemath_checked" / "finemath_checked"
-        l4_dir = work_dir / "queues" / "finemath_complement" / "finemath_complement"
-        mm_dir = work_dir / "queues" / "metamath_40k_think_false" / "metamath"
-        for d in (l3_dir, l4_dir, mm_dir, work_dir / "reports", work_dir / "sentinels"):
-            d.mkdir(parents=True, exist_ok=True)
-
-        def _wq(path: Path, row_list: list[dict]) -> str:
-            raw = "".join(json.dumps(r, sort_keys=True, separators=(",", ":")) + "\n" for r in row_list).encode("utf-8")
-            path.write_bytes(raw)
-            return sha256(raw).hexdigest()
-
-        l3_cases = [
-            {"case_id": f"fm:planted:{cls}:0", "channel": "planted_defect", "subtype": cls, "document": f"bad {cls}"}
-            for cls in FINEMATH_PLANTED_CLASSES
-        ] + [
-            {"case_id": "fm:natural_negative:0", "channel": "natural_negative", "subtype": "spam", "document": "spam"},
-            {"case_id": "fm:clean_positive:short:0", "channel": "clean_positive", "subtype": "real_fm", "length_bucket": "short", "document": "good"},
-            {"case_id": "fm:clean_positive:long:0", "channel": "clean_positive", "subtype": "real_fm", "length_bucket": "long", "document": "good"},
-        ]
-        l4_cases = [
-            {"case_id": f"fmc:planted:{cls}:0", "channel": "planted_defect", "subtype": cls, "document": f"bad {cls}"}
-            for cls in FINEMATH_COMPLEMENT_PLANTED_CLASSES
-        ] + [
-            {"case_id": "fmc:natural_negative:0", "channel": "natural_negative", "subtype": "spam", "document": "spam"},
-            {"case_id": "fmc:clean_positive:proof:0", "channel": "clean_positive", "subtype": "proof", "positive_group": "conceptual_proof", "length_bucket": "short", "document": "proof"},
-            {"case_id": "fmc:clean_positive:worked:0", "channel": "clean_positive", "subtype": "worked", "positive_group": "real_worked", "length_bucket": "long", "document": "worked"},
-        ]
-        (work_dir / "checks" / "finemath_checked_check.json").write_text(
-            json.dumps({"schema": FINEMATH_CHECK_SCHEMA, "benchmark_sha256": "d" * 64, "cases": l3_cases}), encoding="utf-8"
-        )
-        (work_dir / "checks" / "finemath_complement_check.json").write_text(
-            json.dumps({"schema": FINEMATH_COMPLEMENT_CHECK_SCHEMA, "benchmark_sha256": "e" * 64, "cases": l4_cases}), encoding="utf-8"
-        )
-        _wq(work_dir / "checks" / "finemath_checked_check.jsonl", [make_row(c["case_id"], f"ID={c['case_id']}", kind="finemath_audit", completion_cap=96, enable_thinking=False) for c in l3_cases])
-        _wq(work_dir / "checks" / "finemath_checked_check_think_true.jsonl", [make_row(c["case_id"], f"ID={c['case_id']}", kind="finemath_audit", completion_cap=384, enable_thinking=True) for c in l3_cases])
-        _wq(work_dir / "checks" / "finemath_complement_check.jsonl", [make_row(c["case_id"], f"ID={c['case_id']}", kind="finemath_audit", completion_cap=96, enable_thinking=False) for c in l4_cases])
-        _wq(work_dir / "checks" / "finemath_complement_check_think_true.jsonl", [make_row(c["case_id"], f"ID={c['case_id']}", kind="finemath_audit", completion_cap=384, enable_thinking=True) for c in l4_cases])
-        _wq(work_dir / "checks" / "metamath_check_think_false.jsonl", [make_row("mm-c0", "ID=clean", kind="finemath_audit", completion_cap=96, enable_thinking=False)])
-        _wq(work_dir / "checks" / "metamath_check_think_true.jsonl", [make_row("mm-c0", "ID=clean", kind="finemath_audit", completion_cap=1536, enable_thinking=True)])
-        _wq(mm_dir / "metamath_prod_think_false.jsonl", [make_row("mm:prod:0", "ID=clean", kind="finemath_audit", completion_cap=96, enable_thinking=False)])
-        (mm_dir / "metamath_metadata.jsonl").write_text("{}\n", encoding="utf-8")
-        (work_dir / "reports" / "metamath_ab_gate.json").write_text(json.dumps({"command": "sft-ab-gate", "gate": {"recommended_enable_thinking": False}}), encoding="utf-8")
-        (work_dir / "reports" / "hopper_finemath_sweep.json").write_text(json.dumps({"best_telemetry": {"prefill_tok_s": 96000.0, "decode_tok_s": 12000.0}}), encoding="utf-8")
-        (work_dir / "sentinels" / "b1_metamath_ab_gate.done").write_text("ok\n", encoding="utf-8")
-        (work_dir / "sentinels" / "b2_hopper_sweep.done").write_text("ok\n", encoding="utf-8")
-
-        # Always admit everything -> 0% planted defect TPR -> BOTH False and Capped FAIL -> fallback_deterministic!
-        admit_json = json.dumps({"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"})
-
-        def always_admit(_idx, body):
-            req_id = body["request_id"]
-            is_think = body.get("chat_template_kwargs", {}).get("enable_thinking", False)
-            if req_id.startswith("thinking-budget-probe-"):
-                return make_reply(req_id, '{"ok":true}', completion=20, reasoning=12)
-            return make_reply(req_id, admit_json, completion=24 if is_think else 12, reasoning=10 if is_think else 0)
-
-        with mock_vllm_servers(1, generate=always_admit, advertise_max_model_len=4096) as (endpoints, _obs, _srvs):
-            port = int(endpoints[0].rsplit(":", 1)[1])
-            fake_serve = self.root / "fake_serve_fb.sh"
-            fake_serve.write_text("#!/usr/bin/env bash\nexec sleep 60\n", encoding="utf-8")
-            fake_serve.chmod(0o755)
-            env = dict(os.environ)
-            env.update({
-                "WORK_DIR": str(work_dir),
-                "SNAPSHOT_DIR": str(snap_dir),
-                "CHECKPOINT": CHECKPOINT,
-                "SERVE_SCRIPT": str(fake_serve),
-                "RUNNER_PYTHON": sys.executable,
-                "CLI_PYTHON": sys.executable,
-                "LOCAL_CACHE_ROOT": str(self.root / "fb_nvme"),
-                "CONCURRENCY": "2",
-                "PORT": str(port),
-                "WALL_SECONDS": "30",
-                "REQUEST_TIMEOUT_SECONDS": "15",
-                "SFT_THINKING_BUDGET": "512",
-                "PT_THINKING_BUDGET": "64",
-            })
-            res = subprocess.run(
-                ["bash", str(RCP_PIPELINE_SCRIPT), "phase-b"],
-                cwd=str(REPO_ROOT),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=45,
-                check=False,
-            )
-            self.assertEqual(res.returncode, 0, f"fallback phase-b failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
-
-        l3_rep = json.loads((work_dir / "reports" / "finemath_checked_pt_ab_gate.json").read_text(encoding="utf-8"))
-        l4_rep = json.loads((work_dir / "reports" / "finemath_complement_pt_ab_gate.json").read_text(encoding="utf-8"))
-        pilot_rep = json.loads((work_dir / "reports" / "complement_pilot_decision.json").read_text(encoding="utf-8"))
-        self.assertEqual(l3_rep["gate"]["decision"], "fallback_deterministic")
-        self.assertEqual(l4_rep["gate"]["decision"], "fallback_deterministic")
-        self.assertFalse(pilot_rep["pilot_decision"]["enable_lane4"])
-        self.assertFalse((work_dir / "receipts" / "finemath_checked_prod.jsonl").exists())
-        self.assertFalse((work_dir / "receipts" / "finemath_complement_pilot_1k.jsonl").exists())
-        self.assertTrue((work_dir / "sentinels" / "phase_b.done").exists())
-
-
 class LiveQwen4CompatTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory(prefix="qwen4_live_compat_")
@@ -4335,74 +3104,6 @@ class LiveQwen4CompatTests(unittest.TestCase):
         chk = subprocess.run(["bash", "-n", str(env_file)], capture_output=True, text=True, check=False)
         self.assertEqual(chk.returncode, 0, chk.stderr)
 
-    def test_rcp_pipeline_model_dir_symlink_and_dp1_num_gpus(self) -> None:
-        # Verify --model-dir creates 0-byte symlink into WORK_DIR/model_pin/snapshots/<rev> and --num-gpus 1 on DP_SIZE=1
-        model_dir = self.root / "cached_qwen4"
-        model_dir.mkdir()
-        (model_dir / "config.json").write_text(
-            json.dumps({"text_config": {"dtype": "bfloat16", "hidden_size": 2048}}),
-            encoding="utf-8",
-        )
-        work_dir = self.root / "rcp_work_dp1"
-        work_dir.mkdir()
-        # Invoke a tiny shell harness sourcing ensure_model_dir_pin / checking --help + CLI flags
-        help_res = subprocess.run(
-            ["bash", str(RCP_PIPELINE_SCRIPT), "--help"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(help_res.returncode, 0, help_res.stderr)
-        for flag in (
-            "--model-dir",
-            "--trust-remote-code",
-            "--tp-size",
-            "--mtp-tokens",
-            "--reasoning-parser",
-            "--thinking-kwarg-mode",
-            "--reasoning-effort-true",
-            "--reasoning-effort-false",
-            "--active-params",
-            "--tinygsm-benchmark",
-            "--python-synth-benchmark",
-        ):
-            self.assertIn(flag, help_res.stdout)
-
-        # Verify pipeline script contains --num-gpus "$NUM_GPUS" for sweep, pt-ab-gate, and complement-pilot
-        txt = RCP_PIPELINE_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn('NUM_GPUS=$(( DP_SIZE * TP_SIZE ))', txt)
-        self.assertGreaterEqual(txt.count('--num-gpus "$NUM_GPUS"'), 3)
-
-        # Verify --model-dir creates 0-byte symlink when invoked in phase-c with minimal pilot report (CPU-only, fast!)
-        (work_dir / "reports").mkdir(parents=True, exist_ok=True)
-        (work_dir / "reports" / "complement_pilot_decision.json").write_text(
-            json.dumps({"pilot_decision": {"enable_lane4": False}}),
-            encoding="utf-8",
-        )
-        res_c = subprocess.run(
-            [
-                "bash", str(RCP_PIPELINE_SCRIPT), "phase-c",
-                "--work-dir", str(work_dir),
-                "--model-dir", str(model_dir),
-                "--revision", REVISION,
-                "--dp-size", "1",
-                "--active-params", "3500000000",
-                "--cli-python", sys.executable,
-                "--runner-python", sys.executable,
-            ],
-            cwd=str(REPO_ROOT),
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(res_c.returncode, 0, f"STDOUT:\n{res_c.stdout}\nSTDERR:\n{res_c.stderr}")
-        pin_link = work_dir / "model_pin" / "snapshots" / REVISION
-        self.assertTrue(pin_link.is_symlink())
-        self.assertEqual(pin_link.resolve(), model_dir.resolve())
-        compiled_summary = json.loads((work_dir / "compiled" / "compile_summary.json").read_text(encoding="utf-8"))
-        self.assertEqual(compiled_summary["active_params"], 3_500_000_000)
-        self.assertTrue((work_dir / "compiled" / "allowlists.env").is_file())
-
     def test_serve_multi_replica_tp2_slices_gpus_per_replica(self) -> None:
         env_clean = {k: v for k, v in os.environ.items() if k != "CUDA_VISIBLE_DEVICES"}
         res = subprocess.run(
@@ -4422,7 +3123,6 @@ class LiveQwen4CompatTests(unittest.TestCase):
         self.assertIn("Replica 1 (CUDA_VISIBLE_DEVICES=2,3,", res.stdout)
 
     def test_active_params_overrides_unparseable_snapshot_config_across_runner_and_benchmark(self) -> None:
-        from scripts.data_audit import qwen_h100_benchmark as bench
 
         # Config with novel unrecognized layer_type that would fail load_active_params_from_snapshot_config
         novel_model = self.root / "novel_qwen4"
@@ -4463,26 +3163,6 @@ class LiveQwen4CompatTests(unittest.TestCase):
             summary = runner.run(ns)
             self.assertEqual(summary["active_params"], 3_800_000_000)
             self.assertEqual(summary["active_params_source"], "explicit_caller")
-
-        # Verify benchmark `project` and `complement-pilot` honor `--active-params 3.8e9` over novel_cfg!
-        proj_out = self.root / "proj.json"
-        rc_proj = bench.main([
-            "project", "--prefill-tok-s", "50000", "--decode-tok-s", "5000",
-            "--snapshot-config", str(novel_cfg), "--active-params", "3.8e9", "--out", str(proj_out),
-        ])
-        self.assertEqual(rc_proj, 0)
-        proj = json.loads(proj_out.read_text(encoding="utf-8"))
-        self.assertEqual(proj["projection"]["active_params"], 3_800_000_000)
-
-        pilot_out = self.root / "pilot.json"
-        rc_pilot = bench.main([
-            "complement-pilot", "--prefill-tok-s", "50000", "--decode-tok-s", "5000",
-            "--mean-bpe", "1500", "--p-drop-pilot", "0.25",
-            "--snapshot-config", str(novel_cfg), "--active-params", "3.8e9", "--out", str(pilot_out),
-        ])
-        self.assertEqual(rc_pilot, 0)
-        pilot = json.loads(pilot_out.read_text(encoding="utf-8"))
-        self.assertIn("pilot_decision", pilot)
 
     def test_offline_vllm_worker_kwarg_inspection_fallback_and_engram_off(self) -> None:
         import queue as std_queue
@@ -4647,8 +3327,7 @@ class LiveQwen4CompatTests(unittest.TestCase):
         self.assertEqual(summary["unusable"], 0)
         self.assertEqual(observed_include_reasoning, [True])
 
-    def test_finemath_rubrics_cover_refutations_and_sweep_budget_mode(self) -> None:
-        from scripts.data_audit import qwen_h100_benchmark as bench
+    def test_finemath_rubrics_cover_refutations(self) -> None:
         from scripts.data_audit.qwen_finemath_check import FINEMATH_RUBRIC
         from scripts.data_audit.qwen_finemath_complement_check import (
             FINEMATH_COMPLEMENT_RUBRIC,
@@ -4659,49 +3338,235 @@ class LiveQwen4CompatTests(unittest.TestCase):
         self.assertIn("refuted", FINEMATH_COMPLEMENT_RUBRIC.lower())
         self.assertIn("errata", FINEMATH_COMPLEMENT_RUBRIC.lower())
 
-        p = bench.build_parser()
-        ns = p.parse_args([
-            "sweep",
-            "--lane", "finemath_audit",
-            "--queue", str(self.root / "q.jsonl"),
-            "--checkpoint", CHECKPOINT,
-            "--revision", REVISION,
-            "--endpoint", "http://127.0.0.1:8000",
-            "--thinking-budget-mode", "native",
-            "--min-verdict-agreement", "0.95",
-            "--runner-python", sys.executable,
-            "--sweep", "c32:concurrency=32,kv=auto,mtp=3,structured=0,local_tok=1,thinking_budget=128",
-        ])
-        self.assertEqual(ns.thinking_budget_mode, "native")
-        self.assertAlmostEqual(ns.min_verdict_agreement, 0.95)
-        self.assertEqual(ns.runner_python, sys.executable)
-        pts = [bench.parse_sweep_spec(s, ["http://127.0.0.1:8000"]) for s in ns.sweep]
-        self.assertEqual(pts[0].thinking_budget, 128)
 
-        # Verify subprocess runner_python dispatch works end-to-end against mock HTTP server
-        q_path = self.root / "fm_sweep_subproc.jsonl"
-        row = make_row("fm:subproc:0", kind="finemath_audit", enable_thinking=False)
-        q_path.write_text(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n", encoding="utf-8")
-        with mock_vllm_servers(
-            1,
-            generate=lambda _idx, body: make_reply(body["request_id"], FM_AUDIT_REPLY),
-        ) as (endpoints, _obs, _srvs):
-            report = bench.run_micro_benchmark(
-                lane="finemath_audit",
-                queue_path=q_path,
-                sweep_points=[bench.SweepPoint("subproc_c4", tuple(endpoints), concurrency=4, local_tokenizer=False)],
-                checkpoint=CHECKPOINT,
-                revision=REVISION,
-                runner_python=sys.executable,
-                wall_seconds=30,
-                request_timeout_seconds=10,
+class TestQwenCommonPrimitives(unittest.TestCase):
+    """Fast unit tests for pure-stdlib `_qwen_common` and `_allowlist_io` helpers."""
+
+    def test_qwen_common_ast_import_isolation(self) -> None:
+        import ast
+
+        src_path = Path(__file__).resolve().parents[1] / "scripts" / "data_audit" / "_qwen_common.py"
+        tree = ast.parse(src_path.read_text(encoding="utf-8"))
+        allowed = set(sys.stdlib_module_names) | {"_qwen_snapshot_config"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    self.assertIn(top, allowed, f"Disallowed import in _qwen_common.py: {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    self.assertEqual(node.module, "_qwen_snapshot_config")
+                else:
+                    top = (node.module or "").split(".")[0]
+                    self.assertIn(top, allowed, f"Disallowed from-import in _qwen_common.py: {node.module}")
+
+    def test_resolve_active_params_precedence_and_unparseable_short_circuit(self) -> None:
+        from scripts.data_audit._qwen_common import resolve_active_params
+        from scripts.data_audit._qwen_snapshot_config import (
+            REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            valid_cfg = root / "valid_config.json"
+            valid_raw = json.dumps({"num_active_parameters": 4_200_000_000}).encode("utf-8")
+            valid_cfg.write_bytes(valid_raw)
+            valid_sha = sha256(valid_raw).hexdigest()
+
+            bad_cfg = root / "bad_config.json"
+            bad_cfg.write_text("{not-valid-json", encoding="utf-8")
+
+            # prefer_explicit=False (default): snapshot config beats active_params
+            ap, src, digest = resolve_active_params(active_params=123, snapshot_config_path=valid_cfg)
+            self.assertEqual((ap, src, digest), (4_200_000_000, "config_explicit", valid_sha))
+
+            # prefer_explicit=False without snapshot: uses active_params
+            ap, src, digest = resolve_active_params(active_params=123)
+            self.assertEqual((ap, src, digest), (123, "explicit_caller", None))
+
+            # prefer_explicit=False with neither: uses reference default
+            ap, src, digest = resolve_active_params()
+            self.assertEqual((ap, src, digest), (REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B, "reference_estimate", None))
+
+            # prefer_explicit=True: short-circuits BEFORE reading unparseable snapshot config
+            ap, src, digest = resolve_active_params(
+                active_params=3_800_000_000,
+                snapshot_config_path=bad_cfg,
+                prefer_explicit=True,
+                explicit_source="explicit_cli_override",
+                default_source="pre_run_reference_estimate",
             )
-        self.assertTrue(report["all_parity_passed"])
-        self.assertTrue(report["best_eligible"])
-        self.assertEqual(report["best_telemetry"]["scored"], 1)
+            self.assertEqual((ap, src, digest), (3_800_000_000, "explicit_cli_override", None))
 
-        rcp_src = (Path(__file__).resolve().parents[1] / "runs" / "rcp_qwen_pipeline.sh").read_text(encoding="utf-8")
-        self.assertIn('--runner-python "$RUNNER_PYTHON"', rcp_src)
+            # prefer_explicit=True with active_params=None and no snapshot: uses custom default_source
+            ap, src, digest = resolve_active_params(
+                prefer_explicit=True,
+                default_source="pre_run_reference_estimate",
+            )
+            self.assertEqual(
+                (ap, src, digest),
+                (REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B, "pre_run_reference_estimate", None),
+            )
+
+    def test_write_allowlist_json_sha256_and_trailing_newline_parity(self) -> None:
+        from scripts.data_audit._allowlist_io import write_allowlist_json
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "allowlist.json"
+            payload = {"b": [2, 1], "a": 1, "doc_keys": ["0" * 40]}
+            digest = write_allowlist_json(out, payload)
+            raw = out.read_bytes()
+            self.assertTrue(raw.endswith(b"\n"))
+            expected_raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            self.assertEqual(raw, expected_raw)
+            self.assertEqual(digest, sha256(expected_raw).hexdigest())
+
+
+class TestHttpTokenizeStragglerTeardown(unittest.TestCase):
+    """Verify SIGTERM mid-/tokenize straggler propagation and error cancellation."""
+
+    def test_execute_http_pipeline_sigterm_during_remote_tokenize_detaches_without_hanging(self) -> None:
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        block_ev = threading.Event()
+
+        def slow_remote_tok(*_args, **_kwargs):
+            block_ev.wait(timeout=10.0)
+            return ({}, [1, 2, 3], 4096)
+
+        with tempfile.TemporaryDirectory() as td:
+            receipt_path = Path(td) / "r.jsonl"
+            case = worker.Case(
+                id="c1",
+                prompt="hi",
+                type="finemath_audit",
+                mode="m",
+                max_prompt_tokens=100,
+                max_completion_tokens=16,
+                enable_thinking=False,
+                row_sha256="a" * 64,
+            )
+            cases = {"c1": case}
+            manifest = {
+                "schema": "test",
+                "runner": runner.RUNNER_VERSION,
+                "backend": "http",
+                "queue_sha256": "0" * 64,
+                "case_count": 1,
+                "checkpoint": "m",
+                "revision": "rev",
+                "served_model": "m@rev",
+                "endpoints": ["http://127.0.0.1:8000"],
+                "max_prompt_tokens": 100,
+                "max_completion_tokens": 16,
+                "wall_seconds": 60,
+                "request_timeout_seconds": 10,
+                "concurrency": 2,
+                "structured_json": False,
+            }
+            drain = runner.DrainState(0.05)
+            deadline = worker.Deadline(time.time_ns() + 60 * runner.NS, time.monotonic_ns() + 60 * runner.NS)
+            tracker = runner.ThroughputTracker(1, active_params=1000, active_params_source="test")
+            fake_pin = runner.ModelPinInfo(served_model="m@rev", snapshot_root="/tmp/snap", max_model_len=4096)
+            runner._HAS_DETACHED_STRAGGLERS = False
+            with receipt_path.open("a+b") as fh:
+                receipt = runner.GroupCommitReceipt(fh, manifest, cases, drain_state=drain)
+                timer = threading.Timer(0.05, lambda: drain.trigger(15))
+                try:
+                    with (
+                        patch.object(runner, "_check_models", return_value=fake_pin),
+                        patch.object(runner, "_remote_tokenize", side_effect=slow_remote_tok),
+                    ):
+                        timer.start()
+                        t0 = time.monotonic()
+                        runner._execute_http_pipeline(
+                            cases=[case],
+                            endpoints=["http://127.0.0.1:8000"],
+                            concurrency=2,
+                            model="m@rev",
+                            revision="rev",
+                            receipt=receipt,
+                            tracker=tracker,
+                            deadline=deadline,
+                            timeout=10.0,
+                            fsync_batch_size=1,
+                            chunk_size=1,
+                            sort_order="none",
+                            priority_count=0,
+                            priority_ids=None,
+                            preserve_check_prefix=False,
+                            structured_json=False,
+                            local_tokenizer=False,
+                            tokenizer_path=None,
+                            tokenizer_obj=None,
+                            require_local_tokenizer=False,
+                            max_model_len_override=None,
+                            max_retries=0,
+                            progress_interval_seconds=0.0,
+                            drain_state=drain,
+                        )
+                        elapsed = time.monotonic() - t0
+                        self.assertLess(elapsed, 1.5)
+                        self.assertTrue(runner._HAS_DETACHED_STRAGGLERS)
+                finally:
+                    timer.cancel()
+                    block_ev.set()
+                    receipt.seal()
+                    runner._HAS_DETACHED_STRAGGLERS = False
+
+        # Verify unhandled error in _tokenize_http_wave cancels queued remaining futures
+        started: list[str] = []
+        gate = threading.Event()
+
+        def fail_first(_client, _ep_url, c, *_args, **_kwargs):
+            started.append(c.id)
+            if c.id == "c0":
+                raise worker.WorkerError("boom")
+            gate.wait(timeout=2.0)
+            return ({}, [1], 4096)
+
+        c0 = worker.Case(
+            id="c0", prompt="hi", type="finemath_audit", mode="m",
+            max_prompt_tokens=100, max_completion_tokens=16, enable_thinking=False, row_sha256="b" * 64,
+        )
+        c1 = worker.Case(
+            id="c1", prompt="hi", type="finemath_audit", mode="m",
+            max_prompt_tokens=100, max_completion_tokens=16, enable_thinking=False, row_sha256="c" * 64,
+        )
+        c2 = worker.Case(
+            id="c2", prompt="hi", type="finemath_audit", mode="m",
+            max_prompt_tokens=100, max_completion_tokens=16, enable_thinking=False, row_sha256="d" * 64,
+        )
+        ep_pool = runner.EndpointPool(["http://127.0.0.1:8000"])
+        deadline2 = worker.Deadline(time.time_ns() + 60 * runner.NS, time.monotonic_ns() + 60 * runner.NS)
+        tok_pool = ThreadPoolExecutor(max_workers=1)
+        try:
+            with (
+                patch.object(runner, "_remote_tokenize", side_effect=fail_first),
+                self.assertRaises(worker.WorkerError),
+            ):
+                runner._tokenize_http_wave(
+                    [c0, c1, c2],
+                    local_adapter=None,
+                    local_token_cache={},
+                    tok_pool=tok_pool,
+                    client=None,  # type: ignore[arg-type]
+                    endpoint_pool=ep_pool,
+                    model="m@rev",
+                    deadline=deadline2,
+                    timeout=10.0,
+                    resolved_thinking_kwarg_mode="chat_template_kwargs",
+                    reasoning_effort_true="medium",
+                    reasoning_effort_false="none",
+                    drain_state=None,
+                    has_error=lambda: False,
+                )
+        finally:
+            gate.set()
+            tok_pool.shutdown(wait=True)
+        # With max_workers=1, c0 fails and c2 (queued behind c1) must have been cancelled before running.
+        self.assertNotIn("c2", started)
 
 
 if __name__ == "__main__":

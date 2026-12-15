@@ -40,6 +40,10 @@ _FLOAT_SPECS: tuple[tuple[str, float, float | None, bool, bool], ...] = (
     ("WARMDOWN_RATIO", 0.0, 1.0, False, True),
     ("FINAL_LR_FRAC", 0.0, 1.0, False, True),
     ("ANNEAL_FINAL_LR_FRAC", 0.0, 1.0, False, True),
+    ("PT_MATRIX_LR", 0.0, None, True, True),
+    ("PT_EMBEDDING_LR", 0.0, None, True, True),
+    ("PT_UNEMBEDDING_LR", 0.0, None, True, True),
+    ("PT_SCALAR_LR", 0.0, None, True, True),
     ("SFT_INIT_LR_FRAC", 0.0, None, True, False),
     ("SFT_WARMUP_RATIO", 0.0, 1.0, False, False),
     ("SFT_WARMDOWN_RATIO", 0.0, 1.0, False, True),
@@ -47,29 +51,21 @@ _FLOAT_SPECS: tuple[tuple[str, float, float | None, bool, bool], ...] = (
     ("SFT_EMBEDDING_LR", 0.0, None, True, True),
     ("SFT_UNEMBEDDING_LR", 0.0, None, True, True),
     ("SFT_MATRIX_LR", 0.0, None, True, True),
-    ("SFT2_INIT_LR_FRAC", 0.0, None, True, False),
-    ("SFT2_WARMUP_RATIO", 0.0, 1.0, False, False),
-    ("SFT2_WARMDOWN_RATIO", 0.0, 1.0, False, True),
-    ("SFT2_FINAL_LR_FRAC", 0.0, 1.0, False, True),
-    ("SFT2_EMBEDDING_LR", 0.0, None, True, True),
-    ("SFT2_UNEMBEDDING_LR", 0.0, None, True, True),
-    ("SFT2_MATRIX_LR", 0.0, None, True, True),
     ("SFT_WEIGHT_DECAY", 0.0, None, False, True),
     ("SFT_SWA_START_FRAC", 0.0, 1.0, False, True),
-    ("SFT2_WEIGHT_DECAY", 0.0, None, False, True),
-    ("SFT2_SWA_START_FRAC", 0.0, 1.0, False, True),
-    ("PT_MATRIX_LR", 0.0, None, True, True),
-    ("PT_EMBEDDING_LR", 0.0, None, True, True),
-    ("PT_UNEMBEDDING_LR", 0.0, None, True, True),
-    ("PT_SCALAR_LR", 0.0, None, True, True),
 )
 
 
-def validate_floats(values: list[str]) -> None:
-    """Validate all 26 numeric float environment knobs passed by `runs/experiment.sh`."""
-    if len(values) != len(_FLOAT_SPECS):
-        raise SystemExit(f"ERROR: expected {len(_FLOAT_SPECS)} float arguments, got {len(values)}")
-    for (name, lo, hi, strict_lo, optional), raw in zip(_FLOAT_SPECS, values, strict=True):
+def validate_floats(values: list[str] | None = None, *, from_env: bool = False) -> None:
+    """Validate all numeric float environment knobs used by `runs/experiment.sh`."""
+    if from_env:
+        raw_values = [os.environ.get(name, "") for name, *_ in _FLOAT_SPECS]
+    else:
+        if values is None or len(values) != len(_FLOAT_SPECS):
+            got = 0 if values is None else len(values)
+            raise SystemExit(f"ERROR: expected {len(_FLOAT_SPECS)} float arguments, got {got}")
+        raw_values = values
+    for (name, lo, hi, strict_lo, optional), raw in zip(_FLOAT_SPECS, raw_values, strict=True):
         if optional and raw == "":
             continue
         try:
@@ -356,31 +352,25 @@ def is_valid_sft_ckpt(ckpt_dir: Path, target_step: int) -> bool:
         return False
 
 
+_SFT_MIXTURE_SLOTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("final_tinygsm_qwen_full", "final_tinygsm_clean"), "1.9368"),
+    (("final_magicoder_py_qwen_purebare", "final_magicoder_py_clean"), "2.0757"),
+    (("final_smoltalk_py_qwen_1def_mbpp", "final_smoltalk_py_clean"), "3.6482"),
+    (("final_mbpp",), "6.7303"),
+    (("final_gsm8k",), "6.1013"),
+)
+
+
 def resolve_sft_mixture(sft_cfg_path: Path) -> str:
-    """Derive the canonical fallback SFT mixture spec from keys present in `sft_cfg_path`."""
+    """Derive the Stage C canonical SFT mixture spec from keys present in `sft_cfg_path`."""
     cfg = json.loads(sft_cfg_path.read_text(encoding="utf-8"))
     keys = set((cfg.get("sft") or {}).keys())
     parts: list[str] = []
-    if "final_gsm8k" in keys:
-        parts.append("final_gsm8k:8")
-    if "final_mbpp" in keys:
-        parts.append("final_mbpp:8")
-    if "final_tinygsm_qwen" in keys:
-        parts.append("final_tinygsm_qwen:@23000")
-    elif "final_tinygsm_clean" in keys:
-        parts.append("final_tinygsm_clean:@23000")
-    if "final_smoltalk_py_qwen" in keys:
-        parts.append("final_smoltalk_py_qwen:@11850")
-    elif "final_smoltalk_py_clean" in keys:
-        parts.append("final_smoltalk_py_clean:@11850")
-    if "final_magicoder_py_qwen" in keys:
-        parts.append("final_magicoder_py_qwen:@3650")
-    elif "final_magicoder_py_clean" in keys:
-        parts.append("final_magicoder_py_clean:@3650")
-    if "final_metamath_qwen" in keys:
-        parts.append("final_metamath_qwen:1")
-    elif "final_metamath_arith" in keys:
-        parts.append("final_metamath_arith:1")
+    for candidates, weight in _SFT_MIXTURE_SLOTS:
+        for key in candidates:
+            if key in keys:
+                parts.append(f"{key}:{weight}")
+                break
     if not parts:
         raise SystemExit(f"No recognized SFT mixture keys in {sft_cfg_path} (found {sorted(keys)})")
     return ",".join(parts)
@@ -450,20 +440,87 @@ def stage_rl_resume_source(rl_root: Path, src_tag: str, dst_tag: str, step: int,
                 p.unlink(missing_ok=True)
 
 
-def check_budget(plan_path: Path) -> str:
+def check_budget(plan_path: Path, *, print_full_report: bool = False) -> str:
     """Validate plan FLOPs against B = 3.0e18 and the 98.05% default-plan cap."""
-    from scripts.plan_budget import cost
+    from scripts.plan_budget import cost, print_report
 
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     report = cost(plan)
+    if print_full_report:
+        print_report(plan, report)
     total = float(report["total"])
     budget = float(report["budget"])
     ratio = total / budget
     if not report.get("within"):
         raise SystemExit(f"ERROR: plan {plan_path} exceeds compute budget ({ratio:.4%})")
-    if plan_path.as_posix().endswith(("configs/plans/final_d12.json", "configs/plans/final_w6b_stageC.json")) and ratio > 0.9805:
+    if plan_path.as_posix().endswith("configs/plans/final_w6b_stageC.json") and ratio > 0.9805:
         raise SystemExit(f"ERROR: default plan {plan_path} exceeds 98.05% cap ({ratio:.4%})")
     return f"Budget check PASSED: {total:.3e} / {budget:.3e} ({ratio:.4%})"
+
+
+def _cmd_validate_final_mixture_start(args: argparse.Namespace) -> int:
+    validate_final_mixture_start(args.value)
+    return 0
+
+
+def _cmd_validate_floats(args: argparse.Namespace) -> int:
+    validate_floats(args.values, from_env=args.from_env)
+    return 0
+
+
+def _cmd_stage_readonly_tree(args: argparse.Namespace) -> int:
+    stage_readonly_tree(args.src, args.dst)
+    return 0
+
+
+def _cmd_sync_new_real_files(args: argparse.Namespace) -> int:
+    sync_new_real_files(args.src, args.dst)
+    return 0
+
+
+def _cmd_list_config_sources(args: argparse.Namespace) -> int:
+    for name in list_config_sources(args.config_path, args.kind):
+        print(name)
+    return 0
+
+
+def _cmd_source_is_up_to_date(args: argparse.Namespace) -> int:
+    return 0 if source_is_up_to_date(args.kind, args.name, args.config_path) else 1
+
+
+def _cmd_find_highest_valid_base_ckpt(args: argparse.Namespace) -> int:
+    max_step = int(args.max_step) if args.max_step else None
+    print(find_highest_valid_base_ckpt(args.ckpt_dir, args.expected_nproc, max_step))
+    return 0
+
+
+def _cmd_prune_base_checkpoints(args: argparse.Namespace) -> int:
+    prune_base_checkpoints(args.ckpt_dir, args.keep_last, args.final_step, args.keep_steps)
+    return 0
+
+
+def _cmd_is_valid_sft_ckpt(args: argparse.Namespace) -> int:
+    return 0 if is_valid_sft_ckpt(args.ckpt_dir, args.target_step) else 1
+
+
+def _cmd_resolve_sft_mixture(args: argparse.Namespace) -> int:
+    print(resolve_sft_mixture(args.sft_cfg_path))
+    return 0
+
+
+def _cmd_inspect_rl_progress(args: argparse.Namespace) -> int:
+    print(inspect_rl_progress(args.rl_root, args.tag, args.target_math, args.target_code))
+    return 0
+
+
+def _cmd_stage_rl_resume_source(args: argparse.Namespace) -> int:
+    stage_rl_resume_source(args.rl_root, args.src_tag, args.dst_tag, args.step, args.main_tag)
+    return 0
+
+
+def _cmd_check_budget(args: argparse.Namespace) -> int:
+    print(check_budget(args.plan_path, print_full_report=args.print_report))
+    return 0
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -472,50 +529,62 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_fms = sub.add_parser("validate-final-mixture-start")
     p_fms.add_argument("value")
+    p_fms.set_defaults(handler=_cmd_validate_final_mixture_start)
 
     p_flt = sub.add_parser("validate-floats")
+    p_flt.add_argument("--from-env", action="store_true")
     p_flt.add_argument("values", nargs="*")
+    p_flt.set_defaults(handler=_cmd_validate_floats)
 
     p_stage = sub.add_parser("stage-readonly-tree")
     p_stage.add_argument("src", type=Path)
     p_stage.add_argument("dst", type=Path)
+    p_stage.set_defaults(handler=_cmd_stage_readonly_tree)
 
     p_sync = sub.add_parser("sync-new-real-files")
     p_sync.add_argument("src", type=Path)
     p_sync.add_argument("dst", type=Path)
+    p_sync.set_defaults(handler=_cmd_sync_new_real_files)
 
     p_list = sub.add_parser("list-config-sources")
     p_list.add_argument("config_path")
     p_list.add_argument("kind")
+    p_list.set_defaults(handler=_cmd_list_config_sources)
 
     p_upd = sub.add_parser("source-is-up-to-date")
     p_upd.add_argument("kind")
     p_upd.add_argument("name")
     p_upd.add_argument("config_path", nargs="?", default="")
+    p_upd.set_defaults(handler=_cmd_source_is_up_to_date)
 
     p_find = sub.add_parser("find-highest-valid-base-ckpt")
     p_find.add_argument("ckpt_dir", type=Path)
     p_find.add_argument("expected_nproc", type=int)
     p_find.add_argument("max_step", nargs="?", default="")
+    p_find.set_defaults(handler=_cmd_find_highest_valid_base_ckpt)
 
     p_prune = sub.add_parser("prune-base-checkpoints")
     p_prune.add_argument("ckpt_dir", type=Path)
     p_prune.add_argument("keep_last", type=int)
     p_prune.add_argument("final_step", type=int)
     p_prune.add_argument("keep_steps", nargs="?", default="")
+    p_prune.set_defaults(handler=_cmd_prune_base_checkpoints)
 
     p_sft = sub.add_parser("is-valid-sft-ckpt")
     p_sft.add_argument("ckpt_dir", type=Path)
     p_sft.add_argument("target_step", type=int)
+    p_sft.set_defaults(handler=_cmd_is_valid_sft_ckpt)
 
     p_mix = sub.add_parser("resolve-sft-mixture")
     p_mix.add_argument("sft_cfg_path", type=Path)
+    p_mix.set_defaults(handler=_cmd_resolve_sft_mixture)
 
     p_rl = sub.add_parser("inspect-rl-progress")
     p_rl.add_argument("rl_root", type=Path)
     p_rl.add_argument("tag")
     p_rl.add_argument("target_math", type=float)
     p_rl.add_argument("target_code", type=float)
+    p_rl.set_defaults(handler=_cmd_inspect_rl_progress)
 
     p_rl_stage = sub.add_parser("stage-rl-resume-source")
     p_rl_stage.add_argument("rl_root", type=Path)
@@ -523,56 +592,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rl_stage.add_argument("dst_tag")
     p_rl_stage.add_argument("step", type=int)
     p_rl_stage.add_argument("main_tag")
+    p_rl_stage.set_defaults(handler=_cmd_stage_rl_resume_source)
 
     p_budget = sub.add_parser("check-budget")
+    p_budget.add_argument("--print-report", action="store_true")
     p_budget.add_argument("plan_path", type=Path)
+    p_budget.set_defaults(handler=_cmd_check_budget)
 
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments and dispatch to the selected `runner_utils` subcommand."""
     args = _build_parser().parse_args(argv)
-    cmd = args.cmd
-    if cmd == "validate-final-mixture-start":
-        validate_final_mixture_start(args.value)
-        return 0
-    if cmd == "validate-floats":
-        validate_floats(args.values)
-        return 0
-    if cmd == "stage-readonly-tree":
-        stage_readonly_tree(args.src, args.dst)
-        return 0
-    if cmd == "sync-new-real-files":
-        sync_new_real_files(args.src, args.dst)
-        return 0
-    if cmd == "list-config-sources":
-        for name in list_config_sources(args.config_path, args.kind):
-            print(name)
-        return 0
-    if cmd == "source-is-up-to-date":
-        return 0 if source_is_up_to_date(args.kind, args.name, args.config_path) else 1
-    if cmd == "find-highest-valid-base-ckpt":
-        max_step = int(args.max_step) if args.max_step else None
-        print(find_highest_valid_base_ckpt(args.ckpt_dir, args.expected_nproc, max_step))
-        return 0
-    if cmd == "prune-base-checkpoints":
-        prune_base_checkpoints(args.ckpt_dir, args.keep_last, args.final_step, args.keep_steps)
-        return 0
-    if cmd == "is-valid-sft-ckpt":
-        return 0 if is_valid_sft_ckpt(args.ckpt_dir, args.target_step) else 1
-    if cmd == "resolve-sft-mixture":
-        print(resolve_sft_mixture(args.sft_cfg_path))
-        return 0
-    if cmd == "inspect-rl-progress":
-        print(inspect_rl_progress(args.rl_root, args.tag, args.target_math, args.target_code))
-        return 0
-    if cmd == "stage-rl-resume-source":
-        stage_rl_resume_source(args.rl_root, args.src_tag, args.dst_tag, args.step, args.main_tag)
-        return 0
-    if cmd == "check-budget":
-        print(check_budget(args.plan_path))
-        return 0
-    raise SystemExit(f"ERROR: unknown command {cmd!r}")
+    return int(args.handler(args))
 
 
 if __name__ == "__main__":

@@ -867,6 +867,7 @@ def cross_math_overlap(db, raw, size):
 
 
 def audit(args: argparse.Namespace) -> dict:
+    """Audit raw and built SFT datasets for formatting, arithmetic/code integrity, and overlap."""
     config = json.loads(Path(args.config).read_text(encoding="utf-8")).get("sft", {})
     names = args.sources if args.sources is not None else config
     errors, sources, raw = [], {}, {}

@@ -18,6 +18,7 @@ def _sources(value: str) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments and run the selected read-only pretrain, SFT, or built-data audit."""
     parser = argparse.ArgumentParser(
         prog="python -m scripts.data_audit",
         description="Audit approved cache inputs, raw sources, or built training data.",
@@ -47,7 +48,6 @@ def main(argv: list[str] | None = None) -> int:
         "--pretrain-mixture",
         help="pretraining mixture: JSON file, inline JSON, or source:weight,... (default: equal-weight diagnostic)",
     )
-    built.add_argument("--release-lock", type=Path, help="verify selected artifacts against release fingerprints and tokenizer SHA-256")
     available_cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
     for parallel_stage, worker_cap in ((pretrain, 4), (sft, 4), (built, 8)):
         parallel_stage.add_argument(

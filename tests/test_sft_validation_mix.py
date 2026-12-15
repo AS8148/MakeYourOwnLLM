@@ -1,6 +1,7 @@
+"""Unit tests for `scripts.sft_validation.match_validation` proportional holdout matching."""
+
 import json
 from collections import Counter
-from types import SimpleNamespace
 
 import pytest
 
@@ -35,16 +36,6 @@ def test_validation_matches_repeated_and_fractional_train_rosters(tmp_path):
     assert _seen(result) == {'worked:val': 8, 'other:val': 2}
 
 
-def test_compact_views_use_eligible_not_parent_weights(tmp_path):
-    validation = TaskMixture([_task(tmp_path, 'a', 'val', 4), _task(tmp_path, 'b', 'val', 6)])
-    view = SimpleNamespace(metadata={'sources': {'a': {'eligible_occurrences': 1, 'parent_train_rows': 100},
-                                                'b': {'eligible_occurrences': 3, 'parent_train_rows': 100}}})
-    result, counts, missing = match_validation(None, validation, view=view)
-    assert counts == {'a': 3, 'b': 7}
-    assert not missing
-    assert _seen(result) == {'a:val': 3, 'b:val': 7}
-
-
 def test_train_proxy_is_not_counted_as_holdout(tmp_path):
     train = _task(tmp_path, 'singleton', 'train', 1)
     proxy = TaskMixture([TaskView(train, 0, 1)])
@@ -62,14 +53,6 @@ def test_empty_and_unused_holdouts_are_not_evaluated_as_a_proxy(tmp_path):
     assert counts == {}
     assert missing == 3
     assert _seen(result) == {'active:train': 3}
-
-
-def test_view_without_eligible_holdout_never_uses_train(tmp_path):
-    validation = TaskMixture([_task(tmp_path, 'inactive', 'val', 3)])
-    view = SimpleNamespace(metadata={'sources': {'inactive': {'eligible_occurrences': 0},
-                                                'active': {'eligible_occurrences': 1}}})
-    with pytest.raises(ValueError, match='No internal holdout.*train fallback is not allowed'):
-        match_validation(None, validation, view=view)
 
 
 def test_rank_guard_counts_matched_rows_not_all_canonical_holdouts(tmp_path):

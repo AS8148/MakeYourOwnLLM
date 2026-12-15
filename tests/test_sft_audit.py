@@ -1,3 +1,5 @@
+"""Unit tests for `scripts.data_audit.sft` raw and built SFT audit reporting."""
+
 import argparse
 import json
 import unittest

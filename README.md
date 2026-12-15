@@ -9,7 +9,7 @@ This repository contains our full CS-433 Option A submission under the fixed com
   - Pretraining data & mixture: [`configs/data/final_pt_stageC.json`](configs/data/final_pt_stageC.json) (deterministic 0-FLOP cleanup + Qwen4-35B-A3B pre-packing allowlists under `configs/allowlists/`).
   - SFT data & recipe: [`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json) (1-stage `S4_1stg_Gsm485_Bal1280` curriculum across 5 active sources with MBPP-shaped single-function SmolTalk Python and balanced `RL_J2`).
   - Compute plan & data card: [`configs/plans/final_w6b_stageC.json`](configs/plans/final_w6b_stageC.json) and [`configs/data/data_card_stageC.json`](configs/data/data_card_stageC.json).
-  - *(Note: [`configs/data/focused.json`](configs/data/focused.json), [`configs/data/focused.lock.json`](configs/data/focused.lock.json), and [`configs/data/reviewed_sft.json`](configs/data/reviewed_sft.json) are preserved as archival pre-Stage-C reference metadata.)*
+  - *(Note: [`configs/data/focused.lock.json`](configs/data/focused.lock.json) is preserved untouched as archival pre-Stage-C reference metadata.)*
 - **Key Documentation:**
   - Full experimental record & ablations (Stages 0, A, B.1–B.4, C): [`docs/experiment-log.md`](docs/experiment-log.md)
   - Dataset design & pre-packing verification receipt: [`docs/dataset-final-design.md`](docs/dataset-final-design.md), [`docs/prepack-verification-receipt.json`](docs/prepack-verification-receipt.json)
@@ -460,16 +460,15 @@ For the final Stage C training run, use the active build configs
 by [`runs/experiment.sh`](runs/experiment.sh) (see [`docs/dataset-final-design.md`](docs/dataset-final-design.md)
 and [`docs/experiment-log.md`](docs/experiment-log.md)).
 
-[`configs/data/focused.json`](configs/data/focused.json) and
-[`configs/data/focused.lock.json`](configs/data/focused.lock.json) are preserved as archival
-baseline metadata from the earlier V9 corpus revision (`9750214`), keeping four curriculum
-FineWeb shards and partitioning 64 approved FineMath and 10 approved CodeParrot shards. The
-narrower partitions select worked equations or Python logic that fit the context. The two
-TinyGSM aliases partition eligible originals from the same approved shard; both exclude proven
-contradictions, but the complement can still contain unverified answers. The fixed tokenizer,
-released evaluation and fixed RL problems are unchanged.
+[`configs/data/focused.lock.json`](configs/data/focused.lock.json) is preserved untouched as
+archival baseline metadata from the earlier V9 corpus revision (`9750214`). Active Stage C data
+builds use [`configs/data/final_pt_stageC.json`](configs/data/final_pt_stageC.json) and
+[`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json), paired with the
+SHA-256-pinned allowlists under `configs/allowlists/` and the Stage C data card
+[`configs/data/data_card_stageC.json`](configs/data/data_card_stageC.json). The fixed tokenizer,
+released evaluation, and fixed RL problems remain unchanged.
 
-To audit the active Stage C build outputs (rebuilding the archival `focused.json` V9 filters requires checking out revision `9750214`):
+To audit the active Stage C build outputs:
 
 ```bash
 set -e
@@ -477,38 +476,11 @@ python -m scripts.data_audit built --config configs/data/final_pt_stageC.json --
 python -m scripts.data_audit built --config configs/data/final_sft_stageC.json --output results/stageC-sft-built.json
 ```
 
-For archival inspection of the locked V9 digest manifest (`configs/data/focused.lock.json`) on revision `9750214`:
-
-```bash
-# On revision 9750214:
-# python -m scripts.prepare_data --config configs/data/focused.json --only fineweb
-# python -m scripts.tok_train
-# python -m scripts.data_audit built --config configs/data/focused.json \
-#   --release-lock configs/data/focused.lock.json --pretrain-mixture configs/mixtures/focused.json
-```
-
-Use `--mixture configs/mixtures/focused.json` if replaying the archival `focused` pretraining
-mixture; use one Web alias at a time with the fixed tokenizer.
-
-For historical V9 SFT, pass the locked expression as `--mixture "$SFT_MIXTURE"`:
-
-```bash
-SFT_MIXTURE=$(python -c 'import json; print(json.load(open("configs/data/focused.lock.json"))["sft_mixture"]["spec"])')
-```
-
-The measured TinyGSM complement weight fits a prefix of up to 755,660 rendered next-token
-positions at context 1,024, counted before padding and loss masking.
-
-The optional `focused_magicoder_python_complement_v4` alias is inactive by default. Some
-internal SFT validation records match the fixed RL training pool, so use a separate
-validation set after RL.
-
-The corrected config declares `5.919924e17` FLOPs as `C_data` for four DeepSeek V4.1 Flash
-1017 reviews. The estimate uses 36,206,073 prompt and 396,726 output tokens, including
-cache reads as fresh input, at two FLOPs per active parameter per token
-([8B input, 16B output](https://www.deepseek.com/en/news/deepseek-v4-1-flash/)).
-The training cap excludes `C_data`. Use the full corrected mixture to include all four
-review costs in the submission data card.
+The Stage C data card declares `C_data = 15,234,422,109,509,222,400` FLOPs (`1.523e19`) for
+Qwen4-35B-A3B pre-packing selection across Lanes 1–4 (`configs/data/data_card_stageC.json`),
+counted separately from the `B = 3.0 × 10^18` training compute cap (`93.31%` used in
+`configs/plans/final_w6b_stageC.json`). Replaying the archival V9 corpus requires checking out
+revision `9750214`.
 
 ### 5.2 Tokenizer (fixed)
 
@@ -862,9 +834,10 @@ Checklist:
 ```
 ├── README.md
 ├── configs/
-│   ├── data/*.json                      # data configs: which sources to build (baseline, example, smoke)
-│   ├── plans/example.json               # an experiment design for scripts/plan_budget.py
-│   └── mixtures/*.json                  # pretraining data mixtures (token proportions of built sources)
+│   ├── allowlists/                      # SHA-256-pinned Stage C Qwen doc_key allowlists & allowlists.env
+│   ├── data/*.json                      # data configs (baseline, example_math_code, smoke, final_{pt,sft}_stageC)
+│   ├── plans/*.json                     # experiment designs for scripts/plan_budget.py (example, final_w6b_stageC)
+│   └── mixtures/*.json                  # pretraining data mixtures (baseline, example_math_code)
 ├── data/val/                            # the validation suite (math_val.jsonl, code_val.jsonl)  [do not modify]
 ├── nanochat/
 │   ├── compute.py                       # budget + FLOP accounting + ledger                   [do not modify]
@@ -873,12 +846,14 @@ Checklist:
 │   ├── datapipe.py                      # the standard data pipeline + manifests              [do not modify]
 │   ├── gpt.py                           # the Transformer (+ FLOP estimates)
 │   ├── optim.py                         # Muon + AdamW, the optimizers you may use            [do not modify]
-│   ├── dataset.py, dataloader.py        # data sources, mixtures, packing
+│   ├── dataset.py, dataloader.py        # data sources, mixtures, lossless/bestfit packing
 │   ├── tokenizer.py                     # BPE tokenizer + chat template (fixed)               [do not modify]
 │   ├── engine.py                        # KV-cache inference with calculator tool            [do not modify]
 │   ├── rl.py, rl_exclude.json           # the fixed RL stage: problems, rewards, algorithm    [do not modify]
-│   └── checkpoint_manager.py, common.py, loss_eval.py, flash_attention.py, fp8.py
+│   └── checkpoint_manager.py, common.py, loss_eval.py, flash_attention.py, fp8.py, sft_packing.py, _packing.py
 ├── runs/
+│   ├── experiment.sh                    # end-to-end Stage C experiment runner (PT -> SFT -> RL -> eval -> submission)
+│   ├── qwen_h100_serve.sh               # 4xH200/H100 Qwen4-35B-A3B-FP8 offline selection server launcher
 │   ├── baseline.sh                      # the baseline (GPU), an example of an experiment runner
 │   └── smoke_cpu.sh                     # end-to-end smoke test (laptop or GPU, ~10 min)
 ├── scripts/
@@ -892,13 +867,16 @@ Checklist:
 │   ├── check_flops.py                   # verify FLOP estimates of your architecture
 │   ├── plan_budget.py                   # plan C_total of an experiment design before running it
 │   ├── decontaminate.py                 # n-gram overlap check against the evaluation suite
-│   └── chat_cli.py                      # chat with a model in the terminal
+│   ├── runner_utils.py, pt_schedule.py, sft_validation.py, chat_cli.py
+│   ├── diagnostics/                     # offline diagnostic CLI (exposure, telemetry, curves, release audits)
+│   └── data_audit/                      # read-only PT/SFT filters, Qwen pre-packing CLI & runners
 ├── solvers/default.py                   # the official solver (one greedy answer)            [do not modify]
 ├── tasks/
 │   ├── eval_suite.py                    # prompts, answer extraction, scoring                [do not modify]
 │   ├── registry.py                      # SFT mixtures
 │   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
 │   └── customjson.py, common.py
+└── tests/                               # unit & regression test suite (`uv run pytest`)
 ```
 
 ---

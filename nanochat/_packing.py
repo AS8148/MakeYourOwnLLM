@@ -5,6 +5,8 @@ from collections import deque
 
 
 class LengthBuckets:
+    """Sorted length-indexed FIFO queues supporting best-fit and shortest-entry pops."""
+
     __slots__ = ("_buckets", "_lengths", "_size")
 
     def __init__(self):

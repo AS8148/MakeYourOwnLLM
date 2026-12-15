@@ -40,14 +40,11 @@ def _apportion(supported, available):
     return TaskMixture(tasks), counts
 
 
-def match_validation(train, validation, *, view=None, world_size=1):
+def match_validation(train, validation, *, world_size=1):
     """Match held-out rows to training occurrence shares, including repeats and prefixes."""
-    if view is None:
-        train_rows = Counter()
-        for task in train.tasks:
-            train_rows[_alias(task)] += len(task)
-    else:
-        train_rows = {alias: source['eligible_occurrences'] for alias, source in view.metadata['sources'].items()}
+    train_rows = Counter()
+    for task in train.tasks:
+        train_rows[_alias(task)] += len(task)
 
     # The builders supply canonical holdouts or a native TaskView training proxy.
     available = {_alias(task): task for task in validation.tasks if isinstance(task, CustomJSON) and len(task)}
@@ -55,8 +52,6 @@ def match_validation(train, validation, *, view=None, world_size=1):
     missing = sum(train_rows.values()) - sum(supported.values())
     if supported:
         matched, counts = _apportion(supported, available)
-    elif view is not None:
-        raise ValueError('No internal holdout for the viewed SFT training roster; train fallback is not allowed')
     else:
         matched, counts = _training_proxy(train, validation), {}
 

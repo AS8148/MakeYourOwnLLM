@@ -23,7 +23,6 @@ import json
 from hashlib import sha256
 from os.path import basename
 from random import Random
-from typing import TYPE_CHECKING
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -33,8 +32,6 @@ from nanochat._packing import LengthBuckets
 from nanochat.common import get_dist_info
 from nanochat.dataset import list_parquet_files
 
-if TYPE_CHECKING:
-    from nanochat.pt_order import PTOrderPlan
 
 def _source_batches(name, split, resume_state, tokenizer_batch_size, *, parquet_paths=None):
     """
@@ -117,13 +114,12 @@ def _ordered_indices(size, data_seed, *key):
     return order
 
 
-def _ordered_text_batches(name, paths, rank, world_size, data_seed, batch_size, resume, *, order_plan=None):
+def _ordered_text_batches(name, paths, rank, world_size, data_seed, batch_size, resume):
     """Yield text batches and their starting cursors in the rank's document stream."""
     if not paths:
         raise ValueError(f"No train parquet files found for data source '{name}'")
     epoch = resume["epoch"] if resume else 1
     while True:
-        epoch_order = order_plan if epoch == 1 else None
         file_start = resume["pq_idx"] if resume else 0
         group_phase = resume["group_phase"] if resume else 0
         row_phase = resume["row_phase"] if resume else 0
@@ -153,11 +149,7 @@ def _ordered_text_batches(name, paths, rank, world_size, data_seed, batch_size, 
                     if start >= size:
                         continue
                     column = pf.read_row_group(group, columns=["text"]).column("text")
-                    order = epoch_order.for_group(rank, file_idx, group) if epoch_order is not None else None
-                    if order is not None:
-                        geometry = pq_idx, rg_idx, group_phase, phase, first, stride, size
-                        column = order.apply(column, row_start=row_start, geometry=geometry)
-                    elif stride != 1:
+                    if stride != 1:
                         column = column.take(pa.array(range(start, size, stride), type=pa.int64()))
                     elif start:
                         column = column.slice(start)
@@ -262,7 +254,6 @@ class _SourceTokenStream:
 def tokenizing_distributed_data_loader_with_state_lossless(
     tokenizer, B, T, mixture, tokenizer_threads=4, tokenizer_batch_size=128,
     device="cuda", resume_state_dict=None, *, data_seed=None, source_paths=None,
-    order_plan: "PTOrderPlan | None" = None,
     final_mixture=None, final_mixture_start_batch=None,
 ):
     """Yield training (inputs, targets, state after this batch), without cropping.
@@ -271,7 +262,6 @@ def tokenizing_distributed_data_loader_with_state_lossless(
     all T targets, including real document BOS targets; no padding or row BOS
     is inserted. A partial document resumes by row/token offset, not saved text
     or token buffers. Resume requires unchanged parquet layout and tokenizer.
-    An active PT order changes epoch-one FineWeb row order, not cursor units.
     When final_mixture and final_mixture_start_batch are provided, switch to
     final_mixture once batch_index >= final_mixture_start_batch and balance
     deficits on targets delivered since the switch.
@@ -287,14 +277,7 @@ def tokenizing_distributed_data_loader_with_state_lossless(
             or final_mixture_start_batch < 0
         ):
             raise ValueError("final_mixture_start_batch must be a nonnegative integer")
-        if order_plan is not None:
-            raise ValueError("order_plan cannot be combined with final_mixture")
     _, rank, _, world_size = get_dist_info()
-    if order_plan is not None:
-        from nanochat.pt_order import SOURCE
-
-        order_plan.validate_loader(mixture=mixture, source_paths=source_paths, data_seed=data_seed,
-                                   world_size=world_size, rank=rank, context=T, device_batch_size=B)
     all_sources = list(dict.fromkeys(name for name, _ in [*mixture, *(final_mixture or ())]))
     resume_sources = resume_state_dict["sources"] if resume_state_dict is not None else {}
     target_tokens = {name: 0 for name in all_sources}
@@ -312,7 +295,6 @@ def tokenizing_distributed_data_loader_with_state_lossless(
         resume = resume_sources.get(name)
         batches = _ordered_text_batches(
             name, paths, rank, world_size, data_seed, tokenizer_batch_size, resume["cursor"] if resume else None,
-            order_plan=order_plan if order_plan is not None and name == SOURCE else None,
         )
         streams[name] = _SourceTokenStream(tokenizer, tokenizer_threads, batches, resume)
 

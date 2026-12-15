@@ -28,18 +28,17 @@ import random
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass
-from hashlib import sha256
 from typing import Any
 
-from scripts.data_audit.qwen_tinygsm_check import (
-    clopper_pearson_lower,
-    clopper_pearson_upper,
+from scripts.data_audit._qwen_common import (
+    build_usage_summary,
+    json_canonical,
+    rate_block,
+    resolve_active_params,
+    sha256_text,
+    write_worker_queue,
 )
 from scripts.data_audit.reviewed_pretrain import keep_finemath_checked_clean
-from scripts.data_audit.reviewed_sft_clean import (
-    REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B,
-    load_active_params_from_snapshot_config,
-)
 from tasks.gsm8k import extract_answer as extract_gsm8k_answer
 
 FINEMATH_CHECK_SCHEMA = "qwen-finemath-prepack-check-v1"
@@ -90,7 +89,6 @@ MAX_FULL_DOC_CHARS = 3_500
 HEAD_EXCERPT_CHARS = 1_300
 MID_EXCERPT_CHARS = 1_100
 TAIL_EXCERPT_CHARS = 1_100
-WINDOW_SLICE_CHARS = 1_100
 
 _REFUTATION_TEMPLATES: tuple[str, ...] = (
     "\n\nReply #2:\nThat is incorrect. Your derivation answered the wrong quantity and used an invalid setup; the posted final value is wrong.",
@@ -109,14 +107,6 @@ _NOISE_EQUATION_TEMPLATES: tuple[str, ...] = (
 )
 
 _CALC_STEP = re.compile(r"<<([^=<>]+)=([^<>]+)>>")
-
-
-def _json_canonical(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
-
-
-def _sha256_text(text: str) -> str:
-    return sha256(text.encode("utf-8")).hexdigest()
 
 
 def build_bounded_finemath_excerpt(
@@ -285,6 +275,8 @@ def _render_gsm8k_as_math_doc(doc: dict[str, Any]) -> tuple[str, str, list[tuple
 
 @dataclass(frozen=True)
 class FineMathCheckCase:
+    """Single calibration case in the FineMath CHECKED_ARITHMETIC pre-selection benchmark."""
+
     case_id: str
     channel: str  # 'planted_defect', 'natural_negative', 'clean_positive'
     subtype: str
@@ -502,7 +494,7 @@ def build_finemath_check_benchmark(
         ),
         "cases": [asdict(c) for c in cases],
     }
-    payload["benchmark_sha256"] = _sha256_text(_json_canonical(payload["cases"]))
+    payload["benchmark_sha256"] = sha256_text(json_canonical(payload["cases"]))
     return payload
 
 
@@ -550,13 +542,7 @@ def evaluate_finemath_check(
     metrics: dict[str, Any] = {}
 
     def _rate(hits: int, total: int, *, bound_kind: str) -> dict[str, Any]:
-        rate = hits / total if total else 0.0
-        bound = (
-            clopper_pearson_lower(hits, total, alpha)
-            if bound_kind == "lower"
-            else clopper_pearson_upper(hits, total, alpha)
-        )
-        return {"hits": hits, "total": total, "rate": round(rate, 4), f"cp95_{bound_kind}": round(bound, 4)}
+        return rate_block(hits, total, bound_kind=bound_kind, alpha=alpha)
 
     # Mode 0: Completion health — unusable/abstain ceiling AND finish_reason == "stop" floor
     total_cases = len(cases)
@@ -713,48 +699,6 @@ def evaluate_finemath_check(
     }
 
 
-def load_audited_finemath_controls(
-    base_dir: Any,
-    evidence_archive: Any,
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Load SHA-256-verified audited FineMath positives and negatives from the frozen evidence archive."""
-    import tarfile
-    from pathlib import Path
-
-    import pyarrow.parquet as pq
-
-    base = Path(base_dir)
-    with tarfile.open(Path(evidence_archive)) as tf:
-        receipts = json.loads(tf.extractfile("cs433-finemath-semantic-controls/receipts.json").read().decode("utf-8"))
-
-    positives: list[tuple[str, str]] = []
-    negatives: list[tuple[str, str]] = []
-    for stock_key, info in sorted(receipts["sample_receipts"].items()):
-        status = info.get("status")
-        if status not in ("positive", "negative"):
-            continue
-        shard, _, abs_row = info["relative_raw_coordinate"]
-        shard_path = base / f"raw/HuggingFaceTB--finemath/finemath-4plus/train/{shard:05d}.parquet"
-        pf = pq.ParquetFile(shard_path)
-        offset = 0
-        text = None
-        for rg in range(pf.num_row_groups):
-            n = pf.metadata.row_group(rg).num_rows
-            if offset <= abs_row < offset + n:
-                tbl = pf.read_row_group(rg, columns=["text"])
-                text = tbl["text"][abs_row - offset].as_py()
-                break
-            offset += n
-        if text is None or _sha256_text(text) != info["text_sha256"]:
-            raise ValueError(f"FineMath audited control SHA-256 mismatch at shard {shard} row {abs_row} ({stock_key})")
-        label = f"{info['family']}_s{shard}_r{abs_row}"
-        if status == "positive":
-            positives.append((label, text))
-        else:
-            negatives.append((label, text))
-    return positives, negatives
-
-
 # Line-by-line audited CHECKED_ARITHMETIC controls (all 85 SHA-256 verified, passing
 # `keep_finemath_checked_clean`, and inspected across their full 3,500-char HMT excerpt:
 # 35 unmistakable 100%-English residual garbage negatives across 28 hosts + 50 spotless worked
@@ -850,10 +794,6 @@ V6_AUDITED_FINEMATH_POSITIVES: tuple[tuple[int, int, str, str], ...] = (
     (24, 2906, "aops_1976_ahsme_pigeonhole", "b844b9f315e676611ab3eb23e10358dfd0154d7b85465ed30df40ee08848cb7f"),
 )
 
-# Backward-compatible aliases
-V5_AUDITED_FINEMATH_NEGATIVES = V6_AUDITED_FINEMATH_NEGATIVES
-V5_AUDITED_FINEMATH_POSITIVES = V6_AUDITED_FINEMATH_POSITIVES
-
 
 def load_v6_audited_finemath_controls(
     base_dir: Any,
@@ -890,7 +830,7 @@ def load_v6_audited_finemath_controls(
                     url = tbl["url"][abs_row - offset].as_py() or ""
                 break
             offset += n
-        if text is None or _sha256_text(text) != expected_sha:
+        if text is None or sha256_text(text) != expected_sha:
             raise ValueError(f"FineMath v6 audited control SHA-256 mismatch at shard {shard} row {abs_row} ({label})")
         if not keep_finemath_checked_clean(text, {"text": text}):
             raise ValueError(f"FineMath v6 audited control does not pass keep_finemath_checked_clean: {label}")
@@ -911,9 +851,6 @@ def load_v6_audited_finemath_controls(
     return positives, negatives
 
 
-load_v5_audited_finemath_controls = load_v6_audited_finemath_controls
-
-
 def write_finemath_worker_queue(
     items: list[tuple[str, str]],
     out_path: Any,
@@ -923,35 +860,16 @@ def write_finemath_worker_queue(
     enable_thinking: bool = False,
 ) -> dict[str, Any]:
     """Write a pinned qwen_selection_worker.py JSONL queue for single-doc FineMath semantic audits."""
-    from pathlib import Path
-
-    path = Path(out_path)
-    lines: list[bytes] = []
-    seen: set[str] = set()
-    for case_id, document in items:
-        if case_id in seen:
-            raise ValueError(f"duplicate FineMath queue case_id: {case_id}")
-        seen.add(case_id)
-        row = {
-            "id": case_id,
-            "prompt": make_finemath_prompt(document),
-            "type": "finemath_audit",
-            "mode": FINEMATH_PROMPT_MODE,
-            "max_prompt_tokens": int(max_prompt_tokens),
-            "max_completion_tokens": int(max_completion_tokens),
-            "enable_thinking": bool(enable_thinking),
-        }
-        lines.append((_json_canonical(row) + "\n").encode("utf-8"))
-    payload = b"".join(lines)
-    path.write_bytes(payload)
-    return {
-        "path": str(path),
-        "queue_sha256": sha256(payload).hexdigest(),
-        "case_count": len(lines),
-        "enable_thinking": bool(enable_thinking),
-        "max_prompt_tokens_total": len(lines) * int(max_prompt_tokens),
-        "max_completion_tokens_total": len(lines) * int(max_completion_tokens),
-    }
+    return write_worker_queue(
+        ((case_id, make_finemath_prompt(document)) for case_id, document in items),
+        out_path,
+        case_type="finemath_audit",
+        mode=FINEMATH_PROMPT_MODE,
+        label="FineMath",
+        max_prompt_tokens=max_prompt_tokens,
+        max_completion_tokens=max_completion_tokens,
+        enable_thinking=enable_thinking,
+    )
 
 
 def load_finemath_replies_from_receipt(
@@ -963,18 +881,10 @@ def load_finemath_replies_from_receipt(
     """Parse one or more (sharded) qwen_selection_worker.py receipt JSONL files into FineMath audit replies + C_data."""
     from pathlib import Path
 
-    params_source = "reference_estimate"
-    config_sha256 = None
-    if snapshot_config_path is not None:
-        info = load_active_params_from_snapshot_config(snapshot_config_path)
-        resolved_params = info["active_params"]
-        params_source = info["source"]
-        config_sha256 = info["config_sha256"]
-    elif active_params is not None:
-        resolved_params = int(active_params)
-        params_source = "explicit_caller"
-    else:
-        resolved_params = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
+    resolved_params, params_source, config_sha256 = resolve_active_params(
+        active_params=active_params,
+        snapshot_config_path=snapshot_config_path,
+    )
 
     if isinstance(receipt_path, (list, tuple)):
         paths = [Path(p) for p in receipt_path]
@@ -1040,26 +950,25 @@ def load_finemath_replies_from_receipt(
     unusable_reasons: Counter = Counter(
         str(r.get("reason") or "unusable") for r in replies.values() if r.get("status") == "unusable"
     )
-    total_tokens = prompt_tokens + completion_tokens
     total_cases = len(replies)
     stop_count = scored_count + abstained_count
-    usage_summary = {
-        "receipt_files_merged": len(paths),
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-        "active_params": resolved_params,
-        "active_params_source": params_source,
-        "snapshot_config_sha256": config_sha256,
-        "c_data_flops": 2 * resolved_params * total_tokens,
-        "total_cases": total_cases,
-        "metered_usage_calls": metered_usage_calls,
-        "scored": scored_count,
-        "abstained": abstained_count,
-        "unusable": unusable_count,
-        "unusable_reasons": dict(unusable_reasons),
-        "finish_reason_stop_count": stop_count,
-        "finish_reason_stop_rate": round(stop_count / max(1, total_cases), 4),
-        "unusable_rate": round(unusable_count / max(1, total_cases), 4),
-    }
+    usage_summary = build_usage_summary(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        active_params=resolved_params,
+        active_params_source=params_source,
+        snapshot_config_sha256=config_sha256,
+        scored=scored_count,
+        abstained=abstained_count,
+        unusable=unusable_count,
+        extra={
+            "receipt_files_merged": len(paths),
+            "total_cases": total_cases,
+            "metered_usage_calls": metered_usage_calls,
+            "unusable_reasons": dict(unusable_reasons),
+            "finish_reason_stop_count": stop_count,
+            "finish_reason_stop_rate": round(stop_count / max(1, total_cases), 4),
+            "unusable_rate": round(unusable_count / max(1, total_cases), 4),
+        },
+    )
     return replies, usage_summary

@@ -29,13 +29,9 @@ from scripts.data_audit.qwen_tinygsm_check import (
 )
 from scripts.data_audit.qwen_tinygsm_prepack import (
     TinyCandidate,
-    build_coverage_first_sft_order,
-    compile_reviewed_sft_plan,
     extract_tinygsm_candidate,
     price_tinygsm_scoring,
     select_tinygsm_prepack,
-    verify_sft_packed_guards,
-    write_reviewed_sft_roster,
 )
 from tasks.eval_suite import render_python_math_question
 from tests.test_qwen_selection_worker import CHECKPOINT, REVISION, replicas
@@ -374,34 +370,6 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
         with self.assertRaises(ValueError):
             price_tinygsm_scoring(num_scored_candidates=100, num_check_cases=10, enable_thinking=True, max_completion_tokens=256)
 
-    def test_verify_sft_packed_guards_rejects_clipping(self):
-        class _LongFakeTok:
-            def get_bos_token_id(self):
-                return 0
-
-            def render_conversation(self, doc, max_tokens=None):
-                ids = list(range(200))  # exceeds seq_len+1 = 129!
-                mask = [0] * 40 + [1] * 160
-                if max_tokens is not None:
-                    ids, mask = ids[:max_tokens], mask[:max_tokens]
-                return ids, mask
-
-        tiny_docs, gsm_docs = _synthetic_corpus(20)
-        mbpp_docs = [_make_tiny_doc(f"MBPP {i}", "def solution(): return 1") for i in range(2)]
-        ordered = build_coverage_first_sft_order(gsm_docs[:4], mbpp_docs, tiny_docs, gsm_repeats=2, seed=42)
-        rep = verify_sft_packed_guards(
-            ordered,
-            _LongFakeTok(),
-            num_gsm8k=4,
-            num_mbpp=2,
-            world_size=2,
-            batch_size=4,
-            seq_len=128,
-            num_updates=4,
-        )
-        self.assertGreater(rep["clipped_examples"], 0)
-        self.assertFalse(rep["guards_passed"])
-
     def test_worker_extended_unit_and_number_parsing(self):
         valid_units = ["sq. ft.", "t-shirts", "U.S. dollars", "2-liter bottles", "men's shirts", "feet (ft)", "$", "m^2", "apples and oranges"]
         valid_nums = ["1,200", "$50", "1e5", "-2.5e-3", "3/4", "+12,345.67"]
@@ -419,130 +387,6 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
         for bad_u in ("apples or pears", "about 5 meters", "feet (ft", "a" * 65):
             with self.assertRaises(ValueError):
                 worker._scoring_value(fake_case, json.dumps({"status": "answer", "answer": "5", "unit": bad_u}))
-
-    def test_coverage_first_order_places_all_native_first_visits_early(self):
-        tiny_docs, gsm_docs = _synthetic_corpus(40)
-        mbpp_docs = [_make_tiny_doc(f"MBPP {i}", "def solution(): return 1") for i in range(5)]
-        ordered = build_coverage_first_sft_order(gsm_docs[:10], mbpp_docs, tiny_docs, gsm_repeats=3, seed=42)
-        # Total occurrences: 10*3 + 5 + 40 = 75
-        self.assertEqual(len(ordered), 75)
-        # All 10 GSM first visits and all 5 MBPP first visits appear in wave 1 (first 15 rows)
-        wave1 = ordered[:15]
-        self.assertEqual(len({idx for src, idx, _ in wave1 if src == "gsm8k"}), 10)
-        self.assertEqual(len({idx for src, idx, _ in wave1 if src == "mbpp"}), 5)
-
-    def test_verify_sft_packed_guards_coverage_and_charge(self):
-        class _FakeTok:
-            def get_bos_token_id(self):
-                return 0
-
-            def render_conversation(self, doc, max_tokens=None):
-                ids = list(range(64))
-                mask = [0] * 24 + [1] * 40
-                if max_tokens is not None:
-                    ids, mask = ids[:max_tokens], mask[:max_tokens]
-                return ids, mask
-
-        tiny_docs, gsm_docs = _synthetic_corpus(40)
-        mbpp_docs = [_make_tiny_doc(f"MBPP {i}", "def solution(): return 1") for i in range(4)]
-        ordered = build_coverage_first_sft_order(gsm_docs[:8], mbpp_docs, tiny_docs, gsm_repeats=3, seed=42)
-        rep = verify_sft_packed_guards(
-            ordered,
-            _FakeTok(),
-            num_gsm8k=8,
-            num_mbpp=4,
-            world_size=2,
-            batch_size=4,
-            seq_len=128,
-            num_updates=6,
-            positive_lr_cutoff_update=5,
-        )
-        self.assertEqual(rep["packer"], "nanochat.sft_packing.sft_data_generator_bos_bestfit")
-        self.assertTrue(rep["guards_passed"], rep)
-        self.assertEqual(rep["charged_positions"], 6 * 4 * 128)
-        self.assertEqual(rep["gsm8k_first_visit_positive_lr"], 8)
-        self.assertEqual(rep["mbpp_first_visit_positive_lr"], 4)
-        self.assertEqual(rep["non_train_leaks"], 0)
-        self.assertLess(rep["max_gsm8k_first_update"], 5)
-        self.assertLess(rep["max_mbpp_first_update"], 5)
-
-
-    def test_compile_reviewed_sft_plan_passes_sft_selected_roster_loader(self):
-        import os
-        from hashlib import sha256
-
-        from nanochat.datapipe import PIPELINE_VERSION, content_sha256, doc_key
-        from scripts.sft_selected_roster import build_sft_roster
-        from scripts.sft_validation import match_validation
-
-        tiny_docs, gsm_docs = _synthetic_corpus(20)
-        mbpp_docs = [_make_tiny_doc(f"MBPP {i}", f"def solution(): return {i + 1}") for i in range(6)]
-        prev_env = os.environ.get("NANOCHAT_BASE_DIR")
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            os.environ["NANOCHAT_BASE_DIR"] = str(base)
-            try:
-                # Scarce native pools keep 1 val row (val_fraction=0.0); large oversupplied pool supplies >=6 val rows
-                # so total val rows >= world_size=8 for 8-GPU chat_sft.py startup!
-                sources = {
-                    "final_gsm8k": (gsm_docs[:6], gsm_docs[6:7], 0.0),
-                    "final_mbpp": (mbpp_docs[:3], mbpp_docs[3:4], 0.0),
-                    "final_tinygsm_qwen": (tiny_docs[:8], tiny_docs[8:16], 0.003),
-                }
-                fps = {}
-                key_to_ord = {}
-                for alias, (tr, va, vf) in sources.items():
-                    sdir = base / "data" / "sft" / alias
-                    sdir.mkdir(parents=True, exist_ok=True)
-                    tr_p = sdir / "train.jsonl"
-                    va_p = sdir / "val.jsonl"
-                    tr_p.write_text("".join(json.dumps(d) + "\n" for d in tr), encoding="utf-8")
-                    va_p.write_text("".join(json.dumps(d) + "\n" for d in va), encoding="utf-8")
-                    outputs = [
-                        {"file": "train.jsonl", "bytes": tr_p.stat().st_size, "content_sha256": content_sha256(str(tr_p))},
-                        {"file": "val.jsonl", "bytes": va_p.stat().st_size, "content_sha256": content_sha256(str(va_p))},
-                    ]
-                    spec = {"registry": alias, "val_fraction": vf}
-                    fp = sha256(json.dumps({"spec": spec, "version": PIPELINE_VERSION, "outputs": [(o["file"], o["content_sha256"]) for o in outputs]}, sort_keys=True).encode()).hexdigest()
-                    (sdir / "manifest.json").write_text(json.dumps({"name": alias, "kind": "sft", "pipeline_version": PIPELINE_VERSION, "spec": spec, "outputs": outputs, "fingerprint": fp}), encoding="utf-8")
-                    fps[alias] = fp
-                    key_to_ord[alias] = {doc_key(d): i for i, d in enumerate(tr)}
-
-                ordered = build_coverage_first_sft_order(sources["final_gsm8k"][0], sources["final_mbpp"][0], sources["final_tinygsm_qwen"][0], gsm_repeats=2, mbpp_repeats=2, seed=42)
-                roster = compile_reviewed_sft_plan(
-                    ordered,
-                    {"gsm8k": "final_gsm8k", "mbpp": "final_mbpp", "tinygsm": "final_tinygsm_qwen"},
-                    fps,
-                    alias_key_to_ordinal=key_to_ord,
-                )
-                self.assertEqual(set(roster.keys()), {"schema_version", "source_fingerprints", "rows"})
-                self.assertNotIn("distinct_rows", roster)
-                rpath = base / "roster.json"
-                rmeta = write_reviewed_sft_roster(rpath, roster)
-                ds, val_mix, desc = build_sft_roster("final_gsm8k:2,final_mbpp:2,final_tinygsm_qwen:@8", path=str(rpath), expected_sha256=rmeta["sha256"])
-                self.assertEqual(len(ds), len(ordered))
-                self.assertEqual(len(val_mix), 10)
-                self.assertIn("explicit SFT roster", desc)
-                # Live 8-GPU chat_sft.py startup check: match_validation(..., world_size=8) MUST pass cleanly!
-                matched, counts, missing = match_validation(ds, val_mix, view=None, world_size=8)
-                self.assertGreaterEqual(len(matched), 8)
-                self.assertEqual(missing, 0)
-                self.assertEqual(set(counts.keys()), {"final_gsm8k", "final_mbpp", "final_tinygsm_qwen"})
-                # Regression guard: 1 val row per alias (3 total < 8) must fail loudly under world_size=8.
-                from tasks.common import TaskMixture
-                from tasks.customjson import CustomJSON
-                one_vals = []
-                for alias, (_, va, _) in sources.items():
-                    p1 = base / "data" / "sft" / alias / "val_single.jsonl"
-                    p1.write_text(json.dumps(va[0]) + "\n", encoding="utf-8")
-                    one_vals.append(CustomJSON(filepath=str(p1)))
-                with self.assertRaises(ValueError):
-                    match_validation(ds, TaskMixture(one_vals), view=None, world_size=8)
-            finally:
-                if prev_env is None:
-                    os.environ.pop("NANOCHAT_BASE_DIR", None)
-                else:
-                    os.environ["NANOCHAT_BASE_DIR"] = prev_env
 
     def test_tinygsm_unit_edge_cases_yen_for_each_and_ml_mg_typo(self):
         from scripts.data_audit.qwen_tinygsm_check import (

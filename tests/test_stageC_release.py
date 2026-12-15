@@ -11,10 +11,8 @@ import unittest
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 from scripts.data_audit import reviewed_pretrain, reviewed_sft_clean
-from scripts.diagnostics import decision
 from scripts.diagnostics import release as r
 from scripts.plan_budget import cost as plan_cost
 
@@ -297,317 +295,139 @@ class StageCArtifactIntegrityTests(unittest.TestCase):
         self.assertAlmostEqual(total, float(EXPECTED_CDATA_FLOPS), delta=1.0)
 
 
-class CanonicalFreezeTests(unittest.TestCase):
+class StageCReleaseAuditTests(unittest.TestCase):
+    """End-to-end Stage-C-native release-audit verification (layout, ledger, C_data, allowlists, tampering)."""
+
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(prefix="canonical_freeze_test_")
-        self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
-        self.root = self.base / "package"
-        self.policy = self.root / "policy"
-        self.tokenizer = self.policy / "tokenizer"
-        self.tokenizer.mkdir(parents=True)
+        self._tmp = tempfile.TemporaryDirectory(prefix="stagec_release_audit_")
+        self.base = Path(self._tmp.name)
+        self.pkg = self.base / "submission"
+        self.pkg.mkdir()
+        (self.pkg / "policy" / "tokenizer").mkdir(parents=True)
+        (self.pkg / "policy" / "model_000004.pt").write_bytes(b"weights")
+        (self.pkg / "policy" / "tokenizer" / "tokenizer.pkl").write_bytes(b"tok")
+        (self.pkg / "policy" / "tokenizer" / "token_bytes.pt").write_bytes(b"bytes")
+        (self.pkg / "experiment.sh").write_text("#!/usr/bin/env bash\necho ok\n", encoding="utf-8")
+        (self.pkg / "submission.json").write_text(
+            json.dumps({
+                "models": {"policy": "policy"},
+                "data_card": "data_card.json",
+                "data_manifest": "data_manifest.json",
+                "runner": "experiment.sh",
+            }),
+            encoding="utf-8",
+        )
 
-        self.ident = "base:w6b_final_s42:4"
-        self.rev = "a" * 40
-        self.release_rev = "b" * 40
-        self.dev_panel = "d" * 64
-        self.full_panel = "e" * 64
-
-        file_content = "c" * 64
-        spec = {"data_flops": 15}
-        source_fp = hashlib.sha256(
-            json.dumps({"spec": spec, "version": 2, "outputs": [("train_000.parquet", file_content)]}, sort_keys=True).encode()
+        cdata = EXPECTED_CDATA_FLOPS
+        spec = {"registry": "finemath", "num_shards": 64, "data_flops": cdata}
+        out_sha = "1" * 64
+        fp = hashlib.sha256(
+            json.dumps({"spec": spec, "version": 1, "outputs": [["shard_00000.parquet", out_sha]]}, sort_keys=True).encode()
         ).hexdigest()
-        source = {
-            "name": "fineweb",
-            "kind": "pretrain",
-            "spec": spec,
-            "pipeline_version": 2,
-            "fingerprint": source_fp,
-            "data_flops": 15.0,
-            "counts": {"train": 17, "contaminated": 0},
-            "outputs": [{"file": "train_000.parquet", "content_sha256": file_content}],
-        }
-        self.metadata = {
+        self.meta = {
             "step": 4,
-            "model_config": {"sequence_len": 8, "n_embd": 4},
-            "user_config": {"matrix_lr": 0.02},
+            "model_config": {"n_layer": 16, "n_embd": 768},
             "compute_ledger": {
+                "train_flops": 1_000_000.0,
                 "stages": [
                     {
                         "stage": "base_train",
-                        "uid": "1" * 32,
-                        "finished_at": "2026-12-13T00:00:00+00:00",
-                        "run": "canonical",
-                        "model_tag": "w6b_final_s42",
+                        "model_tag": "w6b_stageC",
                         "step": 4,
-                        "tokens": 64,
-                        "flops": 1000.0,
-                        "mixture": {"fineweb": 1.0},
+                        "uid": "a" * 32,
                         "init_from": None,
-                        "data": {"pretrain": {"fineweb": source_fp}},
+                        "tokens": 4096,
+                        "mixture": "final_finemath_checked:1.0",
+                        "flops": 1_000_000.0,
+                        "data": {"pretrain": {"final_finemath_checked": fp}},
                     }
                 ],
-                "train_flops": 1000.0,
             },
         }
-        self.model_path = self.policy / "model_000004.pt"
-        self.meta_path = self.policy / "meta_000004.json"
-        self.model_path.write_bytes(b"synthetic-weights")
-        self.meta_path.write_text(json.dumps(self.metadata), encoding="utf-8")
-        (self.root / "submission.json").write_text(
-            json.dumps({"models": {"policy": "policy"}, "data_card": "data_card.json", "data_manifest": "data_manifest.json", "runner": "experiment.sh"}),
-            encoding="utf-8",
-        )
-        (self.root / "data_manifest.json").write_text(json.dumps({"sources": [source], "problems": []}), encoding="utf-8")
-        (self.root / "data_card.json").write_text(
-            json.dumps(
+        self.data_manifest = {
+            "problems": [],
+            "sources": [
                 {
-                    "team": "CS-433 Option A",
-                    "notes": "Canonical fixture.",
-                    "data_flops": 15.0,
-                    "sources": [
-                        {
-                            "name": "fineweb",
-                            "kind": "pretrain",
-                            "spec": spec,
-                            "train_docs": 17,
-                            "contaminated_removed": 0,
-                            "data_flops": 15.0,
-                            "how_used": "Pretraining fixture.",
-                        }
-                    ],
+                    "kind": "pretrain",
+                    "name": "final_finemath_checked",
+                    "pipeline_version": 1,
+                    "spec": spec,
+                    "outputs": [{"file": "shard_00000.parquet", "content_sha256": out_sha}],
+                    "counts": {"train": 1000, "contaminated": 0},
+                    "data_flops": float(cdata),
+                    "fingerprint": fp,
                 }
-            ),
-            encoding="utf-8",
-        )
-        (self.root / "experiment.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
-
-        seal_inputs = {f"data/val/{k}": v for k, v in r.RELEASED_SHA256.items()}
-        self.seal = {"repository_inputs": {"files": seal_inputs}, "sources": {"pretrain": {"fineweb": source_fp}}}
-        for name, seal_key in r.TOKENIZER.items():
-            p = self.tokenizer / name
-            p.write_bytes(name.encode())
-            self.seal[seal_key] = r.sha256(p)
-        self.seal_path = self.base / "seal.json"
-        self.seal_path.write_text(json.dumps(self.seal), encoding="utf-8")
-
-        self.official_sources = {"nanochat/gpt.py": "7" * 64, "scripts/evaluate.py": "8" * 64}
-        self.files = {
-            "checkpoint": self.model_path,
-            "metadata": self.meta_path,
-            "tokenizer": self.tokenizer / "tokenizer.pkl",
-            "token_bytes": self.tokenizer / "token_bytes.pt",
+            ],
         }
-        self.snapshot = decision._snapshot(self.files)
-        self.protocol = r._scorer_protocol(self.snapshot, self.official_sources)
-
-        self.dev_launch = {
-            "schema_version": 1,
-            "tool": "official-eval",
-            "status": "ok",
-            "panel": "development",
-            "panel_sha256": self.dev_panel,
-            "source_revision": self.rev,
-            "checkpoint_id": self.ident,
-            "metadata_sha256": self.snapshot["metadata"]["sha256"],
-            "course_revision": decision.COURSE_REVISION,
-            "protected_course_sha256": decision.course_file_digests(decision.EVALUATOR_COURSE_PATHS),
-            "isolation": {
-                "scope": "operator_attested_external_isolation",
-                "network_disabled": True,
-                "isolated_from_host_and_secrets": True,
-                "verified_by_tool": False,
-            },
-            "freeze_sha256": None,
-            "reproduction_authorization_sha256": None,
-            "summary_sha256": "3" * 64,
-            "rows_sha256": "4" * 64,
-            "stdout_sha256": "5" * 64,
-            "before": self.snapshot,
-            "after": self.snapshot,
-            "fixed_source_sha256": self.official_sources,
-            "editable_model_sha256": self.official_sources["nanochat/gpt.py"],
+        self.data_card = {
+            "team": "cs433-team",
+            "notes": "Stage C W6-B release",
+            "data_flops": cdata,
+            "sources": [
+                {
+                    "kind": "pretrain",
+                    "name": "final_finemath_checked",
+                    "how_used": "PT Lane 3",
+                    "spec": spec,
+                    "train_docs": 1000,
+                    "contaminated_removed": 0,
+                    "data_flops": cdata,
+                }
+            ],
         }
-        self.dev_launch_path = self.base / "dev_launch.json"
-        self.dev_launch_path.write_text(json.dumps(self.dev_launch), encoding="utf-8")
+        self._write_package_json()
 
-        self.freeze_doc = {
-            "schema_version": 1,
-            "tool": "canonical-freeze",
-            "status": "ok",
-            "decision": "freeze",
-            "eligible": True,
-            "source_revision": self.rev,
-            "panel_sha256": self.dev_panel,
-            "selected_checkpoint": self.ident,
-            "checkpoint_metadata_sha256": self.snapshot["metadata"]["sha256"],
-            "lineage_flops": 1000.0,
-            "source_and_tokenizer": self.protocol,
-            "development_launch": {
-                "receipt": self.dev_launch_path.name,
-                "receipt_sha256": r.sha256(self.dev_launch_path),
-            },
-        }
-        self.freeze_path = self.base / "canonical_freeze.json"
-        self.manifest_path = self.base / "release_manifest.json"
-        self.config = {
-            "schema_version": 1,
-            "source_revision": self.rev,
-            "release_revision": self.release_rev,
-            "checkpoint_id": self.ident,
-            "panel_sha256": self.full_panel,
-            "parity_rule": "exact_item_outcomes",
-            "files": {
-                p.relative_to(self.root).as_posix(): r.sha256(p)
-                for p in self.root.rglob("*")
-                if p != self.model_path and p.is_file()
-            },
-        }
-        self._pin_freeze()
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
 
-        for patcher in (
-            patch.object(r, "focused_lock_sha256", return_value=r.sha256(self.seal_path)),
-            patch.object(
-                r,
-                "build_partitions",
-                return_value=(
-                    {"panels": {"full": {"panel_sha256": self.full_panel}, "development": {"panel_sha256": self.dev_panel}}},
-                    {},
-                ),
-            ),
-            patch.object(r, "_verify_release_source"),
-            patch.object(r, "_verify_tagged_runner"),
-            patch.object(r, "_verify_release_checkout"),
-        ):
-            patcher.start()
-            self.addCleanup(patcher.stop)
+    def _write_package_json(self) -> None:
+        (self.pkg / "policy" / "meta_000004.json").write_text(json.dumps(self.meta), encoding="utf-8")
+        (self.pkg / "data_manifest.json").write_text(json.dumps(self.data_manifest), encoding="utf-8")
+        (self.pkg / "data_card.json").write_text(json.dumps(self.data_card), encoding="utf-8")
 
-    def _pin_freeze(self) -> str:
-        self.freeze_path.write_text(json.dumps(self.freeze_doc), encoding="utf-8")
-        digest = r.sha256(self.freeze_path)
-        self.config["freeze"] = {"receipt": self.freeze_path.name, "receipt_sha256": digest}
-        self.manifest_path.write_text(json.dumps(self.config), encoding="utf-8")
-        return digest
-
-    def _call_authorize_full(self, *, snapshot=None, official_sources=None, identity=None, revision=None) -> None:
-        freeze_sha = self._pin_freeze()
+    def _audit(self, *, allowlists_env: Path | None = None) -> dict:
         args = SimpleNamespace(
-            freeze=self.freeze_path,
-            freeze_sha256=freeze_sha,
-            submission=None,
-            compliance_failure=None,
-            compliance_failure_sha256=None,
+            run_id="stagec-audit-test",
+            package=self.pkg,
+            allowlists_env=allowlists_env,
+            eval_summary=None,
+            eval_rows=None,
+            eval_wall_seconds=None,
         )
-        r._authorize_full(
-            args,
-            revision or self.rev,
-            snapshot or self.snapshot,
-            official_sources or self.official_sources,
-            {"development": {"panel_sha256": self.dev_panel}, "full": {"panel_sha256": self.full_panel}},
-            identity or self.ident,
-        )
+        return r._release_audit_command(args)
 
-    def _call_release_audit(self) -> dict:
-        self._pin_freeze()
-        return r._release(
-            SimpleNamespace(
-                package=self.root,
-                manifest=self.manifest_path,
-                seal=self.seal_path,
-                released=self.base / "unused",
-                run_id="canonical-test",
-            )
-        )
+    def test_valid_stageC_package_and_allowlists_env_pass(self) -> None:
+        report = self._audit(allowlists_env=ALLOWLISTS_ENV)
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["checkpoint_id"], "base:w6b_stageC:4")
+        self.assertEqual(report["lineage_flops"], 1_000_000.0)
+        self.assertEqual(len(report["allowlists_verified"]), 6)
 
-    def test_valid_canonical_freeze_accepted_by_authorize_full_and_release_audit(self) -> None:
-        # 1. official-eval --panel full authorization succeeds
-        self._call_authorize_full()
+    def test_release_audit_rejects_budget_exceeded_template_card_and_tampered_layout(self) -> None:
+        self.meta["compute_ledger"]["stages"][0]["flops"] = 3.1e18
+        self.meta["compute_ledger"]["train_flops"] = 3.1e18
+        self._write_package_json()
+        bad_budget = self._audit()
+        self.assertEqual(bad_budget["status"], "failed")
+        self.assertIn("3e18", bad_budget["failed_check"])
+        self.meta["compute_ledger"]["stages"][0]["flops"] = 1_000_000.0
+        self.meta["compute_ledger"]["train_flops"] = 1_000_000.0
 
-        # 2. release-audit accepts canonical-freeze and binds lineage_flops + freeze_sha256
-        report = self._call_release_audit()
-        self.assertEqual(report["tool"], "release-audit")
-        self.assertEqual(report["checkpoint_id"], self.ident)
-        self.assertEqual(report["lineage_flops"], 1000.0)
-        self.assertEqual(report["freeze_sha256"], self.config["freeze"]["receipt_sha256"])
+        self.data_card["team"] = "<TEAM>"
+        self._write_package_json()
+        bad_card = self._audit()
+        self.assertEqual(bad_card["status"], "failed")
+        self.assertIn("template", bad_card["failed_check"])
+        self.data_card["team"] = "cs433-team"
+        self._write_package_json()
 
-    def test_canonical_freeze_rejects_adversarial_tampering(self) -> None:
-        # 1. Wrong source_revision in release-audit
-        orig = self.freeze_doc["source_revision"]
-        self.freeze_doc["source_revision"] = "f" * 40
-        with self.assertRaisesRegex(ValueError, "invalid canonical freeze"):
-            self._call_release_audit()
-        self.freeze_doc["source_revision"] = orig
+        extra = self.pkg / "extra.txt"
+        extra.write_text("oops", encoding="utf-8")
+        bad_layout = self._audit()
+        self.assertEqual(bad_layout["status"], "failed")
+        extra.unlink()
 
-        # 2. Wrong development panel_sha256
-        self.freeze_doc["panel_sha256"] = "0" * 64
-        with self.assertRaisesRegex(ValueError, "invalid canonical freeze"):
-            self._call_authorize_full()
-        self.freeze_doc["panel_sha256"] = self.dev_panel
-
-        # 3. Wrong selected_checkpoint
-        self.freeze_doc["selected_checkpoint"] = "base:other:4"
-        with self.assertRaisesRegex(ValueError, "invalid canonical freeze"):
-            self._call_authorize_full()
-        self.freeze_doc["selected_checkpoint"] = self.ident
-
-        # 4. Wrong checkpoint_metadata_sha256
-        self.freeze_doc["checkpoint_metadata_sha256"] = "9" * 64
-        with self.assertRaisesRegex(ValueError, "invalid canonical freeze"):
-            self._call_authorize_full()
-        self.freeze_doc["checkpoint_metadata_sha256"] = self.snapshot["metadata"]["sha256"]
-
-        # 5. Wrong source_and_tokenizer (tokenizer mismatch against live target OR against dev launch receipt)
-        self.freeze_doc["source_and_tokenizer"] = self.protocol | {"tokenizer_sha256": "0" * 64}
-        with self.assertRaisesRegex(ValueError, "does not match frozen checkpoint or protocol"):
-            self._call_authorize_full()
-        self.freeze_doc["source_and_tokenizer"] = self.protocol
-
-        bad_snapshot = json.loads(json.dumps(self.snapshot))
-        bad_snapshot["tokenizer"]["sha256"] = "0" * 64
-        with self.assertRaisesRegex(ValueError, "scorer or tokenizer differs"):
-            self._call_authorize_full(snapshot=bad_snapshot)
-
-        # 6. eligible != True
-        self.freeze_doc["eligible"] = False
-        with self.assertRaisesRegex(ValueError, "invalid canonical freeze"):
-            self._call_authorize_full()
-        self.freeze_doc["eligible"] = True
-
-        # 7. decision != "freeze"
-        self.freeze_doc["decision"] = "defer"
-        with self.assertRaisesRegex(ValueError, "invalid canonical freeze"):
-            self._call_authorize_full()
-        self.freeze_doc["decision"] = "freeze"
-
-        # 8. development_launch receipt tampered (wrong panel, course_revision, isolation, reproduction_auth, or missing digest)
-        orig_dev_slot = self.freeze_doc["development_launch"]
-        for tag, mutation in (
-            ("panel", {"panel": "full"}),
-            ("course_rev", {"course_revision": "0" * 40}),
-            ("isolation", {"isolation": dict(self.dev_launch["isolation"], network_disabled=False)}),
-            ("repro", {"reproduction_authorization_sha256": "a" * 64}),
-            ("summary_sha", {"summary_sha256": "not-a-digest"}),
-        ):
-            bad_launch = dict(self.dev_launch, **mutation)
-            bad_launch_path = self.base / f"bad_dev_launch_{tag}.json"
-            bad_launch_path.write_text(json.dumps(bad_launch), encoding="utf-8")
-            self.freeze_doc["development_launch"] = {
-                "receipt": bad_launch_path.name,
-                "receipt_sha256": r.sha256(bad_launch_path),
-            }
-            with self.assertRaisesRegex(ValueError, "development official-eval launch receipt"):
-                self._call_authorize_full()
-        self.freeze_doc["development_launch"] = orig_dev_slot
-
-        # 9. lineage_flops mismatch with package ledger rejected by release-audit
-        self.freeze_doc["lineage_flops"] = 2000.0
-        with self.assertRaisesRegex(ValueError, "package ledger differs"):
-            self._call_release_audit()
-        self.freeze_doc["lineage_flops"] = 1000.0
-
-        # 10. Clean restoration passes again
-        self._call_authorize_full()
+        self.assertEqual(self._audit()["status"], "ok")
 
 
 if __name__ == "__main__":

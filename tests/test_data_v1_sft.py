@@ -1,3 +1,5 @@
+"""Unit tests for `scripts.data_v1_sft` SFT mixture selection and weighting."""
+
 import json
 import os
 import random
@@ -6,14 +8,18 @@ from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import tiktoken
 import torch
 
-from nanochat.datapipe import fingerprints
 from nanochat.tokenizer import SPECIAL_TOKENS, RustBPETokenizer
-from scripts.data_v1_sft import load_sft_optimizer_state, preflight
+from scripts.data_v1_sft import (
+    ExactSFTStream,
+    load_sft_optimizer_state,
+    require_exact_endpoint,
+)
 from tasks.registry import build_sft_mixture, mixture_sources
 
 
@@ -37,7 +43,6 @@ class DataV1SftTest(unittest.TestCase):
         scope = patch.dict(os.environ, {"NANOCHAT_BASE_DIR": str(self.root)})
         scope.start()
         self.addCleanup(scope.stop)
-        # CustomJSON keeps lazy handles open for the lifetime of each task.
         files = ExitStack()
         self.addCleanup(files.close)
         tracked_open = patch("tasks.customjson.open", create=True,
@@ -55,12 +60,6 @@ class DataV1SftTest(unittest.TestCase):
                     for i in range(count):
                         row = {"question": str(i), "answer": f"{alias}-{split}" if answer is None else answer}
                         output.write(json.dumps(row) + "\n")
-
-    def _preflight(self, spec, *, seq_len=8, microbatch=1, batch_size=1, world_size=1, num_iterations=1, data_seed=3):
-        train, _, _ = build_sft_mixture(spec, data_seed=data_seed)
-        return preflight(train, _tokenizer(), mixture=spec, data_seed=data_seed, seq_len=seq_len,
-                         microbatch=microbatch, batch_size=batch_size, world_size=world_size,
-                         num_iterations=num_iterations, source_fingerprints=fingerprints(mixture_sources(spec), "sft"))
 
     def test_default_order_matches_legacy_mixture_and_seed_only_changes_train(self):
         self._lane("a", 9, val_size=3)
@@ -104,97 +103,30 @@ class DataV1SftTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "exact SFT lane|Exact-count SFT lane"):
                         parse(spec)
 
-    def test_exact_accounting_has_correct_padding_truncation_and_targets(self):
-        for alias, answer, seq_len, charged, padding, targets, placed, truncated in (
-            ("padding", "", 8, 6, 2, 1, 1, 0),
-            ("cropped", "abcdefgh", 8, 8, 0, 4, 1, 1),
-            ("exact", "abc", 8, 8, 0, 4, 1, 0),
-            ("paired", "", 11, 11, 0, 2, 2, 0),
-        ):
-            with self.subTest(alias=alias):
-                self._lane(alias, 8, answer)
-                report = self._preflight(f"{alias}:@8", seq_len=seq_len)
-                self.assertEqual(report["completed_steps"], 1)
-                self.assertEqual(report["planned"], {"charged_positions": seq_len, "lane_rows": {alias: 8}})
-                digest = report["consumed"].pop("paid_batch_sha256_by_rank")
-                self.assertRegex(digest["0"], r"^[0-9a-f]{64}$")
-                self.assertEqual(report["consumed"], {
-                    "charged_positions": seq_len, "padding_positions": padding, "assistant_targets": targets,
-                    "lanes": {alias: {"charged_positions": charged, "assistant_targets": targets,
-                                      "placed_conversations": placed, "complete_conversations": placed - truncated,
-                                      "truncated_conversations": truncated, "unique_conversations": placed,
-                                      "repeated_conversations": 0}},
-                })
-
-    def test_last_real_batch_is_payable_at_accumulation_one(self):
-        self._lane("full", 2, "")
-        report = self._preflight("full:@2", seq_len=5, num_iterations=2)
-        self.assertEqual(report["completed_steps"], 2)
-        self.assertEqual(report["consumed"]["lanes"]["full"]["unique_conversations"], 2)
-
-    def test_short_accumulation_does_not_wrap_to_make_an_update(self):
-        self._lane("short", 3, "")
-        with self.assertRaisesRegex(ValueError, "exhausted at step 0.*rank 0 has 3 of 4 required microbatches"):
-            self._preflight("short:@3", seq_len=5, batch_size=4)
-
-    def test_final_partial_microbatch_can_pad_remaining_sequences(self):
-        self._lane("partial", 3, "")
-        report = self._preflight("partial:@3", seq_len=5, microbatch=2, batch_size=2, num_iterations=2)
-        self.assertEqual(report["consumed"]["padding_positions"], 5)
-        self.assertEqual(report["consumed"]["assistant_targets"], 3)
-        self.assertEqual(report["consumed"]["lanes"]["partial"]["unique_conversations"], 3)
-
-    def test_distributed_cardinality_keeps_only_declared_repeats(self):
-        self._lane("repeat", 3, "")
-        layout = {"seq_len": 5, "world_size": 2, "batch_size": 6}
-        report = self._preflight("repeat:2", **layout)
-        counts = report["consumed"]["lanes"]["repeat"]
-        self.assertEqual(report["consumed"]["charged_positions"], 30)
-        self.assertEqual(counts["complete_conversations"], 6)
-        self.assertEqual(counts["unique_conversations"], 3)
-        self.assertEqual(counts["repeated_conversations"], 3)
-        self.assertEqual(set(report["consumed"]["paid_batch_sha256_by_rank"]), {"0", "1"})
+    def test_exact_stream_reads_updates_and_rejects_short_or_unsupervised(self):
+        self._lane("full", 3, "")
+        train, _, _ = build_sft_mixture("full:@3", data_seed=3)
+        state = SimpleNamespace(last_step=False, current_epoch=1, approx_progress=0.0)
+        stream = ExactSFTStream(
+            train, _tokenizer(), seq_len=5, microbatch=1, accumulation=1,
+            rank=0, world_size=1, num_iterations=2, device="cpu", state=state,
+        )
+        batches0 = stream.read_update(0)
+        self.assertEqual(len(batches0), 1)
+        self.assertEqual(batches0[0][0].shape, (1, 5))
+        self.assertEqual(batches0[0][1].shape, (1, 5))
+        stream.close()
+        require_exact_endpoint(2, 2)
         with self.assertRaisesRegex(ValueError, "exhausted at step 1 before the required endpoint of 2"):
-            self._preflight("repeat:2", num_iterations=2, **layout)
+            require_exact_endpoint(1, 2)
 
-    def test_paid_digest_binds_row_order_and_token_values_not_just_counts(self):
-        self._lane("same", 2, "x")
-        path = self.root / "data" / "sft" / "same" / "train.jsonl"
-        identical_rows = json.dumps({"question": "q", "answer": "x"}) + "\n"
-        path.write_text(identical_rows * 2, encoding="utf-8")
-
-        def measure(seed):
-            consumed = self._preflight("same:@2", seq_len=6, num_iterations=2, data_seed=seed)["consumed"]
-            digest = consumed.pop("paid_batch_sha256_by_rank")
-            return digest, consumed
-
-        digest, counts = measure(0)
-        self.assertEqual(measure(0), (digest, counts))
-        # Both streams render identical X/Y, so only the physical IDs distinguish their order.
-        reverse_digest, reverse_counts = measure(1)
-        self.assertEqual(reverse_counts, counts)
-        self.assertNotEqual(reverse_digest, digest)
-        # The physical IDs and geometry stay fixed, but a same-length token edit changes X/Y.
-        path.write_text(identical_rows + identical_rows.replace('"x"', '"y"'), encoding="utf-8")
-        edited_digest, edited_counts = measure(0)
-        self.assertEqual(edited_counts, counts)
-        self.assertNotEqual(edited_digest, digest)
-
-    def test_ignored_targets_reject_paid_batch_but_not_unpaid_next_batch(self):
-        self._lane("mask", 2, "")
-        path = self.root / "data" / "sft" / "mask" / "train.jsonl"
-        short = json.dumps({"question": "q", "answer": ""}) + "\n"
-        long = json.dumps({"question": "long prompt", "answer": ""}) + "\n"
-        path.write_text(short + long, encoding="utf-8")
-        prefix = self._preflight("mask:@2", seq_len=5, data_seed=0)
-        self.assertEqual(prefix["consumed"]["assistant_targets"], 1)
-        with self.assertRaisesRegex(ValueError, "no supervised targets at step 1, rank 0, microbatch 2"):
-            self._preflight("mask:@2", seq_len=5, batch_size=2, data_seed=0)
-        with self.assertRaisesRegex(ValueError, "no supervised targets at step 1, rank 1, microbatch 1"):
-            self._preflight("mask:@2", seq_len=5, batch_size=2, world_size=2, data_seed=0)
-        path.write_text(short * 2, encoding="utf-8")
-        replay = self._preflight("mask:@2", seq_len=5, data_seed=0)
-        self.assertEqual(prefix["consumed"], replay["consumed"])
+        short_stream = ExactSFTStream(
+            train, _tokenizer(), seq_len=5, microbatch=1, accumulation=4,
+            rank=0, world_size=1, num_iterations=1, device="cpu",
+            state=SimpleNamespace(last_step=False, current_epoch=1, approx_progress=0.0),
+        )
+        with self.assertRaisesRegex(ValueError, "exhausted at step 0"):
+            short_stream.read_update(0)
 
     def test_required_warm_start_requires_the_requested_shard(self):
         checkpoint = self.root / "base_checkpoints" / "parent"

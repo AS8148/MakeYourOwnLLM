@@ -1,14 +1,9 @@
-import tempfile
+"""Unit tests for `scripts.data_audit.tinygsm_quantity_proofs` closed quantity proof contracts."""
+
 import unittest
 from fractions import Fraction
-from pathlib import Path
 
-import pyarrow as pa
-import pyarrow.parquet as pq
-
-from scripts.data_audit import tinygsm_full as full
 from scripts.data_audit.tinygsm_quantity_proofs import quantity_claim, quantity_evidence
-from tasks.eval_suite import render_python_math_question
 
 MOTION = 'A train travels 60 miles per hour. How far will it travel in 3 hours?'
 JOINT = ('Ada can paint a fence in 4 hours and Ben can paint the same fence in 12 hours. '
@@ -25,11 +20,6 @@ PRICE = 'The price of a t-shirt is $28. If the price is increased by 25%, what i
 def code(body, imports=''):
     program = '\n'.join('    ' + line for line in body.splitlines())
     return f'```python\n{imports}def solution():\n{program}\n```'
-
-
-def document(question, body):
-    return {'messages': [{'role': 'user', 'content': render_python_math_question(question)},
-                         {'role': 'assistant', 'content': code(body)}]}
 
 
 class TinyGSMQuantityProofs(unittest.TestCase):
@@ -108,19 +98,3 @@ class TinyGSMQuantityProofs(unittest.TestCase):
         self.assertVerdict(MOTION, 'if False:\n    min = 1\nreturn min(60 * 3, 200)', 'unsupported_return')
         self.assertVerdict(MOTION, 'if False:\n    __debug__ = True\nreturn 60 * 3', 'unsupported_return')
         self.assertVerdict(MOTION, 'return 60 * 2\nreturn 60 * 3', 'wrong')
-
-    def test_candidate_election_preserves_exact_originals_and_v28_keys(self):
-        questions = [MOTION, MOTION, MOTION.replace('3 hours', '4 hours'), MOTION.replace('miles', 'kilometers')]
-        statements = ['return 90 * 3', 'return 60 * 3', 'return 60 * 4', 'return 60 * 3']
-        with tempfile.TemporaryDirectory() as root:
-            path = Path(root) / 'fixture.parquet'
-            pq.write_table(pa.table({'question': questions, 'code': [f'def simple_math_problem():\n    {s}' for s in statements]}), path, row_group_size=1)
-            baseline, _ = full._elections(str(path), full._identity(path))
-            expanded, _ = full._elections(str(path), full._identity(path), True)
-        key = full.family_key(MOTION)
-        expected = document(MOTION, statements[1])
-        self.assertEqual(baseline[key][0], 0)
-        self.assertEqual(expanded[key], (2, full._document_key(*(m['content'] for m in expected['messages'])), full.doc_key(expected)))
-        self.assertEqual(len({full.family_key(q) for q in questions}), 3)
-        self.assertEqual(full.quality(expected), ('no_closed_contract', 'unresolved'))
-        self.assertEqual(full.quality(expected, quantities=True), ('constant_rate_distance', 'computed_agreement'))

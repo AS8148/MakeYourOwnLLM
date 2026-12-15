@@ -38,21 +38,21 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from scripts.data_audit._qwen_common import (
+    json_canonical,
+    rate_block,
+    sha256_text,
+    write_worker_queue,
+)
 from scripts.data_audit.qwen_finemath_check import (
     _CALC_STEP,
     _REFUTATION_TEMPLATES,
     FINEMATH_PROMPT_MODE,
     MAX_FULL_DOC_CHARS,
-    _json_canonical,
     _len_bucket,
-    _sha256_text,
     build_bounded_finemath_excerpt,
     load_finemath_replies_from_receipt,
     parse_finemath_verdict,
-)
-from scripts.data_audit.qwen_tinygsm_check import (
-    clopper_pearson_lower,
-    clopper_pearson_upper,
 )
 from scripts.data_audit.reviewed_pretrain import keep_finemath_complement_clean
 from tasks.gsm8k import extract_answer as extract_gsm8k_answer
@@ -261,6 +261,8 @@ V8_AUDITED_COMPLEMENT_WORKED_POSITIVES: tuple[tuple[int, int, str, str], ...] = 
 
 @dataclass(frozen=True)
 class FineMathComplementCheckCase:
+    """Single calibration case in the Lane 4 FineMath COMPLEMENT pre-selection benchmark."""
+
     case_id: str
     channel: str  # 'planted_defect', 'natural_negative', 'clean_positive'
     subtype: str
@@ -364,7 +366,7 @@ def load_v8_audited_complement_controls(
                     url = tbl["url"][abs_row - offset].as_py() or ""
                 break
             offset += n
-        if text is None or _sha256_text(text) != expected_sha:
+        if text is None or sha256_text(text) != expected_sha:
             raise ValueError(
                 f"FineMath COMPLEMENT v8 audited control SHA-256 mismatch at shard {shard} row {abs_row} ({label})"
             )
@@ -417,7 +419,7 @@ def build_finemath_complement_check_benchmark(
 
     pinned_pos_hashes: set[str] = set()
     for _, text in list(conceptual_proof_positives or ()) + list(real_worked_positives or ()):
-        pinned_pos_hashes.add(_sha256_text(text))
+        pinned_pos_hashes.add(sha256_text(text))
 
     gsm_rendered: list[tuple[str, str, list[tuple[str, str]], str]] = []
     for doc in gsm8k_docs:
@@ -429,7 +431,7 @@ def build_finemath_complement_check_benchmark(
     fm_comp: list[dict[str, Any]] = [
         r for r in complement_finemath_docs
         if isinstance(r.get("text"), str)
-        and _sha256_text(r["text"]) not in pinned_pos_hashes
+        and sha256_text(r["text"]) not in pinned_pos_hashes
         and keep_finemath_complement_clean(r["text"], r)
     ]
     rng.shuffle(fm_comp)
@@ -665,7 +667,7 @@ def build_finemath_complement_check_benchmark(
         ),
         "cases": [asdict(c) for c in cases],
     }
-    payload["benchmark_sha256"] = _sha256_text(_json_canonical(payload["cases"]))
+    payload["benchmark_sha256"] = sha256_text(json_canonical(payload["cases"]))
     return payload
 
 
@@ -713,13 +715,7 @@ def evaluate_finemath_complement_check(
     metrics: dict[str, Any] = {}
 
     def _rate(hits: int, total: int, *, bound_kind: str) -> dict[str, Any]:
-        rate = hits / total if total else 0.0
-        bound = (
-            clopper_pearson_lower(hits, total, alpha)
-            if bound_kind == "lower"
-            else clopper_pearson_upper(hits, total, alpha)
-        )
-        return {"hits": hits, "total": total, "rate": round(rate, 4), f"cp95_{bound_kind}": round(bound, 4)}
+        return rate_block(hits, total, bound_kind=bound_kind, alpha=alpha)
 
     # Mode 0: Completion health — unusable/abstain ceiling AND finish_reason == "stop" floor
     total_cases = len(cases)
@@ -922,35 +918,17 @@ def write_finemath_complement_worker_queue(
             f"Lane 4 FineMath COMPLEMENT with enable_thinking=True requires max_completion_tokens >= 256 "
             f"(got {max_completion_tokens!r})"
         )
-    path = Path(out_path)
-    lines: list[bytes] = []
-    seen: set[str] = set()
-    for case_id, document in items:
-        if case_id in seen:
-            raise ValueError(f"duplicate FineMath COMPLEMENT queue case_id: {case_id}")
-        seen.add(case_id)
-        row = {
-            "id": case_id,
-            "prompt": make_finemath_complement_prompt(document),
-            "type": "finemath_audit",
-            # Untouched qwen_selection_worker.py strictly enforces FINEMATH_AUDIT_MODE for type='finemath_audit'.
-            "mode": FINEMATH_PROMPT_MODE,
-            "max_prompt_tokens": int(max_prompt_tokens),
-            "max_completion_tokens": int(max_completion_tokens),
-            "enable_thinking": bool(enable_thinking),
-        }
-        lines.append((_json_canonical(row) + "\n").encode("utf-8"))
-    payload = b"".join(lines)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
-    return {
-        "path": str(path),
-        "queue_sha256": sha256(payload).hexdigest(),
-        "case_count": len(lines),
-        "enable_thinking": bool(enable_thinking),
-        "max_prompt_tokens_total": len(lines) * int(max_prompt_tokens),
-        "max_completion_tokens_total": len(lines) * int(max_completion_tokens),
-    }
+    # Untouched qwen_selection_worker.py strictly enforces FINEMATH_AUDIT_MODE for type='finemath_audit'.
+    return write_worker_queue(
+        ((case_id, make_finemath_complement_prompt(document)) for case_id, document in items),
+        out_path,
+        case_type="finemath_audit",
+        mode=FINEMATH_PROMPT_MODE,
+        label="FineMath COMPLEMENT",
+        max_prompt_tokens=max_prompt_tokens,
+        max_completion_tokens=max_completion_tokens,
+        enable_thinking=enable_thinking,
+    )
 
 
 def write_finemath_complement_sharded_queues(

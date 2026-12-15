@@ -1,4 +1,4 @@
-"""Closed same-line rational GSM8K contradiction (cs433-gsm-worked-truth/same_context)."""
+"""Closed same-line rational GSM8K contradiction check."""
 
 import ast
 import io

@@ -124,8 +124,6 @@ _EULER_TASK_HEADING = re.compile(
     re.IGNORECASE,
 )
 _EULER_NUMBERED_TASK = re.compile(r"^problem[ \t]+#?[0-9]{1,5}[ \t]*:[ \t]*", re.IGNORECASE)
-_EULER_SOURCE = re.compile(r"project[ _-]+euler(?:[ \t]+solution)?", re.IGNORECASE)
-_EULER_NUMBER = re.compile(r"^problem[ \t]+#?[0-9]{1,5}(?=[ \t:_-]|$)", re.IGNORECASE)
 _EULER_SOLVES = re.compile(r"^(?:this (?:script|program|file)[ \t]+)?solves?[ \t]+(?:the[ \t]+)?"
                            r"project[ _-]+euler[ \t]+problem\b", re.IGNORECASE)
 _EULER_ASK = re.compile(
@@ -425,11 +423,6 @@ def _linked_euler_bundle(document):
     return False
 
 
-def keep_codeparrot_source_v3(document: str, record: dict) -> bool:
-    """Hold explicitly linked Euler question-and-solver mirrors, not general solutions."""
-    return keep_codeparrot_source_v2(document, record) and not _linked_euler_bundle(document)
-
-
 def _opening_string(document):
     """Read an unambiguous leading literal without parsing legacy Python bodies."""
     tokens = tokenize.generate_tokens(StringIO(document[:_EULER_STATEMENT_LIMIT]).readline)
@@ -456,69 +449,6 @@ def _euler_has_request(text, *, after_statement=False):
         words = len(_WORD.findall(ask))
         if ((words >= 8 and any(char.isdecimal() for char in ask))
                 or (words >= 7 and len(_WORD.findall(text[:match.start()])) >= 12)):
-            return True
-    return False
-
-
-def _numbered_euler_header(lines):
-    return (any(_EULER_SOURCE.fullmatch(line.strip()) for line in lines)
-            and any(_EULER_NUMBER.match(line.strip()) for line in lines))
-
-
-def _euler_comment_task(document, linked):
-    comments = []
-    for line in document[:_EULER_HEADER_LIMIT].splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if not line.startswith("#"):
-            break
-        comments.append(line[1:].strip())
-    if _numbered_euler_header(comments):
-        return True
-    if not comments:
-        return False
-    text = " ".join(comments)
-    if linked:
-        for index, line in enumerate(comments):
-            if _EULER_TASK_URL.fullmatch(line):
-                task = " ".join(comments[index + 1:])
-                if (len(_EULER_TASK_URL.findall(text)) == 1
-                        and _euler_has_request(task, after_statement=True)):
-                    return True
-                break
-    return (any(_EULER_TASK_HEADING.match(line) for line in comments)
-            or _EULER_SOLVES.match(text) is not None) and _euler_has_request(text)
-
-
-def _euler_docstring_task(document, linked):
-    doc = _opening_string(document).strip()
-    lines = doc.splitlines()
-    if (_numbered_euler_header(lines[:8])
-            or (_EULER_SOLVES.match(doc) and _euler_has_request(" ".join(doc.split())))):
-        return True
-    head = "\n".join(lines[:5])
-    if (
-        linked
-        and (link := _EULER_TASK_URL.search(head))
-        and len(_EULER_TASK_URL.findall(doc)) == 1
-        and _euler_has_request(doc[link.end():])
-    ):
-        return True
-    if linked:
-        statement, _, attribution = doc.rpartition("\n")
-        if (_EULER_TASK_URL.fullmatch(attribution.strip()) and _EULER_TASK_URL.search(statement) is None
-                and _euler_has_request(statement, after_statement=True)):
-            return True
-    for index, line in enumerate(lines[:5]):
-        if not (heading := _EULER_TASK_HEADING.match(line.strip())):
-            continue
-        attribution = heading[0].lower()
-        if attribution.startswith("solution") and not re.search(r"\d", attribution):
-            for numbered in lines[index + 1:index + 8]:
-                if match := _EULER_NUMBERED_TASK.match(numbered.strip()):
-                    return _euler_has_request(numbered.strip()[match.end():])
-        elif _euler_has_request("\n".join(lines[index + 1:])):
             return True
     return False
 
@@ -552,19 +482,3 @@ def _euler_description_task(document):
     urls = [fields[name] for name in ("__problem_url__", "__problem_url___") if name in fields]
     return (len(urls) == 1 and _EULER_TASK_URL.fullmatch(urls[0]) is not None
             and _euler_has_request(fields.get("__problem_description__", "")[:_EULER_STATEMENT_LIMIT]))
-
-
-def keep_codeparrot_source_v4(document: str, record: dict) -> bool:
-    """Also hold explicit reproductions of Euler tasks, whether or not a solver is supplied."""
-    if not keep_codeparrot_source_v3(document, record):
-        return False
-    # This complete question is reproduced without attribution in the approved cache.
-    if (document.find(_EULER_003_INPUT, 0, _EULER_STATEMENT_LIMIT) != -1
-            and _EULER_003_QUESTION.search(document, 0, _EULER_STATEMENT_LIMIT) is not None):
-        return False
-    header = document[:_EULER_HEADER_LIMIT].lower()
-    linked = "://" in header and _EULER_TASK_URL.search(header) is not None
-    if not linked and not any(label in header for label in ("project euler", "project_euler", "project-euler")):
-        return True
-    return not (_euler_comment_task(document, linked) or _euler_docstring_task(document, linked)
-                or linked and "__problem_description__" in header and _euler_description_task(document))

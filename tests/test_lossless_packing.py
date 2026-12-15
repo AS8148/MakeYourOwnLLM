@@ -1,3 +1,5 @@
+"""Regression tests for lossless PT packing, resume determinism, and multi-rank streams."""
+
 import json
 import os
 import pickle
@@ -417,13 +419,32 @@ class LosslessPackingTests(unittest.TestCase):
             )
 
     def test_base_train_annealing_end_to_end_resume_and_rejections(self):
-        import subprocess
-        import sys
+        import contextlib
+        import io
         from hashlib import sha256
 
         import torch
 
         from nanochat.tokenizer import RustBPETokenizer
+        from scripts import base_train as base_train_mod
+
+        def run_bt(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+            out, err = io.StringIO(), io.StringIO()
+            rc = 0
+            with (
+                patch.dict(os.environ, env, clear=True),
+                patch.object(torch._dynamo.config, "disable", True),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                try:
+                    base_train_mod.main(argv)
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 1
+                except Exception as exc:  # noqa: BLE001
+                    err.write(f"{type(exc).__name__}: {exc}\n")
+                    rc = 1
+            return rc, err.getvalue()
 
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -456,7 +477,6 @@ class LosslessPackingTests(unittest.TestCase):
                 "WANDB_MODE": "disabled",
             }
             common = [
-                sys.executable, "-m", "scripts.base_train",
                 "--device-type", "cpu",
                 "--depth", "2", "--aspect-ratio", "16", "--head-dim", "16", "--max-seq-len", "16",
                 "--device-batch-size", "1", "--batch-size", "2",
@@ -467,14 +487,14 @@ class LosslessPackingTests(unittest.TestCase):
                 "--final-mixture-start", "0.5",
             ]
             # 1. Uninterrupted 4 steps vs save at step 2 + resume to step 4
-            r1 = subprocess.run(common + ["--num-iterations", "4", "--model-tag", "full4"], check=False, env=env, capture_output=True, text=True)
-            self.assertEqual(r1.returncode, 0, msg=r1.stderr)
-            r2 = subprocess.run(common + ["--num-iterations", "4", "--save-every", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True)
-            self.assertEqual(r2.returncode, 0, msg=r2.stderr)
+            rc1, err1 = run_bt(common + ["--num-iterations", "4", "--model-tag", "full4"], env)
+            self.assertEqual(rc1, 0, msg=err1)
+            rc2, err2 = run_bt(common + ["--num-iterations", "4", "--save-every", "2", "--model-tag", "split4"], env)
+            self.assertEqual(rc2, 0, msg=err2)
             for p in (base / "base_checkpoints" / "split4").glob("*000004*"):
                 p.unlink()
-            r3 = subprocess.run(common + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True)
-            self.assertEqual(r3.returncode, 0, msg=r3.stderr)
+            rc3, err3 = run_bt(common + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], env)
+            self.assertEqual(rc3, 0, msg=err3)
 
             meta2 = json.loads((base / "base_checkpoints" / "split4" / "meta_000002.json").read_text(encoding="utf-8"))
             meta4_full = json.loads((base / "base_checkpoints" / "full4" / "meta_000004.json").read_text(encoding="utf-8"))
@@ -493,30 +513,13 @@ class LosslessPackingTests(unittest.TestCase):
             for k in w_full:
                 self.assertTrue(torch.equal(w_full[k], w_split[k]), f"weight mismatch in {k}")
 
-            # 2. Resume rejections: reordered final_mixture, wrong start step, omitted final_mixture, incompatible --train-view
+            # 2. Resume rejections: reordered final_mixture, wrong start step, omitted final_mixture
             bad_order = [a if a != "src_b:0.5,src_c:0.5" else "src_c:0.5,src_b:0.5" for a in common]
-            self.assertNotEqual(
-                subprocess.run(bad_order + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True).returncode,
-                0,
-            )
+            self.assertNotEqual(run_bt(bad_order + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], env)[0], 0)
             bad_start = [a if a != "0.5" else "0.25" for a in common]
-            self.assertNotEqual(
-                subprocess.run(bad_start + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True).returncode,
-                0,
-            )
+            self.assertNotEqual(run_bt(bad_start + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], env)[0], 0)
             no_final = [a for a in common if a not in ("--final-mixture", "src_b:0.5,src_c:0.5", "--final-mixture-start", "0.5")]
-            self.assertNotEqual(
-                subprocess.run(no_final + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], check=False, env=env, capture_output=True, text=True).returncode,
-                0,
-            )
-            with_tv = subprocess.run(
-                [sys.executable, "-m", "scripts.base_train", "--device-type", "cpu", "--num-iterations", "4",
-                 "--mixture", "src_a:1.0", "--final-mixture", "src_b:1.0", "--final-mixture-start", "0.5",
-                 "--train-view", "/nonexistent/view.json"],
-                check=False, env=env, capture_output=True, text=True,
-            )
-            self.assertNotEqual(with_tv.returncode, 0)
-            self.assertIn("does not support", with_tv.stderr)
+            self.assertNotEqual(run_bt(no_final + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"], env)[0], 0)
 
 
 if __name__ == "__main__":

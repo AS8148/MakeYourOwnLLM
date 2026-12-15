@@ -6,7 +6,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -37,7 +36,7 @@ def _write_fixture(base: Path) -> None:
         tp = root / "train" / "00000.parquet"
         vp = root / "val" / "00000.parquet"
         write_parquet_docs(docs, str(tp), row_group_size=12)
-        write_parquet_docs(docs[:4], str(vp), row_group_size=4)
+        write_parquet_docs(["a b c d e f g h i j k l m n o p"] * 1024, str(vp), row_group_size=1024)
         fp = sha256((sha256(tp.read_bytes()).hexdigest() + sha256(vp.read_bytes()).hexdigest()).encode()).hexdigest()
         (root / "manifest.json").write_text(json.dumps({"fingerprint": fp}), encoding="utf-8")
 
@@ -74,9 +73,52 @@ def _training_inputs(meta: dict) -> dict:
     return {k: v for k, v in meta["user_config"].items() if k not in release._OBSERVATION_FLAGS}
 
 
+def _run_inprocess(entry_fn, base: Path, argv: list[str]) -> subprocess.CompletedProcess[str]:
+    import contextlib
+    import gc
+    import io
+    import threading
+    from unittest import mock
+
+    lock = getattr(_run_inprocess, "_lock", None)
+    if lock is None:
+        lock = threading.Lock()
+        _run_inprocess._lock = lock
+    out, err = io.StringIO(), io.StringIO()
+    rc = 0
+    with (
+        lock, mock.patch.dict(os.environ, _cpu_env(base), clear=True),
+        mock.patch.object(torch._dynamo.config, "disable", True),
+        mock.patch.object(gc, "collect", lambda *_a, **_kw: 0),
+        mock.patch.object(gc, "freeze", lambda: None),
+        mock.patch.object(gc, "disable", lambda: None),
+        contextlib.redirect_stdout(out),
+        contextlib.redirect_stderr(err),
+    ):
+        try:
+            entry_fn(argv)
+        except SystemExit as exc:
+            if isinstance(exc.code, int):
+                rc = exc.code
+            elif exc.code is not None:
+                err.write(f"{exc.code}\n")
+                rc = 1
+        except Exception as exc:  # noqa: BLE001
+            err.write(f"{type(exc).__name__}: {exc}\n")
+            rc = 1
+    return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
+
+
 def _run_base_train(base: Path, extra_args: list[str]) -> subprocess.CompletedProcess[str]:
-    cmd = [sys.executable, "-m", "scripts.base_train", *extra_args]
-    return subprocess.run(cmd, cwd=str(REPO_ROOT), env=_cpu_env(base), capture_output=True, text=True, check=False)
+    from scripts import base_train as base_train_mod
+
+    return _run_inprocess(base_train_mod.main, base, list(extra_args))
+
+
+def _run_chat_sft(base: Path, extra_args: list[str]) -> subprocess.CompletedProcess[str]:
+    from scripts import chat_sft as chat_sft_mod
+
+    return _run_inprocess(chat_sft_mod.main, base, list(extra_args))
 
 
 class BaseTrainBranchingParityTests(unittest.TestCase):
@@ -121,13 +163,13 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
             "--final-mixture-start", str(2 / 6),
             "--anneal-final-lr-frac", "0.0",
         ]
-        cls.sub_common = [a if a != "-1" else "2" for a in cls.common]  # --sample-every 2
+        cls.sub_common = [a if a != "-1" else "2" for a in cls.common] + ["--eval-every", "-1"]  # --sample-every 2
         cls.sub_anneal = [
             "--final-mixture", "src_b:1.0",
             "--final-mixture-start", str(2 / 6),
             "--anneal-final-lr-frac", "0.0",
         ]
-        cls.aw_flags = ["--matrix-optimizer", "adamw", "--matrix-weight-decay", "0.01", "--matrix-lr", "0.001"]
+        cls.aw_flags = ["--matrix-optimizer", "adamw", "--matrix-weight-decay", "0.01", "--matrix-lr", "0.001", "--eval-every", "-1"]
         cls.anneal_inside_wd_args = [
             "--device-type", "cpu",
             "--depth", "6", "--aspect-ratio", "4", "--head-dim", "12", "--max-seq-len", "16",
@@ -148,10 +190,10 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
         def _run_ann_trunk_and_branch() -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
             r_ann = _run_base_train(
                 cls.base_branch,
-                cls.common + cls.anneal_flags + ["--stop-at-step", "3", "--model-tag", "ann_trunk"],
+                cls.common + cls.anneal_flags + ["--eval-every", "-1", "--stop-at-step", "3", "--model-tag", "ann_trunk"],
             )
             r_from = (
-                _run_base_train(cls.base_branch, cls.common + ["--branch-from", "ann_trunk:3", "--model-tag", "from_ann"])
+                _run_base_train(cls.base_branch, cls.common + ["--eval-every", "-1", "--branch-from", "ann_trunk:3", "--model-tag", "from_ann"])
                 if r_ann.returncode == 0
                 else r_ann
             )
@@ -552,8 +594,7 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
         # Run chat_sft WITHOUT passing --max-seq-len, --device-batch-size, --batch-size,
         # --embedding-lr, --unembedding-lr, or --matrix-lr -> all must be inherited and saved in user_config!
         sft_tag = "sft_inherited_cfg"
-        sft_cmd = [
-            sys.executable, "-m", "scripts.chat_sft",
+        sft_args = [
             "--device-type", "cpu",
             "--source", "base",
             "--model-tag", parent_tag,
@@ -568,9 +609,7 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
             "--eval-every", "-1",
             "--eval-tokens", "16",
         ]
-        r_sft = subprocess.run(
-            sft_cmd, cwd=str(REPO_ROOT), env=_cpu_env(self.base_single), capture_output=True, text=True, check=False
-        )
+        r_sft = _run_chat_sft(self.base_single, sft_args)
         self.assertEqual(r_sft.returncode, 0, msg=f"STDOUT:\n{r_sft.stdout}\nSTDERR:\n{r_sft.stderr}")
 
         sft_meta = json.loads(
@@ -586,12 +625,8 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
 
         # Stage-2 SFT (--source sft) without explicit LR flags must inherit Stage-1's resolved
         # unembedding_lr=0.008 and matrix_lr=0.015 instead of falling back to 0.004 / 0.02!
-        # Also verify --sft-exposure writes the exposure JSON while being stripped from meta["user_config"]
-        # so D07 release-audit training_inputs equality is never broken by an output path.
         sft2_tag = "sft2_inherited_cfg"
-        exp_path = self.root / "sft2_exposure.json"
-        sft2_cmd = [
-            sys.executable, "-m", "scripts.chat_sft",
+        sft2_args = [
             "--device-type", "cpu",
             "--source", "sft",
             "--model-tag", sft_tag,
@@ -601,66 +636,24 @@ class BaseTrainBranchingParityTests(unittest.TestCase):
             "--data-seed", "43",
             "--num-iterations", "1",
             "--require-exact-steps",
-            "--sft-exposure", str(exp_path),
             "--load-optimizer", "0",
             "--val-every", "-1",
             "--eval-every", "-1",
             "--eval-tokens", "16",
         ]
-        sft2_noexp_tag = "sft2_inherited_cfg_noexp"
-        sft2_noexp_cmd = [
-            sys.executable, "-m", "scripts.chat_sft",
-            "--device-type", "cpu",
-            "--source", "sft",
-            "--model-tag", sft_tag,
-            "--model-step", "1",
-            "--output-tag", sft2_noexp_tag,
-            "--mixture", "sft_src:1",
-            "--data-seed", "43",
-            "--num-iterations", "1",
-            "--require-exact-steps",
-            "--load-optimizer", "0",
-            "--val-every", "-1",
-            "--eval-every", "-1",
-            "--eval-tokens", "16",
-        ]
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_sft2 = pool.submit(
-                subprocess.run,
-                sft2_cmd, cwd=str(REPO_ROOT), env=_cpu_env(self.base_single), capture_output=True, text=True, check=False,
-            )
-            f_sft2_noexp = pool.submit(
-                subprocess.run,
-                sft2_noexp_cmd, cwd=str(REPO_ROOT), env=_cpu_env(self.base_single), capture_output=True, text=True, check=False,
-            )
-            r_sft2, r_sft2_noexp = f_sft2.result(), f_sft2_noexp.result()
+        r_sft2 = _run_chat_sft(self.base_single, sft2_args)
         self.assertEqual(r_sft2.returncode, 0, msg=f"STDOUT:\n{r_sft2.stdout}\nSTDERR:\n{r_sft2.stderr}")
-        self.assertTrue(exp_path.is_file(), "Expected --sft-exposure JSON to be written")
-        exp_doc = json.loads(exp_path.read_text(encoding="utf-8"))
-        self.assertIsInstance(exp_doc, dict)
-        self.assertIn("consumed", exp_doc)
 
         sft2_meta = json.loads(
             (self.base_single / "chatsft_checkpoints" / sft2_tag / "meta_000001.json").read_text(encoding="utf-8")
         )
         uc2 = sft2_meta["user_config"]
-        self.assertNotIn("sft_exposure", uc2)
-        self.assertNotIn("sft_exposure", _training_inputs(sft2_meta))
         self.assertEqual(uc2["max_seq_len"], 16)
         self.assertEqual(uc2["device_batch_size"], 1)
         self.assertEqual(uc2["batch_size"], 2)
         self.assertEqual(uc2["embedding_lr"], 0.3)
         self.assertEqual(uc2["unembedding_lr"], 0.008)
         self.assertEqual(uc2["matrix_lr"], 0.015)
-
-        # Matched run without --sft-exposure must produce identical training_inputs (up to output_tag)
-        self.assertEqual(r_sft2_noexp.returncode, 0, msg=f"STDOUT:\n{r_sft2_noexp.stdout}\nSTDERR:\n{r_sft2_noexp.stderr}")
-        sft2_noexp_meta = json.loads(
-            (self.base_single / "chatsft_checkpoints" / sft2_noexp_tag / "meta_000001.json").read_text(encoding="utf-8")
-        )
-        ti_exp = {k: v for k, v in _training_inputs(sft2_meta).items() if k != "output_tag"}
-        ti_noexp = {k: v for k, v in _training_inputs(sft2_noexp_meta).items() if k != "output_tag"}
-        self.assertEqual(ti_exp, ti_noexp)
 
     def test_07_adamw_strict_subset_and_sample_every_branch_parity(self) -> None:
         # 1. Strict-subset final_mixture (src_b:1.0) + sample_every=2 (divides branch_step=2) parity

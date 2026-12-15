@@ -21,6 +21,9 @@
 
 set -euo pipefail
 
+# ---------------------------------------------------------------------------
+# Configuration defaults & CLI argument parsing
+# ---------------------------------------------------------------------------
 ENGINE="vllm"
 SNAPSHOT_DIR=""
 CHECKPOINT="Qwen/Qwen4-35B-A3B-FP8"
@@ -135,6 +138,9 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# ---------------------------------------------------------------------------
+# Argument validation & snapshot pin verification
+# ---------------------------------------------------------------------------
 case "$ENGINE" in
     vllm|sglang) ;;
     *) echo "ERROR: --engine must be 'vllm' or 'sglang' (got '$ENGINE')" >&2; exit 2 ;;
@@ -394,32 +400,41 @@ sys.exit(0 if dtype in ("bfloat16", "bf16", "float16", "fp16") else 1)
 PY
 }
 
+# ---------------------------------------------------------------------------
+# Hardware, cgroup RAM, and /dev/shm preflight checks
+# ---------------------------------------------------------------------------
+_cgroup_compute_avail_gib() {
+    local cg_max="$1" cg_cur="$2" stat_file="$3" file_key="$4" shmem_key="$5"
+    local cg_file=0 cg_shmem=0 reclaimable=0 active_used=0 cg_avail=0
+    [[ "$cg_cur" =~ ^[0-9]+$ ]] || cg_cur=0
+    if [[ -f "$stat_file" ]]; then
+        cg_file="$(awk -v k="$file_key" '$1 == k {print $2; exit}' "$stat_file" 2>/dev/null || echo 0)"
+        cg_shmem="$(awk -v k="$shmem_key" '$1 == k {print $2; exit}' "$stat_file" 2>/dev/null || echo 0)"
+    fi
+    [[ "$cg_file" =~ ^[0-9]+$ ]] || cg_file=0
+    [[ "$cg_shmem" =~ ^[0-9]+$ ]] || cg_shmem=0
+    reclaimable=$(( cg_file > cg_shmem ? cg_file - cg_shmem : 0 ))
+    active_used=$(( cg_cur > reclaimable ? cg_cur - reclaimable : 0 ))
+    cg_avail=$(( cg_max - active_used ))
+    if [[ "$cg_avail" -lt 0 ]]; then
+        cg_avail=0
+    elif [[ "$cg_avail" -gt "$cg_max" ]]; then
+        cg_avail="$cg_max"
+    fi
+    echo $(( cg_avail / 1073741824 ))
+}
+
 detect_cgroup_avail_gb() {
     # Reclaimable-aware Kubernetes cgroup v2 / v1 memory availability in GiB.
     # Echoes integer GiB when a numeric cgroup limit is active, or empty string if unlimited/unmounted.
-    local cg_max="" cg_cur="" cg_file=0 cg_shmem=0 reclaimable=0 active_used=0 cg_avail=0
+    local cg_max="" cg_cur=""
 
     # Cgroup v2
     if [[ -f "${CGROUP_ROOT}/memory.max" && -f "${CGROUP_ROOT}/memory.current" ]]; then
         cg_max="$(tr -d '[:space:]' < "${CGROUP_ROOT}/memory.max" 2>/dev/null || true)"
         if [[ "$cg_max" =~ ^[0-9]+$ ]]; then
             cg_cur="$(tr -d '[:space:]' < "${CGROUP_ROOT}/memory.current" 2>/dev/null || echo 0)"
-            [[ "$cg_cur" =~ ^[0-9]+$ ]] || cg_cur=0
-            if [[ -f "${CGROUP_ROOT}/memory.stat" ]]; then
-                cg_file="$(awk '$1 == "file" {print $2; exit}' "${CGROUP_ROOT}/memory.stat" 2>/dev/null || echo 0)"
-                cg_shmem="$(awk '$1 == "shmem" {print $2; exit}' "${CGROUP_ROOT}/memory.stat" 2>/dev/null || echo 0)"
-            fi
-            [[ "$cg_file" =~ ^[0-9]+$ ]] || cg_file=0
-            [[ "$cg_shmem" =~ ^[0-9]+$ ]] || cg_shmem=0
-            reclaimable=$(( cg_file > cg_shmem ? cg_file - cg_shmem : 0 ))
-            active_used=$(( cg_cur > reclaimable ? cg_cur - reclaimable : 0 ))
-            cg_avail=$(( cg_max - active_used ))
-            if [[ "$cg_avail" -lt 0 ]]; then
-                cg_avail=0
-            elif [[ "$cg_avail" -gt "$cg_max" ]]; then
-                cg_avail="$cg_max"
-            fi
-            echo $(( cg_avail / 1073741824 ))
+            _cgroup_compute_avail_gib "$cg_max" "$cg_cur" "${CGROUP_ROOT}/memory.stat" "file" "shmem"
             return 0
         fi
     fi
@@ -435,22 +450,7 @@ detect_cgroup_avail_gb() {
         cg_max="$(tr -d '[:space:]' < "${v1_dir}/memory.limit_in_bytes" 2>/dev/null || true)"
         if [[ "$cg_max" =~ ^[0-9]+$ ]] && [[ "$cg_max" -lt 1000000000000000 ]]; then
             cg_cur="$(tr -d '[:space:]' < "${v1_dir}/memory.usage_in_bytes" 2>/dev/null || echo 0)"
-            [[ "$cg_cur" =~ ^[0-9]+$ ]] || cg_cur=0
-            if [[ -f "${v1_dir}/memory.stat" ]]; then
-                cg_file="$(awk '$1 == "total_cache" {print $2; exit}' "${v1_dir}/memory.stat" 2>/dev/null || echo 0)"
-                cg_shmem="$(awk '$1 == "total_shmem" {print $2; exit}' "${v1_dir}/memory.stat" 2>/dev/null || echo 0)"
-            fi
-            [[ "$cg_file" =~ ^[0-9]+$ ]] || cg_file=0
-            [[ "$cg_shmem" =~ ^[0-9]+$ ]] || cg_shmem=0
-            reclaimable=$(( cg_file > cg_shmem ? cg_file - cg_shmem : 0 ))
-            active_used=$(( cg_cur > reclaimable ? cg_cur - reclaimable : 0 ))
-            cg_avail=$(( cg_max - active_used ))
-            if [[ "$cg_avail" -lt 0 ]]; then
-                cg_avail=0
-            elif [[ "$cg_avail" -gt "$cg_max" ]]; then
-                cg_avail="$cg_max"
-            fi
-            echo $(( cg_avail / 1073741824 ))
+            _cgroup_compute_avail_gib "$cg_max" "$cg_cur" "${v1_dir}/memory.stat" "total_cache" "total_shmem"
             return 0
         fi
     fi
@@ -568,14 +568,14 @@ preflight_checks() {
         echo "Available /dev/shm: ${shm_avail_gb} GiB (required >= ${MIN_SHM_GPU_GB} GiB for GPU-resident/off Engram IPC)"
         if [[ "${shm_avail_gb:-0}" -lt "$MIN_SHM_GPU_GB" ]]; then
             echo "ERROR: /dev/shm has only ${shm_avail_gb} GiB free (< ${MIN_SHM_GPU_GB} GiB required in ${RESOLVED_ENGRAM_MODE} Engram mode)." >&2
-            echo "       In Docker use --shm-size=8g; on EPFL RCP / Run:ai pass --large-shm." >&2
+            echo "       In Docker use --shm-size=8g; on Kubernetes mount an emptyDir memory volume for /dev/shm." >&2
             exit 1
         fi
     elif [[ "$MULTI_REPLICA" -eq 0 && "$DP_SIZE" -gt 1 && "$ENGINE" == "vllm" ]]; then
         echo "Available /dev/shm: ${shm_avail_gb} GiB (required >= ${MIN_SHM_GB} GiB for dp_shared_memory CPU Engram)"
         if [[ "${shm_avail_gb:-0}" -lt "$MIN_SHM_GB" ]]; then
             echo "ERROR: /dev/shm has only ${shm_avail_gb} GiB free (< ${MIN_SHM_GB} GiB required for dp_shared_memory Engram table)." >&2
-            echo "       In Docker, relaunch container with: --shm-size=32g (or --ipc=host); on EPFL RCP / Run:ai pass: --large-shm." >&2
+            echo "       In Docker, relaunch container with: --shm-size=32g (or --ipc=host); on Kubernetes mount a >=32 GiB memory volume for /dev/shm." >&2
             exit 1
         fi
     else
@@ -607,7 +607,7 @@ if [[ "$RESOLVED_ENGRAM_MODE" == "gpu" ]]; then
     fi
 fi
 
-# Full local NVMe cache redirects (avoid NFS/PVC metadata storms & non-root Run:ai read-only $HOME).
+# Full local NVMe cache redirects (avoid NFS/PVC metadata storms & non-root read-only $HOME).
 export LOCAL_CACHE_ROOT="${LOCAL_CACHE_ROOT:-/tmp/qwen4_cache_$(id -u)}"
 export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${LOCAL_CACHE_ROOT}/xdg}"
 export VLLM_CACHE_ROOT="${VLLM_CACHE_ROOT:-${LOCAL_CACHE_ROOT}/vllm}"

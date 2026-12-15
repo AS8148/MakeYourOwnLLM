@@ -6,7 +6,6 @@ import gzip
 import json
 import math
 import os
-import re
 import sys
 from fractions import Fraction
 from functools import cache
@@ -15,15 +14,18 @@ from pathlib import Path
 from typing import Any
 
 from nanochat.datapipe import doc_key
+from scripts.data_audit._allowlist_io import (
+    _HEX40_RE,  # noqa: F401
+    load_pinned_allowlist,
+    write_allowlist_json,
+)
 
 MAX_SFT_BPE_TOKENS = 1025  # seq_len (1024) + 1 BOS/target shift -> guarantees clipped_examples == 0
 MAX_PYTHON_SYNTH_FIRST_BLOCK_BPE = 512  # matches fixed 512-token greedy evaluation solver
 MAX_PYTHON_SYNTH_PRE_PROSE_BPE = 100  # caps verbose preamble chatter before ```python
-MAX_METAMATH_PER_PARENT = 2  # covers all 6,859 distinct clean GSM8K parents at ~13.5K rows (0 FLOPs)
 DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION = 0.003  # yields >=150 internal val rows for 8-GPU match_validation
 TINYGSM_EXEC_CACHE_SHA256 = "e6f1f48fcfb4d22a00b4024e1b071e12a39c32a62a928ab8209375b138c482d2"
 
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 _TOKENIZER = None
 
 
@@ -93,28 +95,13 @@ def _load_env_exec_cache() -> dict[str, Fraction] | None:
 
 @cache
 def _load_pinned_allowlist(path_str: str, expected_sha256: str) -> frozenset[str]:
-    raw = Path(path_str).read_bytes()
-    actual = sha256(raw).hexdigest()
-    if expected_sha256 and actual != expected_sha256:
-        raise ValueError(f"Allowlist SHA-256 mismatch for {path_str}: expected {expected_sha256}, got {actual}")
-    lower = path_str.lower()
-    if lower.endswith(".json.gz"):
-        payload = json.loads(gzip.decompress(raw).decode("utf-8"))
-        keys = payload.get("doc_keys") if isinstance(payload, dict) else payload
-        if not isinstance(keys, list) or not all(isinstance(k, str) and _HEX40_RE.fullmatch(k) for k in keys):
-            raise ValueError(f"Invalid doc_key allowlist in {path_str}")
-        return frozenset(keys)
-    if lower.endswith(".txt.gz"):
-        lines = gzip.decompress(raw).decode("utf-8").splitlines()
-        keys = [line.strip() for line in lines if line.strip()]
-        if not all(_HEX40_RE.fullmatch(k) for k in keys):
-            raise ValueError(f"Invalid line-delimited 40-hex doc_key allowlist in {path_str}")
-        return frozenset(keys)
-    payload = json.loads(raw.decode("utf-8"))
-    keys = payload.get("doc_keys") if isinstance(payload, dict) else payload
-    if not isinstance(keys, list) or not all(isinstance(k, str) and _HEX40_RE.fullmatch(k) for k in keys):
-        raise ValueError(f"Invalid doc_key allowlist in {path_str}")
-    return frozenset(keys)
+    return load_pinned_allowlist(
+        path_str,
+        expected_sha256,
+        require_nonempty=False,
+        allow_txt_gz=True,
+        label="Allowlist",
+    )
 
 
 def _check_env_allowlist(document: dict[str, Any], path_var: str, sha_var: str) -> bool:
@@ -168,13 +155,233 @@ def write_pinned_allowlist(
         "has_datapipe_val_sentinel_buffer": buffer_added > 0,
         "doc_keys": keys,
     }
-    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    Path(out_path).write_bytes(raw)
+    digest = write_allowlist_json(out_path, payload)
     return {
         "path": str(out_path),
-        "sha256": sha256(raw).hexdigest(),
+        "sha256": digest,
         "total_keys": len(keys),
         "selected_count": selected_unique,
         "val_buffer_count": buffer_added,
         "has_datapipe_val_sentinel_buffer": buffer_added > 0,
     }
+
+
+def _validate_lane_flops(name: str, value: int | None, *, passed: bool, flag_name: str) -> None:
+    if passed:
+        if type(value) is not int or value <= 0:
+            raise ValueError(
+                f"{name} must be a positive integer FLOP count when {flag_name}=True (got {value!r})"
+            )
+    elif value is not None and (type(value) is not int or value != 0):
+        raise ValueError(
+            f"{name} must be None or integer 0 when {flag_name}=False (got {value!r})"
+        )
+
+
+def _allocate_sft_ab_flops(
+    *,
+    tinygsm_qwen_passed: bool,
+    python_synth_qwen_passed: bool,
+    tinygsm_data_flops: int | None,
+    smoltalk_py_data_flops: int | None,
+    magicoder_py_data_flops: int | None,
+    ab_preflight_data_flops: int,
+    tinygsm_ab_data_flops: int | None,
+    python_synth_ab_data_flops: int | None,
+) -> tuple[int, int, int]:
+    if tinygsm_ab_data_flops is not None or python_synth_ab_data_flops is not None:
+        for ab_name, ab_val in (
+            ("tinygsm_ab_data_flops", tinygsm_ab_data_flops),
+            ("python_synth_ab_data_flops", python_synth_ab_data_flops),
+        ):
+            if ab_val is not None and (type(ab_val) is not int or ab_val < 0):
+                raise ValueError(f"{ab_name} must be a non-negative integer (got {ab_val!r})")
+        tg_ab = 0 if tinygsm_ab_data_flops is None else tinygsm_ab_data_flops
+        py_ab = 0 if python_synth_ab_data_flops is None else python_synth_ab_data_flops
+        if not tinygsm_qwen_passed and tg_ab > 0:
+            raise ValueError(
+                f"tinygsm_ab_data_flops must be 0 or None when tinygsm_qwen_passed=False (got {tg_ab!r})"
+            )
+        if not python_synth_qwen_passed and py_ab > 0:
+            raise ValueError(
+                f"python_synth_ab_data_flops must be 0 or None when python_synth_qwen_passed=False (got {py_ab!r})"
+            )
+        if ab_preflight_data_flops > 0 and (tg_ab + py_ab) != ab_preflight_data_flops:
+            raise ValueError(
+                f"tinygsm_ab_data_flops ({tg_ab}) + python_synth_ab_data_flops ({py_ab}) "
+                f"!= ab_preflight_data_flops ({ab_preflight_data_flops})"
+            )
+        smol_ab = mag_ab = 0
+        if py_ab > 0:
+            assert smoltalk_py_data_flops is not None and magicoder_py_data_flops is not None
+            py_denom = smoltalk_py_data_flops + magicoder_py_data_flops
+            smol_ab = (py_ab * smoltalk_py_data_flops) // py_denom
+            mag_ab = py_ab - smol_ab
+        return tg_ab, smol_ab, mag_ab
+    if ab_preflight_data_flops <= 0:
+        return 0, 0, 0
+    active_weights: list[tuple[str, int]] = []
+    if tinygsm_qwen_passed:
+        assert tinygsm_data_flops is not None
+        active_weights.append(("tg", tinygsm_data_flops))
+    if python_synth_qwen_passed:
+        assert smoltalk_py_data_flops is not None and magicoder_py_data_flops is not None
+        active_weights.append(("smol", smoltalk_py_data_flops))
+        active_weights.append(("mag", magicoder_py_data_flops))
+    if not active_weights:
+        raise ValueError("ab_preflight_data_flops must be 0 when all Qwen SFT lanes are False")
+    denom = sum(weight for _, weight in active_weights)
+    alloc: dict[str, int] = {}
+    rem = ab_preflight_data_flops
+    for key, weight in active_weights[1:]:
+        share = (ab_preflight_data_flops * weight) // denom
+        alloc[key] = share
+        rem -= share
+    alloc[active_weights[0][0]] = rem
+    return alloc.get("tg", 0), alloc.get("smol", 0), alloc.get("mag", 0)
+
+
+def emit_qwen_sft_data_config(
+    out_path: str | Path,
+    *,
+    tinygsm_data_flops: int | None = None,
+    smoltalk_py_data_flops: int | None = None,
+    magicoder_py_data_flops: int | None = None,
+    tinygsm_qwen_passed: bool = True,
+    python_synth_qwen_passed: bool = True,
+    ab_preflight_data_flops: int = 0,
+    tinygsm_ab_data_flops: int | None = None,
+    python_synth_ab_data_flops: int | None = None,
+    oversupplied_val_fraction: float = DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION,
+    notes: str = "",
+) -> dict[str, Any]:
+    """Emit a `scripts/prepare_data.py` SFT data config for Lanes 1-2 with metered `data_flops`."""
+    if type(tinygsm_qwen_passed) is not bool:
+        raise ValueError(f"tinygsm_qwen_passed must be bool (got {tinygsm_qwen_passed!r})")
+    if type(python_synth_qwen_passed) is not bool:
+        raise ValueError(f"python_synth_qwen_passed must be bool (got {python_synth_qwen_passed!r})")
+    _validate_lane_flops(
+        "tinygsm_data_flops", tinygsm_data_flops, passed=tinygsm_qwen_passed, flag_name="tinygsm_qwen_passed"
+    )
+    for name, val in (
+        ("smoltalk_py_data_flops", smoltalk_py_data_flops),
+        ("magicoder_py_data_flops", magicoder_py_data_flops),
+    ):
+        _validate_lane_flops(name, val, passed=python_synth_qwen_passed, flag_name="python_synth_qwen_passed")
+    if type(ab_preflight_data_flops) is not int or ab_preflight_data_flops < 0:
+        raise ValueError(f"ab_preflight_data_flops must be a non-negative integer (got {ab_preflight_data_flops!r})")
+    if not (0.0 < oversupplied_val_fraction <= 0.05):
+        raise ValueError(f"oversupplied_val_fraction must be in (0, 0.05]; got {oversupplied_val_fraction!r}")
+
+    tg_ab, smol_ab, mag_ab = _allocate_sft_ab_flops(
+        tinygsm_qwen_passed=tinygsm_qwen_passed,
+        python_synth_qwen_passed=python_synth_qwen_passed,
+        tinygsm_data_flops=tinygsm_data_flops,
+        smoltalk_py_data_flops=smoltalk_py_data_flops,
+        magicoder_py_data_flops=magicoder_py_data_flops,
+        ab_preflight_data_flops=ab_preflight_data_flops,
+        tinygsm_ab_data_flops=tinygsm_ab_data_flops,
+        python_synth_ab_data_flops=python_synth_ab_data_flops,
+    )
+    total_ab = tg_ab + smol_ab + mag_ab
+    ab_comment_suffix = (
+        f" Incremental SFT A/B pre-flight FLOPs allocated: tinygsm={tg_ab:,}, smoltalk_py={smol_ab:,}, "
+        f"magicoder_py={mag_ab:,} (total={total_ab:,})."
+        if total_ab > 0
+        else ""
+    )
+
+    sft_sources: dict[str, dict[str, Any]] = {
+        "final_gsm8k": {
+            "registry": "gsm8k",
+            "filter": "scripts.data_audit.reviewed_sft:keep_gsm8k",
+            "val_fraction": 0.0,
+            "data_flops": 0,
+        },
+        "final_mbpp": {
+            "registry": "mbpp",
+            "filter": "scripts.data_audit.reviewed_sft:keep_mbpp",
+            "val_fraction": 0.0,
+            "data_flops": 0,
+        },
+    }
+
+    if tinygsm_qwen_passed:
+        assert tinygsm_data_flops is not None
+        sft_sources["final_tinygsm_qwen"] = {
+            "registry": "tinygsm",
+            "filter": "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_qwen_selected",
+            "val_fraction": oversupplied_val_fraction,
+            "data_flops": tinygsm_data_flops + tg_ab,
+            "notes": (notes or "Qwen4-35B-A3B blind-question pre-packing selection over sandbox-verified TinyGSM")
+            + (f" (+{tg_ab:,} incremental A/B FLOPs)" if tg_ab > 0 else ""),
+        }
+    else:
+        sft_sources["final_tinygsm_clean"] = {
+            "registry": "tinygsm",
+            "filter": "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_clean_pool",
+            "val_fraction": oversupplied_val_fraction,
+            "data_flops": 0,
+            "notes": notes
+            or (
+                "Automatic fallback to deterministically cleaned TinyGSM pool "
+                "(Lane 1 Qwen check gate did not pass; no allowlist required)"
+            ),
+        }
+
+    if python_synth_qwen_passed:
+        assert smoltalk_py_data_flops is not None and magicoder_py_data_flops is not None
+        sft_sources["final_smoltalk_py_qwen"] = {
+            "registry": "smoltalk",
+            "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_py_qwen_selected",
+            "val_fraction": oversupplied_val_fraction,
+            "data_flops": smoltalk_py_data_flops + smol_ab,
+            "notes": (notes or "Qwen4-35B-A3B spec+logic pre-packing selection over concise pure-stdlib SmolTalk Python")
+            + (f" (+{smol_ab:,} incremental A/B FLOPs)" if smol_ab > 0 else ""),
+        }
+        sft_sources["final_magicoder_py_qwen"] = {
+            "registry": "magicoder",
+            "filter": "scripts.data_audit.reviewed_sft_clean:keep_magicoder_py_qwen_selected",
+            "val_fraction": oversupplied_val_fraction,
+            "data_flops": magicoder_py_data_flops + mag_ab,
+            "notes": (notes or "Qwen4-35B-A3B spec+logic pre-packing selection over concise sandbox-clean Magicoder Python")
+            + (f" (+{mag_ab:,} incremental A/B FLOPs)" if mag_ab > 0 else ""),
+        }
+    else:
+        sft_sources["final_smoltalk_py_clean"] = {
+            "registry": "smoltalk",
+            "filter": "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_python_synth",
+            "val_fraction": oversupplied_val_fraction,
+            "data_flops": 0,
+            "notes": notes
+            or (
+                "Automatic fallback to deterministically cleaned SmolTalk Python pool "
+                "(Lane 2 Qwen check gate did not pass; no allowlist required)"
+            ),
+        }
+        sft_sources["final_magicoder_py_clean"] = {
+            "registry": "magicoder",
+            "filter": "scripts.data_audit.reviewed_sft_clean:keep_magicoder_python_synth",
+            "val_fraction": oversupplied_val_fraction,
+            "data_flops": 0,
+            "notes": notes
+            or (
+                "Automatic fallback to deterministically cleaned Magicoder Python pool "
+                "(Lane 2 Qwen check gate did not pass; no allowlist required)"
+            ),
+        }
+
+    cfg = {
+        "comment": (
+            "SFT data config with Qwen4-35B-A3B pre-packing selection (Lanes 1-2), per-lane automatic "
+            "deterministic fallback, and metered C_data (data_flops, incl. incremental SFT thinking A/B "
+            "pre-flight FLOPs). Scarce native pools (final_gsm8k, final_mbpp) use val_fraction=0.0; "
+            f"oversupplied pools use val_fraction={oversupplied_val_fraction}. "
+            f"Lane status: tinygsm_qwen_passed={tinygsm_qwen_passed}, "
+            f"python_synth_qwen_passed={python_synth_qwen_passed}."
+            + ab_comment_suffix
+        ),
+        "sft": sft_sources,
+    }
+    Path(out_path).write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    return cfg

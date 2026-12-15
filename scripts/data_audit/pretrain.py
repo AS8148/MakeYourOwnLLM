@@ -429,7 +429,107 @@ def _tokenizer(base_dir, errors):
     return tokenizer, {"status": "loaded", "path": str(path), "vocab_size": tokenizer.get_vocab_size()}
 
 
+def _scan_jobs_and_repeats(jobs, shards, args, tokenizer, reports, clones, errors):
+    exact = {"indexed_valid_rows": None, "counts": None}
+    duplicate_stats = None
+    if not jobs:
+        return exact, duplicate_stats
+    try:
+        args.scratch_dir.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix="pretrain-audit-", dir=args.scratch_dir) as temp, ExitStack() as stack:
+            scratch = Path(temp)
+            workers = min(getattr(args, "scan_workers", 1), len(jobs))
+            if workers > 1:
+                futures = _run_workers(jobs, workers, args, tokenizer, scratch, errors)
+                indexed_shards, completed = [], 0
+                for (shard_id, (registry, shard), path), future in zip(jobs, futures):
+                    if future.cancelled():
+                        continue
+                    failure = future.exception()
+                    if failure is not None:
+                        errors.append(f"Raw {registry} worker failed for {path}: {type(failure).__name__}: {failure}")
+                        continue
+                    report, worker_clones, worker_errors = future.result()
+                    completed += 1
+                    reports[registry][shard] = report
+                    if report.get("counts", {}).get("valid_text"):
+                        indexed_shards.append(shard_id)
+                    errors.extend(worker_errors)
+                    for digest, entries in worker_clones.items():
+                        clones[digest].extend(entries)
+                ordered_rows = (
+                    stack.enter_context(closing(_parallel_rows(scratch, indexed_shards)))
+                    if completed == len(jobs)
+                    else None
+                )
+            else:
+                db = stack.enter_context(closing(sqlite3.connect(scratch / "exact.sqlite3")))
+                _create_index(db)
+                for shard_id, (registry, shard), path in jobs:
+                    reports[registry][shard] = _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, errors)
+                ordered_rows = db.execute(
+                    "SELECT digest,shard,n,first_row,second_row FROM exact WHERE digest IN "
+                    "(SELECT digest FROM exact GROUP BY digest HAVING SUM(n)>1) ORDER BY digest,shard"
+                )
+            if ordered_rows is not None:
+                known = [
+                    report["counts"]["valid_text"]
+                    for by_registry in reports.values()
+                    for report in by_registry.values()
+                    if report["rows_scanned"] is not None
+                ]
+                exact, duplicate_stats = _exact_repeats(
+                    ordered_rows, shards, sum(known) if known else None, min(_TARGET_LIMIT, args.sample_size)
+                )
+    except (OSError, sqlite3.Error) as exc:
+        errors.append(f"Cannot finish pretraining exact-repeat audit in {args.scratch_dir}: {exc}")
+        exact, duplicate_stats = {"indexed_valid_rows": None, "counts": None}, None
+    return exact, duplicate_stats
+
+
+def _summarize_code_clones(clones: dict, sample_size: int) -> tuple[int, list[dict]]:
+    clone_groups, clone_examples = 0, []
+    for group in clones.values():
+        key, first = group[0]
+        other = next((locator for other_key, locator in group[1:] if other_key != key), None)
+        if other is not None:
+            clone_groups += 1
+            if len(clone_examples) < min(_TARGET_LIMIT, sample_size):
+                clone_examples.append({"locations": [first, other]})
+    return clone_groups, clone_examples
+
+
+def _audit_scan_body(args, selected_counts, raw_dirs, selected_sources, errors):
+    tokenizer, tokenizer_info = _tokenizer(args.base_dir, errors)
+    reports, clones = defaultdict(dict), defaultdict(list)
+    shards = [(registry, shard) for registry, count in sorted(selected_counts.items()) for shard in range(count)]
+    jobs = [(shard_id, (registry, shard), raw_dirs[registry] / f"{shard:05d}.parquet")
+            for shard_id, (registry, shard) in enumerate(shards)]
+    exact, duplicate_stats = _scan_jobs_and_repeats(jobs, shards, args, tokenizer, reports, clones, errors)
+    for shard_id, (registry, shard), path in jobs:
+        report = reports[registry].setdefault(shard, {
+            "path": str(path), "status": "unavailable", "rows_expected": None, "rows_scanned": None,
+        })
+        if report["rows_scanned"] is not None:
+            shard_counts = None if duplicate_stats is None else duplicate_stats.get(shard_id, {})
+            report["exact_repeats"] = None if shard_counts is None else {
+                field: shard_counts.get(field, 0) for field in _DUPLICATE_FIELDS
+            }
+    for source in selected_sources.values():
+        by_registry = reports[source["registry"]]
+        source.update(_summary([by_registry[shard] for shard in source["selected_shard_indices"]]))
+        if source["status"] == "complete" and source["requested_num_shards"] <= 0:
+            source["status"] = "partial"
+    clone_groups, clone_examples = _summarize_code_clones(clones, args.sample_size)
+    exact["status"] = (
+        "unavailable" if exact["indexed_valid_rows"] is None else
+        "complete" if all(source["status"] == "complete" for source in selected_sources.values()) else "partial"
+    )
+    return tokenizer_info, reports, clones, exact, clone_groups, clone_examples
+
+
 def audit(args: argparse.Namespace) -> dict:
+    """Scan raw pretraining parquet shards for schema errors, quality signals, and cross-shard duplicates."""
     try:
         config = json.loads(Path(args.config).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
@@ -477,84 +577,9 @@ def audit(args: argparse.Namespace) -> dict:
 
     if not selected_sources:
         return {"sources": {}, "errors": errors or [f"No pretraining sources selected from {args.config}"]}
-
-    tokenizer, tokenizer_info = _tokenizer(args.base_dir, errors)
-    reports, clones = defaultdict(dict), defaultdict(list)
-    shards = [(registry, shard) for registry, count in sorted(selected_counts.items()) for shard in range(count)]
-    exact = {"indexed_valid_rows": None, "counts": None}
-    duplicate_stats = None
-    jobs = [(shard_id, (registry, shard), raw_dirs[registry] / f"{shard:05d}.parquet")
-            for shard_id, (registry, shard) in enumerate(shards)]
-    if jobs:
-        try:
-            args.scratch_dir.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(prefix="pretrain-audit-", dir=args.scratch_dir) as temp, ExitStack() as stack:
-                scratch = Path(temp)
-                workers = min(getattr(args, "scan_workers", 1), len(jobs))
-                if workers > 1:
-                    futures = _run_workers(jobs, workers, args, tokenizer, scratch, errors)
-                    indexed_shards, completed = [], 0
-                    # Collect successes even after a worker failure, in physical shard order.
-                    for (shard_id, (registry, shard), path), future in zip(jobs, futures):
-                        if future.cancelled():
-                            continue
-                        failure = future.exception()
-                        if failure is not None:
-                            errors.append(f"Raw {registry} worker failed for {path}: {type(failure).__name__}: {failure}")
-                            continue
-                        report, worker_clones, worker_errors = future.result()
-                        completed += 1
-                        reports[registry][shard] = report
-                        if report.get("counts", {}).get("valid_text"):
-                            indexed_shards.append(shard_id)
-                        errors.extend(worker_errors)
-                        for digest, entries in worker_clones.items():
-                            clones[digest].extend(entries)
-                    ordered_rows = (stack.enter_context(closing(_parallel_rows(scratch, indexed_shards)))
-                                    if completed == len(jobs) else None)
-                else:
-                    db = stack.enter_context(closing(sqlite3.connect(scratch / "exact.sqlite3")))
-                    _create_index(db)
-                    for shard_id, (registry, shard), path in jobs:
-                        reports[registry][shard] = _scan_shard(path, registry, shard, shard_id, args, tokenizer, db, clones, errors)
-                    ordered_rows = db.execute(
-                        "SELECT digest,shard,n,first_row,second_row FROM exact WHERE digest IN "
-                        "(SELECT digest FROM exact GROUP BY digest HAVING SUM(n)>1) ORDER BY digest,shard"
-                    )
-                if ordered_rows is not None:
-                    known = [report["counts"]["valid_text"] for by_registry in reports.values() for report in by_registry.values()
-                             if report["rows_scanned"] is not None]
-                    exact, duplicate_stats = _exact_repeats(ordered_rows, shards, sum(known) if known else None,
-                                                             min(_TARGET_LIMIT, args.sample_size))
-        except (OSError, sqlite3.Error) as exc:
-            errors.append(f"Cannot finish pretraining exact-repeat audit in {args.scratch_dir}: {exc}")
-            exact, duplicate_stats = {"indexed_valid_rows": None, "counts": None}, None
-    for shard_id, (registry, shard), path in jobs:
-        report = reports[registry].setdefault(shard, {
-            "path": str(path), "status": "unavailable", "rows_expected": None, "rows_scanned": None,
-        })
-        if report["rows_scanned"] is not None:
-            shard_counts = None if duplicate_stats is None else duplicate_stats.get(shard_id, {})
-            report["exact_repeats"] = None if shard_counts is None else {
-                field: shard_counts.get(field, 0) for field in _DUPLICATE_FIELDS
-            }
-
-    for source in selected_sources.values():
-        by_registry = reports[source["registry"]]
-        source.update(_summary([by_registry[shard] for shard in source["selected_shard_indices"]]))
-        if source["status"] == "complete" and source["requested_num_shards"] <= 0:
-            source["status"] = "partial"  # The local cache cannot establish the remote shard count.
-
-    clone_groups, clone_examples = 0, []
-    for group in clones.values():
-        key, first = group[0]
-        other = next((locator for other_key, locator in group[1:] if other_key != key), None)
-        if other is not None:
-            clone_groups += 1
-            if len(clone_examples) < min(_TARGET_LIMIT, args.sample_size):
-                clone_examples.append({"locations": [first, other]})
-    exact["status"] = ("unavailable" if exact["indexed_valid_rows"] is None else
-                       "complete" if all(source["status"] == "complete" for source in selected_sources.values()) else "partial")
+    tokenizer_info, reports, clones, exact, clone_groups, clone_examples = _audit_scan_body(
+        args, selected_counts, raw_dirs, selected_sources, errors
+    )
     return {
         "scope": "Cached raw rows before filtering, deduplication, decontamination, splitting or max_docs. "
                  "Configured aliases share physical shards; cross-source overlap means distinct catalog registries.",

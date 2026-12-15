@@ -1,11 +1,8 @@
 """Select unchanged training originals by closed, static SFT quality proofs.
 
-Evidence: cs433-gsm-worked-truth/same_context, cs433-verified-tiny-refills/
-return_contract, cs433-tiny-missed-defects/measure_new, and
-cs433-join-mbpp-proofs/{portable,residual_domains}. The local audit scripts
-are not runtime dependencies. `keep_*` preserves the stock staff and 5%
-reservation. Use `*_reason` only on the already selected train side of a
-frozen fitted split; they do not repartition or alter a conversation.
+`keep_*` preserves the stock staff and 5% reservation. Use `*_reason` only on
+the already selected train side of a frozen fitted split; they do not
+repartition or alter a conversation.
 """
 
 import json
@@ -48,11 +45,13 @@ def _contents(document):
 
 
 def gsm8k_reason(document, _record=None):
+    """Return the deterministic rejection reason for a GSM8K conversation, or None if clean."""
     question, parts = _contents(document)
     return 'gsm_same_context_contradiction' if has_contradiction(question, parts) else None
 
 
 def tinygsm_reason(document, record=None, *, include_parity=True):
+    """Return the deterministic rejection reason for a TinyGSM conversation, or None if clean."""
     prompt, response = _contents(document)
     entry = _tiny_entry(response)
     if entry is None:
@@ -162,10 +161,12 @@ def mbpp_reason(document, _record=None, *, base=None):
 
 
 def keep_gsm8k(document, record=None):
+    """prepare_data filter admitting clean train-partition GSM8K conversations."""
     return sft_partition(document) == 'train' and gsm8k_reason(document, record) is None
 
 
 def keep_tinygsm(document, record=None):
+    """prepare_data filter admitting clean train-partition TinyGSM conversations."""
     return sft_partition(document) == 'train' and tinygsm_reason(document, record) is None
 
 
@@ -176,6 +177,7 @@ def keep_tinygsm_fitted_pool(document, record=None):
 
 
 def keep_mbpp(document, _record=None):
+    """prepare_data filter admitting verified train-partition MBPP conversations."""
     if sft_partition(document) != 'train':
         return False
     rows = _approved_mbpp_rows(None)

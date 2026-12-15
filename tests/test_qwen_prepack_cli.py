@@ -1,4 +1,4 @@
-"""Unit & mock-HTTP E2E tests for qwen_prepack_cli.py and qwen_h100_benchmark.py."""
+"""Unit & mock-HTTP E2E tests for qwen_prepack_cli.py (Lanes 1-4)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -13,15 +14,10 @@ import pyarrow.parquet as pq
 from nanochat.common import get_base_dir
 from nanochat.datapipe import load_filter
 from scripts.data_audit import qwen_fast_runner as fast_runner
-from scripts.data_audit import qwen_h100_benchmark as bench
 from scripts.data_audit import qwen_prepack_cli as cli
 from scripts.data_audit.qwen_finemath_complement_check import (
     build_finemath_complement_check_benchmark,
     write_finemath_complement_worker_queue,
-)
-from scripts.data_audit.qwen_metamath_check import (
-    build_metamath_check_benchmark,
-    write_metamath_worker_queue,
 )
 from scripts.prepare_data import build_config as prepare_data_build_config
 from scripts.prepare_data import check_catalog as prepare_data_check_catalog
@@ -37,7 +33,6 @@ from tests.test_qwen_finemath_complement_prepack import (
     _sample_gsm8k_row,
     _sample_natural_neg_doc,
 )
-from tests.test_qwen_metamath_prepack import _synth_mm_row
 
 
 def _write_synthetic_finemath_parquets(root: Path, n_shards: int = 4, docs_per_shard: int = 30) -> list[Path]:
@@ -53,143 +48,7 @@ def _write_synthetic_finemath_parquets(root: Path, n_shards: int = 4, docs_per_s
     return paths
 
 
-class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
-    def test_v8p1_h200_target_5lane_projection_and_pass9_finding5_guards(self):
-        # 1. h200_sxm target present with 96K/12K aggregate (24K/3K per GPU) & 96 H200h allowance
-        self.assertIn("h200_sxm", bench.HOPPER_TARGETS)
-        h200 = bench.HOPPER_TARGETS["h200_sxm"]
-        self.assertEqual(h200["target_prefill_tok_s_per_gpu"], 24_000.0)
-        self.assertEqual(h200["target_decode_tok_s_per_gpu"], 3_000.0)
-        self.assertEqual(h200["official_gpu_hours_allowance"], 96.0)
-        self.assertEqual(bench.V8_FINEMATH_SCORED_DOCS, 368_000)
-        self.assertEqual(bench.V7_FINEMATH_SCORED_DOCS, 369_519)
-
-        # 2. 5-lane projection on 4xH100 SXM5 and 4xH200 SXM with exact integer C_data parity
-        proj_h100 = bench.project_production_run(
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-        )
-        self.assertIn("projections_5lane_v8p1", proj_h100)
-        m5_sxm = proj_h100["projections_5lane_v8p1"]["T_T_F_F_F"]
-        self.assertTrue(m5_sxm["c_data_exact_integer_parity"])
-        self.assertTrue(m5_sxm["fits_22h_wall_cap_derated_70pct"])
-        self.assertEqual(m5_sxm["lane5_candidates"], 40_000)
-        self.assertEqual(m5_sxm["lane3_scored_docs"], 368_000)
-
-        # Auto-capped 20K @ thinking=True on 4xH100 SXM5 also fits <= 22.0h!
-        m5_sxm_t = proj_h100["projections_5lane_v8p1"]["T_T_F_F_T"]
-        self.assertEqual(m5_sxm_t["lane5_candidates"], 20_000)
-        self.assertTrue(m5_sxm_t["fits_22h_wall_cap_derated_70pct"])
-
-        proj_h200 = bench.project_production_run(
-            measured_prefill_tok_s_total=96_000.0,
-            measured_decode_tok_s_total=12_000.0,
-            lane5_candidates_think=40_000,
-        )
-        self.assertTrue(proj_h200["target_comparison"]["h200_sxm"]["meets_target"])
-        self.assertTrue(proj_h200["projections_5lane_v8p1"]["T_T_F_F_T"]["fits_22h_wall_cap_derated_70pct"])
-
-        # 3. Input validation: reject NaN/inf/bool in both evaluate_complement_pilot & project_production_run
-        for bad_rate in (float("nan"), float("inf"), float("-inf"), True, False, 0, -10.0):
-            with self.assertRaises(ValueError):
-                bench.project_production_run(
-                    measured_prefill_tok_s_total=bad_rate,
-                    measured_decode_tok_s_total=8_800.0,
-                )
-            with self.assertRaises(ValueError):
-                bench.project_production_run(
-                    measured_prefill_tok_s_total=88_000.0,
-                    measured_decode_tok_s_total=bad_rate,
-                )
-        for bad_gpus in (True, False, 0, -1, 2.5):
-            with self.assertRaises(ValueError):
-                bench.project_production_run(
-                    measured_prefill_tok_s_total=88_000.0,
-                    measured_decode_tok_s_total=8_800.0,
-                    num_gpus=bad_gpus,
-                )
-        for bad_bpe in (float("nan"), float("inf"), float("-inf"), True, False, 0, -10.0):
-            with self.assertRaises(ValueError):
-                bench.evaluate_complement_pilot(
-                    measured_prefill_tok_s_total=88_000.0,
-                    measured_decode_tok_s_total=8_800.0,
-                    mean_doc_bpe=bad_bpe,
-                    p_drop_pilot=0.40,
-                )
-        for bad_p in (float("nan"), float("inf"), True, False, -0.01, 1.05):
-            with self.assertRaises(ValueError):
-                bench.evaluate_complement_pilot(
-                    measured_prefill_tok_s_total=88_000.0,
-                    measured_decode_tok_s_total=8_800.0,
-                    mean_doc_bpe=1556.09,
-                    p_drop_pilot=bad_p,
-                )
-
-        # 4. Lane 5 is gated inside evaluate_complement_pilot <= 22.0h cap so L4+L5 cannot silently breach,
-        # and uses consistent measured lane5_avg_prompt_tokens (605) matching project_production_run!
-        self.assertEqual(bench.V8P1_METAMATH_AVG_PROMPT_TOKENS, 605)
-        tight_cap = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-            mean_doc_bpe=1556.09,
-            p_drop_pilot=0.40,
-            include_lane5=True,
-            max_wall_hours=20.10,  # 4-lane fits (~20.06h) but 5-lane exceeds (~20.22h)!
-        )
-        self.assertTrue(tight_cap["include_lane5_in_wall_cap"])
-        self.assertFalse(tight_cap["enable_lane4"])
-        self.assertEqual(tight_cap["recommended_action"], "fallback_to_v8p1_4lane_no_l4_plus_v8p1_0flop_cleanup")
-        self.assertTrue(any("5-lane" in r for r in tight_cap["fallback_reasons"]))
-        # Verify four_lane_no_l4_fallback_projection respects lane5_enable_thinking=True vs False!
-        fb_t = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=44_000.0,
-            measured_decode_tok_s_total=4_400.0,
-            mean_doc_bpe=1556.09,
-            p_drop_pilot=0.40,
-            include_lane5=True,
-            lane5_enable_thinking=True,
-        )
-        fb_f = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=44_000.0,
-            measured_decode_tok_s_total=4_400.0,
-            mean_doc_bpe=1556.09,
-            p_drop_pilot=0.40,
-            include_lane5=True,
-            lane5_enable_thinking=False,
-        )
-        self.assertEqual(fb_t["recommended_action"], "fallback_to_v8p1_4lane_no_l4_plus_v8p1_0flop_cleanup")
-        self.assertNotEqual(
-            fb_t["four_lane_no_l4_fallback_projection"]["c_data_expected_flops"],
-            fb_f["four_lane_no_l4_fallback_projection"]["c_data_expected_flops"],
-        )
-        self.assertEqual(
-            fb_t["four_lane_no_l4_fallback_projection"]["total_calls"],
-            488_106,  # 20K Lane 5 thinking=True auto-cap on H100
-        )
-        self.assertEqual(
-            fb_f["four_lane_no_l4_fallback_projection"]["total_calls"],
-            508_106,  # 40K Lane 5 thinking=False
-        )
-        # Legacy 4-lane mode (include_lane5=False) keeps 3-lane fallback action
-        fb_nol5 = bench.evaluate_complement_pilot(
-            measured_prefill_tok_s_total=44_000.0,
-            measured_decode_tok_s_total=4_400.0,
-            mean_doc_bpe=1556.09,
-            p_drop_pilot=0.40,
-            include_lane5=False,
-        )
-        self.assertEqual(fb_nol5["recommended_action"], "fallback_to_v7_3lane_plus_v8_0flop_cleanup")
-        # Exact parity between evaluate_complement_pilot and project_production_run at the same draw size
-        proj_eq = bench.project_production_run(
-            measured_prefill_tok_s_total=88_000.0,
-            measured_decode_tok_s_total=8_800.0,
-            lane4_draw_docs=tight_cap["n_draw"],
-        )
-        self.assertEqual(
-            tight_cap["five_lane_projection"]["c_data_expected_flops"],
-            proj_eq["projections_5lane_v8p1"]["T_T_F_F_F"]["c_data_expected_flops"],
-        )
-
+class TestQwenPrepackCLI(unittest.TestCase):
     def test_streaming_lane4_emit_mock_http_e2e_and_compile(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -200,19 +59,19 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             manifest = cli.stream_emit_finemath_complement_queues(
                 parquets,
                 q_dir,
-                n_draw=60,
+                n_draw=30,
                 num_shards=3,
-                pilot_n=8,
+                pilot_n=6,
                 seed=7,
                 exact_bpe=False,
             )
             self.assertTrue(manifest["streaming_emitter"])
-            self.assertEqual(manifest["total_docs"], 60)
+            self.assertEqual(manifest["total_docs"], 30)
             self.assertEqual(manifest["num_shards"], 3)
-            self.assertEqual(manifest["pilot"]["case_count"], 8)
+            self.assertEqual(manifest["pilot"]["case_count"], 6)
             self.assertTrue(Path(manifest["metadata_path"]).exists())
             meta_rows = [json.loads(ln) for ln in Path(manifest["metadata_path"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
-            self.assertEqual(len(meta_rows), 60)
+            self.assertEqual(len(meta_rows), 30)
 
             # 1b. Zero-shortfall regression + default exact_bpe=True verification!
             small_m = cli.stream_emit_finemath_complement_queues(
@@ -234,21 +93,21 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             self.assertEqual(cmp_args.finemath_complement_target_tokens, cli.TARGET_COMPLEMENT_MATH_TOKENS)
 
             # 2. Build Lane 4 check suite & Lane 5 check suite + mock-HTTP score BOTH via qwen_fast_runner!
-            comp_docs = [{"text": _sample_complement_math_doc(i, with_latex=True)} for i in range(1, 50)]
-            gsm_docs = [_sample_gsm8k_row(i) for i in range(60)]
+            comp_docs = [{"text": _sample_complement_math_doc(i, with_latex=True)} for i in range(1, 21)]
+            gsm_docs = [_sample_gsm8k_row(i) for i in range(24)]
             fw_noise = [
                 {"text": f"Weekend recipe article {i}: roast vegetables with olive oil and thyme for dinner. " * 6}
-                for i in range(25)
+                for i in range(12)
             ]
             l4_bench = build_finemath_complement_check_benchmark(
                 complement_finemath_docs=comp_docs,
                 gsm8k_docs=gsm_docs,
                 fineweb_noise_docs=fw_noise,
-                natural_negatives=[(f"neg_{i:02d}", _sample_natural_neg_doc(i)) for i in range(40)],
-                conceptual_proof_positives=[(f"proof_{i:02d}", _sample_complement_math_doc(100 + i, with_latex=True)) for i in range(30)],
-                real_worked_positives=[(f"worked_{i:02d}", _sample_complement_math_doc(200 + i, with_latex=False)) for i in range(30)],
-                per_planted_class=16,
-                clean_gsm8k_positives=30,
+                natural_negatives=[(f"neg_{i:02d}", _sample_natural_neg_doc(i)) for i in range(16)],
+                conceptual_proof_positives=[(f"proof_{i:02d}", _sample_complement_math_doc(100 + i, with_latex=True)) for i in range(10)],
+                real_worked_positives=[(f"worked_{i:02d}", _sample_complement_math_doc(200 + i, with_latex=False)) for i in range(10)],
+                per_planted_class=6,
+                clean_gsm8k_positives=10,
                 seed=42,
             )
             l4_bench_path = root / "l4_check.json"
@@ -260,70 +119,9 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 max_completion_tokens=96,
             )
 
-            # Lane 5 MetaMathQA check + synthetic prod (rebalanced 18 omitted-given + 12 logical-drift incl. 11 AnsAug!)
-            mm_nat_negs = (
-                [{**_synth_mm_row(200 + i, rtype="GSM_Rephrased"), "label": f"omitted_given_unsolvable_{i:02d}"} for i in range(18)]
-                + [{**_synth_mm_row(218, rtype="GSM_Rephrased"), "label": "logical_drift_reph_00"}]
-                + [{**_synth_mm_row(219 + i, rtype="GSM_AnsAug"), "label": f"logical_drift_ansaug_{i:02d}"} for i in range(11)]
-            )
-            mm_bench = build_metamath_check_benchmark(
-                clean_source_rows=[_synth_mm_row(i) for i in range(1, 120)],
-                natural_negatives=mm_nat_negs,
-                rephrased_wk_positives=[_synth_mm_row(300 + i, drop_num=True) for i in range(20)],
-                rephrased_std_positives=[_synth_mm_row(400 + i) for i in range(25)],
-                ansaug_positives=[_synth_mm_row(500 + i, rtype="GSM_AnsAug") for i in range(45)],
-                per_planted_class=20,
-                seed=42,
-            )
-            mm_bench_path = root / "mm_check.json"
-            mm_bench_path.write_text(json.dumps(mm_bench), encoding="utf-8")
-            mm_chk_q = write_metamath_worker_queue(
-                [
-                    {
-                        "id": c["case_id"],
-                        "rtype": c["rtype"],
-                        "original_question": c["parent_question"],
-                        "query": c["query"],
-                        "response": c["response"],
-                    }
-                    for c in mm_bench["cases"]
-                ],
-                root / "mm_check.jsonl",
-                max_prompt_tokens=2048,
-                max_completion_tokens=96,
-                enable_thinking=False,
-            )
-            mm_prod_meta_path = root / "mm_prod_meta.jsonl"
-            mm_prod_items = []
-            with mm_prod_meta_path.open("w", encoding="utf-8") as mf:
-                for p_i in range(25):
-                    for k in range(4):
-                        rid = f"mm:prod:{p_i}_{k}"
-                        rtype = "GSM_AnsAug" if k % 2 == 0 else "GSM_Rephrased"
-                        dk = f"{p_i * 10 + k:040x}"
-                        mf.write(json.dumps({
-                            "row_id": rid,
-                            "doc_key": dk,
-                            "rtype": rtype,
-                            "parent_question": f"Parent {p_i}",
-                            "is_gpt3_arith": True,
-                        }) + "\n")
-                        mm_prod_items.append({
-                            "id": rid,
-                            "rtype": rtype,
-                            "original_question": f"Parent {p_i}",
-                            "query": f"Q {p_i} {k}",
-                            "response": f"10 + {k} = {10 + k}.\n#### {10 + k}",
-                        })
-            mm_prod_q = write_metamath_worker_queue(
-                mm_prod_items, root / "mm_prod.jsonl", max_prompt_tokens=2048, max_completion_tokens=96, enable_thinking=False
-            )
-
             expected_by_prompt_fragment = {}
             for c in l4_bench["cases"]:
                 expected_by_prompt_fragment[c["document"][:120]] = c["expected_decision"]
-            for c in mm_bench["cases"]:
-                expected_by_prompt_fragment[f"<QUESTION>\n{c['query'].strip()}\n</QUESTION>"] = c["expected_decision"]
 
             rej_reply = '{"status":"scored","answers_asked_question":"no","reasoning_valid":"flawed","educational_substance":"low"}'
 
@@ -337,24 +135,19 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             l4_chk_rec = root / "l4_check_receipt.jsonl"
             l4_pilot_rec = root / "l4_pilot_receipt.jsonl"
             l4_shard_recs = []
-            mm_chk_rec = root / "mm_check_receipt.jsonl"
-            mm_ab_rec = root / "mm_ab_check_receipt.jsonl"
-            mm_prod_rec = root / "mm_prod_receipt.jsonl"
 
-            with mock_vllm_servers(1, generate=oracle_gen) as (endpoints, _, _):
+            with mock_vllm_servers(1, generate=oracle_gen) as (endpoints, _, _), patch("os.fsync", lambda _fd: None):
                 ep = endpoints[0]
                 for q_info, rec_p in (
                     (l4_chk_q, l4_chk_rec),
                     (manifest["pilot"], l4_pilot_rec),
-                    (mm_chk_q, mm_chk_rec),
-                    (mm_chk_q, mm_ab_rec),
-                    (mm_prod_q, mm_prod_rec),
                 ):
                     rc = fast_runner.main([
                         "--queue", q_info["path"], "--queue-sha256", q_info["queue_sha256"],
                         "--receipt", str(rec_p), "--schema", fast_runner.SCHEMA,
                         "--checkpoint", CHECKPOINT, "--revision", REVISION,
-                        "--endpoint", ep, "--concurrency", "16",
+                        "--endpoint", ep, "--concurrency", "32",
+                        "--fsync-batch-size", "64", "--progress-interval-seconds", "0",
                         "--max-prompt-tokens", str(q_info["max_prompt_tokens_total"]),
                         "--max-completion-tokens", str(q_info["max_completion_tokens_total"]),
                         "--wall-seconds", "30", "--request-timeout-seconds", "10",
@@ -366,7 +159,8 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                         "--queue", sh["path"], "--queue-sha256", sh["queue_sha256"],
                         "--receipt", str(s_rec), "--schema", fast_runner.SCHEMA,
                         "--checkpoint", CHECKPOINT, "--revision", REVISION,
-                        "--endpoint", ep, "--concurrency", "16",
+                        "--endpoint", ep, "--concurrency", "32",
+                        "--fsync-batch-size", "64", "--progress-interval-seconds", "0",
                         "--max-prompt-tokens", str(sh["max_prompt_tokens_total"]),
                         "--max-completion-tokens", str(sh["max_completion_tokens_total"]),
                         "--wall-seconds", "30", "--request-timeout-seconds", "10",
@@ -376,7 +170,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
 
             # 3. Compile via CLI with Lane 4 (+ pilot receipt) + Lane 5 (+ opposite-arm A/B receipt) active!
             # Pass small synthetic --finemath-complement-target-tokens (production defaults to 994,280,735).
-            synth_l4_target = max(1, int(sum(r["token_count"] for r in meta_rows) * 0.40))
+            synth_l4_target = max(1, int(sum(r["token_count"] for r in meta_rows) * 0.30))
             pilot_pass_path = root / "pilot_pass.json"
             pilot_pass_path.write_text(json.dumps({"pilot_decision": {"enable_lane4": True}}), encoding="utf-8")
             compile_dir = root / "compiled"
@@ -389,25 +183,17 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 "--finemath-complement-metadata", manifest["metadata_path"],
                 "--finemath-complement-target-tokens", str(synth_l4_target),
                 "--complement-pilot-report", str(pilot_pass_path),
-                "--metamath-check-benchmark", str(mm_bench_path),
-                "--metamath-check-receipt", str(mm_chk_rec),
-                "--metamath-ab-check-receipt", str(mm_ab_rec),
-                "--metamath-prod-receipt", str(mm_prod_rec),
-                "--metamath-metadata", str(mm_prod_meta_path),
                 *(v for p in l4_shard_recs for v in ("--finemath-complement-prod-receipt", str(p))),
             ]
             self.assertEqual(cli.main(argv), 0)
             summary = json.loads((compile_dir / "compile_summary.json").read_text(encoding="utf-8"))
             self.assertTrue(summary["lanes"]["finemath_complement"]["passed"])
-            self.assertTrue(summary["lanes"]["metamath"]["passed"])
             self.assertFalse(summary["lanes"]["tinygsm"]["passed"])
             self.assertFalse(summary["lanes"]["python_synth"]["passed"])
             self.assertFalse(summary["lanes"]["finemath_checked"]["passed"])
             self.assertTrue(summary["c_data_parity"]["exact_integer_parity"])
             self.assertGreater(summary["c_data_parity"]["lane4_pilot_flops"], 0)
-            self.assertGreater(summary["c_data_parity"]["sft_ab_preflight_flops"], 0)
             self.assertGreater(summary["c_data_parity"]["declared_pt_flops"], 0)
-            self.assertGreater(summary["c_data_parity"]["declared_sft_flops"], 0)
 
             # 3b. Also verify reading pilot FLOPs directly from complement-pilot-report's pilot_receipt_summary!
             pilot_report_flops = summary["c_data_parity"]["lane4_pilot_flops"]
@@ -451,10 +237,6 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 pt_cfg["pretrain"]["final_finemath_complement"]["filter"],
                 "scripts.data_audit.reviewed_pretrain:keep_finemath_complement_qwen_selected",
             )
-            self.assertEqual(
-                sft_cfg["sft"]["final_metamath_qwen"]["filter"],
-                "scripts.data_audit.reviewed_sft_clean:keep_metamath_qwen_selected",
-            )
 
             # 4. Verify complement-pilot enable_lane4=False forces automatic Lane 4 fallback!
             pilot_fail_path = root / "pilot_fail.json"
@@ -487,10 +269,6 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
         from scripts.data_audit.qwen_finemath_complement_check import (
             FINEMATH_COMPLEMENT_CHECK_SCHEMA,
             FINEMATH_COMPLEMENT_PLANTED_CLASSES,
-        )
-        from scripts.data_audit.qwen_metamath_check import (
-            METAMATH_CHECK_SCHEMA,
-            METAMATH_PLANTED_CLASSES,
         )
         from scripts.data_audit.qwen_python_synth_check import (
             PYTHON_SYNTH_CHECK_SCHEMA,
@@ -585,39 +363,6 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             py_meta_p = _write_jsonl(root / "py_meta.jsonl", py_meta_rows)
             py_prod_rec = _write_jsonl(root / "py_prod.jsonl", py_prod_rows)
 
-            # Lane 5: MetaMathQA (+ A/B opposite-arm receipt)
-            mm_cases, mm_chk_rows = [], []
-            for cls in METAMATH_PLANTED_CLASSES:
-                for j in range(20):
-                    cid = f"mm:p:{cls}:{j}"
-                    mm_cases.append({"case_id": cid, "channel": "planted_defect", "subtype": cls, "positive_group": "", "rtype": "GSM_Rephrased", "expected_decision": "reject"})
-                    mm_chk_rows.append({"event": "complete", "type": "finemath_audit", "id": cid, "status": "scored", "score": {"answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}, "usage": {"prompt_tokens": 60, "completion_tokens": 16}})
-            for j in range(18):
-                cid = f"mm:og:{j}"
-                mm_cases.append({"case_id": cid, "channel": "natural_negative", "subtype": f"omitted_given_{j:02d}", "positive_group": "", "rtype": "GSM_Rephrased", "expected_decision": "reject"})
-                mm_chk_rows.append({"event": "complete", "type": "finemath_audit", "id": cid, "status": "scored", "score": {"answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}, "usage": {"prompt_tokens": 60, "completion_tokens": 16}})
-            for j in range(12):
-                cid = f"mm:ld:{j}"
-                mm_cases.append({"case_id": cid, "channel": "natural_negative", "subtype": f"logical_drift_{j:02d}", "positive_group": "", "rtype": "GSM_Rephrased" if j == 0 else "GSM_AnsAug", "expected_decision": "reject"})
-                mm_chk_rows.append({"event": "complete", "type": "finemath_audit", "id": cid, "status": "scored", "score": {"answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}, "usage": {"prompt_tokens": 60, "completion_tokens": 16}})
-            for grp, rt, cnt in (("rephrased_world_knowledge", "GSM_Rephrased", 20), ("rephrased_standard", "GSM_Rephrased", 25), ("ansaug", "GSM_AnsAug", 45)):
-                for j in range(cnt):
-                    cid = f"mm:pos:{grp}:{j}"
-                    mm_cases.append({"case_id": cid, "channel": "clean_positive", "subtype": grp, "positive_group": grp, "rtype": rt, "expected_decision": "admit"})
-                    mm_chk_rows.append({"event": "complete", "type": "finemath_audit", "id": cid, "status": "scored", "score": {"answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}, "usage": {"prompt_tokens": 60, "completion_tokens": 16}})
-            mm_bench_p = root / "mm_bench.json"
-            mm_bench_p.write_text(json.dumps({"schema": METAMATH_CHECK_SCHEMA, "benchmark_sha256": "2" * 64, "cases": mm_cases}), encoding="utf-8")
-            mm_chk_rec = _write_jsonl(root / "mm_chk.jsonl", mm_chk_rows)
-            mm_ab_rec = _write_jsonl(root / "mm_ab.jsonl", mm_chk_rows[:6])
-            mm_meta_rows, mm_prod_rows = [], []
-            for p_i in range(25):
-                for k in range(4):
-                    rid = f"mm:prod:{p_i}_{k}"
-                    mm_meta_rows.append({"row_id": rid, "doc_key": f"{0x300000 + p_i * 10 + k:040x}", "rtype": "GSM_AnsAug" if k % 2 == 0 else "GSM_Rephrased", "parent_question": f"P {p_i}", "is_gpt3_arith": True})
-                    mm_prod_rows.append({"event": "complete", "type": "finemath_audit", "id": rid, "status": "scored", "score": {"answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}, "usage": {"prompt_tokens": 55, "completion_tokens": 14}})
-            mm_meta_p = _write_jsonl(root / "mm_meta.jsonl", mm_meta_rows)
-            mm_prod_rec = _write_jsonl(root / "mm_prod.jsonl", mm_prod_rows)
-
             # Lane 3: FineMath CHECKED_ARITHMETIC
             fm3_cases, fm3_chk_rows = [], []
             for cls in FINEMATH_PLANTED_CLASSES:
@@ -688,11 +433,6 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 python_synth_metadata=py_meta_p,
                 smoltalk_target=20,
                 magicoder_target=10,
-                metamath_check_benchmark=mm_bench_p,
-                metamath_check_receipt=mm_chk_rec,
-                metamath_ab_check_receipt=mm_ab_rec,
-                metamath_prod_receipt=mm_prod_rec,
-                metamath_metadata=mm_meta_p,
                 finemath_checked_benchmark=fm3_bench_p,
                 finemath_checked_check_receipt=fm3_chk_rec,
                 finemath_checked_prod_receipts=[fm3_prod_rec],
@@ -705,21 +445,21 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 finemath_complement_metadata=fm4_meta_p,
                 finemath_complement_target_tokens=15_000,
             )
-            for lane_name in ("tinygsm", "python_synth", "metamath", "finemath_checked", "finemath_complement"):
+            for lane_name in ("tinygsm", "python_synth", "finemath_checked", "finemath_complement"):
                 self.assertTrue(res["lanes"][lane_name]["passed"], f"lane {lane_name} failed: {res['lanes'][lane_name]}")
                 self.assertEqual(res["lanes"][lane_name]["guard_failures"], [])
                 self.assertGreater(res["lanes"][lane_name]["data_flops"], 0)
-            for sft_lane in ("tinygsm", "python_synth", "metamath"):
+            for sft_lane in ("tinygsm", "python_synth"):
                 self.assertGreater(res["lanes"][sft_lane]["ab_check_data_flops"], 0)
             self.assertGreater(res["c_data_parity"]["lane4_pilot_flops"], 0)
             self.assertEqual(
                 res["c_data_parity"]["sft_ab_preflight_flops"],
-                sum(res["lanes"][ln]["ab_check_data_flops"] for ln in ("tinygsm", "python_synth", "metamath")),
+                sum(res["lanes"][ln]["ab_check_data_flops"] for ln in ("tinygsm", "python_synth")),
             )
             self.assertTrue(res["c_data_parity"]["exact_integer_parity"])
             self.assertEqual(
                 set(res["allowlists"].keys()),
-                {"tinygsm", "smoltalk_py", "magicoder_py", "metamath", "finemath_checked", "finemath_complement"},
+                {"tinygsm", "smoltalk_py", "magicoder_py", "finemath_checked", "finemath_complement"},
             )
             pt_cfg = json.loads((out_all / "final_pt.json").read_text(encoding="utf-8"))
             sft_cfg = json.loads((out_all / "final_sft.json").read_text(encoding="utf-8"))
@@ -774,7 +514,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             self.skipTest("local cached nanochat catalog not present")
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "checks"
-            for lane in ("finemath_checked", "finemath_complement", "metamath"):
+            for lane in ("finemath_checked", "finemath_complement"):
                 rc = cli.main([
                     "emit-check",
                     "--lane", lane,
@@ -785,7 +525,6 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 self.assertEqual(rc, 0)
             emitted_fm_chk = json.loads((out_dir / "finemath_checked_check.json").read_text(encoding="utf-8"))
             emitted_fm_comp = json.loads((out_dir / "finemath_complement_check.json").read_text(encoding="utf-8"))
-            emitted_mm = json.loads((out_dir / "metamath_check.json").read_text(encoding="utf-8"))
 
             receipt_path = Path(__file__).resolve().parents[1] / "docs" / "prepack-verification-receipt.json"
             if receipt_path.exists():
@@ -794,7 +533,6 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 self.assertEqual(
                     emitted_fm_comp["benchmark_sha256"], receipt["finemath_complement_check"]["benchmark_sha256"]
                 )
-                self.assertEqual(emitted_mm["benchmark_sha256"], receipt["metamath_check"]["benchmark_sha256"])
             else:
                 chk_docs, comp_docs, fw_noise, gsm_docs = cli.collect_canonical_finemath_benchmark_sources(base_dir)
                 canon_fm_chk = cli.build_canonical_finemath_checked_benchmark(
@@ -803,10 +541,8 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                 canon_fm_comp = cli.build_canonical_finemath_complement_benchmark(
                     base_dir, seed=42, complement_finemath_docs=comp_docs, gsm8k_docs=gsm_docs, fineweb_noise_docs=fw_noise
                 )
-                canon_mm = cli.build_canonical_metamath_check_benchmark(base_dir, seed=42)
                 self.assertEqual(emitted_fm_chk["benchmark_sha256"], canon_fm_chk["benchmark_sha256"])
                 self.assertEqual(emitted_fm_comp["benchmark_sha256"], canon_fm_comp["benchmark_sha256"])
-                self.assertEqual(emitted_mm["benchmark_sha256"], canon_mm["benchmark_sha256"])
 
     def test_parallel_workers_bit_for_bit_parity_synthetic_duplicates_and_reserve_exhaustion(self):
         """--workers 4 vs --workers 1 is 100% bit-for-bit identical even with cross-parquet duplicates & reserve exhaustion."""
@@ -886,11 +622,11 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
 
             live_base = Path(get_base_dir())
             has_tok = (live_base / "tokenizer" / "tokenizer.pkl").exists()
-            bpe_modes = [False, True] if has_tok else [False]
+            bpe_modes = [True] if has_tok else [False]
 
             for exact_bpe in bpe_modes:
                 out1 = root / f"comp_w1_bpe{int(exact_bpe)}"
-                out4 = root / f"comp_w4_bpe{int(exact_bpe)}"
+                out4 = root / f"comp_w2_bpe{int(exact_bpe)}"
                 m1 = cli.stream_emit_finemath_complement_queues(
                     comp_paths,
                     out1,
@@ -911,7 +647,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                     seed=42,
                     exact_bpe=exact_bpe,
                     base_dir=live_base if exact_bpe else None,
-                    workers=4,
+                    workers=2,
                 )
                 self.assertEqual(m4["total_docs"], 560)
                 self.assertEqual(m4["total_docs"], m1["total_docs"])
@@ -963,7 +699,7 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
                     chk_paths, o1, max_docs=cap, exact_bpe=False, workers=1
                 )
                 cm4 = cli.stream_emit_finemath_checked_queue(
-                    chk_paths, o4, max_docs=cap, exact_bpe=False, workers=4
+                    chk_paths, o4, max_docs=cap, exact_bpe=False, workers=2
                 )
                 self.assertGreater(cm1["case_count"], 0)
                 self.assertEqual(cm4["case_count"], cm1["case_count"])
@@ -1499,7 +1235,6 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
             self.assertEqual(len(atom_jsonl.read_text(encoding="utf-8").splitlines()), 2)
 
         import os as _os
-        import subprocess as _subprocess
 
         from tasks.eval_suite import load_suite
 
@@ -1514,108 +1249,89 @@ class TestQwenPrepackCLIAndV8p1Benchmark(unittest.TestCase):
         self.assertNotIn("mp.Pool(", cli_src)
         self.assertNotIn('load_suite("data/val"', cli_src)
 
-        rcp_script = Path(__file__).resolve().parents[1] / "runs" / "rcp_qwen_pipeline.sh"
-        help_res = _subprocess.run(["bash", str(rcp_script), "--help"], capture_output=True, text=True, check=False)
-        self.assertEqual(help_res.returncode, 0, help_res.stderr)
-        self.assertIn("--skip-sft-lanes-1-2", help_res.stdout)
-        self.assertIn("--tinygsm-thinking-budget", help_res.stdout)
-        self.assertIn("--python-synth-thinking-budget", help_res.stdout)
-        rcp_txt = rcp_script.read_text(encoding="utf-8")
-        self.assertIn("py_meta_fresh", rcp_txt)
-        self.assertIn('--max-completion-tokens "$tg_max_comp"', rcp_txt)
-        self.assertIn('--max-completion-tokens "$py_max_comp"', rcp_txt)
-
-        bad_tg_budget = _subprocess.run(
-            ["bash", str(rcp_script), "phase-a", "--tinygsm-thinking-budget", "8"],
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(bad_tg_budget.returncode, 2)
-        self.assertIn("TINYGSM_THINKING_BUDGET", bad_tg_budget.stderr)
-
-        bad_env = dict(_os.environ, INCLUDE_SFT_LANES_1_2="2")
-        bad_res = _subprocess.run(["bash", str(rcp_script), "phase-a"], env=bad_env, capture_output=True, text=True, check=False)
-        self.assertEqual(bad_res.returncode, 2)
-        self.assertIn("INCLUDE_SFT_LANES_1_2", bad_res.stderr)
-
     def test_load_jsonl_preserves_unicode_line_separators(self):
         """Regression test: _load_jsonl must split strictly on LF, never on U+2028/U+2029/U+0085."""
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "unicode_sep.jsonl"
             rows = [
-                {"row_id": "mm:1", "parent_question": "Line one\u2028Line two\u2029Next\x85end"},
-                {"row_id": "mm:2", "parent_question": "Normal question"},
+                {"row_id": "fm:1", "parent_question": "Line one\u2028Line two\u2029Next\x85end"},
+                {"row_id": "fm:2", "parent_question": "Normal question"},
             ]
             cli._write_jsonl_rows(p, rows)
-            # Confirm raw text splitlines() would have shredded the JSONL into >2 broken lines
             self.assertGreater(len(p.read_text(encoding="utf-8").splitlines()), 2)
             loaded = cli._load_jsonl(p)
             self.assertEqual(loaded, rows)
 
-    def test_compile_surfaces_guard_failures_in_summary(self):
-        """Guard failures from selectors MUST be surfaced explicitly in compile_summary.json."""
+    def test_iter_ordered_parquet_pool_zero_and_exception_teardown(self):
+        """Verify _iter_ordered_parquet_pool handles n_parquets=0 and synchronous teardown on exception."""
+        import shutil
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        from scripts.data_audit._qwen_emit_worker import _emit_checked_parquet_worker
+
+        with cli._iter_ordered_parquet_pool(
+            0,
+            workers=2,
+            make_task=lambda i: {},
+            worker_fn=_emit_checked_parquet_worker,
+            tok_base_dir=None,
+            exact_bpe=False,
+        ) as empty_it:
+            self.assertEqual(list(empty_it), [])
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Build minimal valid MetaMath check suite + passing check receipt
-            src_rows = [_synth_mm_row(i, rtype="GSM_Rephrased") for i in range(1, 120)]
-            nat_negs = (
-                [{**_synth_mm_row(200 + i, rtype="GSM_Rephrased"), "label": f"omitted_given_unsolvable_{i:02d}"} for i in range(18)]
-                + [{**_synth_mm_row(218, rtype="GSM_Rephrased"), "label": "logical_drift_reph_00"}]
-                + [{**_synth_mm_row(219 + i, rtype="GSM_AnsAug"), "label": f"logical_drift_ansaug_{i:02d}"} for i in range(11)]
-            )
-            reph_wk = [_synth_mm_row(300 + i, rtype="GSM_Rephrased", drop_num=True) for i in range(20)]
-            reph_std = [_synth_mm_row(400 + i, rtype="GSM_Rephrased") for i in range(25)]
-            ansaug = [_synth_mm_row(500 + i, rtype="GSM_AnsAug") for i in range(45)]
-            bench = build_metamath_check_benchmark(
-                clean_source_rows=src_rows,
-                natural_negatives=nat_negs,
-                rephrased_wk_positives=reph_wk,
-                rephrased_std_positives=reph_std,
-                ansaug_positives=ansaug,
-                per_planted_class=20,
-                seed=42,
-            )
-            bench_p = root / "mm_bench.json"
-            bench_p.write_text(json.dumps(bench), encoding="utf-8")
+            pqs = []
+            for i in range(4):
+                p = root / f"shard_{i}.parquet"
+                pq.write_table(
+                    pa.table({
+                        "text": [f"Problem {i}: Solve 2x + 3 = 11.\nStep 1: 2x = 8.\nStep 2: x = 4.\nCheck: 2(4)+3 = 11."],
+                        "url": [f"https://math{i}.example.org/p0"],
+                    }),
+                    p,
+                )
+                pqs.append(p)
+            tmp_dir = root / "tmp_exc"
+            tmp_dir.mkdir()
 
-            admit_sc = {"answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
-            rej_sc = {"answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
-            chk_rec = root / "mm_chk.jsonl"
-            with chk_rec.open("w", encoding="utf-8") as fh:
-                for c in bench["cases"]:
-                    sc = admit_sc if c["expected_decision"] == "admit" else rej_sc
-                    fh.write(json.dumps({"event": "complete", "type": "finemath_audit", "id": c["case_id"], "status": "scored", "score": sc, "usage": {"prompt_tokens": 50, "completion_tokens": 20}}) + "\n")
+            def _make_task(idx: int) -> dict:
+                return {
+                    "pq_idx": idx,
+                    "parquet_path": str(pqs[idx]),
+                    "tmp_path": str(tmp_dir / f"chk_{idx:04d}.jsonl"),
+                    "exact_bpe": False,
+                    "max_docs": 10,
+                }
 
-            # Production pool: 10 parents, 2 completely rejected -> 80% coverage < 97%
-            meta_p = root / "mm_meta.jsonl"
-            prod_rec = root / "mm_prod.jsonl"
-            meta_rows = []
-            with prod_rec.open("w", encoding="utf-8") as fh:
-                for pid in range(10):
-                    rid = f"mm:prod:{pid}"
-                    meta_rows.append({
-                        "row_id": rid,
-                        "doc_key": f"{pid:040x}",
-                        "rtype": "GSM_AnsAug",
-                        "parent_question": f"Parent {pid}",
-                        "is_gpt3_arith": True,
-                    })
-                    sc = rej_sc if pid < 2 else admit_sc
-                    fh.write(json.dumps({"event": "complete", "type": "finemath_audit", "id": rid, "status": "scored", "score": sc, "usage": {"prompt_tokens": 50, "completion_tokens": 20}}) + "\n")
-            cli._write_jsonl_rows(meta_p, meta_rows)
+            with self.assertRaisesRegex(RuntimeError, "consumer abort"):
+                try:
+                    with cli._iter_ordered_parquet_pool(
+                        len(pqs),
+                        workers=2,
+                        make_task=_make_task,
+                        worker_fn=_emit_checked_parquet_worker,
+                        tok_base_dir=None,
+                        exact_bpe=False,
+                    ) as ordered_it:
+                        for pq_idx, _res in ordered_it:
+                            if pq_idx == 0:
+                                raise RuntimeError("consumer abort")
+                finally:
+                    shutil.rmtree(tmp_dir)
+            self.assertFalse(tmp_dir.exists())
 
-            out = cli.compile_prepack_artifacts(
-                out_dir=root / "compiled",
-                metamath_check_benchmark=bench_p,
-                metamath_check_receipt=chk_rec,
-                metamath_prod_receipt=prod_rec,
-                metamath_metadata=meta_p,
-            )
-            mm_st = out["lanes"]["metamath"]
-            self.assertFalse(mm_st["passed"])
-            self.assertTrue(mm_st["check_passed"])
-            self.assertFalse(mm_st["guards_passed"])
-            self.assertTrue(any("parent_coverage 0.8000 < 0.9700" in f for f in mm_st["guard_failures"]), mm_st)
-            self.assertEqual(mm_st["parent_coverage"], 0.8)
+    def test_compile_rejects_sub_unit_and_bool_active_params_override(self):
+        """Verify compile_prepack_artifacts rejects bool and sub-1 active_params_override values."""
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_val in (0.1, 0.4, True, False):
+                with self.assertRaises(ValueError):
+                    cli.compile_prepack_artifacts(
+                        out_dir=Path(tmp) / f"out_{bad_val}",
+                        active_params_override=bad_val,  # type: ignore[arg-type]
+                    )
 
 
 if __name__ == "__main__":

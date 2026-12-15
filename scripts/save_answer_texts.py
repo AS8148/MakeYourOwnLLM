@@ -85,6 +85,7 @@ def write_texts(items, texts, path):
 
 
 def main(argv=None):
+    """Run the official greedy solver on an evaluation suite and write raw answer texts to JSONL."""
     parser = argparse.ArgumentParser(description="Save the model's raw greedy text for every suite answer")
     parser.add_argument("--model", required=True, help="model spec, as for scripts.evaluate")
     parser.add_argument("--suite", default="data/val", help="directory of the evaluation suite")

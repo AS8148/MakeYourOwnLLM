@@ -138,7 +138,7 @@ def _exec_tinygsm_worker(item: tuple[str, str]) -> tuple[str, str | None]:
 
 def _prescan_raw_tinygsm_chunk(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Parallel full-shard prescan keeping every semantic reject, domain reject, proved-correct, and pi control."""
-    from scripts.data_audit.qwen_sft_preflight import _unbound_pi_comparison
+    from scripts.data_audit._tinygsm_static import _unbound_pi_comparison
     from scripts.data_audit.qwen_tinygsm_check import (
         SEMANTIC_REJECT_REASONS,
         _is_natural_proved_correct,

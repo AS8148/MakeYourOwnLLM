@@ -1,3 +1,5 @@
+"""Unit tests for `scripts.data_audit.reviewed_sft` GSM8K, TinyGSM, and MBPP rules."""
+
 import os
 import unittest
 from collections import Counter

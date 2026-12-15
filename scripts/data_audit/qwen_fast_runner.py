@@ -44,9 +44,10 @@ import threading
 import time
 from array import array
 from collections import defaultdict
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
 from pathlib import Path, PurePosixPath
@@ -60,16 +61,12 @@ from requests.adapters import HTTPAdapter
 
 if __package__:
     from . import qwen_selection_worker as worker
-    from ._qwen_snapshot_config import (
-        REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B,
-        load_active_params_from_snapshot_config,
-    )
+    from ._qwen_common import resolve_active_params
+    from ._qwen_snapshot_config import REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
 else:
     import qwen_selection_worker as worker
-    from _qwen_snapshot_config import (
-        REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B,
-        load_active_params_from_snapshot_config,
-    )
+    from _qwen_common import resolve_active_params
+    from _qwen_snapshot_config import REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
 
 
 RUNNER_VERSION = "qwen-fast-runner-v1"
@@ -869,6 +866,8 @@ class EndpointPool:
 
 @dataclass(frozen=True)
 class ModelPinInfo:
+    """Verified `/v1/models` identity, snapshot root, and context limit returned by a replica."""
+
     served_model: str
     snapshot_root: str
     max_model_len: int | None
@@ -2281,6 +2280,206 @@ def _generate_one(
         endpoint_pool.release(endpoint_idx)
 
 
+def _pretokenize_local_cases(
+    cases: list[Case],
+    local_adapter: LocalTokenizerAdapter,
+    drain_state: DrainState | None,
+) -> tuple[dict[str, array], dict[str, int] | None, bool]:
+    """Pre-tokenize cases locally in 2,048-case batches using compact uint32 arrays."""
+    local_token_cache: dict[str, array] = {}
+    token_lengths: dict[str, int] | None = None
+    draining_before_dispatch = False
+    for start in range(0, len(cases), 2048):
+        if drain_state is not None and drain_state.is_draining():
+            draining_before_dispatch = True
+            break
+        batch_cases = cases[start : start + 2048]
+        batch_tokens = local_adapter.tokenize_cases_batch(batch_cases, batch_size=2048)
+        for case, toks in zip(batch_cases, batch_tokens, strict=True):
+            if any(t < 0 or t >= (1 << 32) for t in toks):
+                raise WorkerError(f"local tokenizer returned out-of-range uint32 token ID for case {case.id}")
+            local_token_cache[case.id] = array("I", toks)
+    if not draining_before_dispatch:
+        token_lengths = {cid: len(arr) for cid, arr in local_token_cache.items()}
+    return local_token_cache, token_lengths, draining_before_dispatch
+
+
+def _tokenize_http_wave(
+    wave: list[Case],
+    *,
+    local_adapter: LocalTokenizerAdapter | None,
+    local_token_cache: dict[str, array],
+    tok_pool: ThreadPoolExecutor,
+    client: KeepAliveClient,
+    endpoint_pool: EndpointPool,
+    model: str,
+    deadline: Deadline,
+    timeout: float,
+    resolved_thinking_kwarg_mode: str,
+    reasoning_effort_true: str,
+    reasoning_effort_false: str,
+    drain_state: DrainState | None,
+    has_error: Callable[[], bool],
+) -> tuple[list[tuple[Case, dict[str, Any], list[int], int]], bool, bool]:
+    """Tokenize one dispatch wave locally or via concurrent `/tokenize` RPCs.
+
+    Returns `(tokenized_wave, tok_stop, wave_stragglers)` so callers propagate
+    straggler state into non-blocking pool teardown on SIGTERM during `/tokenize`.
+    """
+    tokenized_wave: list[tuple[Case, dict[str, Any], list[int], int]] = []
+    if local_adapter is not None:
+        for case in wave:
+            chat = _chat_payload_base(
+                case,
+                model,
+                thinking_kwarg_mode=resolved_thinking_kwarg_mode,
+                reasoning_effort_true=reasoning_effort_true,
+                reasoning_effort_false=reasoning_effort_false,
+            )
+            toks_list = local_token_cache.pop(case.id).tolist()
+            tokenized_wave.append((case, chat, toks_list, local_adapter.max_model_len))
+        return tokenized_wave, False, False
+
+    def _tok_with_release(ep_i: int, ep_url: str, c: Case) -> tuple[dict[str, Any], list[int], int]:
+        try:
+            return _remote_tokenize(
+                client,
+                ep_url,
+                c,
+                model,
+                deadline,
+                timeout,
+                thinking_kwarg_mode=resolved_thinking_kwarg_mode,
+                reasoning_effort_true=reasoning_effort_true,
+                reasoning_effort_false=reasoning_effort_false,
+            )
+        finally:
+            endpoint_pool.release(ep_i)
+
+    tok_futures: list[tuple[Case, Future[tuple[dict[str, Any], list[int], int]]]] = []
+    for case in wave:
+        if drain_state is not None and drain_state.is_draining():
+            break
+        ep_idx, ep = endpoint_pool.acquire()
+        tok_futures.append((case, tok_pool.submit(_tok_with_release, ep_idx, ep, case)))
+
+    tok_stop = False
+    wave_stragglers = False
+    try:
+        for case, tfut in tok_futures:
+            while True:
+                if drain_state is not None and drain_state.is_draining():
+                    d_rem = drain_state.remaining()
+                    if d_rem is None or d_rem <= 0:
+                        tok_stop = True
+                        wave_stragglers = True
+                        break
+                    wait_s = min(d_rem, 0.25)
+                else:
+                    wait_s = 0.25
+                try:
+                    chat, toks, ctx = tfut.result(timeout=wait_s)
+                    tokenized_wave.append((case, chat, toks, ctx))
+                    break
+                except FuturesTimeoutError:
+                    if deadline.remaining() <= 0:
+                        tok_stop = True
+                        break
+                    continue
+                except TransportError:
+                    if deadline.remaining() <= 0 or (drain_state is not None and drain_state.is_draining()):
+                        tok_stop = True
+                        break
+                    if has_error():
+                        tok_stop = True
+                        break
+                    raise
+            if tok_stop:
+                for _, rem_fut in tok_futures:
+                    rem_fut.cancel()
+                if any(not rem_fut.done() for _, rem_fut in tok_futures):
+                    wave_stragglers = True
+                break
+    except BaseException:
+        for _, rem_fut in tok_futures:
+            rem_fut.cancel()
+        raise
+    return tokenized_wave, tok_stop, wave_stragglers
+
+
+def _stage_wave_records(
+    tokenized_wave: list[tuple[Case, dict[str, Any], list[int], int]],
+    *,
+    receipt: GroupCommitReceipt,
+    endpoint_pool: EndpointPool,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[tuple[int, str, Case, dict[str, Any], list[int], dict[str, str]]],
+]:
+    """Classify tokenized wave entries into durable skip vs submit records and acquire endpoints."""
+    skip_records: list[dict[str, Any]] = []
+    submit_records: list[dict[str, Any]] = []
+    to_dispatch: list[tuple[int, str, Case, dict[str, Any], list[int], dict[str, str]]] = []
+    for case, chat, toks, ctx in tokenized_wave:
+        identity = receipt.identity(case)
+        count = len(toks)
+        if count > case.max_prompt_tokens or count + case.max_completion_tokens > ctx:
+            reason = "prompt_cap" if count > case.max_prompt_tokens else "context_cap"
+            skip_records.append({
+                "event": "skip",
+                **identity,
+                **worker._unusable(reason),
+                "tokenized_prompt_tokens": count,
+            })
+            continue
+        ep_idx, ep = endpoint_pool.acquire()
+        submit_records.append({
+            "event": "submit",
+            **identity,
+            "endpoint": ep,
+            "reserved_prompt_tokens": count,
+            "reserved_completion_tokens": case.max_completion_tokens,
+            "prompt_tokens_sha256": worker._digest(toks),
+        })
+        to_dispatch.append((ep_idx, ep, case, chat, toks, identity))
+    return skip_records, submit_records, to_dispatch
+
+
+def _drain_and_shutdown_pools(
+    active: set[Future[None]],
+    *,
+    retire: Callable[..., bool],
+    drain_state: DrainState | None,
+    receipt: GroupCommitReceipt,
+    client: KeepAliveClient,
+    gen_pool: ThreadPoolExecutor,
+    tok_pool: ThreadPoolExecutor,
+    stragglers_left: bool,
+) -> None:
+    """Drain in-flight generation futures within graceful drain budget and tear down pools."""
+    while active:
+        if drain_state is not None and drain_state.is_draining():
+            d_rem = drain_state.remaining()
+            if d_rem is None or d_rem <= 0:
+                stragglers_left = True
+                break
+            retire(block=True, seconds=min(d_rem, 0.25))
+        else:
+            retire(block=True, seconds=0.25)
+    receipt.flush()
+    if stragglers_left:
+        global _HAS_DETACHED_STRAGGLERS
+        _HAS_DETACHED_STRAGGLERS = True
+        receipt.seal()
+        client.close()
+        gen_pool.shutdown(wait=False, cancel_futures=True)
+        tok_pool.shutdown(wait=False, cancel_futures=True)
+    else:
+        gen_pool.shutdown(wait=True)
+        tok_pool.shutdown(wait=True)
+
+
 def _execute_http_pipeline(
     *,
     cases: list[Case],
@@ -2387,18 +2586,9 @@ def _execute_http_pipeline(
         token_lengths: dict[str, int] | None = None
         draining_before_dispatch = False
         if local_adapter is not None:
-            for start in range(0, len(cases), 2048):
-                if drain_state is not None and drain_state.is_draining():
-                    draining_before_dispatch = True
-                    break
-                batch_cases = cases[start : start + 2048]
-                batch_tokens = local_adapter.tokenize_cases_batch(batch_cases, batch_size=2048)
-                for case, toks in zip(batch_cases, batch_tokens, strict=True):
-                    if any(t < 0 or t >= (1 << 32) for t in toks):
-                        raise WorkerError(f"local tokenizer returned out-of-range uint32 token ID for case {case.id}")
-                    local_token_cache[case.id] = array("I", toks)
-            if not draining_before_dispatch:
-                token_lengths = {cid: len(arr) for cid, arr in local_token_cache.items()}
+            local_token_cache, token_lengths, draining_before_dispatch = _pretokenize_local_cases(
+                cases, local_adapter, drain_state
+            )
 
         if draining_before_dispatch or (drain_state is not None and drain_state.is_draining()):
             early_result: dict[str, Any] = {
@@ -2505,78 +2695,25 @@ def _execute_http_pipeline(
                 idx += wave_size
 
                 # Tokenize this wave (local popped array("I") OR concurrent keep-alive /tokenize RPCs).
-                tokenized_wave: list[tuple[Case, dict[str, Any], list[int], int]] = []
-                if local_adapter is not None:
-                    for case in wave:
-                        chat = _chat_payload_base(
-                            case,
-                            model,
-                            thinking_kwarg_mode=resolved_thinking_kwarg_mode,
-                            reasoning_effort_true=reasoning_effort_true,
-                            reasoning_effort_false=reasoning_effort_false,
-                        )
-                        toks_list = local_token_cache.pop(case.id).tolist()
-                        tokenized_wave.append((case, chat, toks_list, local_adapter.max_model_len))
-                else:
-                    def _tok_with_release(ep_i: int, ep_url: str, c: Case) -> tuple[dict[str, Any], list[int], int]:
-                        try:
-                            return _remote_tokenize(
-                                client,
-                                ep_url,
-                                c,
-                                model,
-                                deadline,
-                                timeout,
-                                thinking_kwarg_mode=resolved_thinking_kwarg_mode,
-                                reasoning_effort_true=reasoning_effort_true,
-                                reasoning_effort_false=reasoning_effort_false,
-                            )
-                        finally:
-                            endpoint_pool.release(ep_i)
-
-                    tok_futures: list[tuple[Case, Future[tuple[dict[str, Any], list[int], int]]]] = []
-                    for case in wave:
-                        if drain_state is not None and drain_state.is_draining():
-                            break
-                        ep_idx, ep = endpoint_pool.acquire()
-                        tok_futures.append((case, tok_pool.submit(_tok_with_release, ep_idx, ep, case)))
-                    tok_stop = False
-                    for case, tfut in tok_futures:
-                        while True:
-                            if drain_state is not None and drain_state.is_draining():
-                                d_rem = drain_state.remaining()
-                                if d_rem is None or d_rem <= 0:
-                                    tok_stop = True
-                                    stragglers_left = True
-                                    break
-                                wait_s = min(d_rem, 0.25)
-                            else:
-                                wait_s = 0.25
-                            try:
-                                chat, toks, ctx = tfut.result(timeout=wait_s)
-                                tokenized_wave.append((case, chat, toks, ctx))
-                                break
-                            except FuturesTimeoutError:
-                                if deadline.remaining() <= 0:
-                                    tok_stop = True
-                                    break
-                                continue
-                            except TransportError:
-                                if deadline.remaining() <= 0 or (drain_state is not None and drain_state.is_draining()):
-                                    tok_stop = True
-                                    break
-                                if first_error is not None:
-                                    tok_stop = True
-                                    break
-                                raise
-                        if tok_stop:
-                            for _, rem_fut in tok_futures:
-                                rem_fut.cancel()
-                            if any(not rem_fut.done() for _, rem_fut in tok_futures):
-                                stragglers_left = True
-                            break
-                    if tok_stop:
-                        break
+                tokenized_wave, tok_stop, wave_stragglers = _tokenize_http_wave(
+                    wave,
+                    local_adapter=local_adapter,
+                    local_token_cache=local_token_cache,
+                    tok_pool=tok_pool,
+                    client=client,
+                    endpoint_pool=endpoint_pool,
+                    model=model,
+                    deadline=deadline,
+                    timeout=timeout,
+                    resolved_thinking_kwarg_mode=resolved_thinking_kwarg_mode,
+                    reasoning_effort_true=reasoning_effort_true,
+                    reasoning_effort_false=reasoning_effort_false,
+                    drain_state=drain_state,
+                    has_error=lambda: first_error is not None,
+                )
+                stragglers_left |= wave_stragglers
+                if tok_stop:
+                    break
 
                 while retire():
                     pass
@@ -2588,32 +2725,9 @@ def _execute_http_pipeline(
                 ):
                     break
 
-                skip_records: list[dict[str, Any]] = []
-                submit_records: list[dict[str, Any]] = []
-                to_dispatch: list[tuple[int, str, Case, dict[str, Any], list[int], dict[str, str]]] = []
-
-                for case, chat, toks, ctx in tokenized_wave:
-                    identity = receipt.identity(case)
-                    count = len(toks)
-                    if count > case.max_prompt_tokens or count + case.max_completion_tokens > ctx:
-                        reason = "prompt_cap" if count > case.max_prompt_tokens else "context_cap"
-                        skip_records.append({
-                            "event": "skip",
-                            **identity,
-                            **worker._unusable(reason),
-                            "tokenized_prompt_tokens": count,
-                        })
-                        continue
-                    ep_idx, ep = endpoint_pool.acquire()
-                    submit_records.append({
-                        "event": "submit",
-                        **identity,
-                        "endpoint": ep,
-                        "reserved_prompt_tokens": count,
-                        "reserved_completion_tokens": case.max_completion_tokens,
-                        "prompt_tokens_sha256": worker._digest(toks),
-                    })
-                    to_dispatch.append((ep_idx, ep, case, chat, toks, identity))
+                skip_records, submit_records, to_dispatch = _stage_wave_records(
+                    tokenized_wave, receipt=receipt, endpoint_pool=endpoint_pool
+                )
 
                 if deadline.remaining() <= 0 or (drain_state is not None and drain_state.is_draining()):
                     for ep_idx, *_ in to_dispatch:
@@ -2659,26 +2773,16 @@ def _execute_http_pipeline(
                 tracker.observe_concurrency(len(active))
                 maybe_log_progress()
         finally:
-            while active:
-                if drain_state is not None and drain_state.is_draining():
-                    d_rem = drain_state.remaining()
-                    if d_rem is None or d_rem <= 0:
-                        stragglers_left = True
-                        break
-                    retire(block=True, seconds=min(d_rem, 0.25))
-                else:
-                    retire(block=True, seconds=0.25)
-            receipt.flush()
-            if stragglers_left:
-                global _HAS_DETACHED_STRAGGLERS
-                _HAS_DETACHED_STRAGGLERS = True
-                receipt.seal()
-                client.close()
-                gen_pool.shutdown(wait=False, cancel_futures=True)
-                tok_pool.shutdown(wait=False, cancel_futures=True)
-            else:
-                gen_pool.shutdown(wait=True)
-                tok_pool.shutdown(wait=True)
+            _drain_and_shutdown_pools(
+                active,
+                retire=retire,
+                drain_state=drain_state,
+                receipt=receipt,
+                client=client,
+                gen_pool=gen_pool,
+                tok_pool=tok_pool,
+                stragglers_left=stragglers_left,
+            )
 
         if first_error is not None:
             raise first_error
@@ -2701,6 +2805,7 @@ def _execute_http_pipeline(
 # ---------------------------------------------------------------------------
 
 def parse_endpoints(raw_endpoints: list[str] | None, comma_endpoints: str | None = None) -> list[str]:
+    """Parse, validate, and deduplicate loopback replica endpoint URLs from CLI flags."""
     items: list[str] = []
     if raw_endpoints:
         for entry in raw_endpoints:
@@ -2729,15 +2834,27 @@ def parse_endpoints(raw_endpoints: list[str] | None, comma_endpoints: str | None
     return normalized
 
 
-def run(
-    args: argparse.Namespace,
-    *,
-    tokenizer_obj: Any = None,
-    _drain_state: DrainState | None = None,
-) -> dict[str, Any]:
-    """Execute a pinned queue and return a telemetry summary dict."""
-    global _HAS_DETACHED_STRAGGLERS
-    _HAS_DETACHED_STRAGGLERS = False
+@contextmanager
+def _install_drain_signals(drain_state: DrainState) -> Iterator[None]:
+    """Install SIGTERM/SIGINT graceful-drain handlers on the main thread and restore on exit."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        drain_state.trigger(signum)
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+    prev_sigint = signal.signal(signal.SIGINT, _on_signal)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+
+
+def _validate_run_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Validate runner CLI arguments, endpoints, and RLIMIT_NOFILE floor."""
     backend = getattr(args, "backend", "http")
     if backend not in ("http", "offline-vllm"):
         raise WorkerError(f"unsupported backend: {backend!r}")
@@ -2789,7 +2906,26 @@ def run(
                 f"for --concurrency {concurrency}; raise `ulimit -n` or lower --concurrency"
             )
 
-    cases = worker._load_queue(args)
+    return {
+        "backend": backend,
+        "endpoints": endpoints,
+        "concurrency": concurrency,
+        "fsync_batch_size": fsync_batch_size,
+        "fsync_interval_seconds": fsync_interval_seconds,
+        "graceful_drain_seconds": graceful_drain_seconds,
+        "lock_wait_seconds": lock_wait_seconds,
+        "allow_cross_node_resume": allow_cross_node_resume,
+        "chunk_size": chunk_size,
+    }
+
+
+def _validate_queue_options(
+    args: argparse.Namespace,
+    cases: dict[str, Case],
+    *,
+    backend: str,
+) -> tuple[bool, int | None, str, bool]:
+    """Validate structured-JSON and thinking-budget constraints against the loaded queue."""
     structured_json = bool(getattr(args, "structured_json", False))
     thinking_budget = getattr(args, "thinking_budget", None)
     raw_budget_mode = getattr(args, "thinking_budget_mode", None)
@@ -2824,20 +2960,171 @@ def run(
                     f"--thinking-budget {thinking_budget} requires max_completion_tokens >= {min_comp_cap} "
                     f"(case {case.id!r} has max_completion_tokens={case.max_completion_tokens})"
                 )
+    return structured_json, thinking_budget, thinking_budget_mode, skip_thinking_budget_probe
 
-    # Resolve active_params for live C_data telemetry (explicit --active-params overrides --snapshot-config).
+
+def _resolve_runner_active_params(args: argparse.Namespace) -> tuple[int, str, Any]:
+    """Resolve active_params for live C_data telemetry (explicit `--active-params` overrides `--snapshot-config`)."""
     snapshot_config = getattr(args, "snapshot_config", None)
     active_params_arg = getattr(args, "active_params", None)
-    if active_params_arg is not None:
-        active_params = _parse_positive_active_params(active_params_arg)
-        active_params_source = "explicit_caller"
-    elif snapshot_config is not None:
-        info = load_active_params_from_snapshot_config(snapshot_config)
-        active_params = int(info["active_params"])
-        active_params_source = str(info["source"])
-    else:
-        active_params = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
-        active_params_source = "pre_run_reference_estimate"
+    parsed_explicit = _parse_positive_active_params(active_params_arg) if active_params_arg is not None else None
+    active_params, active_params_source, _ = resolve_active_params(
+        active_params=parsed_explicit,
+        snapshot_config_path=snapshot_config,
+        prefer_explicit=True,
+        default_source="pre_run_reference_estimate",
+    )
+    return active_params, active_params_source, snapshot_config
+
+
+def _dispatch_backend(
+    args: argparse.Namespace,
+    *,
+    backend: str,
+    endpoints: list[str],
+    model: str,
+    concurrency: int,
+    fsync_batch_size: int,
+    chunk_size: int,
+    priority_count: int,
+    priority_ids: set[str] | None,
+    structured_json: bool,
+    thinking_budget: int | None,
+    thinking_budget_mode: str,
+    skip_thinking_budget_probe: bool,
+    remaining_cases: list[Case],
+    receipt: GroupCommitReceipt,
+    tracker: ThroughputTracker,
+    deadline: Deadline,
+    drain_state: DrainState,
+    snapshot_config: Any,
+    tokenizer_obj: Any,
+) -> dict[str, Any]:
+    """Execute remaining queue cases through either the offline-vllm or HTTP backend."""
+    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
+    thinking_kwarg_mode = str(getattr(args, "thinking_kwarg_mode", "auto") or "auto")
+    reasoning_effort_true = str(
+        getattr(args, "reasoning_effort_true", DEFAULT_REASONING_EFFORT_TRUE) or DEFAULT_REASONING_EFFORT_TRUE
+    )
+    reasoning_effort_false = str(
+        getattr(args, "reasoning_effort_false", DEFAULT_REASONING_EFFORT_FALSE) or DEFAULT_REASONING_EFFORT_FALSE
+    )
+    reasoning_parser = str(getattr(args, "reasoning_parser", DEFAULT_REASONING_PARSER) or DEFAULT_REASONING_PARSER)
+    allow_model_dir_root = bool(getattr(args, "allow_model_dir_root", False))
+    expected_model_root = (
+        getattr(args, "tokenizer_path", None)
+        or (Path(snapshot_config).parent if snapshot_config is not None else None)
+    )
+    if backend == "offline-vllm":
+        snap_dir = getattr(args, "snapshot_dir", None)
+        if not snap_dir:
+            raise WorkerError("--snapshot-dir is required when --backend offline-vllm")
+        engram_cpu_offload = _resolve_offline_engram_cpu_offload(str(getattr(args, "engram_mode", "auto")))
+        engine = OfflineVLLMBackend(
+            snapshot_dir=snap_dir,
+            model=model,
+            revision=args.revision,
+            num_workers=int(getattr(args, "num_workers", 4)),
+            max_model_len=int(getattr(args, "max_model_len", None) or 4096),
+            gpu_memory_utilization=float(getattr(args, "gpu_memory_utilization", 0.92)),
+            kv_cache_dtype=str(getattr(args, "kv_cache_dtype", "auto")),
+            mtp_tokens=int(getattr(args, "mtp_tokens", 3)),
+            structured_json=structured_json,
+            engram_cpu_offload=engram_cpu_offload,
+            thinking_budget=thinking_budget,
+            trust_remote_code=trust_remote_code,
+            reasoning_parser=reasoning_parser,
+            allow_model_dir_root=allow_model_dir_root,
+            thinking_kwarg_mode=thinking_kwarg_mode,
+            reasoning_effort_true=reasoning_effort_true,
+            reasoning_effort_false=reasoning_effort_false,
+        )
+        planned = plan_execution_order(
+            remaining_cases,
+            priority_count=priority_count,
+            priority_ids=priority_ids,
+            chunk_size=chunk_size,
+            sort_order=str(getattr(args, "sort_order", "desc")),
+            preserve_check_prefix=not bool(getattr(args, "no_preserve_check_prefix", False)),
+        )
+        engine.run_cases(
+            planned,
+            receipt,
+            tracker,
+            batch_size=chunk_size,
+            deadline=deadline,
+            tokenizer_obj=tokenizer_obj,
+        )
+        return {
+            "tokenizer_mode": "offline_vllm_local",
+            "thinking_kwarg_mode": engine.thinking_kwarg_mode,
+            "endpoint_dispatched": {endpoints[0]: len(planned)},
+            "http_retries": 0,
+            "fsync_count": receipt.fsync_count,
+        }
+
+    return _execute_http_pipeline(
+        cases=remaining_cases,
+        endpoints=endpoints,
+        concurrency=concurrency,
+        model=model,
+        revision=args.revision,
+        receipt=receipt,
+        tracker=tracker,
+        deadline=deadline,
+        timeout=float(args.request_timeout_seconds),
+        fsync_batch_size=fsync_batch_size,
+        chunk_size=chunk_size,
+        sort_order=str(getattr(args, "sort_order", "desc")),
+        priority_count=priority_count,
+        priority_ids=priority_ids,
+        preserve_check_prefix=not bool(getattr(args, "no_preserve_check_prefix", False)),
+        structured_json=structured_json,
+        local_tokenizer=bool(getattr(args, "local_tokenizer", False)),
+        tokenizer_path=getattr(args, "tokenizer_path", None),
+        tokenizer_obj=tokenizer_obj,
+        require_local_tokenizer=bool(getattr(args, "require_local_tokenizer", False)),
+        max_model_len_override=getattr(args, "max_model_len", None),
+        max_retries=int(getattr(args, "max_retries", DEFAULT_MAX_RETRIES)),
+        progress_interval_seconds=float(getattr(args, "progress_interval_seconds", 10.0)),
+        thinking_budget=thinking_budget,
+        thinking_budget_mode=thinking_budget_mode,
+        skip_thinking_budget_probe=skip_thinking_budget_probe,
+        drain_state=drain_state,
+        trust_remote_code=trust_remote_code,
+        thinking_kwarg_mode=thinking_kwarg_mode,
+        reasoning_effort_true=reasoning_effort_true,
+        reasoning_effort_false=reasoning_effort_false,
+        allow_model_dir_root=allow_model_dir_root,
+        expected_model_root=expected_model_root,
+    )
+
+
+def run(
+    args: argparse.Namespace,
+    *,
+    tokenizer_obj: Any = None,
+    _drain_state: DrainState | None = None,
+) -> dict[str, Any]:
+    """Execute a pinned queue and return a telemetry summary dict."""
+    global _HAS_DETACHED_STRAGGLERS
+    _HAS_DETACHED_STRAGGLERS = False
+    cfg = _validate_run_args(args)
+    backend = cfg["backend"]
+    endpoints = cfg["endpoints"]
+    concurrency = cfg["concurrency"]
+    fsync_batch_size = cfg["fsync_batch_size"]
+    fsync_interval_seconds = cfg["fsync_interval_seconds"]
+    graceful_drain_seconds = cfg["graceful_drain_seconds"]
+    lock_wait_seconds = cfg["lock_wait_seconds"]
+    allow_cross_node_resume = cfg["allow_cross_node_resume"]
+    chunk_size = cfg["chunk_size"]
+
+    cases = worker._load_queue(args)
+    structured_json, thinking_budget, thinking_budget_mode, skip_thinking_budget_probe = _validate_queue_options(
+        args, cases, backend=backend
+    )
+    active_params, active_params_source, snapshot_config = _resolve_runner_active_params(args)
 
     model = f"{args.checkpoint}@{args.revision}"
     manifest = {
@@ -2863,18 +3150,8 @@ def run(
             manifest["thinking_budget_mode"] = thinking_budget_mode
 
     drain_state = _drain_state if _drain_state is not None else DrainState(graceful_drain_seconds)
-    prev_sigterm = None
-    prev_sigint = None
-    installed_signals = False
-    if threading.current_thread() is threading.main_thread():
-        def _on_signal(signum: int, _frame: Any) -> None:
-            drain_state.trigger(signum)
 
-        prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
-        prev_sigint = signal.signal(signal.SIGINT, _on_signal)
-        installed_signals = True
-
-    try:
+    with _install_drain_signals(drain_state):
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         with args.receipt.open("a+b") as stream:
             receipt = GroupCommitReceipt(
@@ -2931,119 +3208,34 @@ def run(
                     "fsync_count": receipt.fsync_count,
                 }
                 if remaining_cases and deadline.remaining() > 0 and not drain_state.is_draining():
-                    trust_remote_code = bool(getattr(args, "trust_remote_code", False))
-                    thinking_kwarg_mode = str(getattr(args, "thinking_kwarg_mode", "auto") or "auto")
-                    reasoning_effort_true = str(
-                        getattr(args, "reasoning_effort_true", DEFAULT_REASONING_EFFORT_TRUE)
-                        or DEFAULT_REASONING_EFFORT_TRUE
+                    extra = _dispatch_backend(
+                        args,
+                        backend=backend,
+                        endpoints=endpoints,
+                        model=model,
+                        concurrency=concurrency,
+                        fsync_batch_size=fsync_batch_size,
+                        chunk_size=chunk_size,
+                        priority_count=priority_count,
+                        priority_ids=priority_ids,
+                        structured_json=structured_json,
+                        thinking_budget=thinking_budget,
+                        thinking_budget_mode=thinking_budget_mode,
+                        skip_thinking_budget_probe=skip_thinking_budget_probe,
+                        remaining_cases=remaining_cases,
+                        receipt=receipt,
+                        tracker=tracker,
+                        deadline=deadline,
+                        drain_state=drain_state,
+                        snapshot_config=snapshot_config,
+                        tokenizer_obj=tokenizer_obj,
                     )
-                    reasoning_effort_false = str(
-                        getattr(args, "reasoning_effort_false", DEFAULT_REASONING_EFFORT_FALSE)
-                        or DEFAULT_REASONING_EFFORT_FALSE
-                    )
-                    reasoning_parser = str(
-                        getattr(args, "reasoning_parser", DEFAULT_REASONING_PARSER) or DEFAULT_REASONING_PARSER
-                    )
-                    allow_model_dir_root = bool(getattr(args, "allow_model_dir_root", False))
-                    expected_model_root = (
-                        getattr(args, "tokenizer_path", None)
-                        or (Path(snapshot_config).parent if snapshot_config is not None else None)
-                    )
-                    if backend == "offline-vllm":
-                        snap_dir = getattr(args, "snapshot_dir", None)
-                        if not snap_dir:
-                            raise WorkerError("--snapshot-dir is required when --backend offline-vllm")
-                        engram_cpu_offload = _resolve_offline_engram_cpu_offload(
-                            str(getattr(args, "engram_mode", "auto"))
-                        )
-                        engine = OfflineVLLMBackend(
-                            snapshot_dir=snap_dir,
-                            model=model,
-                            revision=args.revision,
-                            num_workers=int(getattr(args, "num_workers", 4)),
-                            max_model_len=int(getattr(args, "max_model_len", None) or 4096),
-                            gpu_memory_utilization=float(getattr(args, "gpu_memory_utilization", 0.92)),
-                            kv_cache_dtype=str(getattr(args, "kv_cache_dtype", "auto")),
-                            mtp_tokens=int(getattr(args, "mtp_tokens", 3)),
-                            structured_json=structured_json,
-                            engram_cpu_offload=engram_cpu_offload,
-                            thinking_budget=thinking_budget,
-                            trust_remote_code=trust_remote_code,
-                            reasoning_parser=reasoning_parser,
-                            allow_model_dir_root=allow_model_dir_root,
-                            thinking_kwarg_mode=thinking_kwarg_mode,
-                            reasoning_effort_true=reasoning_effort_true,
-                            reasoning_effort_false=reasoning_effort_false,
-                        )
-                        planned = plan_execution_order(
-                            remaining_cases,
-                            priority_count=priority_count,
-                            priority_ids=priority_ids,
-                            chunk_size=chunk_size,
-                            sort_order=str(getattr(args, "sort_order", "desc")),
-                            preserve_check_prefix=not bool(getattr(args, "no_preserve_check_prefix", False)),
-                        )
-                        engine.run_cases(
-                            planned,
-                            receipt,
-                            tracker,
-                            batch_size=chunk_size,
-                            deadline=deadline,
-                            tokenizer_obj=tokenizer_obj,
-                        )
-                        extra = {
-                            "tokenizer_mode": "offline_vllm_local",
-                            "thinking_kwarg_mode": engine.thinking_kwarg_mode,
-                            "endpoint_dispatched": {endpoints[0]: len(planned)},
-                            "http_retries": 0,
-                            "fsync_count": receipt.fsync_count,
-                        }
-                    else:
-                        extra = _execute_http_pipeline(
-                            cases=remaining_cases,
-                            endpoints=endpoints,
-                            concurrency=concurrency,
-                            model=model,
-                            revision=args.revision,
-                            receipt=receipt,
-                            tracker=tracker,
-                            deadline=deadline,
-                            timeout=float(args.request_timeout_seconds),
-                            fsync_batch_size=fsync_batch_size,
-                            chunk_size=chunk_size,
-                            sort_order=str(getattr(args, "sort_order", "desc")),
-                            priority_count=priority_count,
-                            priority_ids=priority_ids,
-                            preserve_check_prefix=not bool(getattr(args, "no_preserve_check_prefix", False)),
-                            structured_json=structured_json,
-                            local_tokenizer=bool(getattr(args, "local_tokenizer", False)),
-                            tokenizer_path=getattr(args, "tokenizer_path", None),
-                            tokenizer_obj=tokenizer_obj,
-                            require_local_tokenizer=bool(getattr(args, "require_local_tokenizer", False)),
-                            max_model_len_override=getattr(args, "max_model_len", None),
-                            max_retries=int(getattr(args, "max_retries", DEFAULT_MAX_RETRIES)),
-                            progress_interval_seconds=float(getattr(args, "progress_interval_seconds", 10.0)),
-                            thinking_budget=thinking_budget,
-                            thinking_budget_mode=thinking_budget_mode,
-                            skip_thinking_budget_probe=skip_thinking_budget_probe,
-                            drain_state=drain_state,
-                            trust_remote_code=trust_remote_code,
-                            thinking_kwarg_mode=thinking_kwarg_mode,
-                            reasoning_effort_true=reasoning_effort_true,
-                            reasoning_effort_false=reasoning_effort_false,
-                            allow_model_dir_root=allow_model_dir_root,
-                            expected_model_root=expected_model_root,
-                        )
                 receipt.flush()
                 if receipt.stopped.is_set():
                     raise WorkerError("replica reported usage above its durable reservation; run stopped")
             finally:
                 with suppress(OSError):
                     receipt.seal()
-    finally:
-        if installed_signals:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            signal.signal(signal.SIGINT, prev_sigint)
 
     remaining_unfinished_cases = max(0, len(remaining_cases) - tracker.completed)
     drained_early = bool(drain_state.is_draining() and remaining_unfinished_cases > 0)
@@ -3087,6 +3279,7 @@ def _parse_positive_active_params(raw: str | float) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for `qwen_fast_runner`."""
     parser = argparse.ArgumentParser(
         description="High-throughput 4xH200/H100 Qwen4-35B-A3B scoring runner with qwen-selection-v1 audit parity."
     )
@@ -3317,6 +3510,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments, execute the scoring run, and map drain/completion status to exit codes."""
     parser = build_parser()
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.checkpoint):

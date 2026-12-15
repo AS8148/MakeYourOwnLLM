@@ -44,12 +44,6 @@ from queue import Empty, SimpleQueue
 from threading import Event, Lock, Timer
 from urllib.parse import urlsplit
 
-if __package__:
-    from . import qwen_fineweb_spans
-else:
-    import qwen_fineweb_spans
-
-
 SCHEMA = "qwen-selection-v1"
 FINEMATH_AUDIT_MODE = "finemath-prepack-semantic-audit-v1"
 PYTHON_SYNTH_AUDIT_MODE = "python-synth-prepack-audit-v1"
@@ -78,7 +72,7 @@ class WorkerError(ValueError):
 
 
 class TransportError(WorkerError):
-    pass
+    """Recoverable local HTTP transport, timeout, or response-framing failure."""
 
 
 def _json(value):
@@ -131,6 +125,8 @@ def _blocks(prompt):
 
 @dataclass(frozen=True)
 class Case:
+    """Validated scoring queue row pinned by its canonical SHA-256 digest."""
+
     id: str
     prompt: str
     type: str
@@ -191,16 +187,12 @@ def _load_queue(args):
                 if type(enable_thinking) is not bool:
                     raise ValueError("enable_thinking must be a boolean")
                 if (not _label(row["id"]) or not _label(row["mode"])
-                        or row["type"] not in ("tinygsm", "finemath", "finemath_audit", "fineweb_span", "python_synth")):
+                        or row["type"] not in ("tinygsm", "finemath", "finemath_audit", "python_synth")):
                     raise ValueError("invalid ID, type, or mode")
                 text = row["prompt"]
                 if not isinstance(text, str) or not text.strip():
                     raise ValueError("empty or non-string prompt")
-                if row["type"] == "fineweb_span":
-                    if row["mode"] != qwen_fineweb_spans.MODE:
-                        raise ValueError("invalid FineWeb span mode")
-                    qwen_fineweb_spans.parse_prompt(text)
-                elif row["type"] == "finemath_audit":
+                if row["type"] == "finemath_audit":
                     if row["mode"] != FINEMATH_AUDIT_MODE:
                         raise ValueError("invalid FineMath audit mode")
                     text.encode("utf-8")
@@ -273,6 +265,8 @@ def _boottime_ns():
 
 
 class Receipt:
+    """Crash-safe `flock`-locked JSONL ledger with durable submit-before-dispatch accounting."""
+
     def __init__(self, stream, manifest, cases):
         self.stream = stream
         self.lock = Lock()
@@ -383,6 +377,8 @@ class Receipt:
 
 
 class Deadline:
+    """Dual wall-clock and monotonic boottime deadline guarding scoring runs."""
+
     def __init__(self, stop_ns, stop_boot_ns):
         self.stop_ns = stop_ns
         self.stop_boot_ns = stop_boot_ns
@@ -468,8 +464,6 @@ def _scoring_value(case, content):
     result = _decode(content)
     if not isinstance(result, dict):
         raise ValueError  # noqa: TRY004
-    if case.type == "fineweb_span":
-        return qwen_fineweb_spans.parse_evidence(case.prompt, result)
     if result == {"status": "abstain"}:
         return None
     if case.type == "tinygsm" and result.keys() == {"status", "answer", "unit"} and result["status"] == "answer":
@@ -679,6 +673,7 @@ def _schedule(pool, remaining_cases, endpoints, concurrency, model, receipt, dea
 
 
 def run(args):
+    """Execute a pinned 4-replica Qwen scoring queue and record durable receipts."""
     try:
         endpoints = [_endpoint(endpoint) for endpoint in args.endpoint]
     except argparse.ArgumentTypeError as exc:
@@ -726,6 +721,7 @@ def run(args):
 
 
 def main(argv=None):
+    """Parse CLI arguments and run the `qwen-selection-v1` scoring worker."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--queue", type=Path, required=True)
     parser.add_argument("--queue-sha256", type=lambda value: _hash_arg(value, 64), required=True)

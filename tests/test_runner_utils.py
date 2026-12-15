@@ -48,13 +48,15 @@ class RunnerUtilsTests(unittest.TestCase):
 
         valid = [
             "0.48", "0.65", "0.05", "0.0",
-            "0.1", "0.05", "0.5", "0.0", "", "", "",
-            "0.045", "0.05", "0.5", "0.0", "", "", "",
-            "0.1", "", "0.05", "",
             "0.02", "0.3", "0.008", "0.5",
+            "0.1", "0.05", "0.5", "0.0", "", "", "", "0.1", "",
         ]
         ru.validate_floats(valid)
         self.assertEqual(ru.main(["validate-floats", "--", *valid]), 0)
+
+        env_map = {name: val for (name, *_), val in zip(ru._FLOAT_SPECS, valid, strict=True)}
+        with patch.dict(os.environ, env_map, clear=False):
+            self.assertEqual(ru.main(["validate-floats", "--from-env"]), 0)
 
         bad_neg = list(valid)
         bad_neg[0] = "-0.01"
@@ -62,7 +64,7 @@ class RunnerUtilsTests(unittest.TestCase):
             ru.validate_floats(bad_neg)
 
         bad_strict = list(valid)
-        bad_strict[4] = "0.0"
+        bad_strict[8] = "0.0"
         with self.assertRaises(SystemExit):
             ru.validate_floats(bad_strict)
 
@@ -144,17 +146,17 @@ class RunnerUtilsTests(unittest.TestCase):
                 "sft": {
                     "final_gsm8k": {},
                     "final_mbpp": {},
-                    "final_tinygsm_clean": {},
-                    "final_smoltalk_py_qwen": {},
-                    "final_magicoder_py_clean": {},
-                    "final_metamath_arith": {},
+                    "final_tinygsm_qwen_full": {},
+                    "final_smoltalk_py_qwen_1def_mbpp": {},
+                    "final_magicoder_py_qwen_purebare": {},
                 }
             }),
             encoding="utf-8",
         )
         self.assertEqual(
             ru.resolve_sft_mixture(cfg),
-            "final_gsm8k:8,final_mbpp:8,final_tinygsm_clean:@23000,final_smoltalk_py_qwen:@11850,final_magicoder_py_clean:@3650,final_metamath_arith:1",
+            "final_tinygsm_qwen_full:1.9368,final_magicoder_py_qwen_purebare:2.0757,"
+            "final_smoltalk_py_qwen_1def_mbpp:3.6482,final_mbpp:6.7303,final_gsm8k:6.1013",
         )
 
     def test_inspect_and_stage_rl_progress(self) -> None:

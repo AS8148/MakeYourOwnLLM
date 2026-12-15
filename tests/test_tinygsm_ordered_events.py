@@ -1,47 +1,18 @@
+"""Unit tests for `scripts.data_audit.tinygsm_ordered_events` event-claim proof parsing."""
+
 import unittest
 from fractions import Fraction as F
 
-from scripts.data_audit.tinygsm_full import family_key, quality
 from scripts.data_audit.tinygsm_quantity_proofs import quantity_claim, quantity_evidence
-from scripts.data_audit.tinygsm_retrace_overlay import quality as v9_quality
-from tasks.eval_suite import render_python_math_question
 
 
 def program(expr):
     return f'```python\ndef solution():\n    return {expr}\n```'
 
 
-def doc(question, expr):
-    return {'messages': [{'role': 'user', 'content': render_python_math_question(question)},
-                         {'role': 'assistant', 'content': program(expr)}]}
-
-
 class OrderedEvents(unittest.TestCase):
     def grade(self, q, expression, expected):
         self.assertEqual(quantity_evidence(q, program(expression), events=True)[1], expected)
-
-    def test_less_only_dispatch_and_impossible_owned_count(self):
-        q = 'Raja has 4 less apples than Lyra. If Lyra has 10 apples, how many apples does Raja have?'
-        self.assertEqual(v9_quality(doc(q, '10-4')), ('named_count_chain', 'computed_agreement'))
-        self.assertEqual(v9_quality(doc(q, '-6')), ('named_count_chain', 'reject'))
-        self.assertEqual(v9_quality(doc(q.replace('4 less', '44 less'), '10-44')),
-                         ('impossible_ordered_count_premise', 'reject'))
-        direction = q.replace('how many apples does Raja have?', 'how many more apples does Raja have than Lyra?')
-        self.assertEqual(v9_quality(doc(direction, '-4')), ('named_count_difference', 'unresolved'))
-        more = 'Lyra owns 50 more apples than Raja. If Lyra owns 30 apples, '
-        for ask, reason in (('how many apples does Mira own?', 'named_count_chain'),
-                            ('how many apples do Lyra and Mira own together?', 'named_count_total')):
-            self.assertEqual(v9_quality(doc(more + ask, '-20')), (reason, 'unresolved'))
-
-    def test_v9_literal_ellipsis_through_local_aliases(self):
-        d = doc('What is 10 times 3?', '30')
-        assistant = d['messages'][1]
-        assistant['content'] = '```python\ndef solution():\n    x = ...\n    y = x\n    x = 30\n    return y\n```'
-        self.assertEqual(v9_quality(d), ('no_numeric_result', 'reject'))
-        assistant['content'] = assistant['content'].replace('    return y', '    y = 30\n    return y')
-        self.assertNotEqual(v9_quality(d), ('no_numeric_result', 'reject'))
-        assistant['content'] = '```python\ndef solution():\n    x = ...\n    y = x\n    return unknown(y)\n```'
-        self.assertNotEqual(v9_quality(d), ('no_numeric_result', 'reject'))
 
     def test_count_graph_inverts_links_without_reordering_roles(self):
         q = ('Fiona has seven more beads than Idris. Idris has three times as many beads as Jules. '
@@ -52,7 +23,6 @@ class OrderedEvents(unittest.TestCase):
         self.grade(q.replace('43 beads', '49 beads'), '(43 - 7) / 3', 'wrong')
         self.grade(q.replace('beads does Jules', 'books does Jules'), '(43 - 7) / 3', 'unsupported_prompt')
         self.grade(q.replace('43 beads', '43 bead'), '(43 - 7) / 3', 'unsupported_prompt')
-        self.assertNotEqual(family_key(q), family_key(q.replace('Jules have', 'Idris have')))
 
     def test_same_names_inconsistent_graph_unbound_counts_and_timing_abstain(self):
         q = 'Mira has twice as many dolls as Nils. Nils has 7 dolls. How many dolls does Mira have?'
@@ -173,16 +143,6 @@ class OrderedEvents(unittest.TestCase):
         self.grade(q.replace('Monday', 'the first day'), '64 * (1 - 1/4) * (1 - 1/3)', 'ambiguous')
         self.grade(q.replace('He read', 'Zed read'), '48 - 16', 'unsupported_prompt')
 
-    def test_legacy_color_partition_corpus_witnesses_preserve_target_scope(self):
-        whole = ('There are 3,000 marbles in a jar. If 3/4 of the marbles are red and '
-                 '1/3 of the remaining marbles are blue, how many blue marbles are in the jar?')
-        neither = ('There are 48 pencils in a box. 2/3 of the pencils are red and '
-                   '1/4 of the remaining pencils are blue. How many pencils are not red or blue?')
-        self.assertEqual(quality(doc(whole, '3000 / 4 / 3'), residual=True),
-                         ('explicit_remaining_partition', 'unresolved'))
-        self.assertEqual(quality(doc(neither, '48 / 3 * .75'), residual=True),
-                         ('explicit_remaining_partition', 'computed_agreement'))
-
     def test_whole_shopping_ask_not_local_subtotal_or_global_discount_assumption(self):
         q = 'Tessa bought 7 pears at $2 each and 3 books for $5 each. How much did she spend in total?'
         self.grade(q, '7*2 + 3*5', 'agreed')
@@ -203,5 +163,3 @@ class OrderedEvents(unittest.TestCase):
                    '7*2 + 3*5', 'unsupported_prompt')
         tiny_tax = q.replace('How much did', 'The store charges 8.25% sales tax. How much did')
         self.grade(tiny_tax, 'round(29*1.0825, 2)', 'ambiguous')
-        self.assertEqual(quality(doc(q, '7*2 + 3*5'), quantities=True), ('no_closed_contract', 'unresolved'))
-        self.assertEqual(quality(doc(q, '7*2 + 3*5'), events=True), ('direct_shopping_total', 'computed_agreement'))

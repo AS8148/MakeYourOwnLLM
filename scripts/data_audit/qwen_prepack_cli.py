@@ -1,16 +1,17 @@
-"""Unified operational CLI for the CS433 5-lane Qwen4-35B-A3B pre-packing workflow.
+"""Unified operational CLI for the CS433 4-lane Qwen4-35B-A3B pre-packing workflow.
 
 Implemented with stdlib `argparse` and existing repo dependencies only:
   1. `emit-check`: writes frozen check-suite benchmark JSON + pinned worker/fast-runner JSONL queue(s)
-     for any lane (`tinygsm`, `python_synth`, `finemath_checked`, `finemath_complement`, `metamath`, `all`).
+     for any lane (`tinygsm`, `python_synth`, `finemath_checked`, `finemath_complement`, `all`).
   2. `emit-queues`: writes production scoring queues + lightweight candidate metadata JSONL manifests,
      including streaming `<= 1 GB` RAM 64-shard uniform stratified queue + pilot emission for
      Lane 4 `FineMath COMPLEMENT` (`--n-draw`, `--num-shards`, `--pilot-n`) without materializing
-     `1.60M` documents in RAM, plus Lane 5 `MetaMathQA` (`--max-candidates 40000` or `20000`).
+     `1.60M` documents in RAM.
   3. `compile`: verifies receipt check gates + optional `complement-pilot` decision, runs pre-packing
-     selectors, writes SHA-256-pinned allowlists for every active lane, emits `final_pt.json` &
-     `final_sft.json` with automatic per-lane deterministic fallback for any failed/unrun lane, and
-     outputs an exact integer `C_data` parity report.
+     selectors, writes SHA-256-pinned allowlists for every active lane, emits staging `final_pt.json` &
+     `final_sft.json` (promoted to `configs/data/final_{pt,sft}_stageC.json` for Stage C) with automatic
+     per-lane deterministic fallback for any failed/unrun lane, and outputs an exact integer `C_data`
+     parity report.
 """
 
 from __future__ import annotations
@@ -23,22 +24,25 @@ import os
 import shlex
 import shutil
 import sys
+from collections.abc import Callable, Iterator
 from concurrent.futures import Future, ProcessPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from nanochat.tokenizer import RustBPETokenizer, get_tokenizer
+from scripts.data_audit._qwen_common import (
+    json_canonical as _json_canonical,
+)
+from scripts.data_audit._qwen_common import (
+    resolve_active_params,
+)
 from scripts.data_audit._qwen_emit_worker import (
     _doc_digest_bytes,
     _extract_host,
     _make_finemath_complement_prompt,
     _make_finemath_prompt,
-)
-from scripts.data_audit._qwen_snapshot_config import (
-    REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B,
-    load_active_params_from_snapshot_config,
 )
 from scripts.data_audit.reviewed_pretrain import (
     FineMathTier,
@@ -51,7 +55,7 @@ from scripts.data_audit.reviewed_pretrain import (
 )
 
 CLI_SCHEMA = "qwen-prepack-cli-v1"
-ALL_LANES = ("tinygsm", "python_synth", "finemath_checked", "finemath_complement", "metamath")
+ALL_LANES = ("tinygsm", "python_synth", "finemath_checked", "finemath_complement")
 _BPE_BATCH_SIZE = 512
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -64,12 +68,7 @@ DEFAULT_LANE4_UNIFORM_DRAW_DOCS = 1_600_000
 DEFAULT_LANE4_PILOT_DOCS = 1_000
 TARGET_CHECKED_MATH_TOKENS = 458_898_801
 TARGET_COMPLEMENT_MATH_TOKENS = 994_280_735
-DEFAULT_METAMATH_CANDIDATES_NOTHINK = 40_000
 DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION = 0.003
-
-
-def _json_canonical(value: Any) -> str:
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
 
 
 def _doc_key(text: str) -> str:
@@ -132,6 +131,10 @@ def _assert_distinct_receipt_paths(named_paths: list[tuple[str, Path | None]]) -
 # ---------------------------------------------------------------------------
 # Canonical Deterministic Benchmark Source Builders
 # ---------------------------------------------------------------------------
+
+# ===========================================================================
+# Section 1: Benchmark Builders & Candidate Emitters
+# ===========================================================================
 
 def collect_canonical_finemath_benchmark_sources(
     base_dir: Path,
@@ -271,47 +274,6 @@ def build_canonical_finemath_complement_benchmark(
         real_worked_positives=[(lbl, txt) for lbl, txt, _ in worked_pos_u],
         per_planted_class=16,
         clean_gsm8k_positives=30,
-        seed=seed,
-    )
-
-
-def build_canonical_metamath_check_benchmark(
-    base_dir: Path,
-    *,
-    seed: int = 42,
-    pool_candidates: list[Any] | None = None,
-) -> dict[str, Any]:
-    """Build the canonical frozen Lane 5 `metamath` check suite matching the receipt SHA-256."""
-    from scripts.data_audit.qwen_metamath_check import (
-        build_metamath_check_benchmark,
-        load_v8p1_audited_metamath_controls,
-    )
-    from scripts.data_audit.qwen_metamath_prepack import build_metamath_candidate_pool
-
-    neg, reph_wk, reph_std, aug = load_v8p1_audited_metamath_controls(base_dir)
-    if pool_candidates is None:
-        pool = build_metamath_candidate_pool(
-            base_dir,
-            max_candidates=DEFAULT_METAMATH_CANDIDATES_NOTHINK,
-            max_per_parent=6,
-            check_token_length=True,
-        )
-        pool_candidates = pool["candidates"]
-    src_rows = [
-        {
-            "type": c.rtype,
-            "original_question": c.parent_question,
-            "query": c.query,
-            "response": c.response,
-        }
-        for c in pool_candidates[:3_000]
-    ]
-    return build_metamath_check_benchmark(
-        clean_source_rows=src_rows,
-        natural_negatives=neg,
-        rephrased_wk_positives=reph_wk,
-        rephrased_std_positives=reph_std,
-        ansaug_positives=aug,
         seed=seed,
     )
 
@@ -886,9 +848,313 @@ def _write_json(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     return {"path": str(path), "sha256": sha256(raw).hexdigest(), "bytes": len(raw)}
 
 
-# ---------------------------------------------------------------------------
-# Streaming <=1 GB RAM Lane 4 COMPLEMENT Sharded Queue + Pilot + Metadata Emitter
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Section 2: Streaming FineMath Queue & Metadata Emitters
+# ===========================================================================
+
+
+def _make_finemath_queue_line(
+    case_id: str,
+    prompt: str,
+    *,
+    max_prompt_tokens: int,
+    max_completion_tokens: int,
+    enable_thinking: bool,
+) -> bytes:
+    row = {
+        "id": case_id,
+        "prompt": prompt,
+        "type": "finemath_audit",
+        "mode": FINEMATH_PROMPT_MODE,
+        "max_prompt_tokens": int(max_prompt_tokens),
+        "max_completion_tokens": int(max_completion_tokens),
+        "enable_thinking": bool(enable_thinking),
+    }
+    return (_json_canonical(row) + "\n").encode("utf-8")
+
+
+class _MetaBpeBatchWriter:
+    """Batched metadata JSONL writer with eager or lazy BPE token counting."""
+
+    def __init__(
+        self,
+        meta_file: Any,
+        meta_hasher: Any,
+        *,
+        exact_bpe: bool,
+        base_dir: Path | None,
+        eager_tokenizer: bool,
+    ) -> None:
+        self._meta_file = meta_file
+        self._meta_hasher = meta_hasher
+        self._exact_bpe = exact_bpe
+        self._base_dir = base_dir
+        self._tokenizer = _resolve_tokenizer(base_dir) if (exact_bpe and eager_tokenizer) else None
+        self._pending: list[tuple[dict[str, Any], str]] = []
+
+    def write_immediate(self, m_row: dict[str, Any]) -> None:
+        m_line = (_json_canonical(m_row) + "\n").encode("utf-8")
+        self._meta_file.write(m_line)
+        self._meta_hasher.update(m_line)
+
+    def enqueue(self, m_row: dict[str, Any], text: str) -> None:
+        self._pending.append((m_row, text))
+        if len(self._pending) >= _BPE_BATCH_SIZE:
+            self.flush()
+
+    def flush(self) -> None:
+        if not self._pending:
+            return
+        if self._exact_bpe and self._tokenizer is None:
+            self._tokenizer = _resolve_tokenizer(self._base_dir)
+        tok_counts = _batch_bpe_token_counts(
+            [txt for _, txt in self._pending], exact_bpe=self._exact_bpe, tokenizer=self._tokenizer
+        )
+        for (m_row, _), tok_count in zip(self._pending, tok_counts, strict=True):
+            m_row["token_count"] = int(tok_count)
+            self.write_immediate(m_row)
+        self._pending.clear()
+
+
+class _ComplementStreamWriter:
+    """Streaming sharded queue, pilot, and metadata writer for Lane 4 COMPLEMENT."""
+
+    def __init__(
+        self,
+        out_dir: Path,
+        *,
+        prefix: str,
+        resolved_shards: int,
+        docs_per_shard_cap: int,
+        pilot_n: int,
+        max_prompt_tokens: int,
+        eff_max_comp: int,
+        eff_enable_thinking: bool,
+        exact_bpe: bool,
+        base_dir: Path | None,
+        eager_tokenizer: bool,
+    ) -> None:
+        self.resolved_shards = resolved_shards
+        self.docs_per_shard_cap = docs_per_shard_cap
+        self.max_prompt_tokens = int(max_prompt_tokens)
+        self.eff_max_comp = eff_max_comp
+        self.eff_enable_thinking = eff_enable_thinking
+
+        self.shard_paths = [out_dir / f"{prefix}_{s:02d}_of_{resolved_shards:02d}.jsonl" for s in range(resolved_shards)]
+        self.shard_files = [p.open("wb") for p in self.shard_paths]
+        self.shard_hashers = [sha256() for _ in range(resolved_shards)]
+        self.shard_counts = [0] * resolved_shards
+
+        self.pilot_path = out_dir / f"{prefix}_pilot.jsonl"
+        self.pilot_file = self.pilot_path.open("wb") if pilot_n > 0 else None
+        self.pilot_hasher = sha256()
+        self.pilot_count = 0
+
+        self.meta_path = out_dir / f"{prefix}_metadata.jsonl"
+        self.meta_file = self.meta_path.open("wb")
+        self.meta_hasher = sha256()
+        self.meta_writer = _MetaBpeBatchWriter(
+            self.meta_file,
+            self.meta_hasher,
+            exact_bpe=exact_bpe,
+            base_dir=base_dir,
+            eager_tokenizer=eager_tokenizer,
+        )
+        self.active_shard = 0
+        self.total_emitted = 0
+
+    def emit_pilot(self, *, pq_idx: int, cur_row: int, dk: str, prompt: str) -> None:
+        assert self.pilot_file is not None
+        p_cid = f"fmc_pilot:s{pq_idx:02d}_r{cur_row}:{dk[:10]}"
+        p_line = _make_finemath_queue_line(
+            p_cid,
+            prompt,
+            max_prompt_tokens=self.max_prompt_tokens,
+            max_completion_tokens=self.eff_max_comp,
+            enable_thinking=self.eff_enable_thinking,
+        )
+        self.pilot_file.write(p_line)
+        self.pilot_hasher.update(p_line)
+        self.pilot_count += 1
+
+    def emit_main(
+        self,
+        *,
+        pq_idx: int,
+        cur_row: int,
+        dk: str,
+        host: str,
+        char_len: int,
+        prompt: str,
+        token_count: int | None = None,
+        text: str | None = None,
+    ) -> None:
+        while self.active_shard < self.resolved_shards - 1 and self.shard_counts[self.active_shard] >= self.docs_per_shard_cap:
+            self.active_shard += 1
+        cid = f"fmc:s{pq_idx:02d}_r{cur_row}:{dk[:10]}"
+        q_line = _make_finemath_queue_line(
+            cid,
+            prompt,
+            max_prompt_tokens=self.max_prompt_tokens,
+            max_completion_tokens=self.eff_max_comp,
+            enable_thinking=self.eff_enable_thinking,
+        )
+        self.shard_files[self.active_shard].write(q_line)
+        self.shard_hashers[self.active_shard].update(q_line)
+        self.shard_counts[self.active_shard] += 1
+
+        m_row: dict[str, Any] = {
+            "doc_id": cid,
+            "doc_key": dk,
+            "host": host,
+            "char_len": int(char_len),
+            "source_shard": pq_idx,
+            "source_row": int(cur_row),
+            "queue_shard": self.active_shard,
+        }
+        if token_count is not None:
+            m_row["token_count"] = int(token_count)
+            self.meta_writer.write_immediate(m_row)
+        else:
+            assert text is not None
+            self.meta_writer.enqueue(m_row, text)
+        self.total_emitted += 1
+
+    def flush(self) -> None:
+        self.meta_writer.flush()
+
+    def close(self) -> None:
+        for fh in self.shard_files:
+            fh.close()
+        if self.pilot_file is not None:
+            self.pilot_file.close()
+        self.meta_file.close()
+
+
+class _CheckedStreamWriter:
+    """Streaming single-file queue and metadata writer for Lane 3 CHECKED_ARITHMETIC."""
+
+    def __init__(
+        self,
+        qf: Any,
+        mf: Any,
+        *,
+        max_prompt_tokens: int,
+        eff_max_comp: int,
+        eff_enable_thinking: bool,
+        exact_bpe: bool,
+        base_dir: Path | None,
+        eager_tokenizer: bool,
+    ) -> None:
+        self._qf = qf
+        self.q_hasher = sha256()
+        self.m_hasher = sha256()
+        self.max_prompt_tokens = int(max_prompt_tokens)
+        self.eff_max_comp = eff_max_comp
+        self.eff_enable_thinking = eff_enable_thinking
+        self.meta_writer = _MetaBpeBatchWriter(
+            mf,
+            self.m_hasher,
+            exact_bpe=exact_bpe,
+            base_dir=base_dir,
+            eager_tokenizer=eager_tokenizer,
+        )
+        self.emitted = 0
+
+    def emit(
+        self,
+        *,
+        pq_idx: int,
+        cur_row: int,
+        dk: str,
+        host: str,
+        char_len: int,
+        prompt: str,
+        token_count: int | None = None,
+        text: str | None = None,
+    ) -> None:
+        cid = f"fm:s{pq_idx:02d}_r{cur_row}:{dk[:10]}"
+        q_line = _make_finemath_queue_line(
+            cid,
+            prompt,
+            max_prompt_tokens=self.max_prompt_tokens,
+            max_completion_tokens=self.eff_max_comp,
+            enable_thinking=self.eff_enable_thinking,
+        )
+        self._qf.write(q_line)
+        self.q_hasher.update(q_line)
+        m_row: dict[str, Any] = {
+            "doc_id": cid,
+            "doc_key": dk,
+            "host": host,
+            "char_len": int(char_len),
+            "source_shard": pq_idx,
+            "source_row": int(cur_row),
+        }
+        if token_count is not None:
+            m_row["token_count"] = int(token_count)
+            self.meta_writer.write_immediate(m_row)
+        else:
+            assert text is not None
+            self.meta_writer.enqueue(m_row, text)
+        self.emitted += 1
+
+    def flush(self) -> None:
+        self.meta_writer.flush()
+
+
+@contextmanager
+def _iter_ordered_parquet_pool(
+    n_parquets: int,
+    *,
+    workers: int,
+    make_task: Callable[[int], dict[str, Any]],
+    worker_fn: Callable[[dict[str, Any]], dict[str, Any]],
+    tok_base_dir: str | None,
+    exact_bpe: bool,
+    should_stop: Callable[[], bool] | None = None,
+) -> Iterator[Iterator[tuple[int, dict[str, Any]]]]:
+    """Run spawned zero-torch parquet workers in bounded pipeline and yield results in strict shard order.
+
+    Cancels unconsumed futures and shuts down the pool synchronously before exiting the
+    context manager so callers can safely clean up temporary directories in an outer `finally`.
+    """
+    from scripts.data_audit._qwen_emit_worker import _init_emit_worker
+
+    if n_parquets <= 0:
+        yield iter(())
+        return
+
+    actual_workers = min(workers, n_parquets)
+    max_in_flight = actual_workers * 2
+    in_flight: dict[int, Future[dict[str, Any]]] = {}
+    with ProcessPoolExecutor(
+        max_workers=actual_workers,
+        mp_context=mp.get_context("spawn"),
+        initializer=_init_emit_worker,
+        initargs=(tok_base_dir, exact_bpe),
+    ) as pool:
+        def _ordered_iter() -> Iterator[tuple[int, dict[str, Any]]]:
+            next_submit = 0
+            for pq_idx in range(n_parquets):
+                if should_stop is not None and should_stop():
+                    break
+                while next_submit < n_parquets and len(in_flight) < max_in_flight:
+                    in_flight[next_submit] = pool.submit(worker_fn, make_task(next_submit))
+                    next_submit += 1
+                res = in_flight.pop(pq_idx).result()
+                if should_stop is None or not should_stop():
+                    while next_submit < n_parquets and len(in_flight) < max_in_flight:
+                        in_flight[next_submit] = pool.submit(worker_fn, make_task(next_submit))
+                        next_submit += 1
+                yield pq_idx, res
+
+        try:
+            yield _ordered_iter()
+        finally:
+            for fut in in_flight.values():
+                fut.cancel()
+
 
 def stream_emit_finemath_complement_queues(
     parquet_paths: list[Path],
@@ -946,50 +1212,28 @@ def stream_emit_finemath_complement_queues(
     n_parquets = len(parquet_paths)
     base_pq_quota, rem_pq = divmod(n_draw, n_parquets)
     base_pilot_q, rem_pilot = divmod(pilot_n, n_parquets)
-    tokenizer = _resolve_tokenizer(base_dir) if (exact_bpe and workers == 1) else None
+    docs_per_shard_cap = math.ceil(n_draw / resolved_shards)
 
-    # Open output shard streams & incremental SHA-256 hashers (bounded to <= num_shards file handles)
-    shard_paths = [out_dir / f"{prefix}_{s:02d}_of_{resolved_shards:02d}.jsonl" for s in range(resolved_shards)]
-    shard_files = [p.open("wb") for p in shard_paths]
-    shard_hashers = [sha256() for _ in range(resolved_shards)]
-    shard_counts = [0] * resolved_shards
+    writer = _ComplementStreamWriter(
+        out_dir,
+        prefix=prefix,
+        resolved_shards=resolved_shards,
+        docs_per_shard_cap=docs_per_shard_cap,
+        pilot_n=pilot_n,
+        max_prompt_tokens=max_prompt_tokens,
+        eff_max_comp=eff_max_comp,
+        eff_enable_thinking=eff_enable_thinking,
+        exact_bpe=exact_bpe,
+        base_dir=base_dir,
+        eager_tokenizer=(workers == 1),
+    )
 
-    pilot_path = out_dir / f"{prefix}_pilot.jsonl"
-    pilot_file = pilot_path.open("wb") if pilot_n > 0 else None
-    pilot_hasher = sha256()
-    pilot_count = 0
-
-    meta_path = out_dir / f"{prefix}_metadata.jsonl"
-    meta_file = meta_path.open("wb")
-    meta_hasher = sha256()
-
-    seen_doc_keys: set[str] = set()
-    total_emitted = 0
     total_scanned = 0
     total_clean_seen = 0
-    docs_per_shard_cap = math.ceil(n_draw / resolved_shards)
-    active_shard = 0
-    pending_meta: list[tuple[dict[str, Any], str]] = []
-
-    def _flush_pending_meta() -> None:
-        nonlocal tokenizer
-        if not pending_meta:
-            return
-        if exact_bpe and tokenizer is None:
-            tokenizer = _resolve_tokenizer(base_dir)
-        tok_counts = _batch_bpe_token_counts(
-            [txt for _, txt in pending_meta], exact_bpe=exact_bpe, tokenizer=tokenizer
-        )
-        for (m_row, _), tok_count in zip(pending_meta, tok_counts, strict=True):
-            m_row["token_count"] = int(tok_count)
-            m_line = (_json_canonical(m_row) + "\n").encode("utf-8")
-            meta_file.write(m_line)
-            meta_hasher.update(m_line)
-        pending_meta.clear()
-
     tmp_dir: Path | None = None
     try:
         if workers == 1:
+            seen_doc_keys: set[str] = set()
             for pq_idx, ppath in enumerate(parquet_paths):
                 pq_quota = base_pq_quota + (1 if pq_idx < rem_pq else 0)
                 pq_pilot_quota = base_pilot_q + (1 if pq_idx < rem_pilot else 0)
@@ -1018,7 +1262,7 @@ def stream_emit_finemath_complement_queues(
                     _hash_cutoff: int = hash_cutoff,
                     _pilot_cutoff: int = pilot_cutoff,
                 ) -> None:
-                    nonlocal pq_emitted, pq_pilot_emitted, pilot_count, total_emitted, total_scanned, total_clean_seen, active_shard
+                    nonlocal pq_emitted, pq_pilot_emitted, total_scanned, total_clean_seen
                     row_offset = 0
                     for batch in _pf.iter_batches(batch_size=2048, columns=["text", "url"]):
                         texts = batch.column("text").to_pylist()
@@ -1033,7 +1277,6 @@ def stream_emit_finemath_complement_queues(
                             if not isinstance(text, str) or not text:
                                 continue
                             url_s = url if isinstance(url, str) else ""
-                            # Deterministic O(1) hash gate before expensive clean check when accept_prob < 1.0
                             h_bytes = sha256(f"{seed}:{_pq_idx}:{cur_row}".encode()).digest()
                             h_val = int.from_bytes(h_bytes[:4], "big")
                             if not fallback_pass and h_val >= _hash_cutoff:
@@ -1051,77 +1294,39 @@ def stream_emit_finemath_complement_queues(
                             prompt = _make_finemath_complement_prompt(text)
                             h_pilot = int.from_bytes(h_bytes[4:8], "big")
                             want_pilot = (
-                                pilot_file is not None
+                                writer.pilot_file is not None
                                 and pq_pilot_emitted < _pq_pilot_quota
                                 and (pq_emitted >= _pq_quota or h_pilot < _pilot_cutoff)
                             )
                             if want_pilot:
-                                p_cid = f"fmc_pilot:s{_pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                                p_row = {
-                                    "id": p_cid,
-                                    "prompt": prompt,
-                                    "type": "finemath_audit",
-                                    "mode": FINEMATH_PROMPT_MODE,
-                                    "max_prompt_tokens": int(max_prompt_tokens),
-                                    "max_completion_tokens": eff_max_comp,
-                                    "enable_thinking": eff_enable_thinking,
-                                }
-                                p_line = (_json_canonical(p_row) + "\n").encode("utf-8")
-                                pilot_file.write(p_line)
-                                pilot_hasher.update(p_line)
-                                pilot_count += 1
+                                writer.emit_pilot(pq_idx=_pq_idx, cur_row=cur_row, dk=dk, prompt=prompt)
                                 pq_pilot_emitted += 1
                                 continue
 
                             if pq_emitted < _pq_quota:
-                                while active_shard < resolved_shards - 1 and shard_counts[active_shard] >= docs_per_shard_cap:
-                                    active_shard += 1
-                                cid = f"fmc:s{_pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                                q_row = {
-                                    "id": cid,
-                                    "prompt": prompt,
-                                    "type": "finemath_audit",
-                                    "mode": FINEMATH_PROMPT_MODE,
-                                    "max_prompt_tokens": int(max_prompt_tokens),
-                                    "max_completion_tokens": eff_max_comp,
-                                    "enable_thinking": eff_enable_thinking,
-                                }
-                                q_line = (_json_canonical(q_row) + "\n").encode("utf-8")
-                                shard_files[active_shard].write(q_line)
-                                shard_hashers[active_shard].update(q_line)
-                                shard_counts[active_shard] += 1
-
-                                m_row = {
-                                    "doc_id": cid,
-                                    "doc_key": dk,
-                                    "host": _extract_host(url_s),
-                                    "char_len": len(text),
-                                    "source_shard": _pq_idx,
-                                    "source_row": cur_row,
-                                    "queue_shard": active_shard,
-                                }
-                                pending_meta.append((m_row, text))
-                                if len(pending_meta) >= _BPE_BATCH_SIZE:
-                                    _flush_pending_meta()
-
+                                writer.emit_main(
+                                    pq_idx=_pq_idx,
+                                    cur_row=cur_row,
+                                    dk=dk,
+                                    host=_extract_host(url_s),
+                                    char_len=len(text),
+                                    prompt=prompt,
+                                    text=text,
+                                )
                                 pq_emitted += 1
-                                total_emitted += 1
 
                 _scan_parquet_pass(fallback_pass=False)
                 if (pq_emitted < pq_quota or pq_pilot_emitted < pq_pilot_quota) and hash_cutoff < (1 << 32):
                     _scan_parquet_pass(fallback_pass=True)
-                _flush_pending_meta()
-            _flush_pending_meta()
+                writer.flush()
+            writer.flush()
         else:
             from scripts.data_audit._qwen_emit_worker import (
                 _emit_complement_parquet_worker,
-                _init_emit_worker,
             )
 
             tmp_dir = out_dir / ".tmp_emit"
             tmp_dir.mkdir(parents=True, exist_ok=True)
-            actual_workers = min(workers, n_parquets)
-            max_in_flight = actual_workers * 2
             tok_base_dir = _resolve_tokenizer_base_dir(base_dir) if exact_bpe else None
             seen_doc_keys_bytes: set[bytes] = set()
 
@@ -1136,266 +1341,178 @@ def stream_emit_finemath_complement_queues(
                     "exact_bpe": exact_bpe,
                 }
 
-            in_flight: dict[int, Future[dict[str, Any]]] = {}
-            next_submit = 0
-            with ProcessPoolExecutor(
-                max_workers=actual_workers,
-                mp_context=mp.get_context("spawn"),
-                initializer=_init_emit_worker,
-                initargs=(tok_base_dir, exact_bpe),
-            ) as pool:
-                try:
-                    for pq_idx in range(n_parquets):
-                        while next_submit < n_parquets and len(in_flight) < max_in_flight:
-                            in_flight[next_submit] = pool.submit(_emit_complement_parquet_worker, _make_task(next_submit))
-                            next_submit += 1
+            with _iter_ordered_parquet_pool(
+                n_parquets,
+                workers=workers,
+                make_task=_make_task,
+                worker_fn=_emit_complement_parquet_worker,
+                tok_base_dir=tok_base_dir,
+                exact_bpe=exact_bpe,
+            ) as ordered_results:
+                for pq_idx, res in ordered_results:
+                    pq_quota = base_pq_quota + (1 if pq_idx < rem_pq else 0)
+                    pq_pilot_quota = base_pilot_q + (1 if pq_idx < rem_pilot else 0)
+                    pq_emitted = 0
+                    pq_pilot_emitted = 0
+                    last_pass_id = -1
+                    last_cur_row = -1
+                    tmp_path = Path(res["tmp_path"])
 
-                        res = in_flight.pop(pq_idx).result()
-                        while next_submit < n_parquets and len(in_flight) < max_in_flight:
-                            in_flight[next_submit] = pool.submit(_emit_complement_parquet_worker, _make_task(next_submit))
-                            next_submit += 1
+                    try:
+                        with tmp_path.open("rb") as tfh:
+                            for raw_line in tfh:
+                                if pq_emitted >= pq_quota and pq_pilot_emitted >= pq_pilot_quota:
+                                    break
+                                if not raw_line.strip():
+                                    continue
+                                pass_id, cur_row, h_pilot_ok, dk, host, char_len, tok_count, prompt = json.loads(raw_line)
+                                dk_bytes = bytes.fromhex(dk)
+                                if dk_bytes in seen_doc_keys_bytes:
+                                    continue
+                                seen_doc_keys_bytes.add(dk_bytes)
 
-                        pq_quota = base_pq_quota + (1 if pq_idx < rem_pq else 0)
-                        pq_pilot_quota = base_pilot_q + (1 if pq_idx < rem_pilot else 0)
-                        pq_emitted = 0
-                        pq_pilot_emitted = 0
-                        last_pass_id = -1
-                        last_cur_row = -1
-                        tmp_path = Path(res["tmp_path"])
+                                want_pilot = (
+                                    writer.pilot_file is not None
+                                    and pq_pilot_emitted < pq_pilot_quota
+                                    and (pq_emitted >= pq_quota or bool(h_pilot_ok))
+                                )
+                                if want_pilot:
+                                    writer.emit_pilot(pq_idx=pq_idx, cur_row=int(cur_row), dk=dk, prompt=prompt)
+                                    pq_pilot_emitted += 1
+                                    last_pass_id = int(pass_id)
+                                    last_cur_row = int(cur_row)
+                                    continue
 
-                        try:
-                            with tmp_path.open("rb") as tfh:
-                                for raw_line in tfh:
-                                    if pq_emitted >= pq_quota and pq_pilot_emitted >= pq_pilot_quota:
-                                        break
-                                    if not raw_line.strip():
+                                if pq_emitted < pq_quota:
+                                    writer.emit_main(
+                                        pq_idx=pq_idx,
+                                        cur_row=int(cur_row),
+                                        dk=dk,
+                                        host=host,
+                                        char_len=int(char_len),
+                                        prompt=prompt,
+                                        token_count=int(tok_count),
+                                    )
+                                    pq_emitted += 1
+                                    last_pass_id = int(pass_id)
+                                    last_cur_row = int(cur_row)
+                    finally:
+                        tmp_path.unlink(missing_ok=True)
+
+                    # Rare reserve-exhaustion fallback (>5% cross-parquet duplicates on this parquet):
+                    # resume exact serial scan strictly after the worker's stop position.
+                    if (pq_emitted < pq_quota or pq_pilot_emitted < pq_pilot_quota) and res["stopped_early"]:
+                        pf = pq.ParquetFile(parquet_paths[pq_idx])
+                        hash_cutoff = int(res["hash_cutoff"])
+                        pilot_cutoff = int(res["pilot_cutoff"])
+                        stop_pass = int(res["stop_pass"])
+                        stop_row = int(res["stop_row"])
+
+                        def _resume_serial_pass(
+                            pass_id: int,
+                            min_row_exclusive: int,
+                            *,
+                            _pf: Any = pf,
+                            _pq_idx: int = pq_idx,
+                            _pq_quota: int = pq_quota,
+                            _pq_pilot_quota: int = pq_pilot_quota,
+                            _hash_cutoff: int = hash_cutoff,
+                            _pilot_cutoff: int = pilot_cutoff,
+                        ) -> None:
+                            nonlocal pq_emitted, pq_pilot_emitted, last_pass_id, last_cur_row
+                            fallback_pass = pass_id == 1
+                            row_offset = 0
+                            for batch in _pf.iter_batches(batch_size=2048, columns=["text", "url"]):
+                                texts = batch.column("text").to_pylist()
+                                urls = batch.column("url").to_pylist()
+                                for text, url in zip(texts, urls, strict=True):
+                                    cur_row = row_offset
+                                    row_offset += 1
+                                    if cur_row <= min_row_exclusive:
                                         continue
-                                    pass_id, cur_row, h_pilot_ok, dk, host, char_len, tok_count, prompt = json.loads(raw_line)
+                                    if pq_emitted >= _pq_quota and pq_pilot_emitted >= _pq_pilot_quota:
+                                        return
+                                    if not isinstance(text, str) or not text:
+                                        continue
+                                    url_s = url if isinstance(url, str) else ""
+                                    h_bytes = sha256(f"{seed}:{_pq_idx}:{cur_row}".encode()).digest()
+                                    h_val = int.from_bytes(h_bytes[:4], "big")
+                                    if not fallback_pass and h_val >= _hash_cutoff:
+                                        continue
+                                    if fallback_pass and h_val < _hash_cutoff:
+                                        continue
+                                    if not keep_finemath_complement_clean(text, {"url": url_s}):
+                                        continue
+                                    dk = _doc_key(text)
                                     dk_bytes = bytes.fromhex(dk)
                                     if dk_bytes in seen_doc_keys_bytes:
                                         continue
                                     seen_doc_keys_bytes.add(dk_bytes)
 
+                                    prompt = _make_finemath_complement_prompt(text)
+                                    h_pilot = int.from_bytes(h_bytes[4:8], "big")
                                     want_pilot = (
-                                        pilot_file is not None
-                                        and pq_pilot_emitted < pq_pilot_quota
-                                        and (pq_emitted >= pq_quota or bool(h_pilot_ok))
+                                        writer.pilot_file is not None
+                                        and pq_pilot_emitted < _pq_pilot_quota
+                                        and (pq_emitted >= _pq_quota or h_pilot < _pilot_cutoff)
                                     )
                                     if want_pilot:
-                                        p_cid = f"fmc_pilot:s{pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                                        p_row = {
-                                            "id": p_cid,
-                                            "prompt": prompt,
-                                            "type": "finemath_audit",
-                                            "mode": FINEMATH_PROMPT_MODE,
-                                            "max_prompt_tokens": int(max_prompt_tokens),
-                                            "max_completion_tokens": eff_max_comp,
-                                            "enable_thinking": eff_enable_thinking,
-                                        }
-                                        p_line = (_json_canonical(p_row) + "\n").encode("utf-8")
-                                        pilot_file.write(p_line)
-                                        pilot_hasher.update(p_line)
-                                        pilot_count += 1
+                                        writer.emit_pilot(pq_idx=_pq_idx, cur_row=cur_row, dk=dk, prompt=prompt)
                                         pq_pilot_emitted += 1
-                                        last_pass_id = int(pass_id)
-                                        last_cur_row = int(cur_row)
+                                        last_pass_id = pass_id
+                                        last_cur_row = cur_row
                                         continue
 
-                                    if pq_emitted < pq_quota:
-                                        while active_shard < resolved_shards - 1 and shard_counts[active_shard] >= docs_per_shard_cap:
-                                            active_shard += 1
-                                        cid = f"fmc:s{pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                                        q_row = {
-                                            "id": cid,
-                                            "prompt": prompt,
-                                            "type": "finemath_audit",
-                                            "mode": FINEMATH_PROMPT_MODE,
-                                            "max_prompt_tokens": int(max_prompt_tokens),
-                                            "max_completion_tokens": eff_max_comp,
-                                            "enable_thinking": eff_enable_thinking,
-                                        }
-                                        q_line = (_json_canonical(q_row) + "\n").encode("utf-8")
-                                        shard_files[active_shard].write(q_line)
-                                        shard_hashers[active_shard].update(q_line)
-                                        shard_counts[active_shard] += 1
-
-                                        m_row = {
-                                            "doc_id": cid,
-                                            "doc_key": dk,
-                                            "host": host,
-                                            "char_len": int(char_len),
-                                            "source_shard": pq_idx,
-                                            "source_row": int(cur_row),
-                                            "queue_shard": active_shard,
-                                            "token_count": int(tok_count),
-                                        }
-                                        m_line = (_json_canonical(m_row) + "\n").encode("utf-8")
-                                        meta_file.write(m_line)
-                                        meta_hasher.update(m_line)
-
-                                        pq_emitted += 1
-                                        total_emitted += 1
-                                        last_pass_id = int(pass_id)
-                                        last_cur_row = int(cur_row)
-                        finally:
-                            tmp_path.unlink(missing_ok=True)
-
-                        # Rare reserve-exhaustion fallback (>5% cross-parquet duplicates on this parquet):
-                        # resume exact serial scan strictly after the worker's stop position.
-                        if (pq_emitted < pq_quota or pq_pilot_emitted < pq_pilot_quota) and res["stopped_early"]:
-                            pf = pq.ParquetFile(parquet_paths[pq_idx])
-                            hash_cutoff = int(res["hash_cutoff"])
-                            pilot_cutoff = int(res["pilot_cutoff"])
-                            stop_pass = int(res["stop_pass"])
-                            stop_row = int(res["stop_row"])
-
-                            def _resume_serial_pass(
-                                pass_id: int,
-                                min_row_exclusive: int,
-                                *,
-                                _pf: Any = pf,
-                                _pq_idx: int = pq_idx,
-                                _pq_quota: int = pq_quota,
-                                _pq_pilot_quota: int = pq_pilot_quota,
-                                _hash_cutoff: int = hash_cutoff,
-                                _pilot_cutoff: int = pilot_cutoff,
-                            ) -> None:
-                                nonlocal pq_emitted, pq_pilot_emitted, pilot_count, total_emitted, active_shard, last_pass_id, last_cur_row
-                                fallback_pass = pass_id == 1
-                                row_offset = 0
-                                for batch in _pf.iter_batches(batch_size=2048, columns=["text", "url"]):
-                                    texts = batch.column("text").to_pylist()
-                                    urls = batch.column("url").to_pylist()
-                                    for text, url in zip(texts, urls, strict=True):
-                                        cur_row = row_offset
-                                        row_offset += 1
-                                        if cur_row <= min_row_exclusive:
-                                            continue
-                                        if pq_emitted >= _pq_quota and pq_pilot_emitted >= _pq_pilot_quota:
-                                            return
-                                        if not isinstance(text, str) or not text:
-                                            continue
-                                        url_s = url if isinstance(url, str) else ""
-                                        h_bytes = sha256(f"{seed}:{_pq_idx}:{cur_row}".encode()).digest()
-                                        h_val = int.from_bytes(h_bytes[:4], "big")
-                                        if not fallback_pass and h_val >= _hash_cutoff:
-                                            continue
-                                        if fallback_pass and h_val < _hash_cutoff:
-                                            continue
-                                        if not keep_finemath_complement_clean(text, {"url": url_s}):
-                                            continue
-                                        dk = _doc_key(text)
-                                        dk_bytes = bytes.fromhex(dk)
-                                        if dk_bytes in seen_doc_keys_bytes:
-                                            continue
-                                        seen_doc_keys_bytes.add(dk_bytes)
-
-                                        prompt = _make_finemath_complement_prompt(text)
-                                        h_pilot = int.from_bytes(h_bytes[4:8], "big")
-                                        want_pilot = (
-                                            pilot_file is not None
-                                            and pq_pilot_emitted < _pq_pilot_quota
-                                            and (pq_emitted >= _pq_quota or h_pilot < _pilot_cutoff)
+                                    if pq_emitted < _pq_quota:
+                                        writer.emit_main(
+                                            pq_idx=_pq_idx,
+                                            cur_row=cur_row,
+                                            dk=dk,
+                                            host=_extract_host(url_s),
+                                            char_len=len(text),
+                                            prompt=prompt,
+                                            text=text,
                                         )
-                                        if want_pilot:
-                                            p_cid = f"fmc_pilot:s{_pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                                            p_row = {
-                                                "id": p_cid,
-                                                "prompt": prompt,
-                                                "type": "finemath_audit",
-                                                "mode": FINEMATH_PROMPT_MODE,
-                                                "max_prompt_tokens": int(max_prompt_tokens),
-                                                "max_completion_tokens": eff_max_comp,
-                                                "enable_thinking": eff_enable_thinking,
-                                            }
-                                            p_line = (_json_canonical(p_row) + "\n").encode("utf-8")
-                                            pilot_file.write(p_line)
-                                            pilot_hasher.update(p_line)
-                                            pilot_count += 1
-                                            pq_pilot_emitted += 1
-                                            last_pass_id = pass_id
-                                            last_cur_row = cur_row
-                                            continue
+                                        pq_emitted += 1
+                                        last_pass_id = pass_id
+                                        last_cur_row = cur_row
 
-                                        if pq_emitted < _pq_quota:
-                                            while active_shard < resolved_shards - 1 and shard_counts[active_shard] >= docs_per_shard_cap:
-                                                active_shard += 1
-                                            cid = f"fmc:s{_pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                                            q_row = {
-                                                "id": cid,
-                                                "prompt": prompt,
-                                                "type": "finemath_audit",
-                                                "mode": FINEMATH_PROMPT_MODE,
-                                                "max_prompt_tokens": int(max_prompt_tokens),
-                                                "max_completion_tokens": eff_max_comp,
-                                                "enable_thinking": eff_enable_thinking,
-                                            }
-                                            q_line = (_json_canonical(q_row) + "\n").encode("utf-8")
-                                            shard_files[active_shard].write(q_line)
-                                            shard_hashers[active_shard].update(q_line)
-                                            shard_counts[active_shard] += 1
+                        if stop_pass == 0:
+                            _resume_serial_pass(0, stop_row)
+                            if (pq_emitted < pq_quota or pq_pilot_emitted < pq_pilot_quota) and hash_cutoff < (1 << 32):
+                                _resume_serial_pass(1, -1)
+                        else:
+                            _resume_serial_pass(1, stop_row)
+                        writer.flush()
 
-                                            m_row = {
-                                                "doc_id": cid,
-                                                "doc_key": dk,
-                                                "host": _extract_host(url_s),
-                                                "char_len": len(text),
-                                                "source_shard": _pq_idx,
-                                                "source_row": cur_row,
-                                                "queue_shard": active_shard,
-                                            }
-                                            pending_meta.append((m_row, text))
-                                            if len(pending_meta) >= _BPE_BATCH_SIZE:
-                                                _flush_pending_meta()
-
-                                            pq_emitted += 1
-                                            total_emitted += 1
-                                            last_pass_id = pass_id
-                                            last_cur_row = cur_row
-
-                            if stop_pass == 0:
-                                _resume_serial_pass(0, stop_row)
-                                if (pq_emitted < pq_quota or pq_pilot_emitted < pq_pilot_quota) and hash_cutoff < (1 << 32):
-                                    _resume_serial_pass(1, -1)
-                            else:
-                                _resume_serial_pass(1, stop_row)
-                            _flush_pending_meta()
-
-                        # Exact serial total_scanned parity:
-                        # - If target_total == 0, serial returns at cur_row=0 before incrementing total_scanned.
-                        # - If quota was filled during pass 0 at last_cur_row, serial scanned 0..last_cur_row (last_cur_row + 1).
-                        # - Otherwise pass 0 scanned every row in the parquet (est_rows), and pass 1 does not increment total_scanned.
-                        target_total = pq_quota + pq_pilot_quota
-                        if target_total > 0:
-                            if pq_emitted >= pq_quota and pq_pilot_emitted >= pq_pilot_quota and last_pass_id == 0:
-                                total_scanned += last_cur_row + 1
-                            else:
-                                total_scanned += int(res["est_rows"])
-                finally:
-                    for fut in in_flight.values():
-                        fut.cancel()
+                    # Exact serial total_scanned parity:
+                    # - If target_total == 0, serial returns at cur_row=0 before incrementing total_scanned.
+                    # - If quota was filled during pass 0 at last_cur_row, serial scanned 0..last_cur_row (last_cur_row + 1).
+                    # - Otherwise pass 0 scanned every row in the parquet (est_rows), and pass 1 does not increment total_scanned.
+                    target_total = pq_quota + pq_pilot_quota
+                    if target_total > 0:
+                        if pq_emitted >= pq_quota and pq_pilot_emitted >= pq_pilot_quota and last_pass_id == 0:
+                            total_scanned += last_cur_row + 1
+                        else:
+                            total_scanned += int(res["est_rows"])
     finally:
-        for fh in shard_files:
-            fh.close()
-        if pilot_file is not None:
-            pilot_file.close()
-        meta_file.close()
+        writer.close()
         if tmp_dir is not None:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
     shard_entries: list[dict[str, Any]] = []
     for s_idx in range(resolved_shards):
-        if shard_counts[s_idx] == 0:
-            shard_paths[s_idx].unlink(missing_ok=True)
+        if writer.shard_counts[s_idx] == 0:
+            writer.shard_paths[s_idx].unlink(missing_ok=True)
             continue
         shard_entries.append({
             "shard_index": len(shard_entries),
-            "path": str(shard_paths[s_idx]),
-            "queue_sha256": shard_hashers[s_idx].hexdigest(),
-            "case_count": shard_counts[s_idx],
+            "path": str(writer.shard_paths[s_idx]),
+            "queue_sha256": writer.shard_hashers[s_idx].hexdigest(),
+            "case_count": writer.shard_counts[s_idx],
             "enable_thinking": eff_enable_thinking,
-            "max_prompt_tokens_total": shard_counts[s_idx] * int(max_prompt_tokens),
-            "max_completion_tokens_total": shard_counts[s_idx] * eff_max_comp,
+            "max_prompt_tokens_total": writer.shard_counts[s_idx] * int(max_prompt_tokens),
+            "max_completion_tokens_total": writer.shard_counts[s_idx] * eff_max_comp,
         })
 
     manifest: dict[str, Any] = {
@@ -1406,23 +1523,23 @@ def stream_emit_finemath_complement_queues(
         "worker_queue_mode": FINEMATH_PROMPT_MODE,
         "enable_thinking": eff_enable_thinking,
         "requested_n_draw": n_draw,
-        "total_docs": total_emitted,
+        "total_docs": writer.total_emitted,
         "total_scanned_rows": total_scanned,
         "num_source_parquets": n_parquets,
         "num_shards": len(shard_entries),
         "max_docs_per_shard_observed": max((e["case_count"] for e in shard_entries), default=0),
         "max_prompt_tokens_total": sum(e["max_prompt_tokens_total"] for e in shard_entries),
         "max_completion_tokens_total": sum(e["max_completion_tokens_total"] for e in shard_entries),
-        "metadata_path": str(meta_path),
-        "metadata_sha256": meta_hasher.hexdigest(),
+        "metadata_path": str(writer.meta_path),
+        "metadata_sha256": writer.meta_hasher.hexdigest(),
         "pilot": (
             {
-                "path": str(pilot_path),
-                "queue_sha256": pilot_hasher.hexdigest(),
-                "case_count": pilot_count,
+                "path": str(writer.pilot_path),
+                "queue_sha256": writer.pilot_hasher.hexdigest(),
+                "case_count": writer.pilot_count,
                 "enable_thinking": eff_enable_thinking,
-                "max_prompt_tokens_total": pilot_count * int(max_prompt_tokens),
-                "max_completion_tokens_total": pilot_count * eff_max_comp,
+                "max_prompt_tokens_total": writer.pilot_count * int(max_prompt_tokens),
+                "max_completion_tokens_total": writer.pilot_count * eff_max_comp,
             }
             if pilot_n > 0
             else None
@@ -1460,29 +1577,20 @@ def stream_emit_finemath_checked_queue(
     out_dir.mkdir(parents=True, exist_ok=True)
     q_path = out_dir / "finemath_checked_prod.jsonl"
     m_path = out_dir / "finemath_checked_metadata.jsonl"
-    q_hasher = sha256()
-    m_hasher = sha256()
-    emitted = 0
 
     if workers == 1 or not parquet_paths:
         seen: set[str] = set()
-        tokenizer = _resolve_tokenizer(base_dir) if exact_bpe else None
-        pending_meta: list[tuple[dict[str, Any], str]] = []
-
         with q_path.open("wb") as qf, m_path.open("wb") as mf:
-            def _flush_checked_meta() -> None:
-                if not pending_meta:
-                    return
-                tok_counts = _batch_bpe_token_counts(
-                    [txt for _, txt in pending_meta], exact_bpe=exact_bpe, tokenizer=tokenizer
-                )
-                for (m_row, _), tok_count in zip(pending_meta, tok_counts, strict=True):
-                    m_row["token_count"] = int(tok_count)
-                    m_line = (_json_canonical(m_row) + "\n").encode("utf-8")
-                    mf.write(m_line)
-                    m_hasher.update(m_line)
-                pending_meta.clear()
-
+            writer = _CheckedStreamWriter(
+                qf,
+                mf,
+                max_prompt_tokens=max_prompt_tokens,
+                eff_max_comp=eff_max_comp,
+                eff_enable_thinking=eff_enable_thinking,
+                exact_bpe=exact_bpe,
+                base_dir=base_dir,
+                eager_tokenizer=True,
+            )
             for pq_idx, ppath in enumerate(parquet_paths):
                 pf = pq.ParquetFile(ppath)
                 row_offset = 0
@@ -1490,7 +1598,7 @@ def stream_emit_finemath_checked_queue(
                     for text, url in zip(batch.column("text").to_pylist(), batch.column("url").to_pylist(), strict=True):
                         cur_row = row_offset
                         row_offset += 1
-                        if max_docs is not None and emitted >= max_docs:
+                        if max_docs is not None and writer.emitted >= max_docs:
                             break
                         if not isinstance(text, str) or not text:
                             continue
@@ -1501,52 +1609,29 @@ def stream_emit_finemath_checked_queue(
                         if dk in seen:
                             continue
                         seen.add(dk)
-                        cid = f"fm:s{pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                        q_row = {
-                            "id": cid,
-                            "prompt": _make_finemath_prompt(text),
-                            "type": "finemath_audit",
-                            "mode": FINEMATH_PROMPT_MODE,
-                            "max_prompt_tokens": int(max_prompt_tokens),
-                            "max_completion_tokens": eff_max_comp,
-                            "enable_thinking": eff_enable_thinking,
-                        }
-                        q_line = (_json_canonical(q_row) + "\n").encode("utf-8")
-                        qf.write(q_line)
-                        q_hasher.update(q_line)
-
-                        m_row = {
-                            "doc_id": cid,
-                            "doc_key": dk,
-                            "host": _extract_host(url_s),
-                            "char_len": len(text),
-                            "source_shard": pq_idx,
-                            "source_row": cur_row,
-                        }
-                        pending_meta.append((m_row, text))
-                        if len(pending_meta) >= _BPE_BATCH_SIZE:
-                            _flush_checked_meta()
-                        emitted += 1
-                    if max_docs is not None and emitted >= max_docs:
+                        writer.emit(
+                            pq_idx=pq_idx,
+                            cur_row=cur_row,
+                            dk=dk,
+                            host=_extract_host(url_s),
+                            char_len=len(text),
+                            prompt=_make_finemath_prompt(text),
+                            text=text,
+                        )
+                    if max_docs is not None and writer.emitted >= max_docs:
                         break
-                _flush_checked_meta()
-                if max_docs is not None and emitted >= max_docs:
+                writer.flush()
+                if max_docs is not None and writer.emitted >= max_docs:
                     break
-            _flush_checked_meta()
+            writer.flush()
     else:
-        from scripts.data_audit._qwen_emit_worker import (
-            _emit_checked_parquet_worker,
-            _init_emit_worker,
-        )
+        from scripts.data_audit._qwen_emit_worker import _emit_checked_parquet_worker
 
         n_parquets = len(parquet_paths)
-        actual_workers = min(workers, n_parquets)
-        max_in_flight = actual_workers * 2
         tok_base_dir = _resolve_tokenizer_base_dir(base_dir) if exact_bpe else None
         tmp_dir = out_dir / ".tmp_emit"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         seen_bytes: set[bytes] = set()
-        fb_tok: Any = None
 
         def _make_checked_task(idx: int) -> dict[str, Any]:
             return {
@@ -1557,38 +1642,37 @@ def stream_emit_finemath_checked_queue(
                 "max_docs": max_docs,
             }
 
-        in_flight: dict[int, Future[dict[str, Any]]] = {}
-        next_submit = 0
         try:
-            with (
-                q_path.open("wb") as qf,
-                m_path.open("wb") as mf,
-                ProcessPoolExecutor(
-                    max_workers=actual_workers,
-                    mp_context=mp.get_context("spawn"),
-                    initializer=_init_emit_worker,
-                    initargs=(tok_base_dir, exact_bpe),
-                ) as pool,
-            ):
-                try:
-                    for pq_idx in range(n_parquets):
-                        if max_docs is not None and emitted >= max_docs:
-                            break
-                        while next_submit < n_parquets and len(in_flight) < max_in_flight:
-                            in_flight[next_submit] = pool.submit(_emit_checked_parquet_worker, _make_checked_task(next_submit))
-                            next_submit += 1
+            with q_path.open("wb") as qf, m_path.open("wb") as mf:
+                writer = _CheckedStreamWriter(
+                    qf,
+                    mf,
+                    max_prompt_tokens=max_prompt_tokens,
+                    eff_max_comp=eff_max_comp,
+                    eff_enable_thinking=eff_enable_thinking,
+                    exact_bpe=exact_bpe,
+                    base_dir=base_dir,
+                    eager_tokenizer=False,
+                )
 
-                        res = in_flight.pop(pq_idx).result()
-                        if max_docs is None or emitted < max_docs:
-                            while next_submit < n_parquets and len(in_flight) < max_in_flight:
-                                in_flight[next_submit] = pool.submit(_emit_checked_parquet_worker, _make_checked_task(next_submit))
-                                next_submit += 1
+                def _reached_max_docs() -> bool:
+                    return max_docs is not None and writer.emitted >= max_docs
 
+                with _iter_ordered_parquet_pool(
+                    n_parquets,
+                    workers=workers,
+                    make_task=_make_checked_task,
+                    worker_fn=_emit_checked_parquet_worker,
+                    tok_base_dir=tok_base_dir,
+                    exact_bpe=exact_bpe,
+                    should_stop=_reached_max_docs,
+                ) as ordered_results:
+                    for pq_idx, res in ordered_results:
                         tmp_path = Path(res["tmp_path"])
                         try:
                             with tmp_path.open("rb") as tfh:
                                 for raw_line in tfh:
-                                    if max_docs is not None and emitted >= max_docs:
+                                    if _reached_max_docs():
                                         break
                                     if not raw_line.strip():
                                         continue
@@ -1597,60 +1681,22 @@ def stream_emit_finemath_checked_queue(
                                     if dk_bytes in seen_bytes:
                                         continue
                                     seen_bytes.add(dk_bytes)
-                                    cid = f"fm:s{pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                                    q_row = {
-                                        "id": cid,
-                                        "prompt": prompt,
-                                        "type": "finemath_audit",
-                                        "mode": FINEMATH_PROMPT_MODE,
-                                        "max_prompt_tokens": int(max_prompt_tokens),
-                                        "max_completion_tokens": eff_max_comp,
-                                        "enable_thinking": eff_enable_thinking,
-                                    }
-                                    q_line = (_json_canonical(q_row) + "\n").encode("utf-8")
-                                    qf.write(q_line)
-                                    q_hasher.update(q_line)
-
-                                    m_row = {
-                                        "doc_id": cid,
-                                        "doc_key": dk,
-                                        "host": host,
-                                        "char_len": int(char_len),
-                                        "source_shard": pq_idx,
-                                        "source_row": int(cur_row),
-                                        "token_count": int(tok_count),
-                                    }
-                                    m_line = (_json_canonical(m_row) + "\n").encode("utf-8")
-                                    mf.write(m_line)
-                                    m_hasher.update(m_line)
-                                    emitted += 1
+                                    writer.emit(
+                                        pq_idx=pq_idx,
+                                        cur_row=int(cur_row),
+                                        dk=dk,
+                                        host=host,
+                                        char_len=int(char_len),
+                                        prompt=prompt,
+                                        token_count=int(tok_count),
+                                    )
                         finally:
                             tmp_path.unlink(missing_ok=True)
 
                         # Rare fallback if max_docs cap + cross-parquet duplicates exhausted worker reserve
-                        if max_docs is not None and emitted < max_docs and res.get("stopped_early"):
+                        if max_docs is not None and writer.emitted < max_docs and res.get("stopped_early"):
                             pf = pq.ParquetFile(parquet_paths[pq_idx])
                             stop_row = int(res["stop_row"])
-                            if exact_bpe and fb_tok is None:
-                                fb_tok = _resolve_tokenizer(base_dir)
-                            fb_pending: list[tuple[dict[str, Any], str]] = []
-
-                            def _flush_fb_checked(
-                                _pending: list[tuple[dict[str, Any], str]] = fb_pending,
-                                _tok: Any = fb_tok,
-                            ) -> None:
-                                if not _pending:
-                                    return
-                                tc = _batch_bpe_token_counts(
-                                    [t for _, t in _pending], exact_bpe=exact_bpe, tokenizer=_tok
-                                )
-                                for (mr, _), cnt in zip(_pending, tc, strict=True):
-                                    mr["token_count"] = int(cnt)
-                                    ml = (_json_canonical(mr) + "\n").encode("utf-8")
-                                    mf.write(ml)
-                                    m_hasher.update(ml)
-                                _pending.clear()
-
                             row_offset = 0
                             for batch in pf.iter_batches(batch_size=2048, columns=["text", "url"]):
                                 for text, url in zip(batch.column("text").to_pylist(), batch.column("url").to_pylist(), strict=True):
@@ -1658,7 +1704,7 @@ def stream_emit_finemath_checked_queue(
                                     row_offset += 1
                                     if cur_row <= stop_row:
                                         continue
-                                    if emitted >= max_docs:
+                                    if writer.emitted >= max_docs:
                                         break
                                     if not isinstance(text, str) or not text:
                                         continue
@@ -1670,37 +1716,18 @@ def stream_emit_finemath_checked_queue(
                                     if dk_bytes in seen_bytes:
                                         continue
                                     seen_bytes.add(dk_bytes)
-                                    cid = f"fm:s{pq_idx:02d}_r{cur_row}:{dk[:10]}"
-                                    q_row = {
-                                        "id": cid,
-                                        "prompt": _make_finemath_prompt(text),
-                                        "type": "finemath_audit",
-                                        "mode": FINEMATH_PROMPT_MODE,
-                                        "max_prompt_tokens": int(max_prompt_tokens),
-                                        "max_completion_tokens": eff_max_comp,
-                                        "enable_thinking": eff_enable_thinking,
-                                    }
-                                    q_line = (_json_canonical(q_row) + "\n").encode("utf-8")
-                                    qf.write(q_line)
-                                    q_hasher.update(q_line)
-                                    m_row = {
-                                        "doc_id": cid,
-                                        "doc_key": dk,
-                                        "host": _extract_host(url_s),
-                                        "char_len": len(text),
-                                        "source_shard": pq_idx,
-                                        "source_row": cur_row,
-                                    }
-                                    fb_pending.append((m_row, text))
-                                    if len(fb_pending) >= _BPE_BATCH_SIZE:
-                                        _flush_fb_checked()
-                                    emitted += 1
-                                if emitted >= max_docs:
+                                    writer.emit(
+                                        pq_idx=pq_idx,
+                                        cur_row=cur_row,
+                                        dk=dk,
+                                        host=_extract_host(url_s),
+                                        char_len=len(text),
+                                        prompt=_make_finemath_prompt(text),
+                                        text=text,
+                                    )
+                                if writer.emitted >= max_docs:
                                     break
-                            _flush_fb_checked()
-                finally:
-                    for fut in in_flight.values():
-                        fut.cancel()
+                            writer.flush()
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -1708,94 +1735,25 @@ def stream_emit_finemath_checked_queue(
         "schema": "qwen-finemath-checked-queue-manifest-v1",
         "exact_bpe": exact_bpe,
         "path": str(q_path),
-        "queue_sha256": q_hasher.hexdigest(),
-        "case_count": emitted,
+        "queue_sha256": writer.q_hasher.hexdigest(),
+        "case_count": writer.emitted,
         "enable_thinking": eff_enable_thinking,
-        "max_prompt_tokens_total": emitted * int(max_prompt_tokens),
-        "max_completion_tokens_total": emitted * eff_max_comp,
+        "max_prompt_tokens_total": writer.emitted * int(max_prompt_tokens),
+        "max_completion_tokens_total": writer.emitted * eff_max_comp,
         "metadata_path": str(m_path),
-        "metadata_sha256": m_hasher.hexdigest(),
+        "metadata_sha256": writer.m_hasher.hexdigest(),
     }
     m_info = _write_json(out_dir / "finemath_checked_manifest.json", manifest)
     manifest["manifest_path"] = m_info["path"]
     return manifest
 
 
-def emit_metamath_production_queue(
-    base_dir: Path,
-    out_dir: Path,
-    *,
-    max_candidates: int = DEFAULT_METAMATH_CANDIDATES_NOTHINK,
-    max_per_parent: int = 6,
-    enable_thinking: bool = False,
-    max_prompt_tokens: int = 2_048,
-    max_completion_tokens: int | None = None,
-) -> dict[str, Any]:
-    """Emit Lane 5 MetaMathQA stratified production queue JSONL + candidate metadata JSONL."""
-    from scripts.data_audit.qwen_metamath_check import write_metamath_worker_queue
-    from scripts.data_audit.qwen_metamath_prepack import build_metamath_candidate_pool
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    pool = build_metamath_candidate_pool(
-        base_dir,
-        max_candidates=max_candidates,
-        max_per_parent=max_per_parent,
-    )
-    cands = pool["candidates"]
-    items = [
-        {
-            "id": c.row_id,
-            "rtype": c.rtype,
-            "original_question": c.parent_question,
-            "query": c.query,
-            "response": c.response,
-        }
-        for c in cands
-    ]
-    q_path = out_dir / f"metamath_prod_think_{str(enable_thinking).lower()}.jsonl"
-    q_meta = write_metamath_worker_queue(
-        items,
-        q_path,
-        max_prompt_tokens=max_prompt_tokens,
-        max_completion_tokens=max_completion_tokens,
-        enable_thinking=enable_thinking,
-    )
-    m_path = out_dir / "metamath_metadata.jsonl"
-    m_hasher = sha256()
-    with m_path.open("wb") as mf:
-        for c in cands:
-            line = (
-                _json_canonical({
-                    "row_id": c.row_id,
-                    "doc_key": c.doc_key,
-                    "rtype": c.rtype,
-                    "parent_question": c.parent_question,
-                    "is_gpt3_arith": c.is_gpt3_arith,
-                })
-                + "\n"
-            ).encode("utf-8")
-            mf.write(line)
-            m_hasher.update(line)
-
-    manifest = {
-        "schema": "qwen-metamath-queue-manifest-v1",
-        **q_meta,
-        "total_clean_unique_rows": pool["total_clean_unique_rows"],
-        "distinct_clean_parents": pool["distinct_clean_parents"],
-        "pool_type_counts": pool["pool_type_counts"],
-        "metadata_path": str(m_path),
-        "metadata_sha256": m_hasher.hexdigest(),
-    }
-    m_info = _write_json(out_dir / "metamath_manifest.json", manifest)
-    manifest["manifest_path"] = m_info["path"]
-    return manifest
-
-
-# ---------------------------------------------------------------------------
-# Subcommand 1: emit-check
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# Section 3: CLI Subcommands (emit-check, emit-queues, rearm-queue)
+# ===========================================================================
 
 def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
+    """Handle the `emit-check` subcommand by writing check benchmarks and worker queues."""
     out_cands_arg = getattr(args, "out_candidates_jsonl", None)
     if out_cands_arg is not None:
         if args.lane != "python_synth":
@@ -1817,37 +1775,7 @@ def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
         return fm_sources_cache
 
     for lane in lanes:
-        if lane == "metamath":
-            from scripts.data_audit.qwen_metamath_check import (
-                write_metamath_worker_queue,
-            )
-
-            bench = build_canonical_metamath_check_benchmark(base_dir, seed=args.seed)
-            b_info = _write_json(out_dir / "metamath_check.json", bench)
-            items = [
-                {
-                    "id": c["case_id"],
-                    "rtype": c["rtype"],
-                    "original_question": c["parent_question"],
-                    "query": c["query"],
-                    "response": c["response"],
-                }
-                for c in bench["cases"]
-            ]
-            q_false = write_metamath_worker_queue(
-                items, out_dir / "metamath_check_think_false.jsonl", enable_thinking=False
-            )
-            q_true = write_metamath_worker_queue(
-                items, out_dir / "metamath_check_think_true.jsonl", enable_thinking=True
-            )
-            emitted["metamath"] = {
-                "benchmark": b_info,
-                "benchmark_sha256": bench["benchmark_sha256"],
-                "case_count": len(bench["cases"]),
-                "queue_think_false": q_false,
-                "queue_think_true": q_true,
-            }
-        elif lane == "finemath_complement":
+        if lane == "finemath_complement":
             from scripts.data_audit.qwen_finemath_complement_check import (
                 write_finemath_complement_worker_queue,
             )
@@ -1989,6 +1917,7 @@ def cmd_emit_check(args: argparse.Namespace) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def cmd_emit_queues(args: argparse.Namespace) -> dict[str, Any]:
+    """Handle the `emit-queues` subcommand by streaming production scoring queues and metadata."""
     out_cands_arg = getattr(args, "out_candidates_jsonl", None)
     if out_cands_arg is not None:
         if args.lane not in ("tinygsm", "python_synth"):
@@ -2036,15 +1965,6 @@ def cmd_emit_queues(args: argparse.Namespace) -> dict[str, Any]:
                 exact_bpe=args.exact_bpe,
                 base_dir=base_dir,
                 workers=args.workers,
-            )
-        elif lane == "metamath":
-            max_pp = 3 if args.max_candidates <= 20_500 else 6
-            emitted["metamath"] = emit_metamath_production_queue(
-                base_dir,
-                out_dir / "metamath",
-                max_candidates=args.max_candidates,
-                max_per_parent=max_pp,
-                enable_thinking=args.enable_thinking,
             )
         elif lane in ("tinygsm", "python_synth"):
             lane_cands = (
@@ -2269,6 +2189,7 @@ def rearm_queue(
 
 
 def cmd_rearm_queue(args: argparse.Namespace) -> dict[str, Any]:
+    """Handle the `rearm-queue` subcommand by rewriting thinking and completion-cap fields."""
     return rearm_queue(
         out_dir=Path(args.out_dir),
         enable_thinking=args.enable_thinking,
@@ -2281,6 +2202,11 @@ def cmd_rearm_queue(args: argparse.Namespace) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Subcommand 3: compile
 # ---------------------------------------------------------------------------
+
+# ===========================================================================
+# Section 4: Artifact Compilation & CLI Entrypoint
+# ===========================================================================
+
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
@@ -2311,12 +2237,409 @@ def _read_receipt_thinking_budget(receipt_path: Path | None) -> int | None:
     return None
 
 
+def _compile_lane1_tinygsm(
+    *,
+    allow_dir: Path,
+    active_params: int,
+    check_benchmark: Path | None,
+    check_receipt: Path | None,
+    ab_check_receipt: Path | None,
+    prod_receipt: Path | None,
+    metadata: Path | None,
+    target_dose: int,
+    oversupplied_val_fraction: float,
+    seed: int,
+) -> tuple[bool, int, int, dict[str, Any], dict[str, Any] | None]:
+    """Verify Lane 1 TinyGSM check + prod receipts and write its pinned allowlist."""
+    from fractions import Fraction
+
+    from scripts.data_audit.qwen_tinygsm_check import (
+        evaluate_tinygsm_check,
+        load_tinygsm_replies_from_receipt,
+    )
+    from scripts.data_audit.qwen_tinygsm_prepack import (
+        TinyCandidate,
+        select_tinygsm_prepack,
+    )
+    from scripts.data_audit.reviewed_sft_clean import (
+        required_datapipe_val_buffer,
+        write_pinned_allowlist,
+    )
+
+    if not (check_benchmark and check_receipt and prod_receipt and metadata):
+        return False, 0, 0, {"passed": False, "reason": "not_run_fallback_deterministic", "data_flops": 0}, None
+
+    _assert_distinct_receipt_paths([
+        ("tinygsm_check_receipt", check_receipt),
+        ("tinygsm_ab_check_receipt", ab_check_receipt),
+        ("tinygsm_prod_receipt", prod_receipt),
+    ])
+    bench = json.loads(check_benchmark.read_text(encoding="utf-8"))
+    chk_replies, chk_usage = load_tinygsm_replies_from_receipt(check_receipt, active_params=active_params)
+    chk_rep = evaluate_tinygsm_check(bench, chk_replies)
+    if not chk_rep["passed"]:
+        return False, 0, 0, {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}, None
+
+    prod_replies, prod_usage = load_tinygsm_replies_from_receipt(prod_receipt, active_params=active_params)
+    cands = [
+        TinyCandidate(
+            row_id=r["row_id"],
+            doc_key=r["doc_key"],
+            question=r["question"],
+            family=r["family"],
+            stratum=tuple(r["stratum"]),
+            r_code=Fraction(r["r_code"]) if r.get("r_code") is not None else None,
+            unbound_convention=bool(r.get("unbound_convention", False)),
+            is_known_good=bool(r.get("is_known_good", False)),
+            return_source=str(r.get("return_source", "static")),
+            has_cryptic_single_letter_vars=bool(r.get("has_cryptic_single_letter_vars", False)),
+        )
+        for r in _load_jsonl(metadata)
+    ]
+    dk_by_id = {c.row_id: c.doc_key for c in cands}
+    buf_n = required_datapipe_val_buffer(target_dose, oversupplied_val_fraction)
+    sel = select_tinygsm_prepack(
+        cands, prod_replies, target_dose=target_dose, val_buffer_count=buf_n, check_report=chk_rep, seed=seed
+    )
+    passed = bool(sel["guards_passed"])
+    flops = 0
+    ab_flops = 0
+    allowlist_info: dict[str, Any] | None = None
+    if passed:
+        if ab_check_receipt is not None:
+            _, ab_usage = load_tinygsm_replies_from_receipt(ab_check_receipt, active_params=active_params)
+            ab_flops = int(ab_usage["c_data_flops"])
+        flops = int(chk_usage["c_data_flops"]) + int(prod_usage["c_data_flops"])
+        allowlist_info = write_pinned_allowlist(
+            allow_dir / "tinygsm_allowlist.json",
+            [dk_by_id[rid] for rid in sel["selected_row_ids"]],
+            val_buffer_keys=[dk_by_id[rid] for rid in sel["val_buffer_row_ids"]],
+        )
+    status = {
+        "passed": passed,
+        "check_passed": True,
+        "guards_passed": sel["guards_passed"],
+        "guard_failures": list(sel.get("guard_failures") or []),
+        "data_flops": flops,
+        "ab_check_data_flops": ab_flops,
+    }
+    return passed, flops, ab_flops, status, allowlist_info
+
+
+def _compile_lane2_python_synth(
+    *,
+    allow_dir: Path,
+    active_params: int,
+    check_benchmark: Path | None,
+    check_receipt: Path | None,
+    ab_check_receipt: Path | None,
+    prod_receipt: Path | None,
+    metadata: Path | None,
+    smoltalk_target: int,
+    magicoder_target: int,
+    oversupplied_val_fraction: float,
+    seed: int,
+) -> tuple[bool, int, int, int, dict[str, Any], dict[str, dict[str, Any]]]:
+    """Verify Lane 2 Python-Synth check + prod receipts and write SmolTalk/Magicoder allowlists."""
+    from scripts.data_audit.qwen_python_synth_check import (
+        evaluate_python_synth_check,
+        load_python_synth_replies_from_receipt,
+    )
+    from scripts.data_audit.qwen_python_synth_prepack import (
+        PythonSynthCandidate,
+        select_python_synth_prepack,
+    )
+    from scripts.data_audit.reviewed_sft_clean import (
+        required_datapipe_val_buffer,
+        write_pinned_allowlist,
+    )
+
+    if not (check_benchmark and check_receipt and prod_receipt and metadata):
+        return False, 0, 0, 0, {"passed": False, "reason": "not_run_fallback_deterministic", "data_flops": 0}, {}
+
+    _assert_distinct_receipt_paths([
+        ("python_synth_check_receipt", check_receipt),
+        ("python_synth_ab_check_receipt", ab_check_receipt),
+        ("python_synth_prod_receipt", prod_receipt),
+    ])
+    bench = json.loads(check_benchmark.read_text(encoding="utf-8"))
+    chk_replies, chk_usage = load_python_synth_replies_from_receipt(check_receipt, active_params=active_params)
+    chk_rep = evaluate_python_synth_check(bench, chk_replies)
+    if not chk_rep["passed"]:
+        return False, 0, 0, 0, {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}, {}
+
+    prod_replies, prod_usage = load_python_synth_replies_from_receipt(prod_receipt, active_params=active_params)
+    cands = [
+        PythonSynthCandidate(
+            row_id=r["row_id"],
+            doc_key=r["doc_key"],
+            source=r["source"],
+            problem=r["problem"],
+            code=r["code"],
+            family=r["family"],
+            stratum=tuple(r["stratum"]),
+            is_assert_verified=bool(r.get("is_assert_verified", False)),
+            has_top_level_trailing_print=bool(r.get("has_top_level_trailing_print", False)),
+            is_multi_block=bool(r.get("is_multi_block", False)),
+        )
+        for r in _load_jsonl(metadata)
+    ]
+    dk_by_id = {c.row_id: c.doc_key for c in cands}
+    src_by_id = {c.row_id: c.source for c in cands}
+    s_buf = required_datapipe_val_buffer(smoltalk_target, oversupplied_val_fraction)
+    m_buf = required_datapipe_val_buffer(magicoder_target, oversupplied_val_fraction)
+    sel = select_python_synth_prepack(
+        cands,
+        prod_replies,
+        source_targets={"smoltalk": smoltalk_target, "magicoder": magicoder_target},
+        source_val_buffer_counts={"smoltalk": s_buf, "magicoder": m_buf},
+        check_report=chk_rep,
+        seed=seed,
+    )
+    passed = bool(sel["guards_passed"])
+    smol_flops = mag_flops = ab_flops = 0
+    lane_allowlists: dict[str, dict[str, Any]] = {}
+    if passed:
+        if ab_check_receipt is not None:
+            _, ab_usage = load_python_synth_replies_from_receipt(ab_check_receipt, active_params=active_params)
+            ab_flops = int(ab_usage["c_data_flops"])
+        py_total = int(chk_usage["c_data_flops"]) + int(prod_usage["c_data_flops"])
+        n_smol = sum(1 for c in cands if c.source == "smoltalk")
+        smol_flops = (py_total * n_smol) // max(1, len(cands))
+        mag_flops = py_total - smol_flops
+        lane_allowlists["smoltalk_py"] = write_pinned_allowlist(
+            allow_dir / "smoltalk_py_allowlist.json",
+            [dk_by_id[rid] for rid in sel["selected_row_ids"] if src_by_id[rid] == "smoltalk"],
+            val_buffer_keys=[dk_by_id[rid] for rid in sel["val_buffer_row_ids_by_source"]["smoltalk"]],
+        )
+        lane_allowlists["magicoder_py"] = write_pinned_allowlist(
+            allow_dir / "magicoder_py_allowlist.json",
+            [dk_by_id[rid] for rid in sel["selected_row_ids"] if src_by_id[rid] == "magicoder"],
+            val_buffer_keys=[dk_by_id[rid] for rid in sel["val_buffer_row_ids_by_source"]["magicoder"]],
+        )
+    status = {
+        "passed": passed,
+        "check_passed": True,
+        "guards_passed": sel["guards_passed"],
+        "guard_failures": list(sel.get("guard_failures") or []),
+        "data_flops": smol_flops + mag_flops,
+        "ab_check_data_flops": ab_flops,
+    }
+    return passed, smol_flops, mag_flops, ab_flops, status, lane_allowlists
+
+
+def _compile_lane3_finemath_checked(
+    *,
+    allow_dir: Path,
+    active_params: int,
+    benchmark: Path | None,
+    check_receipt: Path | None,
+    ab_check_receipt: Path | None,
+    prod_receipts: list[Path] | None,
+    metadata: Path | None,
+    target_tokens: int,
+    seed: int,
+) -> tuple[bool, int, int, int | None, dict[str, Any], dict[str, Any] | None]:
+    """Verify Lane 3 FineMath CHECKED receipts and write its pinned PT allowlist."""
+    from scripts.data_audit.qwen_finemath_check import (
+        evaluate_finemath_check,
+        load_finemath_replies_from_receipt,
+    )
+    from scripts.data_audit.qwen_finemath_prepack import (
+        FineMathCandidate,
+        length_bucket,
+        select_finemath_checked_prepack,
+    )
+
+    if not (benchmark and check_receipt and prod_receipts and metadata):
+        return False, 0, 0, None, {"passed": False, "reason": "not_run_fallback_deterministic", "data_flops": 0}, None
+
+    _assert_distinct_receipt_paths([
+        ("finemath_checked_check_receipt", check_receipt),
+        ("finemath_checked_ab_check_receipt", ab_check_receipt),
+        *((f"finemath_checked_prod_receipt[{i}]", p) for i, p in enumerate(prod_receipts)),
+    ])
+    bench = json.loads(benchmark.read_text(encoding="utf-8"))
+    chk_replies, chk_usage = load_finemath_replies_from_receipt(check_receipt, active_params=active_params)
+    chk_rep = evaluate_finemath_check(bench, chk_replies, usage_summary=chk_usage)
+    if not chk_rep["passed"]:
+        return False, 0, 0, None, {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}, None
+
+    prod_replies, prod_usage = load_finemath_replies_from_receipt(prod_receipts, active_params=active_params)
+    cands = [
+        FineMathCandidate(
+            doc_id=r["doc_id"],
+            host=r["host"],
+            token_count=int(r["token_count"]),
+            length_bucket=r.get("length_bucket") or length_bucket(int(r["token_count"])),
+            int_score=int(r.get("int_score", 4)),
+            windowed_excerpt=bool(r.get("char_len", 0) > 3500),
+            doc_key=r["doc_key"],
+        )
+        for r in _load_jsonl(metadata)
+    ]
+    sel = select_finemath_checked_prepack(
+        cands, prod_replies, target_tokens=target_tokens, check_report=chk_rep, seed=seed
+    )
+    passed = bool(sel["guards_passed"])
+    flops = ab_flops = 0
+    thinking_budget: int | None = None
+    allowlist_info: dict[str, Any] | None = None
+    if passed:
+        if ab_check_receipt is not None:
+            _, ab_usage = load_finemath_replies_from_receipt(ab_check_receipt, active_params=active_params)
+            ab_flops = int(ab_usage["c_data_flops"])
+        flops = int(chk_usage["c_data_flops"]) + ab_flops + int(prod_usage["c_data_flops"])
+        thinking_budget = _read_receipt_thinking_budget(prod_receipts[0]) or _read_receipt_thinking_budget(check_receipt)
+        allowlist_info = write_pt_allowlist(
+            allow_dir / "finemath_checked_allowlist.json",
+            sel["build_allowlist_doc_keys"],
+            metadata={"tier": "checked_arithmetic"},
+        )
+    status = {
+        "passed": passed,
+        "check_passed": True,
+        "guards_passed": sel["guards_passed"],
+        "guard_failures": list(sel.get("guard_failures") or []),
+        "target_tokens": target_tokens,
+        "thinking_budget": thinking_budget,
+        "ab_check_data_flops": ab_flops,
+        "data_flops": flops,
+    }
+    return passed, flops, ab_flops, thinking_budget, status, allowlist_info
+
+
+def _compile_lane4_finemath_complement(
+    *,
+    allow_dir: Path,
+    active_params: int,
+    benchmark: Path | None,
+    check_receipt: Path | None,
+    ab_check_receipt: Path | None,
+    pilot_receipt: Path | None,
+    prod_receipts: list[Path] | None,
+    metadata: Path | None,
+    target_tokens: int,
+    complement_pilot_report: Path | None,
+    seed: int,
+) -> tuple[bool, int, int, int, int | None, Path | None, dict[str, Any], dict[str, Any] | None]:
+    """Verify Lane 4 FineMath COMPLEMENT pilot/check/prod receipts and write its PT allowlist."""
+    from scripts.data_audit.qwen_finemath_check import (
+        load_finemath_replies_from_receipt,
+    )
+    from scripts.data_audit.qwen_finemath_complement_check import (
+        evaluate_finemath_complement_check,
+    )
+    from scripts.data_audit.qwen_finemath_prepack import (
+        FineMathCandidate,
+        length_bucket,
+        select_finemath_complement_prepack,
+    )
+
+    pilot_ok = True
+    pilot_reason = None
+    pilot_report_flops: int | None = None
+    if complement_pilot_report is not None:
+        p_data = json.loads(complement_pilot_report.read_text(encoding="utf-8"))
+        dec_obj = p_data.get("pilot_decision", p_data)
+        pilot_ok = bool(dec_obj.get("enable_lane4", False))
+        p_sum = dec_obj.get("pilot_receipt_summary") or p_data.get("pilot_receipt_summary")
+        if isinstance(p_sum, dict) and p_sum.get("pilot_c_data_flops") is not None:
+            raw_pf = p_sum["pilot_c_data_flops"]
+            if type(raw_pf) is not int or raw_pf < 0:
+                raise ValueError(f"pilot_receipt_summary.pilot_c_data_flops must be non-negative int (got {raw_pf!r})")
+            pilot_report_flops = raw_pf
+        if not pilot_ok:
+            pilot_reason = f"complement_pilot_disabled_lane4 ({dec_obj.get('fallback_reasons')})"
+
+    pilot_flops = 0
+    if pilot_receipt is not None:
+        p_res = pilot_receipt.resolve()
+        if check_receipt and p_res == check_receipt.resolve():
+            raise ValueError("finemath_complement_pilot_receipt must differ from finemath_complement_check_receipt")
+        if ab_check_receipt and p_res == ab_check_receipt.resolve():
+            raise ValueError("finemath_complement_pilot_receipt must differ from finemath_complement_ab_check_receipt")
+        if prod_receipts and any(p_res == r.resolve() for r in prod_receipts):
+            raise ValueError("finemath_complement_pilot_receipt must differ from finemath_complement_prod_receipts")
+        _, pilot_usage = load_finemath_replies_from_receipt(pilot_receipt, active_params=active_params)
+        pilot_flops = int(pilot_usage["c_data_flops"])
+    elif pilot_report_flops is not None:
+        pilot_flops = pilot_report_flops
+
+    if not (pilot_ok and benchmark and check_receipt and prod_receipts and metadata):
+        status = {
+            "passed": False,
+            "reason": pilot_reason or "not_run_fallback_deterministic",
+            "unapplied_pilot_data_flops": pilot_flops,
+            "data_flops": 0,
+        }
+        return False, 0, 0, pilot_flops, None, None, status, None
+
+    _assert_distinct_receipt_paths([
+        ("finemath_complement_check_receipt", check_receipt),
+        ("finemath_complement_ab_check_receipt", ab_check_receipt),
+        ("finemath_complement_pilot_receipt", pilot_receipt),
+        *((f"finemath_complement_prod_receipt[{i}]", p) for i, p in enumerate(prod_receipts)),
+    ])
+    bench = json.loads(benchmark.read_text(encoding="utf-8"))
+    chk_replies, chk_usage = load_finemath_replies_from_receipt(check_receipt, active_params=active_params)
+    chk_rep = evaluate_finemath_complement_check(bench, chk_replies, usage_summary=chk_usage)
+    if not chk_rep["passed"]:
+        status = {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}
+        return False, 0, 0, pilot_flops, None, None, status, None
+
+    prod_replies, prod_usage = load_finemath_replies_from_receipt(prod_receipts, active_params=active_params)
+    cands = [
+        FineMathCandidate(
+            doc_id=r["doc_id"],
+            host=r["host"],
+            token_count=int(r["token_count"]),
+            length_bucket=r.get("length_bucket") or length_bucket(int(r["token_count"])),
+            int_score=int(r.get("int_score", 4)),
+            windowed_excerpt=bool(r.get("char_len", 0) > 3500),
+            doc_key=r["doc_key"],
+        )
+        for r in _load_jsonl(metadata)
+    ]
+    sel = select_finemath_complement_prepack(
+        cands, prod_replies, target_tokens=target_tokens, check_report=chk_rep, seed=seed
+    )
+    passed = bool(sel["guards_passed"])
+    flops = ab_flops = 0
+    thinking_budget: int | None = None
+    allow_path: Path | None = None
+    allowlist_info: dict[str, Any] | None = None
+    if passed:
+        if ab_check_receipt is not None:
+            _, ab_usage = load_finemath_replies_from_receipt(ab_check_receipt, active_params=active_params)
+            ab_flops = int(ab_usage["c_data_flops"])
+        flops = int(chk_usage["c_data_flops"]) + ab_flops + int(prod_usage["c_data_flops"]) + pilot_flops
+        thinking_budget = _read_receipt_thinking_budget(prod_receipts[0]) or _read_receipt_thinking_budget(check_receipt)
+        allow_path = allow_dir / "finemath_complement_allowlist.json"
+        allowlist_info = write_pt_allowlist(
+            allow_path,
+            sel["build_allowlist_doc_keys"],
+            metadata={"tier": "complement"},
+        )
+    status = {
+        "passed": passed,
+        "check_passed": True,
+        "guards_passed": sel["guards_passed"],
+        "guard_failures": list(sel.get("guard_failures") or []),
+        "target_tokens": target_tokens,
+        "thinking_budget": thinking_budget,
+        "ab_check_data_flops": ab_flops,
+        "pilot_data_flops": pilot_flops if passed else 0,
+        "data_flops": flops,
+    }
+    return passed, flops, ab_flops, pilot_flops, thinking_budget, allow_path, status, allowlist_info
+
+
 def compile_prepack_artifacts(
     *,
     out_dir: Path,
     snapshot_config: Path | None = None,
     active_params_override: float | None = None,
-    # Optional per-lane check benchmark + check receipt + opposite-arm A/B receipt + prod receipt(s) + metadata JSONL
     tinygsm_check_benchmark: Path | None = None,
     tinygsm_check_receipt: Path | None = None,
     tinygsm_ab_check_receipt: Path | None = None,
@@ -2330,11 +2653,6 @@ def compile_prepack_artifacts(
     python_synth_metadata: Path | None = None,
     smoltalk_target: int = 11_850,
     magicoder_target: int = 3_650,
-    metamath_check_benchmark: Path | None = None,
-    metamath_check_receipt: Path | None = None,
-    metamath_ab_check_receipt: Path | None = None,
-    metamath_prod_receipt: Path | None = None,
-    metamath_metadata: Path | None = None,
     finemath_checked_benchmark: Path | None = None,
     finemath_checked_check_receipt: Path | None = None,
     finemath_checked_ab_check_receipt: Path | None = None,
@@ -2352,49 +2670,8 @@ def compile_prepack_artifacts(
     oversupplied_val_fraction: float = DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Verify receipts + check gates, write allowlists, emit final_pt.json + final_sft.json, verify exact C_data."""
-    from scripts.data_audit.qwen_finemath_check import (
-        evaluate_finemath_check,
-        load_finemath_replies_from_receipt,
-    )
-    from scripts.data_audit.qwen_finemath_complement_check import (
-        evaluate_finemath_complement_check,
-    )
-    from scripts.data_audit.qwen_finemath_prepack import (
-        FineMathCandidate,
-        length_bucket,
-        select_finemath_checked_prepack,
-        select_finemath_complement_prepack,
-    )
-    from scripts.data_audit.qwen_metamath_check import (
-        evaluate_metamath_check,
-        load_metamath_replies_from_receipt,
-    )
-    from scripts.data_audit.qwen_metamath_prepack import (
-        MetaMathCandidate,
-        select_metamath_prepack,
-    )
-    from scripts.data_audit.qwen_python_synth_check import (
-        evaluate_python_synth_check,
-        load_python_synth_replies_from_receipt,
-    )
-    from scripts.data_audit.qwen_python_synth_prepack import (
-        PythonSynthCandidate,
-        select_python_synth_prepack,
-    )
-    from scripts.data_audit.qwen_tinygsm_check import (
-        evaluate_tinygsm_check,
-        load_tinygsm_replies_from_receipt,
-    )
-    from scripts.data_audit.qwen_tinygsm_prepack import (
-        TinyCandidate,
-        select_tinygsm_prepack,
-    )
-    from scripts.data_audit.reviewed_sft_clean import (
-        emit_qwen_sft_data_config,
-        required_datapipe_val_buffer,
-        write_pinned_allowlist,
-    )
+    """Verify receipts + check gates, write allowlists, emit staging final_pt.json + final_sft.json, verify exact C_data."""
+    from scripts.data_audit.reviewed_sft_clean import emit_qwen_sft_data_config
 
     out_dir.mkdir(parents=True, exist_ok=True)
     allow_dir = out_dir / "allowlists"
@@ -2419,422 +2696,105 @@ def compile_prepack_artifacts(
             f"finemath_complement_target_tokens must be a positive integer (got {resolved_fm_comp_target!r})"
         )
 
+    parsed_active_params: int | None = None
     if active_params_override is not None:
+        if isinstance(active_params_override, bool):
+            raise ValueError(f"--active-params must be a finite positive number (got {active_params_override!r})")
         val = float(active_params_override)
         if not math.isfinite(val) or val <= 0:
             raise ValueError(f"--active-params must be a finite positive number (got {active_params_override!r})")
-        active_params = round(val)
-        ap_source = "explicit_cli_override"
-    elif snapshot_config is not None:
-        ap_info = load_active_params_from_snapshot_config(snapshot_config)
-        active_params = int(ap_info["active_params"])
-        ap_source = str(ap_info["source"])
-    else:
-        active_params = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B
-        ap_source = "pre_run_reference_estimate"
+        parsed_active_params = round(val)
+        if parsed_active_params <= 0:
+            raise ValueError(f"--active-params must round to >= 1 (got {active_params_override!r})")
+    active_params, ap_source, _ = resolve_active_params(
+        active_params=parsed_active_params,
+        snapshot_config_path=snapshot_config,
+        prefer_explicit=True,
+        explicit_source="explicit_cli_override",
+        default_source="pre_run_reference_estimate",
+    )
 
     lane_status: dict[str, dict[str, Any]] = {}
     allowlists: dict[str, Any] = {}
-    metered_active_flops = 0
 
-    # --- Lane 1: TinyGSM ---
-    tg_passed = False
-    tg_flops = 0
-    tg_ab_flops = 0
-    if tinygsm_check_benchmark and tinygsm_check_receipt and tinygsm_prod_receipt and tinygsm_metadata:
-        _assert_distinct_receipt_paths([
-            ("tinygsm_check_receipt", tinygsm_check_receipt),
-            ("tinygsm_ab_check_receipt", tinygsm_ab_check_receipt),
-            ("tinygsm_prod_receipt", tinygsm_prod_receipt),
-        ])
-        bench = json.loads(tinygsm_check_benchmark.read_text(encoding="utf-8"))
-        chk_replies, chk_usage = load_tinygsm_replies_from_receipt(tinygsm_check_receipt, active_params=active_params)
-        chk_rep = evaluate_tinygsm_check(bench, chk_replies)
-        if chk_rep["passed"]:
-            prod_replies, prod_usage = load_tinygsm_replies_from_receipt(tinygsm_prod_receipt, active_params=active_params)
-            from fractions import Fraction
+    tg_passed, tg_flops, tg_ab_flops, lane_status["tinygsm"], tg_allow = _compile_lane1_tinygsm(
+        allow_dir=allow_dir,
+        active_params=active_params,
+        check_benchmark=tinygsm_check_benchmark,
+        check_receipt=tinygsm_check_receipt,
+        ab_check_receipt=tinygsm_ab_check_receipt,
+        prod_receipt=tinygsm_prod_receipt,
+        metadata=tinygsm_metadata,
+        target_dose=tinygsm_target_dose,
+        oversupplied_val_fraction=oversupplied_val_fraction,
+        seed=seed,
+    )
+    if tg_allow is not None:
+        allowlists["tinygsm"] = tg_allow
 
-            cands = [
-                TinyCandidate(
-                    row_id=r["row_id"],
-                    doc_key=r["doc_key"],
-                    question=r["question"],
-                    family=r["family"],
-                    stratum=tuple(r["stratum"]),
-                    r_code=Fraction(r["r_code"]) if r.get("r_code") is not None else None,
-                    unbound_convention=bool(r.get("unbound_convention", False)),
-                    is_known_good=bool(r.get("is_known_good", False)),
-                    return_source=str(r.get("return_source", "static")),
-                    has_cryptic_single_letter_vars=bool(r.get("has_cryptic_single_letter_vars", False)),
-                )
-                for r in _load_jsonl(tinygsm_metadata)
-            ]
-            dk_by_id = {c.row_id: c.doc_key for c in cands}
-            buf_n = required_datapipe_val_buffer(tinygsm_target_dose, oversupplied_val_fraction)
-            sel = select_tinygsm_prepack(
-                cands, prod_replies, target_dose=tinygsm_target_dose, val_buffer_count=buf_n, check_report=chk_rep, seed=seed
-            )
-            if sel["guards_passed"]:
-                tg_passed = True
-                if tinygsm_ab_check_receipt is not None:
-                    _, tg_ab_usage = load_tinygsm_replies_from_receipt(
-                        tinygsm_ab_check_receipt, active_params=active_params
-                    )
-                    tg_ab_flops = int(tg_ab_usage["c_data_flops"])
-                tg_flops = int(chk_usage["c_data_flops"]) + int(prod_usage["c_data_flops"])
-                metered_active_flops += tg_flops + tg_ab_flops
-                allowlists["tinygsm"] = write_pinned_allowlist(
-                    allow_dir / "tinygsm_allowlist.json",
-                    [dk_by_id[rid] for rid in sel["selected_row_ids"]],
-                    val_buffer_keys=[dk_by_id[rid] for rid in sel["val_buffer_row_ids"]],
-                )
-            lane_status["tinygsm"] = {
-                "passed": tg_passed,
-                "check_passed": True,
-                "guards_passed": sel["guards_passed"],
-                "guard_failures": list(sel.get("guard_failures") or []),
-                "data_flops": tg_flops,
-                "ab_check_data_flops": tg_ab_flops,
-            }
-        else:
-            lane_status["tinygsm"] = {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}
-    else:
-        lane_status["tinygsm"] = {"passed": False, "reason": "not_run_fallback_deterministic", "data_flops": 0}
+    py_passed, smol_flops, mag_flops, py_ab_flops, lane_status["python_synth"], py_allows = _compile_lane2_python_synth(
+        allow_dir=allow_dir,
+        active_params=active_params,
+        check_benchmark=python_synth_check_benchmark,
+        check_receipt=python_synth_check_receipt,
+        ab_check_receipt=python_synth_ab_check_receipt,
+        prod_receipt=python_synth_prod_receipt,
+        metadata=python_synth_metadata,
+        smoltalk_target=smoltalk_target,
+        magicoder_target=magicoder_target,
+        oversupplied_val_fraction=oversupplied_val_fraction,
+        seed=seed,
+    )
+    allowlists.update(py_allows)
 
-    # --- Lane 2: Python-Synth ---
-    py_passed = False
-    smol_flops = 0
-    mag_flops = 0
-    py_ab_flops = 0
-    if python_synth_check_benchmark and python_synth_check_receipt and python_synth_prod_receipt and python_synth_metadata:
-        _assert_distinct_receipt_paths([
-            ("python_synth_check_receipt", python_synth_check_receipt),
-            ("python_synth_ab_check_receipt", python_synth_ab_check_receipt),
-            ("python_synth_prod_receipt", python_synth_prod_receipt),
-        ])
-        bench = json.loads(python_synth_check_benchmark.read_text(encoding="utf-8"))
-        chk_replies, chk_usage = load_python_synth_replies_from_receipt(python_synth_check_receipt, active_params=active_params)
-        chk_rep = evaluate_python_synth_check(bench, chk_replies)
-        if chk_rep["passed"]:
-            prod_replies, prod_usage = load_python_synth_replies_from_receipt(python_synth_prod_receipt, active_params=active_params)
-            cands = [
-                PythonSynthCandidate(
-                    row_id=r["row_id"],
-                    doc_key=r["doc_key"],
-                    source=r["source"],
-                    problem=r["problem"],
-                    code=r["code"],
-                    family=r["family"],
-                    stratum=tuple(r["stratum"]),
-                    is_assert_verified=bool(r.get("is_assert_verified", False)),
-                    has_top_level_trailing_print=bool(r.get("has_top_level_trailing_print", False)),
-                    is_multi_block=bool(r.get("is_multi_block", False)),
-                )
-                for r in _load_jsonl(python_synth_metadata)
-            ]
-            dk_by_id = {c.row_id: c.doc_key for c in cands}
-            src_by_id = {c.row_id: c.source for c in cands}
-            s_buf = required_datapipe_val_buffer(smoltalk_target, oversupplied_val_fraction)
-            m_buf = required_datapipe_val_buffer(magicoder_target, oversupplied_val_fraction)
-            sel = select_python_synth_prepack(
-                cands,
-                prod_replies,
-                source_targets={"smoltalk": smoltalk_target, "magicoder": magicoder_target},
-                source_val_buffer_counts={"smoltalk": s_buf, "magicoder": m_buf},
-                check_report=chk_rep,
-                seed=seed,
-            )
-            if sel["guards_passed"]:
-                py_passed = True
-                if python_synth_ab_check_receipt is not None:
-                    _, py_ab_usage = load_python_synth_replies_from_receipt(
-                        python_synth_ab_check_receipt, active_params=active_params
-                    )
-                    py_ab_flops = int(py_ab_usage["c_data_flops"])
-                py_total = int(chk_usage["c_data_flops"]) + int(prod_usage["c_data_flops"])
-                n_smol = sum(1 for c in cands if c.source == "smoltalk")
-                smol_flops = (py_total * n_smol) // max(1, len(cands))
-                mag_flops = py_total - smol_flops
-                metered_active_flops += py_total + py_ab_flops
-                allowlists["smoltalk_py"] = write_pinned_allowlist(
-                    allow_dir / "smoltalk_py_allowlist.json",
-                    [dk_by_id[rid] for rid in sel["selected_row_ids"] if src_by_id[rid] == "smoltalk"],
-                    val_buffer_keys=[dk_by_id[rid] for rid in sel["val_buffer_row_ids_by_source"]["smoltalk"]],
-                )
-                allowlists["magicoder_py"] = write_pinned_allowlist(
-                    allow_dir / "magicoder_py_allowlist.json",
-                    [dk_by_id[rid] for rid in sel["selected_row_ids"] if src_by_id[rid] == "magicoder"],
-                    val_buffer_keys=[dk_by_id[rid] for rid in sel["val_buffer_row_ids_by_source"]["magicoder"]],
-                )
-            lane_status["python_synth"] = {
-                "passed": py_passed,
-                "check_passed": True,
-                "guards_passed": sel["guards_passed"],
-                "guard_failures": list(sel.get("guard_failures") or []),
-                "data_flops": smol_flops + mag_flops,
-                "ab_check_data_flops": py_ab_flops,
-            }
-        else:
-            lane_status["python_synth"] = {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}
-    else:
-        lane_status["python_synth"] = {"passed": False, "reason": "not_run_fallback_deterministic", "data_flops": 0}
-
-    # --- Lane 5: MetaMathQA ---
-    mm_passed = False
-    mm_flops = 0
-    mm_ab_flops = 0
-    mm_allow_path: Path | None = None
-    if metamath_check_benchmark and metamath_check_receipt and metamath_prod_receipt and metamath_metadata:
-        _assert_distinct_receipt_paths([
-            ("metamath_check_receipt", metamath_check_receipt),
-            ("metamath_ab_check_receipt", metamath_ab_check_receipt),
-            ("metamath_prod_receipt", metamath_prod_receipt),
-        ])
-        bench = json.loads(metamath_check_benchmark.read_text(encoding="utf-8"))
-        chk_replies, chk_usage = load_metamath_replies_from_receipt(metamath_check_receipt, active_params=active_params)
-        chk_rep = evaluate_metamath_check(bench, chk_replies)
-        if chk_rep["passed"]:
-            prod_replies, prod_usage = load_metamath_replies_from_receipt(metamath_prod_receipt, active_params=active_params)
-            cands = [
-                MetaMathCandidate(
-                    row_id=r["row_id"],
-                    doc_key=r["doc_key"],
-                    rtype=r["rtype"],
-                    parent_question=r["parent_question"],
-                    query=r.get("query", ""),
-                    response=r.get("response", ""),
-                    is_gpt3_arith=bool(r.get("is_gpt3_arith", True)),
-                    is_known_good=bool(r.get("is_known_good", False)),
-                )
-                for r in _load_jsonl(metamath_metadata)
-            ]
-            dk_by_id = {c.row_id: c.doc_key for c in cands}
-            from collections import Counter as _Counter
-
-            from scripts.data_audit.qwen_metamath_check import parse_metamath_verdict
-
-            admitted_by_parent: _Counter[str] = _Counter()
-            for c in cands:
-                dec, _ = parse_metamath_verdict(prod_replies.get(c.row_id))
-                if dec == "admit":
-                    admitted_by_parent[c.parent_question] += 1
-            est_sel = sum(min(2, cnt) for cnt in admitted_by_parent.values())
-            avail_runner_ups = sum(max(0, cnt - 2) for cnt in admitted_by_parent.values())
-            buf_n = required_datapipe_val_buffer(est_sel, oversupplied_val_fraction) if est_sel > 20 else 0
-            if len(cands) < 500:
-                buf_n = min(buf_n, avail_runner_ups)
-            sel = select_metamath_prepack(
-                cands, prod_replies, check_report=chk_rep, val_buffer_count=buf_n, seed=seed
-            )
-            if sel["guards_passed"]:
-                mm_passed = True
-                if metamath_ab_check_receipt is not None:
-                    _, mm_ab_usage = load_metamath_replies_from_receipt(
-                        metamath_ab_check_receipt, active_params=active_params
-                    )
-                    mm_ab_flops = int(mm_ab_usage["c_data_flops"])
-                mm_flops = int(chk_usage["c_data_flops"]) + int(prod_usage["c_data_flops"])
-                metered_active_flops += mm_flops + mm_ab_flops
-                mm_allow_path = allow_dir / "metamath_allowlist.json"
-                allowlists["metamath"] = write_pinned_allowlist(
-                    mm_allow_path,
-                    [dk_by_id[rid] for rid in sel["selected_row_ids"]],
-                    val_buffer_keys=[dk_by_id[rid] for rid in sel["val_buffer_row_ids"]],
-                )
-            lane_status["metamath"] = {
-                "passed": mm_passed,
-                "check_passed": True,
-                "guards_passed": sel["guards_passed"],
-                "guard_failures": list(sel.get("guard_failures") or []),
-                "parent_coverage": sel["parent_coverage"],
-                "selected_count": sel["selected_count"],
-                "data_flops": mm_flops,
-                "ab_check_data_flops": mm_ab_flops,
-            }
-        else:
-            lane_status["metamath"] = {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}
-    else:
-        lane_status["metamath"] = {"passed": False, "reason": "not_run_fallback_deterministic", "data_flops": 0}
-
-    # --- Lane 3: FineMath CHECKED_ARITHMETIC ---
-    fm_chk_passed = False
-    fm_chk_flops = 0
-    fm_chk_ab_flops = 0
-    fm_chk_thinking_budget: int | None = None
-    if finemath_checked_benchmark and finemath_checked_check_receipt and finemath_checked_prod_receipts and finemath_checked_metadata:
-        _assert_distinct_receipt_paths([
-            ("finemath_checked_check_receipt", finemath_checked_check_receipt),
-            ("finemath_checked_ab_check_receipt", finemath_checked_ab_check_receipt),
-            *((f"finemath_checked_prod_receipt[{i}]", p) for i, p in enumerate(finemath_checked_prod_receipts)),
-        ])
-        bench = json.loads(finemath_checked_benchmark.read_text(encoding="utf-8"))
-        chk_replies, chk_usage = load_finemath_replies_from_receipt(finemath_checked_check_receipt, active_params=active_params)
-        chk_rep = evaluate_finemath_check(bench, chk_replies, usage_summary=chk_usage)
-        if chk_rep["passed"]:
-            prod_replies, prod_usage = load_finemath_replies_from_receipt(finemath_checked_prod_receipts, active_params=active_params)
-            cands = [
-                FineMathCandidate(
-                    doc_id=r["doc_id"],
-                    host=r["host"],
-                    token_count=int(r["token_count"]),
-                    length_bucket=r.get("length_bucket") or length_bucket(int(r["token_count"])),
-                    int_score=int(r.get("int_score", 4)),
-                    windowed_excerpt=bool(r.get("char_len", 0) > 3500),
-                    doc_key=r["doc_key"],
-                )
-                for r in _load_jsonl(finemath_checked_metadata)
-            ]
-            sel = select_finemath_checked_prepack(
-                cands, prod_replies, target_tokens=resolved_fm_checked_target, check_report=chk_rep, seed=seed
-            )
-            if sel["guards_passed"]:
-                fm_chk_passed = True
-                if finemath_checked_ab_check_receipt is not None:
-                    _, chk_ab_usage = load_finemath_replies_from_receipt(
-                        finemath_checked_ab_check_receipt, active_params=active_params
-                    )
-                    fm_chk_ab_flops = int(chk_ab_usage["c_data_flops"])
-                fm_chk_flops = int(chk_usage["c_data_flops"]) + fm_chk_ab_flops + int(prod_usage["c_data_flops"])
-                metered_active_flops += fm_chk_flops
-                fm_chk_thinking_budget = _read_receipt_thinking_budget(
-                    finemath_checked_prod_receipts[0]
-                ) or _read_receipt_thinking_budget(finemath_checked_check_receipt)
-                allowlists["finemath_checked"] = write_pt_allowlist(
-                    allow_dir / "finemath_checked_allowlist.json",
-                    sel["build_allowlist_doc_keys"],
-                    metadata={"tier": "checked_arithmetic"},
-                )
-            lane_status["finemath_checked"] = {
-                "passed": fm_chk_passed,
-                "check_passed": True,
-                "guards_passed": sel["guards_passed"],
-                "guard_failures": list(sel.get("guard_failures") or []),
-                "target_tokens": resolved_fm_checked_target,
-                "thinking_budget": fm_chk_thinking_budget,
-                "ab_check_data_flops": fm_chk_ab_flops,
-                "data_flops": fm_chk_flops,
-            }
-        else:
-            lane_status["finemath_checked"] = {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}
-    else:
-        lane_status["finemath_checked"] = {"passed": False, "reason": "not_run_fallback_deterministic", "data_flops": 0}
-
-    # --- Lane 4: FineMath COMPLEMENT ---
-    fm_comp_passed = False
-    fm_comp_flops = 0
-    fm_comp_ab_flops = 0
-    fm_comp_pilot_flops = 0
-    fm_comp_thinking_budget: int | None = None
-    fm_comp_allow_path: Path | None = None
-    pilot_ok = True
-    pilot_reason = None
-    pilot_report_flops: int | None = None
-    if complement_pilot_report is not None:
-        p_data = json.loads(complement_pilot_report.read_text(encoding="utf-8"))
-        dec_obj = p_data.get("pilot_decision", p_data)
-        pilot_ok = bool(dec_obj.get("enable_lane4", False))
-        p_sum = dec_obj.get("pilot_receipt_summary") or p_data.get("pilot_receipt_summary")
-        if isinstance(p_sum, dict) and p_sum.get("pilot_c_data_flops") is not None:
-            raw_pf = p_sum["pilot_c_data_flops"]
-            if type(raw_pf) is not int or raw_pf < 0:
-                raise ValueError(f"pilot_receipt_summary.pilot_c_data_flops must be non-negative int (got {raw_pf!r})")
-            pilot_report_flops = raw_pf
-        if not pilot_ok:
-            pilot_reason = f"complement_pilot_disabled_lane4 ({dec_obj.get('fallback_reasons')})"
-
-    if finemath_complement_pilot_receipt is not None:
-        p_res = finemath_complement_pilot_receipt.resolve()
-        if finemath_complement_check_receipt and p_res == finemath_complement_check_receipt.resolve():
-            raise ValueError("finemath_complement_pilot_receipt must differ from finemath_complement_check_receipt")
-        if finemath_complement_ab_check_receipt and p_res == finemath_complement_ab_check_receipt.resolve():
-            raise ValueError("finemath_complement_pilot_receipt must differ from finemath_complement_ab_check_receipt")
-        if finemath_complement_prod_receipts and any(p_res == r.resolve() for r in finemath_complement_prod_receipts):
-            raise ValueError("finemath_complement_pilot_receipt must differ from finemath_complement_prod_receipts")
-        _, pilot_usage = load_finemath_replies_from_receipt(
-            finemath_complement_pilot_receipt, active_params=active_params
+    fm_chk_passed, fm_chk_flops, fm_chk_ab_flops, fm_chk_thinking_budget, lane_status["finemath_checked"], fm_chk_allow = (
+        _compile_lane3_finemath_checked(
+            allow_dir=allow_dir,
+            active_params=active_params,
+            benchmark=finemath_checked_benchmark,
+            check_receipt=finemath_checked_check_receipt,
+            ab_check_receipt=finemath_checked_ab_check_receipt,
+            prod_receipts=finemath_checked_prod_receipts,
+            metadata=finemath_checked_metadata,
+            target_tokens=resolved_fm_checked_target,
+            seed=seed,
         )
-        fm_comp_pilot_flops = int(pilot_usage["c_data_flops"])
-    elif pilot_report_flops is not None:
-        fm_comp_pilot_flops = pilot_report_flops
+    )
+    if fm_chk_allow is not None:
+        allowlists["finemath_checked"] = fm_chk_allow
 
-    if (
-        pilot_ok
-        and finemath_complement_benchmark
-        and finemath_complement_check_receipt
-        and finemath_complement_prod_receipts
-        and finemath_complement_metadata
-    ):
-        _assert_distinct_receipt_paths([
-            ("finemath_complement_check_receipt", finemath_complement_check_receipt),
-            ("finemath_complement_ab_check_receipt", finemath_complement_ab_check_receipt),
-            ("finemath_complement_pilot_receipt", finemath_complement_pilot_receipt),
-            *((f"finemath_complement_prod_receipt[{i}]", p) for i, p in enumerate(finemath_complement_prod_receipts)),
-        ])
-        bench = json.loads(finemath_complement_benchmark.read_text(encoding="utf-8"))
-        chk_replies, chk_usage = load_finemath_replies_from_receipt(finemath_complement_check_receipt, active_params=active_params)
-        chk_rep = evaluate_finemath_complement_check(bench, chk_replies, usage_summary=chk_usage)
-        if chk_rep["passed"]:
-            prod_replies, prod_usage = load_finemath_replies_from_receipt(finemath_complement_prod_receipts, active_params=active_params)
-            cands = [
-                FineMathCandidate(
-                    doc_id=r["doc_id"],
-                    host=r["host"],
-                    token_count=int(r["token_count"]),
-                    length_bucket=r.get("length_bucket") or length_bucket(int(r["token_count"])),
-                    int_score=int(r.get("int_score", 4)),
-                    windowed_excerpt=bool(r.get("char_len", 0) > 3500),
-                    doc_key=r["doc_key"],
-                )
-                for r in _load_jsonl(finemath_complement_metadata)
-            ]
-            sel = select_finemath_complement_prepack(
-                cands, prod_replies, target_tokens=resolved_fm_comp_target, check_report=chk_rep, seed=seed
-            )
-            if sel["guards_passed"]:
-                fm_comp_passed = True
-                if finemath_complement_ab_check_receipt is not None:
-                    _, comp_ab_usage = load_finemath_replies_from_receipt(
-                        finemath_complement_ab_check_receipt, active_params=active_params
-                    )
-                    fm_comp_ab_flops = int(comp_ab_usage["c_data_flops"])
-                fm_comp_flops = (
-                    int(chk_usage["c_data_flops"])
-                    + fm_comp_ab_flops
-                    + int(prod_usage["c_data_flops"])
-                    + fm_comp_pilot_flops
-                )
-                metered_active_flops += fm_comp_flops
-                fm_comp_thinking_budget = _read_receipt_thinking_budget(
-                    finemath_complement_prod_receipts[0]
-                ) or _read_receipt_thinking_budget(finemath_complement_check_receipt)
-                fm_comp_allow_path = allow_dir / "finemath_complement_allowlist.json"
-                allowlists["finemath_complement"] = write_pt_allowlist(
-                    fm_comp_allow_path,
-                    sel["build_allowlist_doc_keys"],
-                    metadata={"tier": "complement"},
-                )
-            lane_status["finemath_complement"] = {
-                "passed": fm_comp_passed,
-                "check_passed": True,
-                "guards_passed": sel["guards_passed"],
-                "guard_failures": list(sel.get("guard_failures") or []),
-                "target_tokens": resolved_fm_comp_target,
-                "thinking_budget": fm_comp_thinking_budget,
-                "ab_check_data_flops": fm_comp_ab_flops,
-                "pilot_data_flops": fm_comp_pilot_flops if fm_comp_passed else 0,
-                "data_flops": fm_comp_flops,
-            }
-        else:
-            lane_status["finemath_complement"] = {"passed": False, "check_passed": False, "failures": chk_rep["failures"], "data_flops": 0}
-    else:
-        lane_status["finemath_complement"] = {
-            "passed": False,
-            "reason": pilot_reason or "not_run_fallback_deterministic",
-            "unapplied_pilot_data_flops": fm_comp_pilot_flops,
-            "data_flops": 0,
-        }
+    (
+        fm_comp_passed,
+        fm_comp_flops,
+        fm_comp_ab_flops,
+        fm_comp_pilot_flops,
+        fm_comp_thinking_budget,
+        fm_comp_allow_path,
+        lane_status["finemath_complement"],
+        fm_comp_allow,
+    ) = _compile_lane4_finemath_complement(
+        allow_dir=allow_dir,
+        active_params=active_params,
+        benchmark=finemath_complement_benchmark,
+        check_receipt=finemath_complement_check_receipt,
+        ab_check_receipt=finemath_complement_ab_check_receipt,
+        pilot_receipt=finemath_complement_pilot_receipt,
+        prod_receipts=finemath_complement_prod_receipts,
+        metadata=finemath_complement_metadata,
+        target_tokens=resolved_fm_comp_target,
+        complement_pilot_report=complement_pilot_report,
+        seed=seed,
+    )
+    if fm_comp_allow is not None:
+        allowlists["finemath_complement"] = fm_comp_allow
 
-    # Emit final_pt.json and final_sft.json with automatic per-lane deterministic fallback.
+    metered_active_flops = (
+        (tg_flops + tg_ab_flops)
+        + (smol_flops + mag_flops + py_ab_flops)
+        + fm_chk_flops
+        + fm_comp_flops
+    )
+
     pt_cfg_path = out_dir / "final_pt.json"
     sft_cfg_path = out_dir / "final_sft.json"
     l3_notes = ""
@@ -2871,7 +2831,7 @@ def compile_prepack_artifacts(
         notes=l3_notes,
         complement_notes=l4_notes,
     )
-    total_sft_ab_flops = tg_ab_flops + py_ab_flops + mm_ab_flops
+    total_sft_ab_flops = tg_ab_flops + py_ab_flops
     total_pt_ab_flops = fm_chk_ab_flops + fm_comp_ab_flops
     sft_cfg = emit_qwen_sft_data_config(
         sft_cfg_path,
@@ -2880,13 +2840,9 @@ def compile_prepack_artifacts(
         magicoder_py_data_flops=mag_flops if py_passed else 0,
         tinygsm_qwen_passed=tg_passed,
         python_synth_qwen_passed=py_passed,
-        metamath_qwen_passed=mm_passed,
-        metamath_allowlist_path=mm_allow_path,
-        metamath_data_flops=mm_flops if mm_passed else 0,
         ab_preflight_data_flops=total_sft_ab_flops,
         tinygsm_ab_data_flops=tg_ab_flops if tg_passed else 0,
         python_synth_ab_data_flops=py_ab_flops if py_passed else 0,
-        metamath_ab_data_flops=mm_ab_flops if mm_passed else 0,
         oversupplied_val_fraction=oversupplied_val_fraction,
     )
 
@@ -2899,11 +2855,10 @@ def compile_prepack_artifacts(
             f"C_data parity mismatch: declared ({declared_total}) != metered ({metered_active_flops})"
         )
 
-    # Emit shell-sourceable allowlists.env exporting exact CS433_*_ALLOWLIST[_PATH] + *_SHA256 vars.
     allowlists_env_path = out_dir / "allowlists.env"
     env_lines = [
         "# Generated by scripts/data_audit/qwen_prepack_cli.py compile",
-        "# Source before running scripts.prepare_data with compiled final_pt.json / final_sft.json.",
+        "# Source before running scripts.prepare_data with compiled staging final_pt.json / final_sft.json (or Stage C configs).",
     ]
     env_specs: list[tuple[str, tuple[str, ...], str]] = [
         ("finemath_checked", ("CS433_FINEMATH_CHECKED_ALLOWLIST",), "CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256"),
@@ -2915,7 +2870,6 @@ def compile_prepack_artifacts(
         ("tinygsm", ("CS433_TINYGSM_ALLOWLIST",), "CS433_TINYGSM_ALLOWLIST_SHA256"),
         ("smoltalk_py", ("CS433_SMOLTALK_PY_ALLOWLIST",), "CS433_SMOLTALK_PY_ALLOWLIST_SHA256"),
         ("magicoder_py", ("CS433_MAGICODER_PY_ALLOWLIST",), "CS433_MAGICODER_PY_ALLOWLIST_SHA256"),
-        ("metamath", ("CS433_METAMATH_ALLOWLIST",), "CS433_METAMATH_ALLOWLIST_SHA256"),
     ]
     for lane_key, path_vars, sha_var in env_specs:
         entry = allowlists.get(lane_key)
@@ -2954,6 +2908,7 @@ def compile_prepack_artifacts(
 
 
 def cmd_compile(args: argparse.Namespace) -> dict[str, Any]:
+    """Handle the `compile` subcommand by verifying receipts and emitting allowlists and configs."""
     return compile_prepack_artifacts(
         out_dir=Path(args.out_dir),
         snapshot_config=args.snapshot_config,
@@ -2971,11 +2926,6 @@ def cmd_compile(args: argparse.Namespace) -> dict[str, Any]:
         python_synth_metadata=args.python_synth_metadata,
         smoltalk_target=args.smoltalk_target,
         magicoder_target=args.magicoder_target,
-        metamath_check_benchmark=args.metamath_check_benchmark,
-        metamath_check_receipt=args.metamath_check_receipt,
-        metamath_ab_check_receipt=args.metamath_ab_check_receipt,
-        metamath_prod_receipt=args.metamath_prod_receipt,
-        metamath_metadata=args.metamath_metadata,
         finemath_checked_benchmark=args.finemath_checked_benchmark,
         finemath_checked_check_receipt=args.finemath_checked_check_receipt,
         finemath_checked_ab_check_receipt=args.finemath_checked_ab_check_receipt,
@@ -2996,8 +2946,9 @@ def cmd_compile(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for the 4-lane Qwen pre-packing workflow."""
     parser = argparse.ArgumentParser(
-        description="Unified CLI for 5-lane Qwen4-35B-A3B check emission, streaming queue generation, and manifest compilation."
+        description="Unified CLI for 4-lane Qwen4-35B-A3B check emission, streaming queue generation, and manifest compilation."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -3022,7 +2973,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--n-draw", type=int, default=DEFAULT_LANE4_UNIFORM_DRAW_DOCS, help="Lane 4 COMPLEMENT draw size")
     p_q.add_argument("--num-shards", type=int, help="Lane 4 output shard count (auto <=250K docs/shard)")
     p_q.add_argument("--pilot-n", type=int, default=DEFAULT_LANE4_PILOT_DOCS, help="Lane 4 pilot queue size")
-    p_q.add_argument("--max-candidates", type=int, default=DEFAULT_METAMATH_CANDIDATES_NOTHINK, help="Lane 5 MetaMathQA cap (40000 or 20000)")
     p_q.add_argument("--max-finemath-checked-docs", type=int, help="Optional cap on Lane 3 CHECKED docs")
     p_q.add_argument("--enable-thinking", type=_parse_bool, default=False)
     p_q.add_argument("--max-completion-tokens", type=_positive_int_arg, default=None, help="Optional per-row max_completion_tokens override (tinygsm think_true default: 1024, python_synth think_true default: 1536)")
@@ -3070,7 +3020,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # 3. compile
-    p_c = sub.add_parser("compile", help="Verify receipts & check gates, write allowlists, emit final_pt.json & final_sft.json")
+    p_c = sub.add_parser("compile", help="Verify receipts & check gates, write allowlists, emit staging final_pt.json & final_sft.json")
     p_c.add_argument("--out-dir", type=Path, required=True)
     p_c.add_argument("--snapshot-config", type=Path)
     p_c.add_argument(
@@ -3092,11 +3042,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_c.add_argument("--python-synth-metadata", type=Path)
     p_c.add_argument("--smoltalk-target", type=int, default=11_850)
     p_c.add_argument("--magicoder-target", type=int, default=3_650)
-    p_c.add_argument("--metamath-check-benchmark", type=Path)
-    p_c.add_argument("--metamath-check-receipt", type=Path)
-    p_c.add_argument("--metamath-ab-check-receipt", type=Path)
-    p_c.add_argument("--metamath-prod-receipt", type=Path)
-    p_c.add_argument("--metamath-metadata", type=Path)
     p_c.add_argument("--finemath-checked-benchmark", type=Path)
     p_c.add_argument("--finemath-checked-check-receipt", type=Path)
     p_c.add_argument("--finemath-checked-ab-check-receipt", type=Path)
@@ -3118,6 +3063,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Parse CLI arguments, dispatch the selected pre-packing subcommand, and print JSON output."""
     parser = build_parser()
     args = parser.parse_args(argv)
     try:

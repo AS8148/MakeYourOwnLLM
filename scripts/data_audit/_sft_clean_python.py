@@ -79,7 +79,6 @@ _CODE_FENCE_BLOCK_RE = re.compile(r"```[^\n]*\n[\s\S]*?```")
 
 MAX_SMOLTALK_1DEF_MBPP_USER_CHARS = 600
 MAX_SMOLTALK_1DEF_MBPP_ASST_CHARS = 500
-MAX_MAGICODER_1DEF_MBPP_ASST_CHARS = 750
 
 _UNITTEST_RUNNER_SNIPPET = (
     "\nimport unittest as _cs433_ut\n"
@@ -875,24 +874,6 @@ def keep_smoltalk_py_qwen_selected(document: dict[str, Any], record: dict[str, A
     return _check_env_allowlist(document, "CS433_SMOLTALK_PY_ALLOWLIST", "CS433_SMOLTALK_PY_ALLOWLIST_SHA256") and keep_smoltalk_python_synth(document, record)
 
 
-def keep_smoltalk_py_qwen_bare(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
-    """prepare_data filter for bare-fence (`pre_prose == 0`) Qwen-selected SmolTalk Python rows."""
-    return (
-        _check_env_allowlist(document, "CS433_SMOLTALK_PY_ALLOWLIST", "CS433_SMOLTALK_PY_ALLOWLIST_SHA256")
-        and _assistant_starts_with_python_fence(document)
-        and keep_smoltalk_python_synth(document, record)
-    )
-
-
-def keep_smoltalk_py_qwen_1def(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
-    """prepare_data filter for single-top-def (`num_top_defs == 1`) concise Qwen-selected SmolTalk Python rows."""
-    return (
-        _check_env_allowlist(document, "CS433_SMOLTALK_PY_ALLOWLIST", "CS433_SMOLTALK_PY_ALLOWLIST_SHA256")
-        and _has_single_top_def(document)
-        and keep_smoltalk_python_synth(document, record)
-    )
-
-
 def keep_smoltalk_py_qwen_1def_mbpp(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
     """prepare_data filter for concise MBPP-shaped single-top-def Qwen-selected SmolTalk Python rows."""
     return (
@@ -915,17 +896,3 @@ def keep_magicoder_py_qwen_purebare(document: dict[str, Any], record: dict[str, 
         and _assistant_starts_with_python_fence(document)
         and keep_magicoder_python_synth(document, record)
     )
-
-
-def keep_magicoder_py_qwen_1def_mbpp(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
-    """Concise MBPP-shaped single-top-def subset of `keep_magicoder_py_qwen_purebare`."""
-    if not keep_magicoder_py_qwen_purebare(document, record):
-        return False
-    asst_text = document["messages"][1]["content"]
-    if not isinstance(asst_text, str) or len(asst_text) > MAX_MAGICODER_1DEF_MBPP_ASST_CHARS:
-        return False
-    if is_multi_block_python_response(asst_text):
-        return False
-    if _code_blocks_have_classdef(asst_text):
-        return False
-    return _has_single_top_def(document)

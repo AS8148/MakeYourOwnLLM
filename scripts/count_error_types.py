@@ -243,6 +243,7 @@ def calculator_use(
 
 
 def read_json_lines(path: str) -> list[dict]:
+    """Read non-blank lines from a UTF-8 JSONL file into a list of parsed dicts."""
     with open(path, "r", encoding="utf-8") as f:
         return [json.loads(line) for line in f if line.strip()]
 
@@ -293,6 +294,7 @@ def load_run(path: str, items_by_id: dict[str, dict]) -> dict:
 
 
 def subset_shares(runs: list[dict], subset: str) -> list[tuple[str, float, float | None, float]]:
+    """Aggregate per-category percentage mean, std, and mean count across `runs` for `subset`."""
     held = [run["counts"][subset] for run in runs if subset in run["counts"]]
     rows = []
     for category in held[0]:
@@ -304,6 +306,7 @@ def subset_shares(runs: list[dict], subset: str) -> list[tuple[str, float, float
 
 
 def calculator_line(runs: list[dict], subset: str) -> str:
+    """Format the summary line of calculator-call rates across `runs` for a math `subset`."""
     use = [run["calls"][subset] for run in runs if subset in run["calls"]]
     with_call = [100.0 * u["answers_with_call"] / u["answers"] for u in use]
     per_answer = statistics.mean(u["calculator_calls"] / u["answers"] for u in use)
@@ -315,6 +318,7 @@ def calculator_line(runs: list[dict], subset: str) -> str:
 
 
 def format_recipe(runs: list[dict]) -> list[str]:
+    """Format human-readable error-type and calculator summary lines for one recipe's runs."""
     lines = []
     if runs[0]["calls"] is None:
         lines.append(f"  math without texts (no *{TEXTS_SUFFIX}): no_number and wrong_number only")
@@ -330,6 +334,7 @@ def format_recipe(runs: list[dict]) -> list[str]:
 
 
 def format_table(groups: dict[str, list[dict]]) -> str:
+    """Render the full multi-recipe error-type summary table as a single string."""
     lines = []
     for recipe, runs in groups.items():
         labels = ", ".join(sorted({run["run"] for run in runs}))
@@ -339,6 +344,7 @@ def format_table(groups: dict[str, list[dict]]) -> str:
 
 
 def table_row(run: dict, kind: str, subset: str, category: str, count: int, size: int) -> dict:
+    """Build one flat export row dict for CSV/JSON error-type or calculator-use tables."""
     return {
         "kind": kind,
         "recipe": run["recipe"],
@@ -353,6 +359,7 @@ def table_row(run: dict, kind: str, subset: str, category: str, count: int, size
 
 
 def run_rows(run: dict) -> list[dict]:
+    """Flatten one run's error-type counts and optional calculator usage into table rows."""
     rows = []
     for subset, counts in run["counts"].items():
         size = sum(counts.values())
@@ -365,6 +372,7 @@ def run_rows(run: dict) -> list[dict]:
 
 
 def table_rows(groups: dict[str, list[dict]]) -> list[dict]:
+    """Flatten all grouped recipe runs into a list of exportable table rows."""
     rows = []
     for runs in groups.values():
         for run in runs:
@@ -373,6 +381,7 @@ def table_rows(groups: dict[str, list[dict]]) -> list[dict]:
 
 
 def main(argv: list[str] | None = None) -> None:
+    """Parse CLI arguments, summarize evaluation error types by recipe, and optionally export rows."""
     parser = argparse.ArgumentParser(description="Count error types of evaluated answers per subset")
     parser.add_argument(
         "paths", nargs="+", help=f"outputs files, or directories to search for *{OUTPUTS_SUFFIX}"
