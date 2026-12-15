@@ -436,9 +436,7 @@ fi
 
 # Auto-detect existing Python interpreter (NEVER recreate venvs per run).
 if [[ -z "${PYTHON_BIN:-}" ]]; then
-    if [[ -n "${DATA_V1_PYTHON:-}" ]]; then
-        PYTHON_BIN="$DATA_V1_PYTHON"
-    elif [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
+    if [[ -n "${VIRTUAL_ENV:-}" && -x "${VIRTUAL_ENV}/bin/python" ]]; then
         PYTHON_BIN="${VIRTUAL_ENV}/bin/python"
     elif [[ -x ".venv/bin/python" ]]; then
         PYTHON_BIN=".venv/bin/python"
@@ -447,71 +445,17 @@ if [[ -z "${PYTHON_BIN:-}" ]]; then
     fi
 fi
 if [[ -n "$FINAL_MIXTURE_START" ]]; then
-    "$PYTHON_BIN" - "$FINAL_MIXTURE_START" <<'PY' || exit 2
-import math, sys
-try:
-    v = float(sys.argv[1])
-except ValueError:
-    raise SystemExit(f"ERROR: FINAL_MIXTURE_START must be a float in (0, 1) (got {sys.argv[1]!r})")
-if not math.isfinite(v) or not (0.0 < v < 1.0):
-    raise SystemExit(f"ERROR: FINAL_MIXTURE_START must be a float in (0, 1) (got {sys.argv[1]!r})")
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils validate-final-mixture-start -- "$FINAL_MIXTURE_START" || exit 2
 fi
 
-"$PYTHON_BIN" - \
+"$PYTHON_BIN" -m scripts.runner_utils validate-floats -- \
     "$WEIGHT_DECAY" "$WARMDOWN_RATIO" "$FINAL_LR_FRAC" "$ANNEAL_FINAL_LR_FRAC" \
     "$SFT_INIT_LR_FRAC" "$SFT_WARMUP_RATIO" "$SFT_WARMDOWN_RATIO" "$SFT_FINAL_LR_FRAC" \
     "$SFT_EMBEDDING_LR" "$SFT_UNEMBEDDING_LR" "$SFT_MATRIX_LR" \
     "$SFT2_INIT_LR_FRAC" "$SFT2_WARMUP_RATIO" "$SFT2_WARMDOWN_RATIO" "$SFT2_FINAL_LR_FRAC" \
     "$SFT2_EMBEDDING_LR" "$SFT2_UNEMBEDDING_LR" "$SFT2_MATRIX_LR" \
     "$SFT_WEIGHT_DECAY" "$SFT_SWA_START_FRAC" "$SFT2_WEIGHT_DECAY" "$SFT2_SWA_START_FRAC" \
-    "$PT_MATRIX_LR" "$PT_EMBEDDING_LR" "$PT_UNEMBEDDING_LR" "$PT_SCALAR_LR" <<'PY' || exit 2
-import math, sys
-
-checks = [
-    ("WEIGHT_DECAY", sys.argv[1], 0.0, None, False, True),
-    ("WARMDOWN_RATIO", sys.argv[2], 0.0, 1.0, False, True),
-    ("FINAL_LR_FRAC", sys.argv[3], 0.0, 1.0, False, True),
-    ("ANNEAL_FINAL_LR_FRAC", sys.argv[4], 0.0, 1.0, False, True),
-    ("SFT_INIT_LR_FRAC", sys.argv[5], 0.0, None, True, False),
-    ("SFT_WARMUP_RATIO", sys.argv[6], 0.0, 1.0, False, False),
-    ("SFT_WARMDOWN_RATIO", sys.argv[7], 0.0, 1.0, False, True),
-    ("SFT_FINAL_LR_FRAC", sys.argv[8], 0.0, 1.0, False, True),
-    ("SFT_EMBEDDING_LR", sys.argv[9], 0.0, None, True, True),
-    ("SFT_UNEMBEDDING_LR", sys.argv[10], 0.0, None, True, True),
-    ("SFT_MATRIX_LR", sys.argv[11], 0.0, None, True, True),
-    ("SFT2_INIT_LR_FRAC", sys.argv[12], 0.0, None, True, False),
-    ("SFT2_WARMUP_RATIO", sys.argv[13], 0.0, 1.0, False, False),
-    ("SFT2_WARMDOWN_RATIO", sys.argv[14], 0.0, 1.0, False, True),
-    ("SFT2_FINAL_LR_FRAC", sys.argv[15], 0.0, 1.0, False, True),
-    ("SFT2_EMBEDDING_LR", sys.argv[16], 0.0, None, True, True),
-    ("SFT2_UNEMBEDDING_LR", sys.argv[17], 0.0, None, True, True),
-    ("SFT2_MATRIX_LR", sys.argv[18], 0.0, None, True, True),
-    ("SFT_WEIGHT_DECAY", sys.argv[19], 0.0, None, False, True),
-    ("SFT_SWA_START_FRAC", sys.argv[20], 0.0, 1.0, False, True),
-    ("SFT2_WEIGHT_DECAY", sys.argv[21], 0.0, None, False, True),
-    ("SFT2_SWA_START_FRAC", sys.argv[22], 0.0, 1.0, False, True),
-    ("PT_MATRIX_LR", sys.argv[23], 0.0, None, True, True),
-    ("PT_EMBEDDING_LR", sys.argv[24], 0.0, None, True, True),
-    ("PT_UNEMBEDDING_LR", sys.argv[25], 0.0, None, True, True),
-    ("PT_SCALAR_LR", sys.argv[26], 0.0, None, True, True),
-]
-for name, raw, lo, hi, strict_lo, optional in checks:
-    if optional and raw == "":
-        continue
-    try:
-        v = float(raw)
-    except ValueError:
-        raise SystemExit(f"ERROR: {name} must be a finite float (got {raw!r})")
-    if not math.isfinite(v):
-        raise SystemExit(f"ERROR: {name} must be finite (got {raw!r})")
-    if strict_lo and not (v > lo):
-        raise SystemExit(f"ERROR: {name} must be > {lo} (got {raw!r})")
-    if not strict_lo and v < lo:
-        raise SystemExit(f"ERROR: {name} must be >= {lo} (got {raw!r})")
-    if hi is not None and v > hi:
-        raise SystemExit(f"ERROR: {name} must be <= {hi} (got {raw!r})")
-PY
+    "$PT_MATRIX_LR" "$PT_EMBEDDING_LR" "$PT_UNEMBEDDING_LR" "$PT_SCALAR_LR" || exit 2
 
 TORCHRUN_BIN="$(dirname "$PYTHON_BIN")/torchrun"
 if [[ ! -x "$TORCHRUN_BIN" ]]; then
@@ -570,39 +514,7 @@ stage_readonly_tree() {
         log "[DRY_RUN] leaf-symlink ${src_root} -> ${dst_root}"
         return 0
     fi
-    "$PYTHON_BIN" - "$src_root" "$dst_root" <<'PY'
-import os
-import sys
-from pathlib import Path
-
-src = Path(sys.argv[1]).resolve()
-dst = Path(sys.argv[2])
-dst.mkdir(parents=True, exist_ok=True)
-if src == dst.resolve():
-    sys.exit(0)
-visited = set()
-for root, dirs, files in os.walk(src, followlinks=True):
-    try:
-        st = os.stat(root)
-        key = (st.st_dev, st.st_ino)
-    except OSError:
-        dirs[:] = []
-        continue
-    if key in visited:
-        dirs[:] = []
-        continue
-    visited.add(key)
-    rel = Path(root).relative_to(src)
-    target_dir = dst / rel
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for fname in files:
-        src_file = Path(root) / fname
-        dst_file = target_dir / fname
-        if dst_file.is_symlink() and not dst_file.exists():
-            dst_file.unlink()
-        if not dst_file.exists() and not dst_file.is_symlink():
-            os.symlink(src_file, dst_file)
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils stage-readonly-tree -- "$src_root" "$dst_root"
 }
 
 sync_dir_to_base() {
@@ -658,85 +570,13 @@ sync_new_real_files() {
     local src_root="$1"
     local dst_root="$2"
     [[ -d "$src_root" ]] || return 0
-    "$PYTHON_BIN" - "$src_root" "$dst_root" <<'PY'
-import os
-import shutil
-import sys
-from pathlib import Path
-
-src = Path(sys.argv[1])
-dst = Path(sys.argv[2])
-dst.mkdir(parents=True, exist_ok=True)
-dst_resolved = dst.resolve()
-if src.resolve() == dst_resolved:
-    sys.exit(0)
-pid = os.getpid()
-
-for root, dirs, files in os.walk(src, followlinks=False):
-    # Do not traverse symlinked directories
-    dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
-    rel = Path(root).relative_to(src)
-    target_dir = dst_resolved / rel
-    # Write manifest.json LAST in each directory so a crash mid-sync never exposes a half-copied cache.
-    ordered = sorted(files, key=lambda n: (n == "manifest.json", n))
-    for fname in ordered:
-        if fname.endswith(".lock") or fname.endswith(".tmp") or ".tmp." in fname or ".link." in fname:
-            continue
-        src_file = Path(root) / fname
-        if src_file.is_symlink() or not src_file.is_file():
-            continue
-        target_dir.mkdir(parents=True, exist_ok=True)
-        dst_file = target_dir / fname
-        tmp_dst = target_dir / f".{fname}.tmp.{pid}"
-        try:
-            # Pure copyfile (no chmod/chown/utime) to stay 100% NFSv4-safe on root-squashed PVCs.
-            shutil.copyfile(src_file, tmp_dst)
-            os.replace(tmp_dst, dst_file)
-        except Exception:
-            try:
-                tmp_dst.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        for orphan in target_dir.glob(f".{fname}.tmp.*"):
-            try:
-                orphan.unlink(missing_ok=True)
-            except OSError:
-                pass
-        # Replace staged real file with symlink to persistent copy so /tmp space is reclaimed immediately.
-        tmp_link = src_file.with_name(f".{fname}.link.{pid}")
-        try:
-            tmp_link.unlink(missing_ok=True)
-            os.symlink(dst_file, tmp_link)
-            os.replace(tmp_link, src_file)
-        except Exception:
-            try:
-                tmp_link.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils sync-new-real-files -- "$src_root" "$dst_root"
 }
 
 list_config_sources() {
     local config_path="$1"
     local kind="$2"
-    "$PYTHON_BIN" - "$config_path" "$kind" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-cfg_path = sys.argv[1]
-kind = sys.argv[2]
-if kind == "rl":
-    from nanochat.rl import PROBLEM_SOURCES
-    names = list(PROBLEM_SOURCES.keys())
-else:
-    cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-    names = list((cfg.get(kind) or {}).keys())
-for n in names:
-    print(n)
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils list-config-sources -- "$config_path" "$kind"
 }
 
 source_is_up_to_date() {
@@ -744,173 +584,14 @@ source_is_up_to_date() {
     local kind="$2"
     local name="$3"
     local config_path="${4:-}"
-    NANOCHAT_BASE_DIR="$real_base_dir" "$PYTHON_BIN" - "$kind" "$name" "$config_path" <<'PY'
-import json
-import os
-import sys
-from pathlib import Path
-
-from nanochat.datapipe import (
-    PIPELINE_VERSION,
-    exclude_signature,
-    read_manifest,
-    source_root,
-    suite_signature,
-)
-
-kind = sys.argv[1]
-name = sys.argv[2]
-config_path = sys.argv[3]
-
-if kind == "rl":
-    from nanochat.rl import PROBLEM_SOURCES, excluded_problems
-    spec = PROBLEM_SOURCES.get(name)
-    exclude_sig = exclude_signature(excluded_problems(name))
-else:
-    cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
-    spec = (cfg.get(kind) or {}).get(name)
-    exclude_sig = None
-
-if spec is None:
-    sys.exit(1)
-
-try:
-    old = read_manifest(name, kind)
-except (OSError, json.JSONDecodeError, ValueError):
-    sys.exit(1)
-if not isinstance(old, dict):
-    sys.exit(1)
-def _norm_spec(d):
-    if not isinstance(d, dict):
-        return d
-    return {k: v for k, v in d.items() if not (k == "data_flops" and v == 0)}
-
-def _specs_equivalent(old_spec, new_spec):
-    a = _norm_spec(old_spec)
-    b = _norm_spec(new_spec)
-    if a == b:
-        return True
-    if not (isinstance(a, dict) and isinstance(b, dict)):
-        return False
-    a_rest = {k: v for k, v in a.items() if k != "notes"}
-    b_rest = {k: v for k, v in b.items() if k != "notes"}
-    if a_rest != b_rest:
-        return False
-    na, nb = a.get("notes"), b.get("notes")
-    if not (isinstance(na, str) and isinstance(nb, str)):
-        return False
-    import hashlib, re
-    rx = re.compile(r"\(allowlist_path=([^)]+)\)")
-    ma, mb = rx.search(na), rx.search(nb)
-    if not (ma and mb):
-        return False
-    if rx.sub("(allowlist_path=<ALLOWLIST>)", na) != rx.sub("(allowlist_path=<ALLOWLIST>)", nb):
-        return False
-    pa, pb = Path(ma.group(1)), Path(mb.group(1))
-    try:
-        if not (pa.is_file() and pb.is_file()):
-            return False
-        ha = hashlib.sha256(pa.read_bytes()).hexdigest()
-        hb = hashlib.sha256(pb.read_bytes()).hexdigest()
-        return ha == hb
-    except OSError:
-        return False
-
-if not _specs_equivalent(old.get("spec"), spec):
-    sys.exit(1)
-if old.get("pipeline_version") != PIPELINE_VERSION:
-    sys.exit(1)
-decontam = old.get("decontamination") or {}
-if decontam.get("suites") != suite_signature(["data/val"]):
-    sys.exit(1)
-if decontam.get("exclude") != exclude_sig:
-    sys.exit(1)
-
-outputs = old.get("outputs")
-if not isinstance(outputs, list) or not outputs:
-    sys.exit(1)
-root = Path(source_root(name, kind))
-for item in outputs:
-    if not isinstance(item, dict) or not item.get("file"):
-        sys.exit(1)
-    fpath = root / item["file"]
-    try:
-        st = fpath.stat()
-    except OSError:
-        sys.exit(1)
-    expected_bytes = item.get("bytes")
-    if not isinstance(expected_bytes, int) or st.st_size != expected_bytes:
-        sys.exit(1)
-
-sys.exit(0)
-PY
+    NANOCHAT_BASE_DIR="$real_base_dir" "$PYTHON_BIN" -m scripts.runner_utils source-is-up-to-date -- "$kind" "$name" "$config_path"
 }
 
 find_highest_valid_base_ckpt() {
     local ckpt_dir="$1"
     local expected_nproc="$2"
     local max_step="${3:-}"
-    "$PYTHON_BIN" - "$ckpt_dir" "$expected_nproc" "$max_step" <<'PY'
-import json
-import re
-import sys
-from pathlib import Path
-
-ckpt_dir = Path(sys.argv[1])
-expected_nproc = int(sys.argv[2])
-max_step = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3] else None
-
-def valid_pt_file(path: Path) -> bool:
-    try:
-        st = path.stat()
-        if st.st_size <= 0:
-            return False
-        with path.open("rb") as fh:
-            head = fh.read(4)
-        return head.startswith(b"PK\x03\x04") or head.startswith(b"\x80")
-    except OSError:
-        return False
-
-if not ckpt_dir.is_dir():
-    print(-1)
-    sys.exit(0)
-
-candidates = []
-for meta_path in ckpt_dir.glob("meta_*.json"):
-    m = re.fullmatch(r"meta_(\d+)\.json", meta_path.name)
-    if m:
-        step = int(m.group(1))
-        if max_step is not None and step > max_step:
-            continue
-        candidates.append((step, meta_path))
-candidates.sort(key=lambda x: x[0], reverse=True)
-
-for step, meta_path in candidates:
-    try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, ValueError):
-        continue
-    if not isinstance(meta, dict):
-        continue
-    if meta.get("step") != step:
-        continue
-    if meta.get("world_size") != expected_nproc:
-        continue
-    model_path = ckpt_dir / f"model_{step:06d}.pt"
-    if not valid_pt_file(model_path):
-        continue
-    shard_prefix = f"optim_{step:06d}_rank"
-    actual_shards = {p.name for p in ckpt_dir.glob(f"{shard_prefix}*.pt")}
-    expected_shards = {f"{shard_prefix}{r}.pt" for r in range(expected_nproc)}
-    if actual_shards != expected_shards:
-        continue
-    if not all(valid_pt_file(ckpt_dir / name) for name in expected_shards):
-        continue
-    print(step)
-    sys.exit(0)
-
-print(-1)
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils find-highest-valid-base-ckpt -- "$ckpt_dir" "$expected_nproc" "$max_step"
 }
 
 prune_base_checkpoints() {
@@ -922,104 +603,18 @@ prune_base_checkpoints() {
         log "[DRY_RUN] prune intermediate base checkpoints in ${ckpt_dir} (keep_last=${keep_last}, preserve final=${final_step}, keep_steps=${keep_steps:-none} with optimizer)"
         return 0
     fi
-    "$PYTHON_BIN" - "$ckpt_dir" "$keep_last" "$final_step" "$keep_steps" <<'PY'
-import re
-import sys
-from pathlib import Path
-
-ckpt_dir = Path(sys.argv[1])
-keep_last = int(sys.argv[2])
-final_step = int(sys.argv[3])
-keep_steps_raw = sys.argv[4] if len(sys.argv) > 4 else ""
-if not ckpt_dir.is_dir():
-    sys.exit(0)
-
-steps = set()
-for p in ckpt_dir.iterdir():
-    m = re.match(r"^(?:meta|model|optim)_(\d+)(?:_rank\d+)?\.(?:json|pt)$", p.name)
-    if m:
-        steps.add(int(m.group(1)))
-
-ordered = sorted(steps, reverse=True)
-keep = set(ordered[:keep_last])
-keep.add(final_step)
-for tok in keep_steps_raw.split(","):
-    tok = tok.strip()
-    if tok:
-        keep.add(int(tok))
-
-for p in ckpt_dir.iterdir():
-    m = re.match(r"^(?:meta|model|optim)_(\d+)(?:_rank\d+)?\.(?:json|pt)$", p.name)
-    if m and int(m.group(1)) not in keep:
-        try:
-            p.unlink()
-        except OSError:
-            pass
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils prune-base-checkpoints -- "$ckpt_dir" "$keep_last" "$final_step" "$keep_steps"
 }
 
 is_valid_sft_ckpt() {
     local ckpt_dir="$1"
     local target_step="$2"
-    "$PYTHON_BIN" - "$ckpt_dir" "$target_step" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-ckpt_dir = Path(sys.argv[1])
-step = int(sys.argv[2])
-meta_path = ckpt_dir / f"meta_{step:06d}.json"
-model_path = ckpt_dir / f"model_{step:06d}.pt"
-try:
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    if not isinstance(meta, dict) or meta.get("step") != step:
-        sys.exit(1)
-    if model_path.stat().st_size <= 0:
-        sys.exit(1)
-    with model_path.open("rb") as fh:
-        head = fh.read(4)
-    if not (head.startswith(b"PK\x03\x04") or head.startswith(b"\x80")):
-        sys.exit(1)
-except (OSError, json.JSONDecodeError, ValueError):
-    sys.exit(1)
-sys.exit(0)
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils is-valid-sft-ckpt -- "$ckpt_dir" "$target_step"
 }
 
 resolve_sft_mixture() {
     local sft_cfg_path="$1"
-    "$PYTHON_BIN" - "$sft_cfg_path" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-cfg = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-keys = set((cfg.get("sft") or {}).keys())
-parts = []
-if "final_gsm8k" in keys:
-    parts.append("final_gsm8k:8")
-if "final_mbpp" in keys:
-    parts.append("final_mbpp:8")
-if "final_tinygsm_qwen" in keys:
-    parts.append("final_tinygsm_qwen:@23000")
-elif "final_tinygsm_clean" in keys:
-    parts.append("final_tinygsm_clean:@23000")
-if "final_smoltalk_py_qwen" in keys:
-    parts.append("final_smoltalk_py_qwen:@11850")
-elif "final_smoltalk_py_clean" in keys:
-    parts.append("final_smoltalk_py_clean:@11850")
-if "final_magicoder_py_qwen" in keys:
-    parts.append("final_magicoder_py_qwen:@3650")
-elif "final_magicoder_py_clean" in keys:
-    parts.append("final_magicoder_py_clean:@3650")
-if "final_metamath_qwen" in keys:
-    parts.append("final_metamath_qwen:1")
-elif "final_metamath_arith" in keys:
-    parts.append("final_metamath_arith:1")
-if not parts:
-    raise SystemExit(f"No recognized SFT mixture keys in {sys.argv[1]} (found {sorted(keys)})")
-print(",".join(parts))
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils resolve-sft-mixture -- "$sft_cfg_path"
 }
 
 inspect_rl_progress() {
@@ -1027,64 +622,7 @@ inspect_rl_progress() {
     local tag="$2"
     local target_math="$3"
     local target_code="$4"
-    "$PYTHON_BIN" - "$rl_root" "$tag" "$target_math" "$target_code" <<'PY'
-import json
-import re
-import sys
-from pathlib import Path
-
-rl_root = Path(sys.argv[1])
-tag = sys.argv[2]
-target_math = float(sys.argv[3])
-target_code = float(sys.argv[4])
-
-def valid_pt_file(path: Path) -> bool:
-    try:
-        if path.stat().st_size <= 0:
-            return False
-        with path.open("rb") as fh:
-            head = fh.read(4)
-        return head.startswith(b"PK\x03\x04") or head.startswith(b"\x80")
-    except OSError:
-        return False
-
-best = None  # ((done_total, tag_priority, step), src_tag, step, rem_math, rem_code)
-for priority, cand_tag in ((1, tag), (0, f"{tag}_resume_src")):
-    ckpt_dir = rl_root / cand_tag
-    if not ckpt_dir.is_dir():
-        continue
-    for meta_path in ckpt_dir.glob("meta_*.json"):
-        m = re.fullmatch(r"meta_(\d+)\.json", meta_path.name)
-        if not m:
-            continue
-        step = int(m.group(1))
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError):
-            continue
-        if not isinstance(meta, dict):
-            continue
-        if not valid_pt_file(ckpt_dir / f"model_{step:06d}.pt"):
-            continue
-        stages = ((meta.get("compute_ledger") or {}).get("stages") or [])
-        done_math = sum(float(s.get("math_tokens", 0.0)) for s in stages if isinstance(s, dict) and s.get("stage") == "rl")
-        done_code = sum(float(s.get("code_tokens", 0.0)) for s in stages if isinstance(s, dict) and s.get("stage") == "rl")
-        rem_math = max(0, int(round(target_math - done_math)))
-        rem_code = max(0, int(round(target_code - done_code)))
-        score = (done_math + done_code, priority, step)
-        if best is None or score > best[0]:
-            best = (score, cand_tag, step, rem_math, rem_code)
-
-if best is None:
-    print(f"fresh {tag} -1 {int(target_math)} {int(target_code)}")
-    sys.exit(0)
-
-_, best_tag, best_step, rem_math, rem_code = best
-if rem_math == 0 and rem_code == 0:
-    print(f"done {best_tag} {best_step} 0 0")
-else:
-    print(f"resume {best_tag} {best_step} {rem_math} {rem_code}")
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils inspect-rl-progress -- "$rl_root" "$tag" "$target_math" "$target_code"
 }
 
 stage_rl_resume_source() {
@@ -1093,36 +631,7 @@ stage_rl_resume_source() {
     local dst_tag="$3"
     local step="$4"
     local main_tag="$5"
-    "$PYTHON_BIN" - "$rl_root" "$src_tag" "$dst_tag" "$step" "$main_tag" <<'PY'
-import shutil
-import sys
-from pathlib import Path
-
-rl_root = Path(sys.argv[1])
-src_dir = rl_root / sys.argv[2]
-dst_dir = rl_root / sys.argv[3]
-step = int(sys.argv[4])
-main_dir = rl_root / sys.argv[5]
-
-model_name = f"model_{step:06d}.pt"
-meta_name = f"meta_{step:06d}.json"
-if src_dir.resolve() != dst_dir.resolve():
-    dst_dir.mkdir(parents=True, exist_ok=True)
-    for name in (model_name, meta_name):
-        tmp = dst_dir / f".{name}.tmp"
-        shutil.copyfile(src_dir / name, tmp)
-        tmp.replace(dst_dir / name)
-    for p in dst_dir.iterdir():
-        if p.name not in (model_name, meta_name):
-            p.unlink(missing_ok=True)
-
-# Clear stale lower-progress checkpoints from main_dir so resumed chat_rl (which resets step=0)
-# cannot be shadowed by an earlier preempted checkpoint with a higher step number.
-if main_dir.is_dir() and main_dir.resolve() != dst_dir.resolve():
-    for p in main_dir.iterdir():
-        if p.is_file() or p.is_symlink():
-            p.unlink(missing_ok=True)
-PY
+    "$PYTHON_BIN" -m scripts.runner_utils stage-rl-resume-source -- "$rl_root" "$src_tag" "$dst_tag" "$step" "$main_tag"
 }
 
 # ---------------------------------------------------------------------------
@@ -1130,24 +639,7 @@ PY
 # ---------------------------------------------------------------------------
 log "=== Stage 1: Budget Pre-Check (${PLAN_FILE}) ==="
 "$PYTHON_BIN" -m scripts.plan_budget --plan "$PLAN_FILE"
-"$PYTHON_BIN" - "$PLAN_FILE" <<'PY'
-import json
-import sys
-from pathlib import Path
-from scripts.plan_budget import cost
-
-plan_path = Path(sys.argv[1])
-plan = json.loads(plan_path.read_text(encoding="utf-8"))
-report = cost(plan)
-total = float(report["total"])
-budget = float(report["budget"])
-ratio = total / budget
-if not report.get("within"):
-    raise SystemExit(f"ERROR: plan {plan_path} exceeds compute budget ({ratio:.4%})")
-if plan_path.as_posix().endswith(("configs/plans/final_d12.json", "configs/plans/final_w6b_stageC.json")) and ratio > 0.9805:
-    raise SystemExit(f"ERROR: default plan {plan_path} exceeds 98.05% cap ({ratio:.4%})")
-print(f"Budget check PASSED: {total:.3e} / {budget:.3e} ({ratio:.4%})")
-PY
+"$PYTHON_BIN" -m scripts.runner_utils check-budget -- "$PLAN_FILE"
 
 # ---------------------------------------------------------------------------
 # Stage 2: NFS-safe Resumable Source-by-Source Data + Tokenizer Build
@@ -1441,83 +933,140 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Stage 4: SFT
+# Stage 4 / Stage 4b: Unified SFT launcher (Stage-1 and optional Stage-2 SFT)
 # ---------------------------------------------------------------------------
+run_sft_stage() {
+    local stage_label="$1"
+    local banner="$2"
+    local source_kind="$3"
+    local parent_tag="$4"
+    local parent_step="$5"
+    local output_tag="$6"
+    local resolved_mixture="$7"
+    local data_seed="$8"
+    local batch_size="$9"
+    local device_batch="${10}"
+    local steps="${11}"
+    local load_opt="${12}"
+    local init_lr_frac="${13}"
+    local warmup_ratio="${14}"
+    local warmdown_ratio="${15}"
+    local final_lr_frac="${16}"
+    local embedding_lr="${17}"
+    local unembedding_lr="${18}"
+    local matrix_lr="${19}"
+    local val_every="${20}"
+    local save_every="${21}"
+    local roster="${22}"
+    local roster_sha256="${23}"
+    local doc_mask="${24}"
+    local weight_decay="${25}"
+    local muon_warmup="${26}"
+    local swa_last_k="${27}"
+    local swa_start_frac="${28}"
+
+    local ckpt_dir="${NANOCHAT_BASE_DIR}/chatsft_checkpoints/${output_tag}"
+    log "$banner"
+    if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$ckpt_dir" "$steps"; then
+        log "Valid terminal ${stage_label} checkpoint at step ${steps} found in ${ckpt_dir}; skipping ${stage_label}."
+        return 0
+    fi
+    log "Resolved ${stage_label} mixture: ${resolved_mixture}"
+    local sft_args=(
+        "--source=${source_kind}"
+        "--model-tag=${parent_tag}"
+    )
+    if [[ "$source_kind" == "sft" && "$stage_label" == "Stage-2 SFT" ]]; then
+        sft_args+=("--model-step=${parent_step}")
+    fi
+    sft_args+=(
+        "--output-tag=${output_tag}"
+        "--mixture=${resolved_mixture}"
+        "--data-seed=${data_seed}"
+        "--batch-size=${batch_size}"
+        "--device-batch-size=${device_batch}"
+        "--num-iterations=${steps}"
+        "--require-exact-steps"
+        "--load-optimizer=${load_opt}"
+        "--init-lr-frac=${init_lr_frac}"
+        "--warmup-ratio=${warmup_ratio}"
+        "--val-every=${val_every}"
+        "--save-every=${save_every}"
+        "--run=${WANDB_RUN}"
+    )
+    if [[ -n "$embedding_lr" ]]; then
+        sft_args+=("--embedding-lr=${embedding_lr}")
+    fi
+    if [[ -n "$unembedding_lr" ]]; then
+        sft_args+=("--unembedding-lr=${unembedding_lr}")
+    fi
+    if [[ -n "$matrix_lr" ]]; then
+        sft_args+=("--matrix-lr=${matrix_lr}")
+    fi
+    if [[ -n "$warmdown_ratio" ]]; then
+        sft_args+=("--warmdown-ratio=${warmdown_ratio}")
+    fi
+    if [[ -n "$final_lr_frac" ]]; then
+        sft_args+=("--final-lr-frac=${final_lr_frac}")
+    fi
+    if [[ "$stage_label" == "SFT" ]]; then
+        if [[ "$source_kind" == "base" ]]; then
+            sft_args+=("--model-step=${parent_step}")
+        elif [[ -n "$parent_step" ]]; then
+            sft_args+=("--model-step=${parent_step}")
+        fi
+    fi
+    if [[ "$load_opt" -eq 1 ]]; then
+        sft_args+=("--require-optimizer-state")
+    fi
+    if [[ -n "$roster" ]]; then
+        sft_args+=("--sft-roster=${roster}" "--sft-roster-sha256=${roster_sha256}")
+    fi
+    if [[ "$doc_mask" -eq 1 ]]; then
+        sft_args+=("--doc-mask")
+    fi
+    if [[ -n "$weight_decay" ]]; then
+        sft_args+=("--weight-decay=${weight_decay}")
+    fi
+    if [[ -n "$muon_warmup" ]]; then
+        sft_args+=("--muon-momentum-warmup-steps=${muon_warmup}")
+    fi
+    if (( swa_last_k > 0 )); then
+        sft_args+=("--swa-last-k=${swa_last_k}")
+        if [[ -n "$swa_start_frac" ]]; then
+            sft_args+=("--swa-start-frac=${swa_start_frac}")
+        fi
+    fi
+    run_train_module_nproc "$SFT_NPROC" scripts.chat_sft "${sft_args[@]}"
+}
+
 SFT_CKPT_DIR="${NANOCHAT_BASE_DIR}/chatsft_checkpoints/${TAG}"
 if [[ "$SKIP_SFT" -eq 1 ]]; then
     log "=== Stage 4: SFT skipped (SKIP_SFT=1) ==="
 else
     SFT_MODEL_TAG="${SFT_PARENT_TAG:-$TAG}"
-    log "=== Stage 4: SFT (source=${SFT_SOURCE}, parent=${SFT_MODEL_TAG}, TAG=${TAG}, steps=${SFT_STEPS}, batch=${SFT_BATCH}, device_batch=${SFT_DEVICE_BATCH}, SFT_NPROC=${SFT_NPROC}, init_lr_frac=${SFT_INIT_LR_FRAC}, load_opt=${SFT_LOAD_OPTIMIZER}) ==="
-    if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT_CKPT_DIR" "$SFT_STEPS"; then
-        log "Valid terminal SFT checkpoint at step ${SFT_STEPS} found in ${SFT_CKPT_DIR}; skipping SFT."
+    if [[ "$SFT_SOURCE" == "base" ]]; then
+        SFT_RESOLVED_PARENT_STEP="${SFT_PARENT_STEP:-$PRETRAIN_STEPS}"
     else
-        if [[ -n "$SFT_MIXTURE" ]]; then
-            RESOLVED_SFT_MIXTURE="$SFT_MIXTURE"
-        else
-            RESOLVED_SFT_MIXTURE="$(resolve_sft_mixture "$SFT_DATA_CONFIG")"
-        fi
-        log "Resolved SFT mixture: ${RESOLVED_SFT_MIXTURE}"
-        SFT_ARGS=(
-            "--source=${SFT_SOURCE}"
-            "--model-tag=${SFT_MODEL_TAG}"
-            "--output-tag=${TAG}"
-            "--mixture=${RESOLVED_SFT_MIXTURE}"
-            "--data-seed=${DATA_SEED}"
-            "--batch-size=${SFT_BATCH}"
-            "--device-batch-size=${SFT_DEVICE_BATCH}"
-            "--num-iterations=${SFT_STEPS}"
-            "--require-exact-steps"
-            "--load-optimizer=${SFT_LOAD_OPTIMIZER}"
-            "--init-lr-frac=${SFT_INIT_LR_FRAC}"
-            "--warmup-ratio=${SFT_WARMUP_RATIO}"
-            "--val-every=${SFT_VAL_EVERY}"
-            "--save-every=${SFT_SAVE_EVERY}"
-            "--run=${WANDB_RUN}"
-        )
-        if [[ -n "$SFT_EMBEDDING_LR" ]]; then
-            SFT_ARGS+=("--embedding-lr=${SFT_EMBEDDING_LR}")
-        fi
-        if [[ -n "$SFT_UNEMBEDDING_LR" ]]; then
-            SFT_ARGS+=("--unembedding-lr=${SFT_UNEMBEDDING_LR}")
-        fi
-        if [[ -n "$SFT_MATRIX_LR" ]]; then
-            SFT_ARGS+=("--matrix-lr=${SFT_MATRIX_LR}")
-        fi
-        if [[ -n "$SFT_WARMDOWN_RATIO" ]]; then
-            SFT_ARGS+=("--warmdown-ratio=${SFT_WARMDOWN_RATIO}")
-        fi
-        if [[ -n "$SFT_FINAL_LR_FRAC" ]]; then
-            SFT_ARGS+=("--final-lr-frac=${SFT_FINAL_LR_FRAC}")
-        fi
-        if [[ "$SFT_SOURCE" == "base" ]]; then
-            SFT_ARGS+=("--model-step=${SFT_PARENT_STEP:-$PRETRAIN_STEPS}")
-        elif [[ -n "$SFT_PARENT_STEP" ]]; then
-            SFT_ARGS+=("--model-step=${SFT_PARENT_STEP}")
-        fi
-        if [[ "$SFT_LOAD_OPTIMIZER" -eq 1 ]]; then
-            SFT_ARGS+=("--require-optimizer-state")
-        fi
-        if [[ -n "$SFT_ROSTER" ]]; then
-            SFT_ARGS+=("--sft-roster=${SFT_ROSTER}" "--sft-roster-sha256=${SFT_ROSTER_SHA256}")
-        fi
-        if [[ "$SFT_DOC_MASK" -eq 1 ]]; then
-            SFT_ARGS+=("--doc-mask")
-        fi
-        if [[ -n "$SFT_WEIGHT_DECAY" ]]; then
-            SFT_ARGS+=("--weight-decay=${SFT_WEIGHT_DECAY}")
-        fi
-        if [[ -n "$SFT_MUON_MOMENTUM_WARMUP_STEPS" ]]; then
-            SFT_ARGS+=("--muon-momentum-warmup-steps=${SFT_MUON_MOMENTUM_WARMUP_STEPS}")
-        fi
-        if (( SFT_SWA_LAST_K > 0 )); then
-            SFT_ARGS+=("--swa-last-k=${SFT_SWA_LAST_K}")
-            if [[ -n "$SFT_SWA_START_FRAC" ]]; then
-                SFT_ARGS+=("--swa-start-frac=${SFT_SWA_START_FRAC}")
-            fi
-        fi
-        run_train_module_nproc "$SFT_NPROC" scripts.chat_sft "${SFT_ARGS[@]}"
+        SFT_RESOLVED_PARENT_STEP="${SFT_PARENT_STEP}"
     fi
+    if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT_CKPT_DIR" "$SFT_STEPS"; then
+        RESOLVED_SFT_MIXTURE="${SFT_MIXTURE}"
+    elif [[ -n "$SFT_MIXTURE" ]]; then
+        RESOLVED_SFT_MIXTURE="$SFT_MIXTURE"
+    else
+        RESOLVED_SFT_MIXTURE="$(resolve_sft_mixture "$SFT_DATA_CONFIG")"
+    fi
+    run_sft_stage \
+        "SFT" \
+        "=== Stage 4: SFT (source=${SFT_SOURCE}, parent=${SFT_MODEL_TAG}, TAG=${TAG}, steps=${SFT_STEPS}, batch=${SFT_BATCH}, device_batch=${SFT_DEVICE_BATCH}, SFT_NPROC=${SFT_NPROC}, init_lr_frac=${SFT_INIT_LR_FRAC}, load_opt=${SFT_LOAD_OPTIMIZER}) ===" \
+        "$SFT_SOURCE" "$SFT_MODEL_TAG" "$SFT_RESOLVED_PARENT_STEP" "$TAG" "$RESOLVED_SFT_MIXTURE" \
+        "$DATA_SEED" "$SFT_BATCH" "$SFT_DEVICE_BATCH" "$SFT_STEPS" "$SFT_LOAD_OPTIMIZER" \
+        "$SFT_INIT_LR_FRAC" "$SFT_WARMUP_RATIO" "$SFT_WARMDOWN_RATIO" "$SFT_FINAL_LR_FRAC" \
+        "$SFT_EMBEDDING_LR" "$SFT_UNEMBEDDING_LR" "$SFT_MATRIX_LR" \
+        "$SFT_VAL_EVERY" "$SFT_SAVE_EVERY" "$SFT_ROSTER" "$SFT_ROSTER_SHA256" \
+        "$SFT_DOC_MASK" "$SFT_WEIGHT_DECAY" "$SFT_MUON_MOMENTUM_WARMUP_STEPS" \
+        "$SFT_SWA_LAST_K" "$SFT_SWA_START_FRAC"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1532,76 +1081,27 @@ if (( SFT2_STEPS > 0 )); then
     if [[ "$SKIP_SFT" -eq 1 ]]; then
         log "=== Stage 4b: Stage-2 SFT skipped (SKIP_SFT=1) ==="
     else
-        log "=== Stage 4b: Stage-2 SFT (parent=sft:${TAG}:${SFT_STEPS}, output=${SFT2_TAG}, steps=${SFT2_STEPS}, batch=${SFT2_BATCH}, device_batch=${SFT2_DEVICE_BATCH}, SFT_NPROC=${SFT_NPROC}, init_lr_frac=${SFT2_INIT_LR_FRAC}, load_opt=${SFT2_LOAD_OPTIMIZER}) ==="
         if [[ "$DRY_RUN" -eq 0 ]] && is_valid_sft_ckpt "$SFT2_CKPT_DIR" "$SFT2_STEPS"; then
-            log "Valid terminal Stage-2 SFT checkpoint at step ${SFT2_STEPS} found in ${SFT2_CKPT_DIR}; skipping Stage-2 SFT."
+            RESOLVED_SFT2_MIXTURE="${SFT2_MIXTURE}"
+        elif [[ -n "$SFT2_MIXTURE" ]]; then
+            RESOLVED_SFT2_MIXTURE="$SFT2_MIXTURE"
+        elif [[ -n "${RESOLVED_SFT_MIXTURE:-}" ]]; then
+            RESOLVED_SFT2_MIXTURE="$RESOLVED_SFT_MIXTURE"
+        elif [[ -n "$SFT_MIXTURE" ]]; then
+            RESOLVED_SFT2_MIXTURE="$SFT_MIXTURE"
         else
-            if [[ -n "$SFT2_MIXTURE" ]]; then
-                RESOLVED_SFT2_MIXTURE="$SFT2_MIXTURE"
-            elif [[ -n "${RESOLVED_SFT_MIXTURE:-}" ]]; then
-                RESOLVED_SFT2_MIXTURE="$RESOLVED_SFT_MIXTURE"
-            elif [[ -n "$SFT_MIXTURE" ]]; then
-                RESOLVED_SFT2_MIXTURE="$SFT_MIXTURE"
-            else
-                RESOLVED_SFT2_MIXTURE="$(resolve_sft_mixture "$SFT_DATA_CONFIG")"
-            fi
-            log "Resolved Stage-2 SFT mixture: ${RESOLVED_SFT2_MIXTURE}"
-            SFT2_ARGS=(
-                "--source=sft"
-                "--model-tag=${TAG}"
-                "--model-step=${SFT_STEPS}"
-                "--output-tag=${SFT2_TAG}"
-                "--mixture=${RESOLVED_SFT2_MIXTURE}"
-                "--data-seed=${SFT2_SEED}"
-                "--batch-size=${SFT2_BATCH}"
-                "--device-batch-size=${SFT2_DEVICE_BATCH}"
-                "--num-iterations=${SFT2_STEPS}"
-                "--require-exact-steps"
-                "--load-optimizer=${SFT2_LOAD_OPTIMIZER}"
-                "--init-lr-frac=${SFT2_INIT_LR_FRAC}"
-                "--warmup-ratio=${SFT2_WARMUP_RATIO}"
-                "--val-every=${SFT2_VAL_EVERY}"
-                "--save-every=${SFT2_SAVE_EVERY}"
-                "--run=${WANDB_RUN}"
-            )
-            if [[ -n "$SFT2_EMBEDDING_LR" ]]; then
-                SFT2_ARGS+=("--embedding-lr=${SFT2_EMBEDDING_LR}")
-            fi
-            if [[ -n "$SFT2_UNEMBEDDING_LR" ]]; then
-                SFT2_ARGS+=("--unembedding-lr=${SFT2_UNEMBEDDING_LR}")
-            fi
-            if [[ -n "$SFT2_MATRIX_LR" ]]; then
-                SFT2_ARGS+=("--matrix-lr=${SFT2_MATRIX_LR}")
-            fi
-            if [[ -n "$SFT2_WARMDOWN_RATIO" ]]; then
-                SFT2_ARGS+=("--warmdown-ratio=${SFT2_WARMDOWN_RATIO}")
-            fi
-            if [[ -n "$SFT2_FINAL_LR_FRAC" ]]; then
-                SFT2_ARGS+=("--final-lr-frac=${SFT2_FINAL_LR_FRAC}")
-            fi
-            if [[ "$SFT2_LOAD_OPTIMIZER" -eq 1 ]]; then
-                SFT2_ARGS+=("--require-optimizer-state")
-            fi
-            if [[ -n "$SFT2_ROSTER" ]]; then
-                SFT2_ARGS+=("--sft-roster=${SFT2_ROSTER}" "--sft-roster-sha256=${SFT2_ROSTER_SHA256}")
-            fi
-            if [[ "$SFT2_DOC_MASK" -eq 1 ]]; then
-                SFT2_ARGS+=("--doc-mask")
-            fi
-            if [[ -n "$SFT2_WEIGHT_DECAY" ]]; then
-                SFT2_ARGS+=("--weight-decay=${SFT2_WEIGHT_DECAY}")
-            fi
-            if [[ -n "$SFT2_MUON_MOMENTUM_WARMUP_STEPS" ]]; then
-                SFT2_ARGS+=("--muon-momentum-warmup-steps=${SFT2_MUON_MOMENTUM_WARMUP_STEPS}")
-            fi
-            if (( SFT2_SWA_LAST_K > 0 )); then
-                SFT2_ARGS+=("--swa-last-k=${SFT2_SWA_LAST_K}")
-                if [[ -n "$SFT2_SWA_START_FRAC" ]]; then
-                    SFT2_ARGS+=("--swa-start-frac=${SFT2_SWA_START_FRAC}")
-                fi
-            fi
-            run_train_module_nproc "$SFT_NPROC" scripts.chat_sft "${SFT2_ARGS[@]}"
+            RESOLVED_SFT2_MIXTURE="$(resolve_sft_mixture "$SFT_DATA_CONFIG")"
         fi
+        run_sft_stage \
+            "Stage-2 SFT" \
+            "=== Stage 4b: Stage-2 SFT (parent=sft:${TAG}:${SFT_STEPS}, output=${SFT2_TAG}, steps=${SFT2_STEPS}, batch=${SFT2_BATCH}, device_batch=${SFT2_DEVICE_BATCH}, SFT_NPROC=${SFT_NPROC}, init_lr_frac=${SFT2_INIT_LR_FRAC}, load_opt=${SFT2_LOAD_OPTIMIZER}) ===" \
+            "sft" "$TAG" "$SFT_STEPS" "$SFT2_TAG" "$RESOLVED_SFT2_MIXTURE" \
+            "$SFT2_SEED" "$SFT2_BATCH" "$SFT2_DEVICE_BATCH" "$SFT2_STEPS" "$SFT2_LOAD_OPTIMIZER" \
+            "$SFT2_INIT_LR_FRAC" "$SFT2_WARMUP_RATIO" "$SFT2_WARMDOWN_RATIO" "$SFT2_FINAL_LR_FRAC" \
+            "$SFT2_EMBEDDING_LR" "$SFT2_UNEMBEDDING_LR" "$SFT2_MATRIX_LR" \
+            "$SFT2_VAL_EVERY" "$SFT2_SAVE_EVERY" "$SFT2_ROSTER" "$SFT2_ROSTER_SHA256" \
+            "$SFT2_DOC_MASK" "$SFT2_WEIGHT_DECAY" "$SFT2_MUON_MOMENTUM_WARMUP_STEPS" \
+            "$SFT2_SWA_LAST_K" "$SFT2_SWA_START_FRAC"
     fi
 fi
 
