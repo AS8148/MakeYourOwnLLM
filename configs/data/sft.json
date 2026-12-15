@@ -1,5 +1,5 @@
 {
-  "comment": "Stage C locked 1-stage SFT data config (S4_1stg_Gsm485_Bal1280) with deduplicated Qwen4-35B-A3B C_data accounting across all 5 active SFT sources. Scarce native pools (final_gsm8k, final_mbpp) use val_fraction=0.0; oversupplied Qwen-selected pools use val_fraction=0.003. Lane-2 SmolTalk Python C_data is assigned to final_smoltalk_py_qwen_1def_mbpp so total C_data across the 12 active Stage C sources equals 15,234,422,109,509,222,400 exact. Source configs/allowlists/allowlists.env before building.",
+  "comment": "SFT data of the submitted model. final_gsm8k and final_mbpp: GSM8K and MBPP cleaned by rule-based filters; they are small, so every row goes to training (val_fraction 0.0). final_tinygsm_qwen_full, final_smoltalk_py_qwen_1def_mbpp and final_magicoder_py_qwen_purebare: TinyGSM, SmolTalk Python and Magicoder Python rows selected by allowlists that Qwen4-35B-A3B (open-weight, run locally) produced, and by rule-based filters; they are large, so 0.3% of each is kept for validation. Each data_flops declares the Qwen cost of its source (the cost of scoring SmolTalk sits on the SmolTalk source used here). Source configs/allowlists/allowlists.env before building.",
   "sft": {
     "final_gsm8k": {
       "registry": "gsm8k",

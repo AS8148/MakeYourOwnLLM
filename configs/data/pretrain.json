@@ -1,5 +1,5 @@
 {
-  "comment": "Stage C locked pretraining data config (A1_code_bal): FineWeb 15 shards, deterministic-clean CodeParrot 10 shards, plus Qwen4-35B-A3B allowlist-selected FineMath CHECKED_ARITHMETIC (Lane 3) and FineMath COMPLEMENT (Lane 4) with exact metered C_data FLOPs. Source configs/allowlists/allowlists.env before building. Tokenizer uses the separate 4-shard fineweb pool from configs/data/baseline.json.",
+  "comment": "Pretraining data of the submitted model. fineweb_pt15: 15 shards of FineWeb. final_codeparrot_clean: 10 shards of CodeParrot, cleaned by rule-based filters. final_finemath_checked and final_finemath_complement: FineMath documents selected by rule-based filters and by allowlists that Qwen4-35B-A3B (open-weight, run locally) produced; their data_flops declare that selection cost. Source configs/allowlists/allowlists.env before building. The tokenizer is trained on the separate 4-shard fineweb source of configs/data/baseline.json.",
   "pretrain": {
     "fineweb_pt15": {
       "registry": "fineweb",

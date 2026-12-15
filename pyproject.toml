@@ -21,6 +21,7 @@ dependencies = [
 dev = [
     "ipykernel>=7.1.0",
     "matplotlib>=3.10.8",
+    "pytest>=9.2.0",
 ]
 
 # target torch to cuda 12.8 or CPU

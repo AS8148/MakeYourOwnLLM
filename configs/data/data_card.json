@@ -1,0 +1,66 @@
+{
+  "team": "CS-433 Option A — Compute-Limited Math & Code LLM",
+  "notes": "All data comes from the course catalog and is built by scripts/prepare_data.py (exact deduplication and n-gram decontamination against data/val). Nothing is generated or rewritten: every filter only keeps or drops whole catalog rows. Two kinds of selection are used. (1) Rule-based filters (the 'filter' functions named in configs/data/pretrain.json and configs/data/sft.json), which cost no model FLOPs. (2) Allowlists of selected rows produced by Qwen4-35B-A3B, an open-weight model that we ran locally with vLLM on the course cluster GPUs: it read excerpts of FineMath documents (final_finemath_checked, final_finemath_complement), solved TinyGSM problems without seeing the answer to keep those it agreed with (final_tinygsm_qwen_full), and reviewed SmolTalk and Magicoder Python conversations (final_smoltalk_py_qwen_1def_mbpp, final_magicoder_py_qwen_purebare). The allowlists are in configs/allowlists/. C_data = 2 x N_active x tokens processed by Qwen (prompt and generated tokens), with N_active = 2,862,366,720 active parameters per token, computed from the model's config.json. Per source: final_finemath_complement 11,031,558,344,844,410,880 FLOPs (1,926,999,477 tokens); final_finemath_checked 2,703,070,699,479,367,680 FLOPs (472,174,072 tokens); final_tinygsm_qwen_full 1,317,370,964,931,379,200 FLOPs (230,119,180 tokens); SmolTalk and Magicoder were reviewed in one run of 31,865,606 tokens whose cost is split between final_smoltalk_py_qwen_1def_mbpp (138,640,796,193,089,125 FLOPs) and final_magicoder_py_qwen_purebare (43,781,304,060,975,515 FLOPs). The other sources (fineweb_pt15, final_codeparrot_clean, final_gsm8k, final_mbpp and the fixed RL problems) cost 0. Total C_data = 15,234,422,109,509,222,400 FLOPs, declared separately from B = 3e18 FLOPs. Pretraining reads 5,100 steps of 512 x 1024 tokens; SFT reads 1,280 steps of 128 x 1024 tokens; RL uses the fixed course problems.",
+  "sources": [
+    {
+      "name": "fineweb_pt15",
+      "kind": "pretrain",
+      "how_used": "General English text for pretraining (15 shards of FineWeb): 32% of the mixture for the first 80% of the steps, then 10% for the last 20%."
+    },
+    {
+      "name": "final_finemath_complement",
+      "kind": "pretrain",
+      "how_used": "Mathematical text for pretraining (64 shards of FineMath, rule-based cleaning and a Qwen4-35B-A3B allowlist): 28.5% of the mixture, then 38% for the last 20% of the steps."
+    },
+    {
+      "name": "final_finemath_checked",
+      "kind": "pretrain",
+      "how_used": "FineMath documents whose arithmetic passed a rule-based check and a Qwen4-35B-A3B review, for pretraining: 7.5% of the mixture, then 20% for the last 20% of the steps."
+    },
+    {
+      "name": "final_codeparrot_clean",
+      "kind": "pretrain",
+      "how_used": "Python code for pretraining (10 shards of CodeParrot, rule-based filters drop generated stubs, migrations, license-only files and data dumps): 32% of the mixture for all steps."
+    },
+    {
+      "name": "final_tinygsm_qwen_full",
+      "kind": "sft",
+      "how_used": "Math word problems solved by Python programs, for SFT (TinyGSM rows that Qwen4-35B-A3B solved independently and agreed with, and whose program runs): 1.9368 passes in the 1,280 SFT steps."
+    },
+    {
+      "name": "final_magicoder_py_qwen_purebare",
+      "kind": "sft",
+      "how_used": "Python programming conversations for SFT (Magicoder Python rows kept by a Qwen4-35B-A3B review whose answer starts directly with the code): 2.0757 passes in the 1,280 SFT steps."
+    },
+    {
+      "name": "final_smoltalk_py_qwen_1def_mbpp",
+      "kind": "sft",
+      "how_used": "Short Python tasks shaped like MBPP for SFT (SmolTalk Python rows kept by a Qwen4-35B-A3B review, with one top-level function and no class): 3.6482 passes in the 1,280 SFT steps."
+    },
+    {
+      "name": "final_mbpp",
+      "kind": "sft",
+      "how_used": "MBPP Python function tasks (all non-test splits, rule-based filters) for SFT: 6.7303 passes in the 1,280 SFT steps."
+    },
+    {
+      "name": "final_gsm8k",
+      "kind": "sft",
+      "how_used": "GSM8K training problems with calculator calls (rule-based filters) for SFT: 6.1013 passes in the 1,280 SFT steps."
+    },
+    {
+      "name": "gsm8k",
+      "kind": "rl",
+      "how_used": "Fixed course RL problems (math), used by scripts/chat_rl.py for 3,000,000 math tokens."
+    },
+    {
+      "name": "mbpp",
+      "kind": "rl",
+      "how_used": "Fixed course RL problems (code, checked by unit tests), used by scripts/chat_rl.py within 3,000,000 code tokens."
+    },
+    {
+      "name": "tinygsm",
+      "kind": "rl",
+      "how_used": "Fixed course RL problems (Python math), used by scripts/chat_rl.py with mbpp within 3,000,000 code tokens."
+    }
+  ]
+}

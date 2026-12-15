@@ -1,0 +1,26 @@
+{
+  "comment": "Compute plan of the submitted model (runs/experiment.sh): a d16 model of width 768 (aspect ratio 48, head dim 128, SwiGLU MLP, attention residuals over 8 blocks, full context window) pretrained for 5,100 steps of 512 x 1024 tokens, SFT for 1,280 steps of 128 x 1024 tokens, then the fixed RL on 3,000,000 math and 3,000,000 code tokens: about 93.3% of B = 3e18 FLOPs. The data rows are the Qwen4-35B-A3B selection costs declared in configs/data/pretrain.json and configs/data/sft.json (C_data, not in B).",
+  "models": {
+    "policy": {
+      "depth": 16,
+      "aspect_ratio": 48,
+      "head_dim": 128,
+      "max_seq_len": 1024,
+      "window_pattern": "L",
+      "mlp_type": "swiglu",
+      "attn_res_blocks": 8
+    }
+  },
+  "train": [
+    {"model": "policy", "stage": "pretraining", "steps": 5100, "batch_size": 512, "seed": 42},
+    {"model": "policy", "stage": "sft", "steps": 1280, "batch_size": 128},
+    {"model": "policy", "stage": "rl", "math_tokens": 3000000, "code_tokens": 3000000}
+  ],
+  "data": [
+    {"source": "final_finemath_checked (Qwen selection)", "flops": 2703070699479367680},
+    {"source": "final_finemath_complement (Qwen selection)", "flops": 11031558344844410880},
+    {"source": "final_tinygsm_qwen_full (Qwen selection)", "flops": 1317370964931379200},
+    {"source": "final_smoltalk_py_qwen_1def_mbpp (Qwen selection)", "flops": 138640796193089125},
+    {"source": "final_magicoder_py_qwen_purebare (Qwen selection)", "flops": 43781304060975515}
+  ]
+}
