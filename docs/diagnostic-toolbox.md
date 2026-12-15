@@ -39,11 +39,9 @@ For C10 use `--window-pattern SSSL`, neither cycling flag, and context 1024. Rer
 
 C10's ledger counts 257 retained keys, including the current token. Regenerate any runtime, launch, endpoint, release or RL accounting evidence that used the old 256-key ledger; short CPU parity does not qualify native launch.
 
-For native C10 launch qualification, put the rendered training plan's exact `.model_config` in a new JSON file and use the same visible hardware, BF16 and rank count as the planned training layout:
+For native C10 launch qualification, put the resolved `GPTConfig` JSON in a new file (e.g., via `nanochat.gpt.build_model_config`) and use the same visible hardware, BF16 and rank count as the planned training layout:
 
 ```bash
-python -m scripts.experiment "$MANIFEST" > "$PLAN_JSON"
-jq '.model_config' "$PLAN_JSON" > "$C10_CONFIG"
 NANOCHAT_DTYPE=bfloat16 python -m scripts.diagnostics --run-id "$RUN" --output "$FA3_RECEIPT" \
   fa3-window --config "$C10_CONFIG" --world-size "$NPROC"
 ```
@@ -335,12 +333,7 @@ In the v1 pairs manifest, set `source_revision`, `panel_sha256`, `paired_seeds` 
 
 Preregister C0/C3/C4/C7 at the same PT update count and schedule, seed(s), train and scoring layouts, and warm-started V9 endpoint. Require all-rank terminal PT and SFT consumed capture on each train manifest (`selection_bound` or stage `observe.consumed_max_steps` at the endpoint). Use the existing development `official-eval` archives; do not rescore or run generated programs for this analysis.
 
-The v1 factorial manifest sets `panel: "development"`, `panel_sha256`, `source_revision`, `paired_seeds`, and `seeds` ordered by the declared seeds. Each `seeds` entry is `{seed, arms: {C0, C3, C4, C7}}`. Each arm uses the `paired-eval` arm fields above plus `origin: {receipt, receipt_sha256, attempt, attempt_sha256}` for the native `result.json` and `attempt.json`. Paths are relative to the factorial manifest (or absolute). Pin the manifest, then run:
-
-```bash
-python -m scripts.diagnostics --run-id "$COMPARISON" --output "$EVIDENCE/factorial.json" \
-  factorial-eval --manifest "$FACTORIAL_INPUT" --manifest-sha256 "$FACTORIAL_PIN"
-```
+The v1 factorial manifest sets `panel: "development"`, `panel_sha256`, `source_revision`, `paired_seeds`, and `seeds` ordered by the declared seeds. Each `seeds` entry is `{seed, arms: {C0, C3, C4, C7}}`. Each arm uses the `paired-eval` arm fields above plus `origin: {receipt, receipt_sha256, attempt, attempt_sha256}` for the native `result.json` and `attempt.json`. *(Note: the legacy V9 `factorial-eval` subcommand was retired after Stage A; use `paired-eval` for current pairwise development comparisons.)*
 
 The command checks matched schedules and controls, complete fresh tensors and masks, and item membership. It reports `C4−C0`, `C7−C3`, `C7−C0` and `(C7−C3)−(C4−C0)` on the official macro, with seed-specific deltas and item intervals from draws shared across arms and seeds within each subset. Separate paired intervals cannot give the interaction interval. These are effects of the native packages, not seed-population uncertainty.
 
@@ -428,12 +421,7 @@ python -m scripts.diagnostics --run-id "$PROBE" --output "$EVIDENCE/same-item-lo
 
 In the v1 hypothesis manifest, set `panel: "development"`, `panel_sha256`, `source_revision`, `seed` and `full_vs_dense`/`full_vs_middle` pins (`receipt`, `receipt_sha256`). Under `training_origins`, give `full`, `middle` and `dense` the original fresh training `result.json` and `attempt.json` (`receipt`, `receipt_sha256`, `attempt`, `attempt_sha256`), not evaluation results. These establish model, seed, checkpoint, charge and paid stages, not tensor exposure or optimizer state. Check archived data, policy, updates, layout and shape-adjusted Muon decay separately. Missing or mismatched origin evidence leaves item comparisons descriptive.
 
-Optional `loop` pins the loop-probe `receipt`, frozen `examples` and `tokenizer` (each with its `_sha256`). Use `python_pair: {receipt, receipt_sha256}` to analyze another development pair, or supply just that slot for a Python-only analysis. Otherwise Python uses `full_vs_dense`. To include already captured typed diagnosis, attach its index to the selected `paired-eval --diagnosis`.
-
-```bash
-python -m scripts.diagnostics --run-id "$PROBE" --output "$EVIDENCE/hypotheses.json" \
-  hypotheses --manifest "$HYPOTHESES" --manifest-sha256 "$HYPOTHESES_SHA256"
-```
+Optional `loop` pins the loop-probe `receipt`, frozen `examples` and `tokenizer` (each with its `_sha256`). Use `python_pair: {receipt, receipt_sha256}` to analyze another development pair, or supply just that slot for a Python-only analysis. Otherwise Python uses `full_vs_dense`. To include already captured typed diagnosis, attach its index to the selected `paired-eval --diagnosis`. *(Note: the legacy V9 `hypotheses` subcommand was retired after Stage A; use `paired-eval` and `diagnose` for current analyses.)*
 
 Read high/low operation bins and keyed greedy flips for both controls beside one-/two-pass answer loss. A better second-pass readout need not beat either trained control. Python diagnosis covers **reference correct → candidate wrong**, distinguishing observed generation caps, malformed output, verified test failures or exceptions, and unknown/other. Resource failures are other unless the trace saw an actual cap. Reported length and parseability alone cannot classify truncation or behavior failures.
 

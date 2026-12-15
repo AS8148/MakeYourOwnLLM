@@ -21,9 +21,9 @@ This repository contains our full CS-433 Option A submission under the fixed com
 # 1. Verify environment & run the full unit test suite
 uv run pytest
 
-# 2. Verify analytic FLOP accounting against torch FlopCounterMode
+# 2. Verify analytic FLOP accounting against torch FlopCounterMode (default T=256 under CPU math SDPA)
 uv run python -m scripts.check_flops --depth 16 --aspect-ratio 48 --head-dim 128 \
-  --max-seq-len 1024 --mlp-type swiglu --attn-res-blocks 8 --window-pattern L
+  --max-seq-len 256 --mlp-type swiglu --attn-res-blocks 8 --window-pattern L
 
 # 3. Verify compute budget plan and end-to-end runner dry-run
 uv run python -m scripts.plan_budget --plan configs/plans/final_w6b_stageC.json
@@ -415,10 +415,10 @@ You cannot use other data or create new data (§8).
 Build the pilot sources and train the fixed tokenizer (§5.2) before running these examples:
 
 ```bash
-python -m scripts.data_audit pretrain --config configs/data/audit_pilot.json --sources audit_finemath
-python -m scripts.data_audit sft --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp
+python -m scripts.data_audit pretrain --config configs/data/final_pt_stageC.json --sources fineweb_pt15
+python -m scripts.data_audit sft --config configs/data/final_sft_stageC.json --sources final_gsm8k,final_mbpp
 mkdir -p results
-python -m scripts.data_audit built --config configs/data/audit_pilot.json --sources audit_gsm8k,audit_mbpp --output results/audit-built.json
+python -m scripts.data_audit built --config configs/data/final_sft_stageC.json --sources final_gsm8k,final_mbpp --output results/audit-built.json
 ```
 
 Use `--base-dir` to override `$NANOCHAT_BASE_DIR` (default: `~/.cache/nanochat`) and
@@ -469,16 +469,22 @@ TinyGSM aliases partition eligible originals from the same approved shard; both 
 contradictions, but the complement can still contain unverified answers. The fixed tokenizer,
 released evaluation and fixed RL problems are unchanged.
 
-To inspect or audit the archival `focused.json` build against the locked digests:
+To audit the active Stage C build outputs (rebuilding the archival `focused.json` V9 filters requires checking out revision `9750214`):
 
 ```bash
 set -e
-python -m scripts.prepare_data --config configs/data/focused.json --only fineweb
-python -m scripts.tok_train
-REST=$(python -c 'import json; c=json.load(open("configs/data/focused.json")); print(",".join([a for a in c["pretrain"] if a != "fineweb"] + list(c["sft"])))')
-python -m scripts.prepare_data --config configs/data/focused.json --only "$REST"
-python -m scripts.data_audit built --config configs/data/focused.json \
-  --release-lock configs/data/focused.lock.json --pretrain-mixture configs/mixtures/focused.json
+python -m scripts.data_audit built --config configs/data/final_pt_stageC.json --output results/stageC-pt-built.json
+python -m scripts.data_audit built --config configs/data/final_sft_stageC.json --output results/stageC-sft-built.json
+```
+
+For archival inspection of the locked V9 digest manifest (`configs/data/focused.lock.json`) on revision `9750214`:
+
+```bash
+# On revision 9750214:
+# python -m scripts.prepare_data --config configs/data/focused.json --only fineweb
+# python -m scripts.tok_train
+# python -m scripts.data_audit built --config configs/data/focused.json \
+#   --release-lock configs/data/focused.lock.json --pretrain-mixture configs/mixtures/focused.json
 ```
 
 Use `--mixture configs/mixtures/focused.json` if replaying the archival `focused` pretraining

@@ -315,6 +315,8 @@ def find_highest_valid_base_ckpt(ckpt_dir: Path, expected_nproc: int, max_step: 
 
 def prune_base_checkpoints(ckpt_dir: Path, keep_last: int, final_step: int, keep_steps_raw: str = "") -> None:
     """Keep the latest `keep_last` steps, `final_step`, and `keep_steps_raw`; delete older files."""
+    if keep_last < 0:
+        raise SystemExit(f"ERROR: keep_last must be a non-negative integer (got {keep_last})")
     if not ckpt_dir.is_dir():
         return
 
@@ -437,7 +439,7 @@ def stage_rl_resume_source(rl_root: Path, src_tag: str, dst_tag: str, step: int,
             shutil.copyfile(src_dir / name, tmp)
             tmp.replace(dst_dir / name)
         for p in dst_dir.iterdir():
-            if p.name not in (model_name, meta_name):
+            if p.name not in (model_name, meta_name) and (p.is_file() or p.is_symlink()):
                 p.unlink(missing_ok=True)
 
     # Clear stale lower-progress checkpoints from main_dir so resumed chat_rl (which resets step=0)

@@ -122,6 +122,14 @@ class RunnerUtilsTests(unittest.TestCase):
         self.assertNotIn("meta_000100.json", remaining)
         self.assertNotIn("meta_000300.json", remaining)
 
+        # keep_last=0 keeps only final_step (and keep_steps_raw); negative keep_last must fail closed.
+        ru.prune_base_checkpoints(ckpt, keep_last=0, final_step=400, keep_steps_raw="")
+        self.assertEqual({p.name for p in ckpt.iterdir()}, {
+            "meta_000400.json", "model_000400.pt", "optim_000400_rank0.pt", "optim_000400_rank1.pt",
+        })
+        with self.assertRaises(SystemExit):
+            ru.prune_base_checkpoints(ckpt, keep_last=-1, final_step=400, keep_steps_raw="")
+
     def test_sft_ckpt_and_mixture_resolution(self) -> None:
         sft_dir = self.root / "sft"
         sft_dir.mkdir()
@@ -160,8 +168,11 @@ class RunnerUtilsTests(unittest.TestCase):
         _write_pt(tag_dir / "model_000050.pt")
         self.assertEqual(ru.inspect_rl_progress(rl_root, "tag1", 1000, 1000), "resume tag1 50 600 750")
 
+        # Stray subdirectories inside dst_dir must not crash stage_rl_resume_source.
+        (rl_root / "tag1_resume_src" / "stray_dir").mkdir(parents=True)
         ru.stage_rl_resume_source(rl_root, "tag1", "tag1_resume_src", 50, "tag1")
         self.assertTrue((rl_root / "tag1_resume_src" / "model_000050.pt").is_file())
+        self.assertTrue((rl_root / "tag1_resume_src" / "stray_dir").is_dir())
         self.assertEqual(list(tag_dir.iterdir()), [])
         self.assertEqual(ru.inspect_rl_progress(rl_root, "tag1", 1000, 1000), "resume tag1_resume_src 50 600 750")
 
