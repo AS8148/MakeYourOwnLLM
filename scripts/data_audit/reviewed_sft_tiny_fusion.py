@@ -4,20 +4,27 @@ The caller uses the stock entry gate and passes the unchanged publisher
 question and extracted reference. The independent AST readers are local to
 this package; no publisher program is executed.
 """
-from dataclasses import dataclass
-from fractions import Fraction as F
 import math
 import re
+from dataclasses import dataclass
+from fractions import Fraction as F
 
-from .reviewed_sft_tiny_numeric import numeric_status, tiny
-from .reviewed_sft_machine import Fault, Outside
-from .reviewed_sft_tiny_returns import normal_return
-from scripts.data_audit.tinygsm_quantity_proofs import _rounding_compatible, quantity_claim
+from scripts.data_audit.tinygsm_quantity_proofs import (
+    _rounding_compatible,
+    quantity_claim,
+)
 from scripts.data_audit.tinygsm_recipe_closure import recipe_closure_claim
-from scripts.data_audit.tinygsm_static_other import NumericReturn, extended_numeric_return
+from scripts.data_audit.tinygsm_static_other import (
+    NumericReturn,
+    extended_numeric_return,
+)
 from scripts.data_audit.tinygsm_verified import _closed_role_expected, _oracle
 from scripts.data_v1_filters import _tiny_entry
 from tasks.eval_suite import extract_program
+
+from .reviewed_sft_machine import Fault, Outside
+from .reviewed_sft_tiny_numeric import numeric_status, tiny
+from .reviewed_sft_tiny_returns import normal_return
 
 MAX_QUESTION = 720
 MAX_SOURCE = 4096
@@ -32,7 +39,7 @@ _NOT_NAME = frozenset({'he','she','they','it','we','you','this','that','his','he
 _INGREDIENT = r'flour|sugar|milk|water|butter|oats'
 _YIELD = r'cookies|cupcakes|muffins|pancakes|cakes|brownies'
 _MEASURE = r'cups?|grams?|kilograms?|teaspoons?|tablespoons?'
-_FLAGS = re.I | re.ASCII
+_FLAGS = re.IGNORECASE | re.ASCII
 _READING = re.compile(
     rf'A book has (?P<pages>{_COUNT}) pages\. (?:if )?(?P<reader>{_NAME}) reads (?P<daily>{_COUNT}) pages per day[,\.] '
     r'how many days (?:will|would|does) it take (?P<asked>him|her|them|(?P=reader)) to '

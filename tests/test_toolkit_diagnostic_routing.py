@@ -5,7 +5,6 @@ from pathlib import Path
 
 from scripts.diagnostics import decision
 
-
 REVISION = "a" * 40
 PT_ID = "base:pt:3"
 SFT_ID = "sft:v9:2"

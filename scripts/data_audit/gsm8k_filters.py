@@ -1,7 +1,7 @@
 """Selection-only checks for official structured GSM8K conversations."""
 
-from fractions import Fraction
 import re
+from fractions import Fraction
 
 from scripts.data_audit.sft import arithmetic, number
 

@@ -1,8 +1,8 @@
 """Necessary scalar domains for the paid TinyGSM repair, not corpus admission."""
 
-from fractions import Fraction
 import math
 import re
+from fractions import Fraction
 
 from scripts.data_v1_filters import _tiny_entry
 
@@ -10,7 +10,7 @@ from .reviewed_sft_tiny_fusion import STOCK_TOLERANCE
 from .reviewed_sft_tiny_returns import finite_concordant
 from .tinygsm_static_other import NumericReturn, extended_numeric_return
 
-_FLAGS = re.I | re.ASCII
+_FLAGS = re.IGNORECASE | re.ASCII
 _TWICE_STOCK = 2 * Fraction(str(STOCK_TOLERANCE))
 _ABS_SLACK = Fraction(1, 50_000_000)
 _NOISE = re.compile(

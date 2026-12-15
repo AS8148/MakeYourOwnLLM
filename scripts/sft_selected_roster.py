@@ -7,10 +7,15 @@ from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
-from nanochat.datapipe import PIPELINE_VERSION, doc_key, read_manifest, sha256_file, source_root
+from nanochat.datapipe import (
+    PIPELINE_VERSION,
+    doc_key,
+    read_manifest,
+    sha256_file,
+    source_root,
+)
 from tasks.common import Task, TaskMixture
 from tasks.registry import TaskView, build_task, parse_sft_mixture
-
 
 _ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*").fullmatch
 _SHA256 = re.compile(r"[0-9a-f]{64}").fullmatch

@@ -17,7 +17,6 @@ from nanochat.datapipe import doc_key, read_manifest
 from nanochat.tokenizer import RustBPETokenizer
 from tasks.registry import TaskView
 
-
 _SCHEMA = "sft-terminal-weight-v1"
 _HORIZON = 128
 _FIRST_UPDATE = 81

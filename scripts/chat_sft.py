@@ -15,42 +15,72 @@ decoding, and with --save-every you keep intermediate checkpoints for checkpoint
 The training FLOPs are added to the compute ledger inherited from the parent checkpoint.
 """
 
+import argparse
 import copy
 import gc
 import math
-import argparse
 import os
+
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+import random
 import time
-import wandb
+from dataclasses import asdict
+
 import torch
-from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized, is_ddp_requested
-from nanochat.tokenizer import get_token_bytes
-from nanochat.checkpoint_manager import save_checkpoint, load_model
-from nanochat.gpt import GPT, SortedMoESwiGLU, build_sft_doc_mask_kwargs
-from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
-from nanochat.loss_eval import evaluate_bpb
 import torch.distributed as dist
-from nanochat.flash_attention import HAS_FA3
-from nanochat.compute import ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
-from nanochat.inference import MeteredLM, load_solver_class
-from scripts.evaluate import run_suite, summarize
-from scripts.data_v1_sft import (
-    ExactSFTStream, SFTExposure, add_exposure_arguments, load_sft_optimizer_state, new_exposure_path, write_exposure,
+import wandb
+
+from nanochat.checkpoint_manager import load_model, save_checkpoint
+from nanochat.common import (
+    COMPUTE_DTYPE,
+    COMPUTE_DTYPE_REASON,
+    DummyWandb,
+    autodetect_device_type,
+    compute_cleanup,
+    compute_init,
+    get_base_dir,
+    get_peak_flops,
+    is_ddp_initialized,
+    is_ddp_requested,
+    print0,
 )
-from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
+from nanochat.compute import TOTAL_BUDGET_FLOPS, ledger_add_stage, ledger_from_meta
+from nanochat.datapipe import fingerprints, sha256_file
+from nanochat.flash_attention import HAS_FA3
+from nanochat.gpt import GPT, SortedMoESwiGLU, build_sft_doc_mask_kwargs
+from nanochat.inference import MeteredLM, load_solver_class
+from nanochat.loss_eval import evaluate_bpb
+from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
+from nanochat.tokenizer import get_token_bytes
+from scripts.data_v1_sft import (
+    ExactSFTStream,
+    SFTExposure,
+    add_exposure_arguments,
+    load_sft_optimizer_state,
+    new_exposure_path,
+    write_exposure,
+)
+from scripts.diagnostics.telemetry import (
+    add_training_arguments,
+    open_training_telemetry,
+)
+from scripts.evaluate import run_suite, summarize
 from scripts.mini_views import add_view_arguments, build_sft_view, view_for_args
-from scripts.sft_selected_roster import add_roster_arguments, build_sft_roster, sft_roster_options
+from scripts.sft_selected_roster import (
+    add_roster_arguments,
+    build_sft_roster,
+    sft_roster_options,
+)
 from scripts.sft_terminal_weight import (
-    add_terminal_weight_arguments, load_terminal_weights, require_terminal_weight_agreement, terminal_weight_options,
+    add_terminal_weight_arguments,
+    load_terminal_weights,
+    require_terminal_weight_agreement,
+    terminal_weight_options,
     terminal_weighted_loss,
 )
 from scripts.sft_validation import match_validation
-from tasks.eval_suite import load_suite, format_summary
+from tasks.eval_suite import format_summary, load_suite
 from tasks.registry import build_sft_mixture, mixture_sources, parse_sft_mixture
-from nanochat.datapipe import fingerprints, sha256_file
-import random
-from dataclasses import asdict
 
 # -----------------------------------------------------------------------------
 # CLI arguments
@@ -247,13 +277,13 @@ if terminal_weights is not None:
     try:
         if type(model) is not GPT:
             raise ValueError("SFT terminal weighting requires the stock GPT cross-entropy objective")
-        weight_layout = dict(seq_len=args.max_seq_len, microbatch=args.device_batch_size, batch_size=args.batch_size,
-                             world_size=ddp_world_size, num_iterations=args.num_iterations)
+        weight_layout = {"seq_len": args.max_seq_len, "microbatch": args.device_batch_size, "batch_size": args.batch_size,
+                             "world_size": ddp_world_size, "num_iterations": args.num_iterations}
         tokenizer = terminal_weights.bind(selected_data[0], layout=weight_layout,
                                           tokenizer_path=os.path.join(get_base_dir(), "tokenizer", "tokenizer.pkl"))
         if tokenizer.get_vocab_size() != model.config.vocab_size:
             raise ValueError("SFT terminal weighting tokenizer vocabulary differs from the model")
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         weight_error = exc
     check_rank_error(weight_error, "SFT terminal weighting inputs failed verification")
 
@@ -410,11 +440,11 @@ def _compute_swa_snapshot_steps(num_iterations, swa_last_k, swa_start_frac):
         return ()
     if swa_last_k == 1:
         return (num_iterations,)
-    start = max(1, min(num_iterations, int(round(swa_start_frac * num_iterations))))
+    start = max(1, min(num_iterations, round(swa_start_frac * num_iterations)))
     span_len = num_iterations - start + 1
     if swa_last_k >= span_len:
         return tuple(range(start, num_iterations + 1))
-    steps = {int(round(start + i * (num_iterations - start) / (swa_last_k - 1))) for i in range(swa_last_k)}
+    steps = {round(start + i * (num_iterations - start) / (swa_last_k - 1)) for i in range(swa_last_k)}
     steps.add(num_iterations)
     return tuple(sorted(steps))
 
@@ -505,8 +535,7 @@ while True:
         eval_steps = args.eval_tokens // (args.device_batch_size * args.max_seq_len * ddp_world_size)
         val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes, masked_targets=True, doc_mask_fn=doc_mask_fn)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.4f}")
-        if val_bpb < min_val_bpb:
-            min_val_bpb = val_bpb
+        min_val_bpb = min(min_val_bpb, val_bpb)
         wandb_run.log({
             "step": step,
             "total_training_flops": flops_so_far,
@@ -625,8 +654,8 @@ while True:
             report_error = None
             if master_process:
                 try:
-                    layout = dict(seq_len=args.max_seq_len, microbatch=args.device_batch_size, batch_size=args.batch_size,
-                                  world_size=ddp_world_size, accumulation=grad_accum_steps)
+                    layout = {"seq_len": args.max_seq_len, "microbatch": args.device_batch_size, "batch_size": args.batch_size,
+                                  "world_size": ddp_world_size, "accumulation": grad_accum_steps}
                     report = exposure.report(rank_summaries, mode="training", mixture=args.mixture, data_seed=data_seed,
                                              layout=layout, requested_steps=args.num_iterations, completed_steps=step,
                                              source_fingerprints=sft_fingerprints)
@@ -635,7 +664,7 @@ while True:
                             report["consumed"]["assistant_targets"])
                     report["checkpoint_meta_sha256"] = sha256_file(os.path.join(checkpoint_dir, f"meta_{step:06d}.json"))
                     write_exposure(exposure_path, report)
-                except Exception as exc:
+                except Exception as exc:  # noqa: BLE001
                     report_error = exc
             check_rank_error(report_error, "SFT exposure receipt failed")
         if measured:
@@ -657,7 +686,7 @@ while True:
         load_error = None
         try:
             exact_batches = train_loader.read_update(step)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             load_error = exc
         check_rank_error(load_error, "SFT paid update unavailable")
         if measured:

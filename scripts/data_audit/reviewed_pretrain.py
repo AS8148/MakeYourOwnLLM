@@ -22,12 +22,12 @@ from scripts.data_audit.finemath_cumulative_rate import (
 )
 
 _PHYSICAL_LINE = re.compile(r'[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$')
-_HTML_DOCUMENT = re.compile(r'\A\s*(?:<!doctype\s+html\s*>\s*)?<html(?:\s[^>]*)?>[\s\S]*</html\s*>\s*\Z', re.I)
+_HTML_DOCUMENT = re.compile(r'\A\s*(?:<!doctype\s+html\s*>\s*)?<html(?:\s[^>]*)?>[\s\S]*</html\s*>\s*\Z', re.IGNORECASE)
 _WORD = re.compile(r"\b[^\W\d_]+(?:['’][^\W\d_]+)?\b")
 _EXPLANATION = re.compile(
     r'\b(?:because|therefore|hence|thus|since|so that|giving|gives|equals|answer|obtain|yields?|calculate'
     r'|divid\w*|multipli\w*|subtract\w*|add\w*|substitut\w*|simplif\w*|step|result|solve|solution|derive'
-    r'|proof|evaluat\w*)\b', re.I,
+    r'|proof|evaluat\w*)\b', re.IGNORECASE,
 )
 _FRACTION = re.compile(r'\\(?:[dt]?frac)\s*\{([+-]?[0-9.]{1,12})\}\s*\{([+-]?[0-9.]{1,12})\}')
 _EQUATION = re.compile(
@@ -37,7 +37,7 @@ _EQUATION = re.compile(
 _TOKEN = re.compile(r'[0-9]+(?:\.[0-9]+)?|\.[0-9]+|\*\*|[()+*/^=-]')
 _RIGHT_BOUNDARY = re.compile(r'\s*[%\\{\[≤≥<>=^*/+-]|[a-zA-Z]')
 _LEFT_OPERATOR = '=<>%^*/+-'
-_APPROXIMATE = re.compile(r'≈|≃|~|\b(?:approximately|about|rounded?|rounding|decimal places?)\b', re.I)
+_APPROXIMATE = re.compile(r'≈|≃|~|\b(?:approximately|about|rounded?|rounding|decimal places?)\b', re.IGNORECASE)
 _MATH_TRANSLATE = str.maketrans({'−': '-', '×': '*', '÷': '/', '·': '*', '⋅': '*'})
 _PRECEDENCE = {'+': 1, '-': 1, '*': 2, '/': 2, '^': 3, '**': 3}
 

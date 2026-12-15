@@ -4,12 +4,11 @@ Port of the local-return, incremental and residual return-contract proof receipt
 """
 
 import ast
-from copy import copy
 import math
+from copy import copy
 
 from .reviewed_sft_machine import Fault, Frame, Machine, Outside
 from .reviewed_sft_tiny_numeric import numeric_status, tiny
-
 
 CALLS = frozenset({'abs', 'bool', 'dict', 'float', 'int', 'len', 'list', 'max', 'min',
                    'range', 'round', 'set', 'sorted', 'str', 'sum', 'tuple'})

@@ -5,10 +5,16 @@ from functools import lru_cache
 import pyarrow.parquet as pq
 
 from nanochat.common import get_base_dir
-from scripts.data_audit.tinygsm_cohort_v22 import _has_ellipsis_stub, keep_recipe_cohort_v22
+from scripts.data_audit.tinygsm_cohort_v22 import (
+    _has_ellipsis_stub,
+    keep_recipe_cohort_v22,
+)
 from scripts.data_audit.tinygsm_delivery import keep_family_broad_recipe_v20
 from scripts.data_audit.tinygsm_families import _identity, _raw_path
-from scripts.data_audit.tinygsm_verified import _dyadic_contract, _has_exact_dyadic_reference
+from scripts.data_audit.tinygsm_verified import (
+    _dyadic_contract,
+    _has_exact_dyadic_reference,
+)
 from tasks.tinygsm import TinyGSM
 
 

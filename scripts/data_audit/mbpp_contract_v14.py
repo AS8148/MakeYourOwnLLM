@@ -3,9 +3,13 @@
 import ast
 import re
 
-from scripts.data_audit.mbpp_contract_v13 import _ast, _passive_function, keep_mbpp_reference_v13
+from scripts.data_audit.mbpp_contract_v13 import (
+    _ast,
+    _passive_function,
+    keep_mbpp_reference_v13,
+)
 
-_PROMPT = re.compile(r'write a (?:python )?function to (check whether the given two arrays are equal or not|count the pairs of reverse strings in the given string list|extract year, month and date from a url by using regex)\.', re.I | re.ASCII)
+_PROMPT = re.compile(r'write a (?:python )?function to (check whether the given two arrays are equal or not|count the pairs of reverse strings in the given string list|extract year, month and date from a url by using regex)\.', re.IGNORECASE | re.ASCII)
 _KIND = {
     'check whether the given two arrays are equal or not': 'last_comparison',
     'count the pairs of reverse strings in the given string list': 'self_pair',
@@ -95,7 +99,7 @@ def historic_contract_failure(document):
     if not (m := _PROMPT.fullmatch(prompt)):
         return None
     kind = _KIND[m[1].lower()]
-    text = re.fullmatch(r'```python\n(.*)\n```', assistant['content'], re.S)
+    text = re.fullmatch(r'```python\n(.*)\n```', assistant['content'], re.DOTALL)
     code, exposed = _ast(text[1]) if text else None, _ast(test)
     if not code or not code.body or not isinstance(func := code.body[-1], ast.FunctionDef):
         return None
@@ -108,11 +112,12 @@ def historic_contract_failure(document):
     if not _passive_function(func) or args.posonlyargs:
         return None
     params = [a.arg for a in args.args]
-    if kind == 'last_comparison':
-        if (not _visible_lengths(check) or 'range' in params
-                or any(isinstance(n, ast.For) and isinstance(n.target, ast.Name)
-                       and (n.target.id in params or n.target.id == 'range') for n in func.body)):
-            return None
+    if kind == 'last_comparison' and (
+        not _visible_lengths(check) or 'range' in params
+        or any(isinstance(n, ast.For) and isinstance(n.target, ast.Name)
+               and (n.target.id in params or n.target.id == 'range') for n in func.body)
+    ):
+        return None
     return kind if _CHECKS[kind](code,func,params) else None
 
 

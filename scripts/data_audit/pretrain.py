@@ -2,21 +2,21 @@
 
 import argparse
 import ast
-from collections import Counter, defaultdict
-from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
-from concurrent.futures.process import BrokenProcessPool
-from contextlib import ExitStack, closing
 import hashlib
-from heapq import merge
-from itertools import groupby
 import json
 import math
 import multiprocessing
-from pathlib import Path
 import pickle
 import random
 import re
 import sqlite3
+from collections import Counter, defaultdict
+from concurrent.futures import FIRST_EXCEPTION, ProcessPoolExecutor, wait
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack, closing
+from heapq import merge
+from itertools import groupby
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import pyarrow as pa
@@ -25,7 +25,6 @@ import pyarrow.parquet as pq
 from nanochat.datapipe import doc_key
 from scripts.prepare_data import SOURCES
 
-
 _BATCH_ROWS = 256
 _EXCERPT_CHARS = 600
 _TOKEN_CHAR_LIMIT = 100_000
@@ -33,13 +32,13 @@ _PARSE_CHAR_LIMIT = 65_536
 _TARGET_LIMIT = 5
 _NAV = re.compile(
     r"^[^\S\r\n]*(cookie policy|privacy policy|terms of (?:use|service)|skip to (?:main )?content|"
-    r"all rights reserved|subscribe to our newsletter|sign (?:up|in))\b", re.I | re.M
+    r"all rights reserved|subscribe to our newsletter|sign (?:up|in))\b", re.IGNORECASE | re.MULTILINE
 )
 _GARBLED = re.compile(r"\ufffd|Ã[\u0080-\u00bf]|â(?:€™|€œ|€“|€”)")
 _STRUCTURED_MATH = re.compile(r"\\(?:frac|sqrt|sum|int|begin)\b|[∑∫√≤≥≠]")
 _OTHER_MATH = re.compile(r"\b\d+(?:\.\d+)?\s*[-+×÷=*/^]\s*\d+|\$[^$\n]+\$")
-_REASONING = re.compile(r"\b(?:therefore|hence|thus|because|substitut\w*|simplif\w*|step\s+\d+)\b", re.I)
-_GENERATED = re.compile(r"^[^\S\r\n]*#.*\b(?:automatically generated|auto[- ]generated|do not edit)\b", re.I | re.M)
+_REASONING = re.compile(r"\b(?:therefore|hence|thus|because|substitut\w*|simplif\w*|step\s+\d+)\b", re.IGNORECASE)
+_GENERATED = re.compile(r"^[^\S\r\n]*#.*\b(?:automatically generated|auto[- ]generated|do not edit)\b", re.IGNORECASE | re.MULTILINE)
 _DUPLICATE_FIELDS = (
     "rows_in_repeat_groups", "rows_redundant_within_shard",
     "rows_with_match_in_other_shard", "rows_with_match_in_other_registry",
@@ -352,10 +351,10 @@ def _exact_repeats(ordered_rows, shards, indexed_rows, limit):
     examples = {"within_shard": [], "across_shards": [], "across_registries": []}
     for digest, rows in groupby(ordered_rows, key=lambda row: row[0]):
         head = next(rows)
-        following = next(rows, None)
+        following = next(rows, None)  # noqa: B031
         if following is None and head[2] == 1:
             continue
-        group = [head] if following is None else [head, following, *rows]
+        group = [head] if following is None else [head, following, *rows]  # noqa: B031
         first_registry = shards[head[1]][0]
         cross_shard = following is not None
         cross_registry = cross_shard and any(shards[part[1]][0] != first_registry for part in group)
@@ -590,14 +589,14 @@ def audit(args: argparse.Namespace) -> dict:
                           "reflect Python version or fragment context. Success is not functional validity.",
         },
         "selection_hypotheses": [
-            "If navigation/garbling cues enrich low-content FineWeb rows on manual review, compare a separate filtered web "
-            "source against the same mixture and training-token budget; keep official tokenizer FineWeb unchanged.",
-            "If reviewers find strong enrichment, compare a structured-notation-plus-reasoning FineMath subset with "
-            "unfiltered FineMath at equal tokens. Broad arithmetic patterns can match headings; check loss of terse proofs.",
-            "If review finds CodeParrot generated or repeated families with little useful code, compare their exclusion "
-            "against unfiltered code at equal code tokens; AST failure alone should not be a production filter.",
-            "Compare catalog mixtures with and without high-overlap shards only after checking unique token capacity and "
-            "matching training FLOPs and post-training. Exact raw overlap is not a decontamination measurement.",
+            ("If navigation/garbling cues enrich low-content FineWeb rows on manual review, compare a separate filtered web "
+            "source against the same mixture and training-token budget; keep official tokenizer FineWeb unchanged."),
+            ("If reviewers find strong enrichment, compare a structured-notation-plus-reasoning FineMath subset with "
+            "unfiltered FineMath at equal tokens. Broad arithmetic patterns can match headings; check loss of terse proofs."),
+            ("If review finds CodeParrot generated or repeated families with little useful code, compare their exclusion "
+            "against unfiltered code at equal code tokens; AST failure alone should not be a production filter."),
+            ("Compare catalog mixtures with and without high-overlap shards only after checking unique token capacity and "
+            "matching training FLOPs and post-training. Exact raw overlap is not a decontamination measurement."),
         ],
         "errors": errors,
     }

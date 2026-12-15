@@ -1,7 +1,7 @@
 """Regression controls for additional independent TinyGSM proofs."""
 
-from fractions import Fraction as F
 import unittest
+from fractions import Fraction as F
 
 from scripts.data_audit.tinygsm_other_age import age_claim
 from scripts.data_audit.tinygsm_other_geometry import geometry_claim, geometry_vector
@@ -10,7 +10,10 @@ from scripts.data_audit.tinygsm_other_residual import other_evidence, refine_oth
 from scripts.data_audit.tinygsm_other_travel import travel_claim
 from scripts.data_audit.tinygsm_other_units import unit_claim
 from scripts.data_audit.tinygsm_static_numeric import numeric_return
-from scripts.data_audit.tinygsm_static_other import NonNumericReturn, extended_numeric_return
+from scripts.data_audit.tinygsm_static_other import (
+    NonNumericReturn,
+    extended_numeric_return,
+)
 from tasks.eval_suite import render_python_math_question
 
 

@@ -7,11 +7,11 @@ eligible broad sets; they do not certify the whole document.
 """
 
 import ast
+import operator
+import re
 from enum import Enum, auto
 from fractions import Fraction
 from hashlib import sha256
-import operator
-import re
 
 from scripts.data_audit.pretrain_filters import (
     _is_main_guard,
@@ -23,7 +23,6 @@ from scripts.data_audit.pretrain_filters import (
     keep_finemath_provenance_v3,
     keep_finemath_provenance_v4,
 )
-
 
 _NUMBER = r"[+-]?(?:[0-9]{1,9}(?:\.[0-9]{1,6})?|\.[0-9]{1,6})"
 _UNIT = r"cm|mm|km|kg|mg|mL|cm²|m²|km²|m|g|L|USD|EUR"

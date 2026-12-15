@@ -1,23 +1,28 @@
 """Frozen TinyGSM V22 cohorts on the approved, immutable V21 input shard."""
 
 import ast
-from fractions import Fraction
-from hashlib import blake2b
 import json
 import re
+from fractions import Fraction
+from hashlib import blake2b
 
 from scripts.data_audit.tinygsm_delivery import (
-    keep_family_broad_averages_v20, keep_family_broad_other_v20,
-    keep_family_broad_pack_v20, keep_family_broad_recipe_v20,
+    keep_family_broad_averages_v20,
+    keep_family_broad_other_v20,
+    keep_family_broad_pack_v20,
+    keep_family_broad_recipe_v20,
 )
-from scripts.data_audit.tinygsm_families import _broad_stratum_v18, _typed_prompt_key_v12
+from scripts.data_audit.tinygsm_families import (
+    _broad_stratum_v18,
+    _typed_prompt_key_v12,
+)
 from scripts.data_audit.tinygsm_stratified import _stratum
 from scripts.data_audit.tinygsm_trip_cost import has_trip_cost_defect
 from tasks.eval_suite import extract_program
 
 _TECHNICAL = re.compile(
     r"\b(?:placeholder|code skeleton|not implemented|unimplemented|stub|notimplementederror)\b"
-    r"|(?:return|use)\s+(?:none\b|ellipsis\b|\.\.\.)", re.I,
+    r"|(?:return|use)\s+(?:none\b|ellipsis\b|\.\.\.)", re.IGNORECASE,
 )
 _NONCE = b"cs433-v22-cohort"
 

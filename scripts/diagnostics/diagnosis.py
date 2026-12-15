@@ -6,12 +6,12 @@ generation can call the calculator, and the released code scorer is not a
 security sandbox.
 """
 
-from contextlib import redirect_stdout
 import json
 import os
-from pathlib import Path
 import re
 import sys
+from contextlib import redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -48,7 +48,7 @@ def _observed(**fields):
 
 
 def _missing(reason):
-    return dict(status="not_observed", reason=reason)
+    return {"status": "not_observed", "reason": reason}
 
 
 def _binding(path, pin, suite, panel, revision, sources, course_sources):
@@ -132,7 +132,12 @@ def _syntax(item, extracted):
 
 
 def _parser(item, row, raw):
-    from tasks.eval_suite import NUMBER_RE, extract_math_answer, extract_program, score_item
+    from tasks.eval_suite import (
+        NUMBER_RE,
+        extract_math_answer,
+        extract_program,
+        score_item,
+    )
 
     labels = []
     alternatives = []
@@ -148,7 +153,7 @@ def _parser(item, row, raw):
                 candidates.append(("trailing_number", extract_math_answer(last[-1].group(0))))
             for kind, value in dict.fromkeys(candidates):
                 if value is not None and value != extracted and score_item(item, f"#### {value}")[0]:
-                    alternatives.append(dict(format=kind, value=value))
+                    alternatives.append({"format": kind, "value": value})
             if alternatives:
                 labels.append("parser_precedence")
     else:
@@ -291,8 +296,8 @@ def _native_capture(lm, solver, batch, selected):
                 if caller.f_code is engine_code:
                     key = selected_states.get(id(caller.f_locals["state"]))
                     if key is not None:
-                        events[key].append(dict(returned_none=result is None,
-                                                result_type=None if result is None else type(result).__name__))
+                        events[key].append({"returned_none": result is None,
+                                                "result_type": None if result is None else type(result).__name__})
                 return result
 
             with patch.object(engine, "RowState", record_state), patch.object(engine, "use_calculator", record_calculator):
@@ -417,6 +422,7 @@ def _replay_batches(lm, solver, items, batch_size, plan, traces, rows, execute_c
 
 def _replay(binding, items, plan, traces, execute_code):
     import torch
+
     from nanochat.checkpoint_manager import load_model_spec
     from nanochat.common import compute_cleanup, compute_init
     from nanochat.inference import MeteredLM, load_solver_class
@@ -492,17 +498,17 @@ def _diagnose(args):
         evidence = {kind: _missing("native_replay_not_requested") for kind in
                     ("parser", "termination", "calculator", "execution", "score", "batch")}
         evidence.update(archived_extraction=_archive(item, row), syntax=_syntax(item, row["extracted"]))
-        traces[item_id] = dict(
-            tool="diagnosis-trace", schema_version=1, panel="development", panel_sha256=panel["panel_sha256"],
-            source_revision=revision, checkpoint_id=launch["checkpoint_id"],
-            course_revision=official.COURSE_REVISION, protected_course_sha256=course_sources,
-            editable_model_sha256=launch["editable_model_sha256"],
-            metadata_sha256=launch["metadata_sha256"], official_launch_sha256=pin,
-            official_summary_sha256=launch["summary_sha256"], official_rows_sha256=launch["rows_sha256"],
-            layout=launch["layout"], official_row=row, replayed_official_row=None,
-            replayed_generation_row=None, generation_parity="not_observed", scorer_parity="not_observed",
-            parity="not_observed", parity_reason="native_replay_not_requested", evidence=evidence, observed_labels=[],
-        )
+        traces[item_id] = {
+            "tool": "diagnosis-trace", "schema_version": 1, "panel": "development", "panel_sha256": panel["panel_sha256"],
+            "source_revision": revision, "checkpoint_id": launch["checkpoint_id"],
+            "course_revision": official.COURSE_REVISION, "protected_course_sha256": course_sources,
+            "editable_model_sha256": launch["editable_model_sha256"],
+            "metadata_sha256": launch["metadata_sha256"], "official_launch_sha256": pin,
+            "official_summary_sha256": launch["summary_sha256"], "official_rows_sha256": launch["rows_sha256"],
+            "layout": launch["layout"], "official_row": row, "replayed_official_row": None,
+            "replayed_generation_row": None, "generation_parity": "not_observed", "scorer_parity": "not_observed",
+            "parity": "not_observed", "parity_reason": "native_replay_not_requested", "evidence": evidence, "observed_labels": [],
+        }
     replay = []
     if args.replay:
         for binding, traces in inputs.values():
@@ -536,7 +542,7 @@ def _diagnose(args):
             with path.open("x", encoding="utf-8") as stream:
                 json.dump(trace, stream, sort_keys=True, indent=2, allow_nan=False)
                 stream.write("\n")
-            observations.append(dict(trace=str(path), trace_sha256=official.sha256(path)))
+            observations.append({"trace": str(path), "trace_sha256": official.sha256(path)})
     return official._receipt(args, "diagnose", "bounded_development_failure_diagnosis",
                              status="partial" if partial else "ok", panel="development",
                              panel_sha256=panel["panel_sha256"], source_revision=revision, observations=observations)

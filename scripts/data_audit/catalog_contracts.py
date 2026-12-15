@@ -12,8 +12,8 @@ _COUNT = r'[1-9][0-9]{0,3}'
 _ITEM = r'[a-zA-Z]+(?:[- ][a-zA-Z]+){0,2}'
 _TIMES_X = r'(?: *\* *)?x'
 _FOBAR = rf'\s+If we know the answer to the above question is (?P<total>{_MONEY}), what is the value of unknown variable x\?'
-_PRICE = re.compile(rf'(?P<name>[A-Z][a-z]+) buys (?P<n>{_COUNT}) (?P<item>{_ITEM}) that cost \$x each\.\s+(?P<pronoun>He|She) also buys \$(?P<fixed>{_MONEY}) in (?P<other>{_ITEM})\.\s+How much does (?P=pronoun) spend\?' + _FOBAR, re.I)
-_TWO_PRICES = re.compile(rf'(?P<name>[A-Z][a-z]+) is going (?:food|grocery) shopping\. If (?P<pronoun>he|she) buys (?P<k>{_COUNT}) (?P<other>{_ITEM}) for \$(?P<price>{_MONEY}) each and (?P<n>{_COUNT}) (?P<item>{_ITEM}) for \$x each, how much does (?P=pronoun) spend\?' + _FOBAR, re.I)
+_PRICE = re.compile(rf'(?P<name>[A-Z][a-z]+) buys (?P<n>{_COUNT}) (?P<item>{_ITEM}) that cost \$x each\.\s+(?P<pronoun>He|She) also buys \$(?P<fixed>{_MONEY}) in (?P<other>{_ITEM})\.\s+How much does (?P=pronoun) spend\?' + _FOBAR, re.IGNORECASE)
+_TWO_PRICES = re.compile(rf'(?P<name>[A-Z][a-z]+) is going (?:food|grocery) shopping\. If (?P<pronoun>he|she) buys (?P<k>{_COUNT}) (?P<other>{_ITEM}) for \$(?P<price>{_MONEY}) each and (?P<n>{_COUNT}) (?P<item>{_ITEM}) for \$x each, how much does (?P=pronoun) spend\?' + _FOBAR, re.IGNORECASE)
 
 
 def _purchase_sum(unit_cost, claim):
@@ -65,12 +65,12 @@ def price_contract(prompt, answer):
         + rf'(?:Simplifying the left side, we get: {simplified} = \$(?P<simplified>{_MONEY})\.\s+)?'
         + rf'Subtracting \$(?P<fixed_subtracted>{_MONEY}) from both sides, we get: \$?{n}{_TIMES_X} = \$(?P<remaining>{_MONEY})\.\s+'
         + rf'Dividing both sides by \$?{n}, we get: x = \$(?P<solution>{_MONEY})\.\s+The value of x is \$(?P<value>{_MONEY})\.\s+'
-        + rf'#### (?P<marker>{_MONEY})\s+The answer is: (?P<label>{_MONEY})\s*', answer, re.I)
+        + rf'#### (?P<marker>{_MONEY})\s+The answer is: (?P<label>{_MONEY})\s*', answer, re.IGNORECASE)
     if joint is None or total < fixed:
         return None
     remaining = total - fixed
     v = remaining / n
-    want = dict(total=total, echo=total, simplified=total, remaining=remaining, solution=v, value=v, marker=v, label=v)
+    want = {'total': total, 'echo': total, 'simplified': total, 'remaining': remaining, 'solution': v, 'value': v, 'marker': v, 'label': v}
     for claim, raw in joint.groupdict().items():
         if raw is not None and Fraction(raw) != (fixed if claim.startswith('fixed_') else want[claim]):
             return None
@@ -84,27 +84,27 @@ def keep_metamath_price_inverse(document, _record):
 
 _ARITH = re.compile(r'[0-9.+*/() \t-]{1,80}')
 _SCALAR = re.compile(r'[+-]?[0-9]+(?:\.[0-9]+)?(?:\s*/\s*[1-9][0-9]*)?')
-_WORDS = re.compile(rf'({_SCALAR.pattern}) (plus|minus|times|multiplied by|divided by) ({_SCALAR.pattern})', re.I)
+_WORDS = re.compile(rf'({_SCALAR.pattern}) (plus|minus|times|multiplied by|divided by) ({_SCALAR.pattern})', re.IGNORECASE)
 _WORD_OP = {'plus': '+', 'minus': '-', 'times': '*', 'multiplied by': '*', 'divided by': '/'}
 _BINARY = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
-_REMAINDER = re.compile(r'what is the remainder (?:when ([0-9]+) is divided by ([1-9][0-9]*)|of ([0-9]+) / ([1-9][0-9]*))[?.]?', re.I)
-_REMAINDER_ANSWER = re.compile(r'(?:To find the remainder, we (?:need to divide ([0-9]+) by ([1-9][0-9]*)|can perform the division):?[.]? )?([0-9]+) divided by ([1-9][0-9]*) equals ([0-9]+)(?:,)? with a remainder of ([0-9]+)\.(?: Therefore, the remainder is ([0-9]+)\.)?', re.I)
+_REMAINDER = re.compile(r'what is the remainder (?:when ([0-9]+) is divided by ([1-9][0-9]*)|of ([0-9]+) / ([1-9][0-9]*))[?.]?', re.IGNORECASE)
+_REMAINDER_ANSWER = re.compile(r'(?:To find the remainder, we (?:need to divide ([0-9]+) by ([1-9][0-9]*)|can perform the division):?[.]? )?([0-9]+) divided by ([1-9][0-9]*) equals ([0-9]+)(?:,)? with a remainder of ([0-9]+)\.(?: Therefore, the remainder is ([0-9]+)\.)?', re.IGNORECASE)
 _REMAINDER_EXPLAINED = re.compile(
     r'When ([0-9]+) is divided by ([1-9][0-9]*), the result is ([0-9]+) with a remainder of ([0-9]+)\.'
     r'(?: This is because ([0-9]+) times ([0-9]+) equals ([0-9]+), and '
-    r'([0-9]+) minus ([0-9]+) equals ([0-9]+), which is the remainder\.)?', re.I)
+    r'([0-9]+) minus ([0-9]+) equals ([0-9]+), which is the remainder\.)?', re.IGNORECASE)
 _SELF_DIVISION_ANSWER = re.compile(
     r'([+-]?[0-9]+ */ *[+-]?[0-9]+) is a fraction where the numerator and denominator are equal, '
-    r'making it equal to ([0-9]+)\. Any non-zero number divided by itself equals ([0-9]+)', re.I)
+    r'making it equal to ([0-9]+)\. Any non-zero number divided by itself equals ([0-9]+)', re.IGNORECASE)
 _MULTIPLICATIVE_IDENTITY = re.compile(
     rf'Since (?P<one>{_SCALAR.pattern}) equals 1, multiplying it by (?P<factor>{_SCALAR.pattern}) does not change '
     rf'the value of (?P<unchanged>{_SCALAR.pattern})\. Therefore, the value of the expression '
     rf'(?P<expression>{_ARITH.pattern}) is simply (?P<out>{_SCALAR.pattern})\. '
     r'This illustrates the identity property of multiplication, where multiplying any value by 1 leaves the value unchanged',
-    re.I,
+    re.IGNORECASE,
 )
-_PARITY = re.compile(r'is ([0-9]+) an odd number or is \1 an even number[?.]?', re.I)
-_PARITY_ANSWER = re.compile(r'([0-9]+) is an (odd|even) number\. This is evident since it ends in ([0-9]), and all numbers ending in 1, 3, 5, 7, or 9 are odd\.', re.I)
+_PARITY = re.compile(r'is ([0-9]+) an odd number or is \1 an even number[?.]?', re.IGNORECASE)
+_PARITY_ANSWER = re.compile(r'([0-9]+) is an (odd|even) number\. This is evident since it ends in ([0-9]), and all numbers ending in 1, 3, 5, 7, or 9 are odd\.', re.IGNORECASE)
 _TRANSLATE = str.maketrans({'−': '-', '×': '*', '÷': '/'})
 
 
@@ -159,13 +159,13 @@ def direct_turn(prompt, answer):
             return ('parity', x, want)
         return None
     q = re.sub(r'^(?:what is(?: the value of(?: the expression)?)?|what equals|calculate(?: the equation)?|'
-               r'evaluate|compute|simplify|work out|find the value of)[: ]+', '', q, flags=re.I)
+               r'evaluate|compute|simplify|work out|find the value of)[: ]+', '', q, flags=re.IGNORECASE)
     q = _symbolic(q.rstrip('?.').strip('`$ ').removesuffix('='))
     if not (expr := _expression(q)) or not expr[2]:
         return None
     a = a.rstrip('.').strip('`$ ')
     end = _expression(a) if _SCALAR.fullmatch(a) else None
-    if end is None and (m := re.fullmatch(rf'(.+?)\s*(?:=|equals|is(?: equal to)?)\s*({_SCALAR.pattern})', a, re.I)):
+    if end is None and (m := re.fullmatch(rf'(.+?)\s*(?:=|equals|is(?: equal to)?)\s*({_SCALAR.pattern})', a, re.IGNORECASE)):
         src = _expression(_symbolic(m[1]))
         end = _expression(m[2]) if src and src[0] == expr[0] else None
     if end is None and (m := _SELF_DIVISION_ANSWER.fullmatch(a)):
@@ -212,9 +212,9 @@ _LIFO = re.compile(
     r'4\. `is_empty\(\)`: Return `?True`? if the stack is empty, otherwise return `?False`?\.\s+'
     r'5\. `size\(\)`: Return the number of items in the stack\.\s+'
     r'You should use a list to store the stack elements internally\.\s+'
-    r'Implement the `?Stack`? class and its methods according to the above specifications\.\s*', re.I
+    r'Implement the `?Stack`? class and its methods according to the above specifications\.\s*', re.IGNORECASE
 )
-_BLOCK = re.compile(r'```(?:python|py)\n(.*)\n```\s*', re.S | re.I)
+_BLOCK = re.compile(r'```(?:python|py)\n(.*)\n```\s*', re.DOTALL | re.IGNORECASE)
 
 
 def _body(*lines):

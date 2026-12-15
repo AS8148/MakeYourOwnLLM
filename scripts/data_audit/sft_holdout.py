@@ -1,32 +1,44 @@
 """Build and compare a fixed masked SFT/RL diagnostic without using official evaluation rows."""
 
 import argparse
+import json
+import pickle
+import re
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
-from itertools import islice, pairwise
 from io import BytesIO
-import json
+from itertools import islice, pairwise
 from math import isfinite, log
-import pickle
 from pathlib import Path
-import re
 from tempfile import TemporaryDirectory
 
 from nanochat.datapipe import _doc_digest, sha256_file
-from tasks.eval_suite import render_python_math_question
-
-from scripts.diagnostics.decision import _decode_object, _hashed_object, _pinned_bytes, _pinned_receipt
+from scripts.diagnostics.decision import (
+    _decode_object,
+    _hashed_object,
+    _pinned_bytes,
+    _pinned_receipt,
+)
 from scripts.diagnostics.runtime import _stable_file
+from tasks.eval_suite import render_python_math_question
 
 from .built import _conditioning_keys, _exact_key, _fingerprint
 from .catalog_contracts import (
-    _LIFO, _PARITY, _PRICE, _REMAINDER, _TRANSLATE, _TWO_PRICES, _expression, _symbolic, direct_turn,
+    _LIFO,
+    _PARITY,
+    _PRICE,
+    _REMAINDER,
+    _TRANSLATE,
+    _TWO_PRICES,
+    _expression,
+    _symbolic,
+    direct_turn,
 )
-from .mbpp_families import _family_key as mbpp_key, _intent as mbpp_intent
+from .mbpp_families import _family_key as mbpp_key
+from .mbpp_families import _intent as mbpp_intent
 from .tinygsm_full import family_key as tinygsm_key
-
 
 _INV_I = r"[1-9][0-9]{0,5}"
 _INV_N = r"[0-9]{1,6}(?:\.[0-9]{1,5})?"
@@ -117,7 +129,7 @@ def normalized(text):
 def _context_keys(messages):
     """Match the stock system merge, preserving part types and turn boundaries."""
     if messages[0]["role"] == "system":
-        messages = [dict(role="user", content=messages[0]["content"] + "\n\n" + messages[1]["content"]), *messages[2:]]
+        messages = [{"role": "user", "content": messages[0]["content"] + "\n\n" + messages[1]["content"]}, *messages[2:]]
     prefix = sha256()
     for index, message in enumerate(messages):
         role, content = message["role"], message["content"]
@@ -432,6 +444,7 @@ def _roster(base):
 
 def _tokenizer_inputs(base, lock):
     import torch
+
     from nanochat.tokenizer import RustBPETokenizer
 
     directory = base / "tokenizer"
@@ -614,7 +627,12 @@ def _bound_pair(rl_seal, receipt):
 
 
 def _require_rl_accounting(proof, seal, seal_sha, parent, rl):
-    from scripts.diagnostics.rl_accounting import FULL_STREAM_SCOPE, ISOLATION, _digest, _id
+    from scripts.diagnostics.rl_accounting import (
+        FULL_STREAM_SCOPE,
+        ISOLATION,
+        _digest,
+        _id,
+    )
 
     launch = seal["origin"]["launch"]
     rank_pins = seal.get("rank_sha256")
@@ -722,6 +740,7 @@ def _parent_sft_aliases(stages, pins):
 def evaluate(base, directory, receipt_sha, seal_path, seal_sha, accounting_path, accounting_sha,
              device, batch_size, output):
     import torch
+
     from nanochat.common import COMPUTE_DTYPE
     from scripts.diagnostics.rl_accounting import _ledger, _paths
 

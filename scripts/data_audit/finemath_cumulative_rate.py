@@ -4,10 +4,9 @@ This checks only the written baseball question and its one declared answer. It
 is not a selector, does not trust the displayed derivation, and abstains on
 other problems or answer layouts.
 """
+import re
 from dataclasses import dataclass
 from fractions import Fraction
-import re
-
 
 _COUNT = r'[0-9]{1,9}'
 _NAME = r'(?-i:[A-Z][a-z]{1,23}(?: [A-Z][a-z]{1,23})?)'

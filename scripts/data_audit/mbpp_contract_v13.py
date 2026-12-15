@@ -5,8 +5,8 @@ import re
 
 from scripts.data_audit.sft_filters import keep_mbpp_reference_v12
 
-_SPLIT = re.compile(r"write a function to split the given string at uppercase letters by using regex\.", re.I)
-_TREE = re.compile(r"write a function to calculate the height of the given binary tree\.", re.I)
+_SPLIT = re.compile(r"write a function to split the given string at uppercase letters by using regex\.", re.IGNORECASE)
+_TREE = re.compile(r"write a function to calculate the height of the given binary tree\.", re.IGNORECASE)
 
 
 def _ast(text):
@@ -75,7 +75,7 @@ def keep_mbpp_reference_v13(document, record):
     if tree is None or len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assert):
         return True
     assertion = tree.body[0]
-    body = re.fullmatch(r'```python\n(.*)\n```', assistant['content'], re.S)
+    body = re.fullmatch(r'```python\n(.*)\n```', assistant['content'], re.DOTALL)
     code = _ast(body[1]) if body else None
     if code is None:
         return True

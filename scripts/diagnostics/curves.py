@@ -1,21 +1,37 @@
 """Measure pretraining loss on fixed held-out data, separately from official scoring and launch checks."""
 
-from bisect import bisect_left
-from contextlib import closing, redirect_stdout
-from dataclasses import asdict
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import pickle
 import sys
+from bisect import bisect_left
+from contextlib import closing, redirect_stdout
+from dataclasses import asdict
+from pathlib import Path
 
-from .decision import (_artifact_object, _hashed_object, _pinned_bytes, _pinned_receipt, _receipt,
-                       _stream_sha256, _unique_object, checkpoint_id, count, digest, require, text)
+from .decision import (
+    _artifact_object,
+    _hashed_object,
+    _pinned_bytes,
+    _pinned_receipt,
+    _receipt,
+    _stream_sha256,
+    _unique_object,
+    checkpoint_id,
+    count,
+    digest,
+    require,
+    text,
+)
 from .release import focused_lock_sha256
-from .runtime import _assign_checkpoint_weights, _checked_identity, _checkpoint_model_config, _stable_file
-
+from .runtime import (
+    _assign_checkpoint_weights,
+    _checked_identity,
+    _checkpoint_model_config,
+    _stable_file,
+)
 
 _ROOT = Path(__file__).resolve().parents[2]
 _FREEZE = "checkpoint-curve-freeze"
@@ -56,6 +72,7 @@ def _file_snapshot(path):
 
 def _validation_alias(cache, alias, fingerprint):
     import pyarrow.parquet as pq
+
     from nanochat.dataset import list_parquet_files
     from scripts.data_audit.built import _fingerprint
 
@@ -104,7 +121,10 @@ def _validation_alias(cache, alias, fingerprint):
 
 def _freeze(cache, geometry):
     import torch
-    from nanochat.dataloader import tokenizing_distributed_data_loader_with_state_bos_bestfit
+
+    from nanochat.dataloader import (
+        tokenizing_distributed_data_loader_with_state_bos_bestfit,
+    )
     from nanochat.dataset import list_parquet_files, load_mixture
     from nanochat.tokenizer import RustBPETokenizer
 
@@ -190,6 +210,7 @@ def _freeze_command(args):
 
 def _point(cache, slot, evidence, mixture, fingerprints, rates):
     import torch
+
     from nanochat.gpt import GPT
 
     step, tag, run = slot["step"], slot["tag"], slot["run_id"]
@@ -342,6 +363,7 @@ def _run(args):
     cache = _cache()
     with redirect_stdout(sys.stderr):
         import torch
+
         from nanochat.common import COMPUTE_DTYPE
 
         require(str(COMPUTE_DTYPE) == f"torch.{args.dtype}", "requested dtype does not match nanochat; set NANOCHAT_DTYPE before launch")

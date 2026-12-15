@@ -1,10 +1,10 @@
 """Exercise frozen collection and replay without real reward programs or inference."""
 
+import tempfile
+import unittest
 from contextlib import nullcontext
 from pathlib import Path
-import tempfile
 from types import SimpleNamespace as NS
-import unittest
 from unittest.mock import patch
 
 from scripts.diagnostics import probes, rl_pool
@@ -45,9 +45,8 @@ class FrozenPoolTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "SHA-256 pin mismatch"):
                     rl_pool._execute(NS(), launch, {})
                 launch["parent_metadata_sha256"] = rl_pool.sha256_file(metadata)
-                with patch("builtins.open", side_effect=AssertionError("parent payload opened during preflight")):
-                    with self.assertRaisesRegex(RuntimeError, "parent preflight passed"):
-                        rl_pool._execute(NS(), launch, {})
+                with patch("builtins.open", side_effect=AssertionError("parent payload opened during preflight")), self.assertRaisesRegex(RuntimeError, "parent preflight passed"):
+                    rl_pool._execute(NS(), launch, {})
 
     def draw(self, launch):
         from nanochat import rl
@@ -94,9 +93,8 @@ class FrozenPoolTest(unittest.TestCase):
         from nanochat import rl
 
         stream = rl.ProblemStream("math", {"gsm8k": ["fixture"]}, seed=1234)
-        with patch.object(rl, "make_problem", return_value=None) as make:
-            with self.assertRaisesRegex(ValueError, "too few eligible problems"):
-                rl_pool._take(stream, 1)
+        with patch.object(rl, "make_problem", return_value=None) as make, self.assertRaisesRegex(ValueError, "too few eligible problems"):
+            rl_pool._take(stream, 1)
         self.assertEqual(make.call_count, rl_pool.MAX_CANDIDATES)
 
     def test_stock_sampler_and_training_rows_replay_are_directly_consumable(self):

@@ -3,8 +3,8 @@
 import argparse
 import json
 import math
-from pathlib import Path
 import sys
+from pathlib import Path
 
 from .diagnostics.decision import count, digest, digest_json, number, require, text
 from .diagnostics.rl_accounting import DOMAINS, SOURCES

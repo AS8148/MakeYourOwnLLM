@@ -1,20 +1,18 @@
 """Development-only prompt measurements, prelaunch binding, and paired item analysis."""
 
+import os
 from bisect import insort
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import partial
 from operator import itemgetter
-import hashlib
-import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from . import decision as official
 from .decision import count, digest, require, text
-
 
 _RENDERER_PATHS = ("tasks/eval_suite.py", "solvers/default.py", "nanochat/inference.py", "nanochat/tokenizer.py")
 _AXES = ("prompt_tokens", "constraint_distance_chars", "operation_count", "carry", "conditional")

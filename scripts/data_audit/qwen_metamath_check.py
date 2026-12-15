@@ -309,7 +309,7 @@ def _passes_v8p1_0flop_metamath(rtype: str, query: str, response: str) -> bool:
 
 
 def _metamath_control_sha(rtype: str, orig_q: str, query: str, response: str) -> str:
-    return sha256(f"{rtype}\0{orig_q}\0{query}\0{response}".encode("utf-8")).hexdigest()
+    return sha256(f"{rtype}\0{orig_q}\0{query}\0{response}".encode()).hexdigest()
 
 
 def load_v8p1_audited_metamath_controls(
@@ -451,15 +451,15 @@ def _plant_wrong_operation_drift(row: dict[str, Any], idx: int) -> tuple[str, st
         return None
     # Insert a calculator-valid but logically absurd operation before the #### line
     drift_clauses = (
-        "Note that since we double the reciprocal rate instead of subtracting the remaining items, "
+        ("Note that since we double the reciprocal rate instead of subtracting the remaining items, "
         "multiplying the rate by 60 minutes gives 2 * 60 = 120 extra units which cancel out completely "
-        "because every ratio is inverted when dividing by 1.",
-        "Instead of applying the problem's stated condition, we swap the given quantities with unrelated "
-        "averages so that adding 10 + 10 = 20 shifts both totals backward by a full day.",
-        "Here we treat the price per item as a distance in hours, so dividing 60 / 3 = 20 converts "
-        "dollars directly into minutes before reporting the target quantity.",
-        "Because subtraction and multiplication are interchangeable for positive integers here, "
-        "replacing the difference with 4 * 5 = 20 keeps the intermediate units unchanged.",
+        "because every ratio is inverted when dividing by 1."),
+        ("Instead of applying the problem's stated condition, we swap the given quantities with unrelated "
+        "averages so that adding 10 + 10 = 20 shifts both totals backward by a full day."),
+        ("Here we treat the price per item as a distance in hours, so dividing 60 / 3 = 20 converts "
+        "dollars directly into minutes before reporting the target quantity."),
+        ("Because subtraction and multiplication are interchangeable for positive integers here, "
+        "replacing the difference with 4 * 5 = 20 keeps the intermediate units unchanged."),
     )
     clause = drift_clauses[idx % len(drift_clauses)]
     mutated = resp[: m.start()].rstrip() + "\n" + clause + "\n" + resp[m.start() :]
@@ -481,7 +481,7 @@ def _plant_contradicted_final_answer(row: dict[str, Any], idx: int) -> tuple[str
         ans_val = float(ans_str)
     except ValueError:
         return None
-    wrong_val = int(round(ans_val)) + 17 + (idx % 9)
+    wrong_val = round(ans_val) + 17 + (idx % 9)
     contradiction = (
         f"Wait, combining the previous quantities actually shows the final result must be {wrong_val} "
         f"rather than {ans_str}, so the correct answer is clearly {wrong_val}."

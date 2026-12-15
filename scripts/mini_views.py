@@ -1,19 +1,18 @@
 """Prepare immutable, train-only subsets of the locked PT and V9 SFT sources."""
 
 import argparse
+import json
+import math
+import os
+import re
+import stat
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
 from hashlib import sha256 as hash_sha256
 from heapq import nsmallest
-import json
-import math
-import os
 from pathlib import Path
-import re
-import stat
 from tempfile import TemporaryDirectory
-
 
 PT_BLOCK_ROWS = 8192
 PT_ROW_GROUP_ROWS = 1024
@@ -159,6 +158,7 @@ def _write_pt(root, train, output, alias, rows, exponent):
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
+
     from nanochat.datapipe import sha256_file
 
     count = _eligible_pt_rows(rows, exponent)
@@ -214,6 +214,7 @@ def _write_pt(root, train, output, alias, rows, exponent):
 
 def _sft_canonical_order(parts, sizes):
     import numpy as np
+
     from tasks.common import TaskMixture
 
     source_index = {name: i for i, name in enumerate(sizes)}

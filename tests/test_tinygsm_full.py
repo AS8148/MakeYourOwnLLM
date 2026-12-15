@@ -8,7 +8,6 @@ import pyarrow.parquet as pq
 from scripts.data_audit import tinygsm_full as full
 from tasks.eval_suite import render_python_math_question
 
-
 SEATS = 'If a train has 7 cars and each car has 31 seats, how many seats are on the train?'
 RECIPE = ('A recipe calls for 2 cups of flour to make 6 cookies. '
           'How many cups of flour are needed to make 11 cookies?')
@@ -71,13 +70,13 @@ class TinyGSMFull(unittest.TestCase):
 
     def test_zero_denominators_and_unicode_tokens_abstain(self):
         questions = (
-            'A recipe for a cake requires 0.0 cups of flour, 2 eggs, and 1 cup of milk. '
-            'How many cakes can be made with 1.0 cups of flour, 4 eggs, and 2 cups of milk?',
-            'A recipe for banana bread requires 0.0 ripe bananas, 1 eggs, 2 cups of flour, and 1 cups of sugar. '
+            ('A recipe for a cake requires 0.0 cups of flour, 2 eggs, and 1 cup of milk. '
+            'How many cakes can be made with 1.0 cups of flour, 4 eggs, and 2 cups of milk?'),
+            ('A recipe for banana bread requires 0.0 ripe bananas, 1 eggs, 2 cups of flour, and 1 cups of sugar. '
             'Ada has 3 ripe bananas, 4 eggs, 5 cups of flour, and 6 cups of sugar. '
-            'How many loaves of banana bread can she make with the ingredients she has?',
-            'Ada has a total of $0.85 in dimes and quarters. If there are sİx times as many dimes as quarters, '
-            'how many coins does Ada have in her collection?',
+            'How many loaves of banana bread can she make with the ingredients she has?'),
+            ('Ada has a total of $0.85 in dimes and quarters. If there are sİx times as many dimes as quarters, '
+            'how many coins does Ada have in her collection?'),
             'The ratio of boys to girls in a class is 1:2. If there are 21 students in the class, how many gİrls are there?',
         )
         for q in questions:

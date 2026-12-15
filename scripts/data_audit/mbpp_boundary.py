@@ -1,9 +1,8 @@
 """Static boundary checks for approved MBPP integer-predicate references."""
 
 import ast
-from math import isqrt
 import operator
-
+from math import isqrt
 
 _DIVIDER = "\nYour code should pass this test:\n"
 

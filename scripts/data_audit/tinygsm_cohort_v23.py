@@ -1,11 +1,14 @@
 """Three closed arithmetic exclusions within two frozen V22 cohorts."""
 
 import ast
-from fractions import Fraction
 import math
 import re
+from fractions import Fraction
 
-from scripts.data_audit.tinygsm_cohort_v22 import keep_other_percent_cohort_v22, keep_other_remainder_cohort_v22
+from scripts.data_audit.tinygsm_cohort_v22 import (
+    keep_other_percent_cohort_v22,
+    keep_other_remainder_cohort_v22,
+)
 from scripts.data_audit.tinygsm_filters import _reference_scalar
 from scripts.data_audit.tinygsm_verified import _small_scalar
 

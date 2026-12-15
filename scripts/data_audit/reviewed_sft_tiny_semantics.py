@@ -4,10 +4,10 @@ Composition follows the fresh controls in cs433-tiny-missed-defects/measure_new.
 unsupported prompts or returns are not answer labels.
 """
 
-from decimal import Decimal
-from fractions import Fraction
 import math
 import re
+from decimal import Decimal
+from fractions import Fraction
 
 from tasks.eval_suite import math_answers_match
 
@@ -15,20 +15,20 @@ from . import tinygsm_quantity_proofs as quantity
 from .reviewed_sft_tiny_age import prove_reject as age_rejects
 from .reviewed_sft_tiny_fusion import classify_reference, prompt_proof
 from .reviewed_sft_tiny_named import adoption_prompt_proof
-from .reviewed_sft_tiny_rectangle import prompt_proof as rectangle_proof, corroborates, reference_status
+from .reviewed_sft_tiny_rectangle import corroborates, reference_status
+from .reviewed_sft_tiny_rectangle import prompt_proof as rectangle_proof
 from .reviewed_sft_tiny_returns import finite_concordant
 from .tinygsm_static_other import NumericReturn, extended_numeric_return
 
-
 _UNCERTAIN = re.compile(r'\b(?:either|or both|any valid|all possible|could also|multiple answers?|two answers?|'
-                        r'round\w*|approximat\w*|nearest|estimate\w*|decimal places?|significant (?:digits?|figures?))\b', re.I)
+                        r'round\w*|approximat\w*|nearest|estimate\w*|decimal places?|significant (?:digits?|figures?))\b', re.IGNORECASE)
 
 _EPS = Fraction(1000001, 10**12)
 _FRAME = re.compile(r'\A[ \t\r\n]*Student:[ \t\r\n]+')
 _NON_CATALOG_ASCII = re.compile(r'[^\x09\x0a\x0d\x20-\x7e]')
 
 
-COUNTS = dict(zip('two three four five six seven eight nine ten eleven twelve'.split(), range(2, 13), strict=True))
+COUNTS = dict(zip(['two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'], range(2, 13), strict=True))
 TOKEN = r'[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)'
 REL = re.compile(rf'(?P<count>[a-z]+|{TOKEN})\s+consecutive(?:\s+(?P<parity>odd|even))?\s+(?P<domain>integers|numbers)')
 END = re.compile(r'(?:what is|find) the (smallest|largest)(?: of the)? (integers|numbers|integer|number)')
@@ -64,7 +64,7 @@ def integer_span(question):
 
 N = r'(?:[0-9]{1,3}(?:,[0-9]{3}){1,2}|[0-9]{1,7})'
 C = rf"(?:{N}|{'|'.join(COUNTS)})"
-CONSEC = re.compile(rf'(?:The sum of|There are) (?P<n>{C}) consecutive (?:(?P<par>odd|even) )?(?:integers|numbers)(?: is| with a sum of) (?P<t>-?{N})\. (?:What is|Find) the (?P<end>smallest|largest) (?:of the (?:integers|numbers)|(?:integer|number))\?', re.I)
+CONSEC = re.compile(rf'(?:The sum of|There are) (?P<n>{C}) consecutive (?:(?P<par>odd|even) )?(?:integers|numbers)(?: is| with a sum of) (?P<t>-?{N})\. (?:What is|Find) the (?P<end>smallest|largest) (?:of the (?:integers|numbers)|(?:integer|number))\?', re.IGNORECASE)
 
 
 def publisher_consecutive(question):

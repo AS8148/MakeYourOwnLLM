@@ -1,18 +1,19 @@
 import contextlib
-from collections import Counter
 import hashlib
 import io
 import json
-from pathlib import Path
 import pickle
-from random import Random
 import sys
+import unittest
+from collections import Counter
+from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
-from scripts.diagnostics import decision as d, release
+from scripts.diagnostics import decision as d
+from scripts.diagnostics import release
 
 
 def write_json(path, value):
@@ -288,9 +289,8 @@ class DecisionTests(unittest.TestCase):
                 replacement.replace(path)
             return pin
 
-        with patch.object(d, "_stream_sha256", replace_after_read):
-            with self.assertRaisesRegex(ValueError, "evaluation input changed while hashing"):
-                self._arm("replaced-metadata", lambda *_: True)
+        with patch.object(d, "_stream_sha256", replace_after_read), self.assertRaisesRegex(ValueError, "evaluation input changed while hashing"):
+            self._arm("replaced-metadata", lambda *_: True)
         self.assertFalse((self.root / "replaced-metadata" / "captured.log").exists())
 
     def test_cumulative_histogram_bootstrap_preserves_fixed_seed_draws(self):
@@ -415,6 +415,7 @@ class DecisionTests(unittest.TestCase):
 
     def test_pinned_item_strata_expose_cancellation_and_select_only_a_diagnostic(self):
         import tiktoken
+
         from nanochat.tokenizer import SPECIAL_TOKENS
         from scripts.diagnostics import strata
 
@@ -631,8 +632,8 @@ class DecisionTests(unittest.TestCase):
                         "initial_loop_index": 0, "resumed_from_step": None, "world_size": training_world_size,
                         "device_batch_size": metadata["device_batch_size"], "sequence_length": metadata["max_seq_len"],
                     }
-                    boundary = dict(attempted_updates=step, attempted_updates_since_launch=step,
-                                    completed_updates=step, completed_updates_since_launch=step)
+                    boundary = {"attempted_updates": step, "attempted_updates_since_launch": step,
+                                    "completed_updates": step, "completed_updates_since_launch": step}
                     positions = metadata["total_batch_size"]
                     accumulation = metadata["batch_size"] // (metadata["device_batch_size"] * training_world_size)
                     measured_step = dict(
@@ -679,6 +680,7 @@ class DecisionTests(unittest.TestCase):
     @staticmethod
     def _native_rank_capture(layout, stage, rank, step, run, inputs_sha, meta_sha, *, start=0, change=False):
         import torch
+
         from scripts.diagnostics.exposure import ConsumedReceipt
 
         capture = ConsumedReceipt(stage=stage, rank=rank, layout=layout, start_step=start,
@@ -700,6 +702,7 @@ class DecisionTests(unittest.TestCase):
 
     def _make_replay(self, ancestor, *, world_size=1, divergence=False, capture_from=0, capture=True):
         from dataclasses import asdict
+
         from scripts.diagnostics.exposure import Layout, _run_replay
 
         folder = Path(ancestor["checkpoint"]).parent
@@ -790,6 +793,7 @@ class DecisionTests(unittest.TestCase):
 
     def test_mixed_loop_target_flips_route_despite_equal_aggregate_accuracy(self):
         import torch
+
         from scripts.diagnostics.probes import LoopOutput, compare_loop
 
         class Loop(torch.nn.Module):
@@ -993,7 +997,7 @@ class DecisionTests(unittest.TestCase):
         receipt = self._pair([{"seed": 42, "reference": None, "candidate": arm}])
         for bound in (None, 1, 3):
             with self.subTest(bound=bound):
-                def override(_run, tool, doc):
+                def override(_run, tool, doc, bound=bound):
                     if tool == "replay":
                         self.assertTrue(doc["fresh_consumed_comparison"])
                         self.assertEqual(doc["comparison"]["checkpoint_bounded_through_batch"], 2)
@@ -1102,9 +1106,8 @@ class DecisionTests(unittest.TestCase):
         self.assertNotIn("Traceback", stderr.getvalue())
 
     def test_explicit_official_launch_refuses_missing_isolation_before_any_run(self):
-        with patch.object(d.subprocess, "run") as launch:
-            with self.assertRaisesRegex(ValueError, "isolated-offline"):
-                d._capture_eval(SimpleNamespace(execute=True, isolated_offline=False))
+        with patch.object(d.subprocess, "run") as launch, self.assertRaisesRegex(ValueError, "isolated-offline"):
+            d._capture_eval(SimpleNamespace(execute=True, isolated_offline=False))
         launch.assert_not_called()
 
     def test_development_launcher_is_pinned_around_exact_native_command_and_not_a_sandbox_claim(self):
@@ -1140,10 +1143,9 @@ class DecisionTests(unittest.TestCase):
         launch.assert_not_called()
 
     def test_full_suite_refuses_pre_freeze_before_starting_evaluator(self):
-        with patch.object(d.subprocess, "run") as launch:
-            with self.assertRaisesRegex(ValueError, "full evaluation requires a pinned development freeze"):
-                d._capture_eval(SimpleNamespace(execute=True, isolated_offline=True, world_size=1, panel="full",
-                                                checkpoint_id=None, submission=None, freeze=None, freeze_sha256=None))
+        with patch.object(d.subprocess, "run") as launch, self.assertRaisesRegex(ValueError, "full evaluation requires a pinned development freeze"):
+            d._capture_eval(SimpleNamespace(execute=True, isolated_offline=True, world_size=1, panel="full",
+                                            checkpoint_id=None, submission=None, freeze=None, freeze_sha256=None))
         launch.assert_not_called()
 
     def test_full_suite_accepts_exact_winner_but_rejects_legacy_fallback(self):
@@ -1164,10 +1166,10 @@ class DecisionTests(unittest.TestCase):
         verify = d.check_course_files
         with (patch.object(d, "check_course_files", side_effect=lambda paths: verify(("scripts/evaluate.py",), root=scorer.parent.parent)),
               patch("scripts.diagnostics.runtime.source_revision", return_value=REVISION),
-              patch.object(d.subprocess, "run") as launch):
-            with self.assertRaisesRegex(ValueError, "protected course source differs"):
-                d._capture_eval(SimpleNamespace(execute=True, isolated_offline=True, world_size=1, panel="development",
-                                                checkpoint_id=None, submission=None))
+              patch.object(d.subprocess, "run") as launch,
+              self.assertRaisesRegex(ValueError, "protected course source differs")):
+            d._capture_eval(SimpleNamespace(execute=True, isolated_offline=True, world_size=1, panel="development",
+                                            checkpoint_id=None, submission=None))
         launch.assert_not_called()
 
     def test_course_file_digests_resolve_from_git_and_fail_closed(self):
@@ -1177,8 +1179,7 @@ class DecisionTests(unittest.TestCase):
             d.course_file_sha256("tasks/registry.py")
         d.course_file_sha256.cache_clear()
         try:
-            with patch.object(d, "_REPO_ROOT", self.root):
-                with self.assertRaisesRegex(ValueError, "cannot resolve protected course blob"):
-                    d.course_file_sha256("scripts/evaluate.py")
+            with patch.object(d, "_REPO_ROOT", self.root), self.assertRaisesRegex(ValueError, "cannot resolve protected course blob"):
+                d.course_file_sha256("scripts/evaluate.py")
         finally:
             d.course_file_sha256.cache_clear()

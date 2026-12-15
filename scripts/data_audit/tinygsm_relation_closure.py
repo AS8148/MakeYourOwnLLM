@@ -1,15 +1,23 @@
 """Explicit action comparands and matched, disjoint reporting periods."""
 
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
-from .tinygsm_ordered_events import EventClaim, _FRAC, _INT, _NUMBER, _int, _value
 from . import tinygsm_relative_residual as _legacy
-from .tinygsm_relative_residual import _ACT, _STOCK, _UNITS, _WORDS, _Counts, _name, _scale
+from .tinygsm_ordered_events import _FRAC, _INT, _NUMBER, EventClaim, _int, _value
+from .tinygsm_relative_residual import (
+    _ACT,
+    _STOCK,
+    _UNITS,
+    _WORDS,
+    _Counts,
+    _name,
+    _scale,
+)
 
 
 def _rx(text):
-    return re.compile(text, re.I | re.ASCII)
+    return re.compile(text, re.IGNORECASE | re.ASCII)
 
 
 def _one_of(words):
@@ -37,16 +45,16 @@ _PERSON = r'(?-i:[A-Z][a-z]{1,20})'
 _ORG = r'bakery|bookstore|shop|store|factory|restaurant|florist|car dealership|team|company'
 _ACTOR = rf'{_PERSON}|(?:a|the) (?:{_ORG})'
 _REF = rf'{_ACTOR}|he|she|they|it'
-_EXTRA_ACTIONS = dict(won='win', folded='fold', answered='answer', took='take', painted='paint', packed='pack',
-                      brought='bring', harvested='harvest', cooked='cook', assembled='assemble', drew='draw',
-                      delivered='deliver', mailed='mail', photographed='photograph', solved='solve', played='play')
+_EXTRA_ACTIONS = {'won': 'win', 'folded': 'fold', 'answered': 'answer', 'took': 'take', 'painted': 'paint', 'packed': 'pack',
+                      'brought': 'bring', 'harvested': 'harvest', 'cooked': 'cook', 'assembled': 'assemble', 'drew': 'draw',
+                      'delivered': 'deliver', 'mailed': 'mail', 'photographed': 'photograph', 'solved': 'solve', 'played': 'play'}
 _ACTIONS = {**{key: (v[0], v[2]) for key, v in _ACT.items()},
             **{key: (base, 'did') for key, base in _EXTRA_ACTIONS.items()}}
 _ACTION = _one_of(_ACTIONS)
 _BASE = _one_of(base for base, _ in _ACTIONS.values())
 _FACT = _rx(rf'(?P<a>{_ACTOR}) (?P<v>{_ACTION}) (?P<n>{_INT}) (?P<u>{_UNIT})')
 _WORD_NUM = 'one|two|three|four|five|six|seven|eight|nine|ten'
-_ORD_SHARE = dict(fourth=4, fifth=5, sixth=6, seventh=7, eighth=8, ninth=9, tenth=10)
+_ORD_SHARE = {'fourth': 4, 'fifth': 5, 'sixth': 6, 'seventh': 7, 'eighth': 8, 'ninth': 9, 'tenth': 10}
 _WORD_DEN = {'half': 2, 'third': 3, 'quarter': 4, **_ORD_SHARE}
 _WORD_DEN_PLURAL = {f'{k}s': v for k, v in _WORD_DEN.items() if k != 'half'} | {'halves': 2}
 _WORD_RATIO = _rx(rf'(?P<n>{_WORD_NUM}) (?P<d>{_one_of(_WORD_DEN.keys() | _WORD_DEN_PLURAL.keys())})')
@@ -67,8 +75,8 @@ _NAMED_ASK = _rx(rf"how many(?: (?P<u>{_PLURAL}))? (?P<aux>did|does|do) (?P<a>{_
 _ASK_DELTA = _rx(rf'how many (?P<sign>more|fewer) (?P<u>{_PLURAL}) (?P<aux>did|does) (?P<a>{_PERSON}) (?P<v>{_BASE})(?: than (?P<b>{_PERSON})(?: {_ECHO})?)?')
 _ASK = _rx(r'\bhow many\b')
 _DATE_CALENDARS = (
-    tuple('monday tuesday wednesday thursday friday saturday sunday'.split()),
-    tuple('january february march april may june july august september october november december'.split()),
+    ('monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'),
+    ('january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'),
     ('yesterday', 'today', 'tomorrow'), ('last week', 'this week', 'next week'),
     ('last month', 'this month', 'next month'), ('last year', 'this year', 'next year'),
 )
@@ -337,7 +345,7 @@ def _periods(facts, ask_text):
             return None
         value = answers[a] + answers[b]
     else:
-        if not re.fullmatch(_PERIOD, period, re.I | re.ASCII):
+        if not re.fullmatch(_PERIOD, period, re.IGNORECASE | re.ASCII):
             return None
         value = answers[_period(period)]
     return EventClaim('explicit_matched_periods', unit, value, True)
@@ -348,7 +356,7 @@ def relation_closure_claim(question: str) -> EventClaim | None:
     if len(question) > 460 or not question.isascii() or question.count('?') != 1:
         return None
     q = ' '.join(question.split()).removeprefix('Student: ')
-    if not q.endswith('?') or not (boundary := _ASK.search(q)) or not re.search(r'\b(?:more|less|fewer|times|as many|twice|thrice|double|triple|quadruple)\b', q, re.I):
+    if not q.endswith('?') or not (boundary := _ASK.search(q)) or not re.search(r'\b(?:more|less|fewer|times|as many|twice|thrice|double|triple|quadruple)\b', q, re.IGNORECASE):
         return None
     raw = q[:boundary.start()]
     if not raw.endswith(('. ', ', ', '; ')):

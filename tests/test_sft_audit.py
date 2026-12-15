@@ -1,9 +1,9 @@
 import argparse
-from hashlib import sha256
 import json
+import unittest
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 import pyarrow as pa
 import pyarrow.parquet as pq

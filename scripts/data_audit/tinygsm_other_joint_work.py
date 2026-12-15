@@ -1,12 +1,19 @@
 """Exact completion times for the same task with explicitly supplied solo rates."""
 
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
-from scripts.data_audit.tinygsm_quantity_proofs import _equals, _rounding_compatible, compare_quantity_return
-from scripts.data_audit.tinygsm_static_numeric import numeric_return
+from scripts.data_audit.tinygsm_quantity_proofs import (
+    _equals,
+    _rounding_compatible,
+    compare_quantity_return,
+)
 from scripts.data_audit.tinygsm_source_proofs import norm, unpack
-from scripts.data_audit.tinygsm_static_other import NumericReturn, extended_numeric_return
+from scripts.data_audit.tinygsm_static_numeric import numeric_return
+from scripts.data_audit.tinygsm_static_other import (
+    NumericReturn,
+    extended_numeric_return,
+)
 
 _N = r'[0-9]{1,5}(?:\.[0-9]{1,4})?'
 _T = r'hours?|minutes?|seconds?|days?'
@@ -154,11 +161,15 @@ def joint_work_evidence(question, response):
         return None, reason
     family, expected, alternatives = contract
     status = compare_quantity_return(response, expected, discrete=False, alternate_values=alternatives, decimal_truncation=True)
-    if status == 'wrong' and alternatives and (actual := numeric_return(response)):
-        # A rounded answer in an admissible but unstated unit is not a
-        # contradiction. It never earns agreement in the primary unit.
-        if any(_rounding_compatible(actual.actual, actual.ideal, value) for value in alternatives):
-            status = 'ambiguous'
+    # A rounded answer in an admissible but unstated unit is not a
+    # contradiction. It never earns agreement in the primary unit.
+    if (
+        status == 'wrong'
+        and alternatives
+        and (actual := numeric_return(response))
+        and any(_rounding_compatible(actual.actual, actual.ideal, value) for value in alternatives)
+    ):
+        status = 'ambiguous'
     if status == 'unsupported_return':
         actual = extended_numeric_return(response)
         if isinstance(actual, NumericReturn) and _equals(actual.actual, actual.ideal, expected):

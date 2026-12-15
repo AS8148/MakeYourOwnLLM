@@ -1,29 +1,37 @@
 """Consumer regressions for read-only selection hooks; fixtures are not training data."""
 
-from argparse import Namespace
 import ast
-from hashlib import sha256
 import json
 import os
+import unittest
+from argparse import Namespace
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from nanochat.datapipe import doc_key
-
 from scripts.data_audit import built, pretrain
 from scripts.data_audit.gsm8k_filters import (
     keep_broad_arithmetic_v2,
     keep_worked_arithmetic,
     keep_worked_arithmetic_v2,
 )
-from scripts.data_audit.mbpp_semantics import has_visible_count_contract_defect, has_visible_structure_contract_defect
-from scripts.data_audit.pretrain_filters import keep_codeparrot_source_v2, keep_finemath_provenance_v4
-from scripts.data_audit.pretrain_quality import keep_codeparrot_broad_v4, keep_codeparrot_examples_v4
+from scripts.data_audit.mbpp_semantics import (
+    has_visible_count_contract_defect,
+    has_visible_structure_contract_defect,
+)
+from scripts.data_audit.pretrain_filters import (
+    keep_codeparrot_source_v2,
+    keep_finemath_provenance_v4,
+)
+from scripts.data_audit.pretrain_quality import (
+    keep_codeparrot_broad_v4,
+    keep_codeparrot_examples_v4,
+)
 from scripts.data_audit.tinygsm_bounds import has_bound_defect
 from scripts.data_audit.tinygsm_count_savings import has_count_savings_defect
 from scripts.data_audit.tinygsm_delivery import has_nested_fence_delivery_defect
@@ -429,13 +437,13 @@ class PretrainSelectionTests(unittest.TestCase):
     def test_codeparrot_rejects_euler_attribution_in_comments_and_prose(self):
         for header in (
             "# problem 41_variant\n# Project Euler\n",
-            '"""This script solves the Project Euler problem "Counting sums".\n'
-            'The problem is: How many sums can be constructed\nfrom 100 different values?"""\n',
-            '"""Project Euler solution\n\nProblem 41: Counting sums\n'
-            'A sequence of integers is given below.\n"""\n',
-            "# https://projecteuler.net/problem=41\n"
+            ('"""This script solves the Project Euler problem "Counting sums".\n'
+            'The problem is: How many sums can be constructed\nfrom 100 different values?"""\n'),
+            ('"""Project Euler solution\n\nProblem 41: Counting sums\n'
+            'A sequence of integers is given below.\n"""\n'),
+            ("# https://projecteuler.net/problem=41\n"
             "# A sequence of integers is given.\n"
-            "# How many terms appear in the first 1000 positions?\n",
+            "# How many terms appear in the first 1000 positions?\n"),
         ):
             with self.subTest(header=header):
                 self.assertFalse(keep_codeparrot_broad_v4(header + "def f(x):\n    return sum(x)\n", {}))
@@ -444,14 +452,14 @@ class PretrainSelectionTests(unittest.TestCase):
 
     def test_codeparrot_v4_recognizes_nonoverlapping_and_wrapped_euler_requests(self):
         for statement in (
-            "Project Euler problem 1\nOverview: What follows is the original problem. "
-            "Find the sum of all the multiples of 3 or 5 below 1000.",
-            "The integers 1 to 10 can all divide the example number without remainder.\n\n"
+            ("Project Euler problem 1\nOverview: What follows is the original problem. "
+            "Find the sum of all the multiples of 3 or 5 below 1000."),
+            ("The integers 1 to 10 can all divide the example number without remainder.\n\n"
             "What is the smallest positive integer divisible by all the numbers from 1 to 20?\n\n"
-            "https://projecteuler.net/problem=5",
-            "Project Euler Problem 56: https://projecteuler.net/problem=56\n\n"
+            "https://projecteuler.net/problem=5"),
+            ("Project Euler Problem 56: https://projecteuler.net/problem=56\n\n"
             "Considering powers with natural bases and exponents below 100,\n"
-            "what is the maximum digital sum?",
+            "what is the maximum digital sum?"),
         ):
             with self.subTest(statement=statement):
                 document = f'"""{statement}"""\n\ndef f(x):\n    return x + 1\n'
@@ -511,7 +519,7 @@ class PretrainSelectionTests(unittest.TestCase):
         example = "Example 1:\n\n```Input: [12,8]\nOutput: 20\n```"
         constraints = "Constraints:\n\n• Each weight is between 1 and 30 grams."
         footer = "Easy\n\nleetcode.ca"
-        page = "\n\n".join((notice, title, statement, example, constraints, footer))
+        page = f"{notice}\n\n{title}\n\n{statement}\n\n{example}\n\n{constraints}\n\n{footer}"
         self.assertFalse(keep_finemath_provenance_v4(page, {}))
         self.assertFalse(keep_finemath_provenance_v4(page.replace("\n", "\r\n") + "\r\n", {}))
         for omitted in (notice, title, statement, "Example 1:", "Output: 20", constraints):
@@ -536,11 +544,11 @@ class PretrainSelectionTests(unittest.TestCase):
             "Input: arr1 = [197,418,523,876,1356], arr2 = [501,880,1593,1710,1870], "
             "arr3 = [521,682,1337,1395,1764]\nOutput: []\n```"
         )
-        copy = "\n\n".join((statement, first, second))
+        copy = f"{statement}\n\n{first}\n\n{second}"
         self.assertFalse(keep_finemath_provenance_v4(copy, {}))
         for control in (
-            "\n\n".join((statement, first)),
-            "\n\n".join((statement, second)),
+            f"{statement}\n\n{first}",
+            f"{statement}\n\n{second}",
             copy.replace("arr3 = [521,682,1337,1395,1764]", "arr3 = [521,682,1250,1395,1764]"),
             copy.replace("return a sorted array of", "count"),
             copy.replace(second, "## Independently chosen examples\n\n" + second),

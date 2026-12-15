@@ -28,13 +28,15 @@ estimate_flops() per RL token (measured; the ledger records the exact value). C_
 the model that selects your data (e.g. a quality classifier; creating data is not allowed).
 """
 
-import math
-import json
-import copy
 import argparse
+import copy
+import json
+import math
 
 import torch
 
+from nanochat import rl
+from nanochat.compute import BUDGET_TOLERANCE, TOTAL_BUDGET_FLOPS, train_flops
 from nanochat.gpt import (
     GPT,
     MODEL_ARCHITECTURE_DEFAULTS,
@@ -43,8 +45,6 @@ from nanochat.gpt import (
     build_scaling_reference_config,
     model_architecture_argv,
 )
-from nanochat import rl
-from nanochat.compute import TOTAL_BUDGET_FLOPS, BUDGET_TOLERANCE, train_flops
 
 A100_FLOPS_PER_SEC = 1.72e14  # training throughput of the baseline (d12, bf16, SDPA) on one A100-80GB; ~55% MFU
 B_REF = 2**19 # tokens per step of the d12 reference (base_train's default batch: 512 sequences of 1,024 tokens)
@@ -178,8 +178,8 @@ def training_flags(plan, report):
         name, kind = stage["model"], stage.get("stage", "pretraining")
         model = report["models"][name]
         if kind == "rl":
-            lines.append((f"{name} rl", f"python -m scripts.chat_rl --model-tag <tag of the SFT model> --math-tokens "
-                          f"{stage.get('math_tokens', 0)} --code-tokens {stage.get('code_tokens', 0)}",
+            lines.append((f"{name} rl", (f"python -m scripts.chat_rl --model-tag <tag of the SFT model> --math-tokens "
+                          f"{stage.get('math_tokens', 0)} --code-tokens {stage.get('code_tokens', 0)}"),
                           f"the fixed RL pipeline; its exact cost is in the ledger (~{rl.COST_PER_TOKEN:g} x training FLOPs per token)"))
             continue
         spec = plan["models"][name]
@@ -198,8 +198,8 @@ def training_flags(plan, report):
             continue
         if kind == "sft":
             lines.append((label, f"python -m scripts.chat_sft --num-iterations {steps} --batch-size {batch}",
-                          f"{batch} sequences of {seq_len} tokens per step, padding included; "
-                          "SFT stops earlier if the mixture runs out"))
+                          (f"{batch} sequences of {seq_len} tokens per step, padding included; "
+                          "SFT stops earlier if the mixture runs out")))
         else:
             seed = f" --seed {stage['seed']}" if stage.get("seed") is not None else ""
             positions = steps * positions_per_step

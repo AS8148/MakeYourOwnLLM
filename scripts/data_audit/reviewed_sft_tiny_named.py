@@ -1,26 +1,21 @@
 """Answer-blind named-count totals for the reviewed train-side proof."""
+import re
 from dataclasses import dataclass
 from fractions import Fraction as F
-import re
 
 from scripts.data_audit.tinygsm_ordered_events import _COUNT_NOUNS as PLURAL
 from scripts.data_audit.tinygsm_ordered_events import _WORDS as COUNT_WORDS
 from scripts.data_audit.tinygsm_quantity_proofs import quantity_claim
 
 _NAME = r"(?-i:[A-Z][a-z]{1,20})"
-_NOT_NAME = frozenset("""
-    all and another any anybody anyone anything both each either everybody everyone everything
-    he her him his i if it its neither no nobody none noone nothing one or other others our
-    ours several she some somebody someone something student that the their theirs them there
-    these they this those us we whatever whichever who whoever whom whomever whose you your yours
-""".split())
+_NOT_NAME = frozenset(["all", "and", "another", "any", "anybody", "anyone", "anything", "both", "each", "either", "everybody", "everyone", "everything", "he", "her", "him", "his", "i", "if", "it", "its", "neither", "no", "nobody", "none", "noone", "nothing", "one", "or", "other", "others", "our", "ours", "several", "she", "some", "somebody", "someone", "something", "student", "that", "the", "their", "theirs", "them", "there", "these", "they", "this", "those", "us", "we", "whatever", "whichever", "who", "whoever", "whom", "whomever", "whose", "you", "your", "yours"])
 _ACTIONS = {"have": ("do", "has"), "own": ("do", "owns"), "collect": ("did", "collected")}
 _JOINT = r"altogether|combined|in total|in all|together"
 _NUM = r"(?:0|[1-9][0-9]{0,5}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2})"
 _COUNT = rf"(?:{_NUM}|{'|'.join(COUNT_WORDS)})"
 _ALLOWED = re.compile(r"[A-Za-z0-9.,;?/ \-\t\r\n]+")
 _CATALOG_PREFIX = re.compile(r"\A[ \t\r\n]*Student:[ \t\r\n]+")
-_ASK = re.compile(rf"(.+?)[.,;] how many (total )?([a-z ]+?) (do|did) (.+?) (have|own|collect)(?: ({_JOINT}))?\?", re.I | re.ASCII)
+_ASK = re.compile(rf"(.+?)[.,;] how many (total )?([a-z ]+?) (do|did) (.+?) (have|own|collect)(?: ({_JOINT}))?\?", re.IGNORECASE | re.ASCII)
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,7 +65,7 @@ def _measure(text, plural):
 
 
 def _offset(text, plural):
-    match = re.fullmatch(rf'({_COUNT}) more ([a-z ]+?) than ({_NAME})', text, re.I | re.ASCII)
+    match = re.fullmatch(rf'({_COUNT}) more ([a-z ]+?) than ({_NAME})', text, re.IGNORECASE | re.ASCII)
     if match is None:
         return None
     n = _count(match[1].lower())
@@ -134,7 +129,7 @@ def _proof(question):
     expected_aux, singular_verb = _ACTIONS[action.lower()]
     if aux.lower() != expected_aux:
         return None
-    clauses = re.split(rf'[.;] |,? and (?={_NAME} {singular_verb} )', facts, flags=re.I | re.ASCII)
+    clauses = re.split(rf'[.;] |,? and (?={_NAME} {singular_verb} )', facts, flags=re.IGNORECASE | re.ASCII)
     if not 2 <= len(clauses) <= 6:
         return None
     roles, equations = set(), []
@@ -152,7 +147,7 @@ def _proof(question):
     for clause in clauses:
         if clause.lower().startswith('if '):
             clause = clause[3:]
-        if m := re.fullmatch(rf'({_NAME}) {singular_verb} (.+)', clause, re.I | re.ASCII):
+        if m := re.fullmatch(rf'({_NAME}) {singular_verb} (.+)', clause, re.IGNORECASE | re.ASCII):
             who, detail = _name(m[1]), m[2]
             roles.add(who)
             if offset := _offset(detail, plural):

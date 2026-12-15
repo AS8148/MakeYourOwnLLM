@@ -1,10 +1,13 @@
 """Closed visible savings and survey-headcount checks on native TinyGSM records."""
 
-from fractions import Fraction
 import math
 import re
+from fractions import Fraction
 
-from scripts.data_audit.tinygsm_families import keep_family_broad_pack_v18, keep_family_broad_recipe_v18
+from scripts.data_audit.tinygsm_families import (
+    keep_family_broad_pack_v18,
+    keep_family_broad_recipe_v18,
+)
 from scripts.data_audit.tinygsm_filters import _reference_scalar
 from scripts.data_audit.tinygsm_verified import _small_scalar
 

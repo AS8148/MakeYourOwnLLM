@@ -2127,7 +2127,7 @@ class RCPOptimizationSuiteTests(unittest.TestCase):
                             "usage": {"prompt_tokens": 5, "completion_tokens": 2, "reasoning_tokens": 0},
                         })
                         time.sleep(0.001)
-                except BaseException as exc:
+                except BaseException as exc:  # noqa: BLE001
                     errors.append(exc)
 
             case_list = list(cases.values())
@@ -4648,9 +4648,11 @@ class LiveQwen4CompatTests(unittest.TestCase):
         self.assertEqual(observed_include_reasoning, [True])
 
     def test_finemath_rubrics_cover_refutations_and_sweep_budget_mode(self) -> None:
-        from scripts.data_audit.qwen_finemath_check import FINEMATH_RUBRIC
-        from scripts.data_audit.qwen_finemath_complement_check import FINEMATH_COMPLEMENT_RUBRIC
         from scripts.data_audit import qwen_h100_benchmark as bench
+        from scripts.data_audit.qwen_finemath_check import FINEMATH_RUBRIC
+        from scripts.data_audit.qwen_finemath_complement_check import (
+            FINEMATH_COMPLEMENT_RUBRIC,
+        )
 
         self.assertIn("refutation", FINEMATH_RUBRIC.lower())
         self.assertIn("erratum", FINEMATH_RUBRIC.lower())

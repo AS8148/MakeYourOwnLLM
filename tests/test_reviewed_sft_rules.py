@@ -1,11 +1,11 @@
 import os
+import unittest
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 from random import Random
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 from nanochat.datapipe import doc_key, sha256_file

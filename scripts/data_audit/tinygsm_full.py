@@ -1,37 +1,66 @@
 """Uncapped TinyGSM eligibility from the approved shard, independent of recipe exposure."""
 
 import ast
+import math
+import os
+import re
 from collections import Counter
 from fractions import Fraction
 from functools import lru_cache
 from hashlib import sha256
-import math
-import os
-import re
 
 import pyarrow.parquet as pq
 
 from nanochat.datapipe import doc_key
 from scripts.data_audit.tinygsm_bounds import has_bound_defect
 from scripts.data_audit.tinygsm_cohort_v22 import _TECHNICAL
-from scripts.data_audit.tinygsm_cohort_v23 import _has_discount_defect, _has_remainder_defect
+from scripts.data_audit.tinygsm_cohort_v23 import (
+    _has_discount_defect,
+    _has_remainder_defect,
+)
 from scripts.data_audit.tinygsm_count_savings import _headcount_defect, _savings_defect
 from scripts.data_audit.tinygsm_families import _document_key, _identity, _raw_path
-from scripts.data_audit.tinygsm_filters import _GIFT, _RATIO, _ratio_expected, keep_consistent_headcounts
+from scripts.data_audit.tinygsm_filters import (
+    _GIFT,
+    _RATIO,
+    _ratio_expected,
+    keep_consistent_headcounts,
+)
 from scripts.data_audit.tinygsm_fraction_residual import _fraction_residual_claim
 from scripts.data_audit.tinygsm_geometry import _inverse_geometry, geometry_key
 from scripts.data_audit.tinygsm_geometry_dedup_v26 import _CONDITIONAL
 from scripts.data_audit.tinygsm_ordered_events import _is_event_question
 from scripts.data_audit.tinygsm_pitcher_proof import pitcher_evidence
-from scripts.data_audit.tinygsm_quantity_proofs import _compare_quantity_claim, _quantity_claim, compare_quantity_return
+from scripts.data_audit.tinygsm_quantity_proofs import (
+    _compare_quantity_claim,
+    _quantity_claim,
+    compare_quantity_return,
+)
 from scripts.data_audit.tinygsm_relative_residual import _relative_residual_claim
-from scripts.data_audit.tinygsm_source_proofs import _compare_claim, bounded_reference, claim, norm, unpack
+from scripts.data_audit.tinygsm_source_proofs import (
+    _compare_claim,
+    bounded_reference,
+    claim,
+    norm,
+    unpack,
+)
 from scripts.data_audit.tinygsm_train_arithmetic import has_train_arithmetic_defect
 from scripts.data_audit.tinygsm_trip_cost import has_trip_cost_defect
 from scripts.data_audit.tinygsm_verified import (
-    NumericProof, _PRICE, _ROLE_ITEM_SALE, _ROLE_RECIPE, _ROLE_SPEED, _ROLE_STORE_SALE,
-    _additional_value, _calendar_interval, _closed_role_expected, _constant_accumulator,
-    _further_contract, _oracle, classify_reference_format, has_additional_reference_defect,
+    _PRICE,
+    _ROLE_ITEM_SALE,
+    _ROLE_RECIPE,
+    _ROLE_SPEED,
+    _ROLE_STORE_SALE,
+    NumericProof,
+    _additional_value,
+    _calendar_interval,
+    _closed_role_expected,
+    _constant_accumulator,
+    _further_contract,
+    _oracle,
+    classify_reference_format,
+    has_additional_reference_defect,
 )
 from tasks.eval_suite import extract_program
 from tasks.tinygsm import TinyGSM
@@ -184,11 +213,16 @@ _QUANTITY_GRADE = {
 def _residual_evidence(q, response):
     relative = _relative_residual_claim(q)
     fractional = _fraction_residual_claim(q)
-    if relative is not None and fractional is not None:
-        if (relative.expected is None or fractional.expected is None
-                or (relative.unit, relative.expected, relative.discrete)
-                != (fractional.unit, fractional.expected, fractional.discrete)):
-            return 'residual_conflicting_claims', 'ambiguous'
+    if (
+        relative is not None
+        and fractional is not None
+        and (
+            relative.expected is None or fractional.expected is None
+            or (relative.unit, relative.expected, relative.discrete)
+            != (fractional.unit, fractional.expected, fractional.discrete)
+        )
+    ):
+        return 'residual_conflicting_claims', 'ambiguous'
     parsed = relative if relative is not None else fractional
     if parsed is None:
         return 'no_closed_contract', 'unsupported_prompt'
@@ -231,9 +265,8 @@ def quality(document, *, quantities=False, events=False, residual=False):
     ):
         if check(q, response):
             return why, 'reject'
-    if bounds := _calendar_interval(q):
-        if (actual := _constant_accumulator(response)) is not None and not bounds[0] <= actual <= bounds[1]:
-            return 'calendar_bound', 'reject'
+    if (bounds := _calendar_interval(q)) and (actual := _constant_accumulator(response)) is not None and not bounds[0] <= actual <= bounds[1]:
+        return 'calendar_bound', 'reject'
     expected = None
     reason = 'no_closed_contract'
     if g := _geometry(q):
@@ -257,13 +290,12 @@ def quality(document, *, quantities=False, events=False, residual=False):
         reason, expected = 'first_year_salary', contract[1]
     elif contract and contract[0] == 'headcount' and contract[1].denominator != 1:
         return 'affine_student_count_premise', 'reject'
-    elif contract and contract[0] == 'sales':
-        if (outcome := bounded_reference(response)) is not None:
-            actual = outcome[0]
-            lower, upper = contract[1]
-            if not (lower <= actual <= upper or math.isclose(actual, float(lower), abs_tol=0.005)
-                    or math.isclose(actual, float(upper), abs_tol=0.005)):
-                return 'sales_bound', 'reject'
+    elif contract and contract[0] == 'sales' and (outcome := bounded_reference(response)) is not None:
+        actual = outcome[0]
+        lower, upper = contract[1]
+        if not (lower <= actual <= upper or math.isclose(actual, float(lower), abs_tol=0.005)
+                or math.isclose(actual, float(upper), abs_tol=0.005)):
+            return 'sales_bound', 'reject'
     if expected is not None:
         grade = _compare(response, expected)
         return reason, 'reject' if grade == 'contradiction' else grade

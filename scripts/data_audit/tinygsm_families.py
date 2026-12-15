@@ -1,28 +1,46 @@
 """Choose one unchanged TinyGSM reference per exact normalized prompt before splitting."""
 
+import os
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 from hashlib import sha256
-import os
-import re
 
 import pyarrow.parquet as pq
 
 from nanochat.common import get_base_dir
-from scripts.data_audit.tinygsm_filters import _reference_integer, keep_consistent_numeric_tasks
+from scripts.data_audit.tinygsm_filters import (
+    _reference_integer,
+    keep_consistent_numeric_tasks,
+)
 from scripts.data_audit.tinygsm_geometry import (
-    _inverse_geometry, compare_geometry_reference, geometry_expected, geometry_integer, geometry_key,
+    _inverse_geometry,
+    compare_geometry_reference,
+    geometry_expected,
+    geometry_integer,
+    geometry_key,
 )
 from scripts.data_audit.tinygsm_verified import (
-    _certifies_closed_role, _closed_role_expected,
-    NumericProof, _SPEED, _dyadic_contract, _has_exact_dyadic_reference, _oracle, _oracle_v2, _oracle_v3,
-    classify_numeric_proof, classify_numeric_proof_v2, classify_numeric_proof_v3, classify_numeric_proof_v4,
-    classify_reference_format, has_additional_reference_defect, has_closed_role_defect,
+    _SPEED,
+    NumericProof,
+    _certifies_closed_role,
+    _closed_role_expected,
+    _dyadic_contract,
+    _has_exact_dyadic_reference,
+    _oracle,
+    _oracle_v2,
+    _oracle_v3,
+    classify_numeric_proof,
+    classify_numeric_proof_v2,
+    classify_numeric_proof_v3,
+    classify_numeric_proof_v4,
+    classify_reference_format,
+    has_additional_reference_defect,
+    has_closed_role_defect,
 )
 from tasks.tinygsm import TinyGSM
-
 
 _GEOMETRY = object()
 _INVERSE = object()

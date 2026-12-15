@@ -103,42 +103,42 @@ DEFAULT_FINEMATH_COMPLEMENT_THRESHOLDS: dict[str, float] = {
 
 _SEO_NOISE_WRAPPERS: tuple[tuple[str, str], ...] = (
     (
-        "# Best Free Math Problem Solver App With Steps\n"
+        ("# Best Free Math Problem Solver App With Steps\n"
         "In this blog post, we will be discussing about math solver apps. "
-        "Our website supplies step-by-step instructions for solving all math troubles and homework.\n\n",
-        "\n\n5/5 stars amazing app! Literally replaced my teacher! "
-        "App that solves math problems with a picture | Free online math calculator | Algebra homework helper",
+        "Our website supplies step-by-step instructions for solving all math troubles and homework.\n\n"),
+        ("\n\n5/5 stars amazing app! Literally replaced my teacher! "
+        "App that solves math problems with a picture | Free online math calculator | Algebra homework helper"),
     ),
     (
-        "# Homework Help Solution Guide (Updated)\n"
+        ("# Homework Help Solution Guide (Updated)\n"
         "Let's discuss this topic. We summarize all relevant answers in our Q&A blog directory. "
-        "See more related questions in the comments below.\n\n",
-        "\n\nHere are the search results from Bing. You can read more if you want. "
-        "If you found this article useful, please share it. Thank you very much.",
+        "See more related questions in the comments below.\n\n"),
+        ("\n\nHere are the search results from Bing. You can read more if you want. "
+        "If you found this article useful, please share it. Thank you very much."),
     ),
     (
-        "# Displaying Top 8 Worksheets Found For This Concept\n"
+        ("# Displaying Top 8 Worksheets Found For This Concept\n"
         "Download printable practice worksheet answer key PDF free. "
-        "Some of the worksheets for this concept are unit 1 practice review sheet.\n\n",
+        "Some of the worksheets for this concept are unit 1 practice review sheet.\n\n"),
         "\n\nPin on Teaching Math Worksheets | Middle School Math Activities | Printable Chart Template",
     ),
     (
-        "# Student Essay Preview — Get Help Today\n"
+        ("# Student Essay Preview — Get Help Today\n"
         "This essay has been submitted by a student and is not written by our professional writers. "
-        "Save time on research and writing!\n\n",
+        "Save time on research and writing!\n\n"),
         "\n\nCustomer Reviews: 96% satisfaction rate across 11,595 orders. Average length: 3 pages.",
     ),
 )
 
 _WRONG_CONCLUSION_TEMPLATES: tuple[str, ...] = (
-    "\n\nFinal Summary: Note that although the question asked for the squared magnitude, "
-    "we instead report the unrelated reciprocal of an intermediate step as the final answer.",
-    "\n\nConclusion: Because we obtained the intermediate quantity earlier, we ignore the final "
-    "operation requested by the problem statement and report that unrelated intermediate value instead.",
-    "\n\nResult: Since 12 = 24 after simplifying both sides, it follows directly that x = 2 "
-    "for every value of the input parameters.",
-    "\n\nFinal Answer: Dividing the perimeter by the area gives the requested angle measure in degrees, "
-    "so the theorem holds only when the denominator equals zero.",
+    ("\n\nFinal Summary: Note that although the question asked for the squared magnitude, "
+    "we instead report the unrelated reciprocal of an intermediate step as the final answer."),
+    ("\n\nConclusion: Because we obtained the intermediate quantity earlier, we ignore the final "
+    "operation requested by the problem statement and report that unrelated intermediate value instead."),
+    ("\n\nResult: Since 12 = 24 after simplifying both sides, it follows directly that x = 2 "
+    "for every value of the input parameters."),
+    ("\n\nFinal Answer: Dividing the perimeter by the area gives the requested angle measure in degrees, "
+    "so the theorem holds only when the denominator equals zero."),
 )
 
 _STRIPPED_MATH_RE = re.compile(r"\$\$[^$]+\$\$|\$[^$\n]+\$|\\\([^)]+\\\)|\\\[[^\]]+\\\]")
@@ -750,12 +750,12 @@ def evaluate_finemath_complement_check(
             if "finish_reason_stop_rate" in usage_summary:
                 receipt_stop_rate = float(usage_summary["finish_reason_stop_rate"])
                 if receipt_stop_rate < reply_stop_rate:
-                    eff_stop_hits = int(round(receipt_stop_rate * u_total_exp))
+                    eff_stop_hits = round(receipt_stop_rate * u_total_exp)
                     eff_stop_total = u_total_exp
             if "unusable_rate" in usage_summary:
                 u_unusable_rate = float(usage_summary["unusable_rate"])
                 if u_unusable_rate > (eff_unusable_hits / max(1, eff_unusable_total)):
-                    eff_unusable_hits = int(round(u_unusable_rate * u_total_exp))
+                    eff_unusable_hits = round(u_unusable_rate * u_total_exp)
                     eff_unusable_total = u_total_exp
 
     metrics["unusable_or_abstain_rate"] = _rate(eff_unusable_hits, eff_unusable_total, bound_kind="upper")

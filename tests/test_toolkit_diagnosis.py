@@ -1,8 +1,8 @@
 import json
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 from nanochat.execution import ExecutionResult
@@ -72,18 +72,18 @@ class DiagnosisTests(unittest.TestCase):
         self.before["checkpoint"] = {"path": str(self.root / "model_000001.pt"),
                                      **dict.fromkeys(decision._FILE_IDENTITY_FIELDS, 0)}
         self.launch = self.root / "launch.json"
-        self.layout = dict(batch_size=256, world_size=1, device_type="cpu", torch_version="test",
-                           backend="PyTorch SDPA", dtype="torch.float32", device="cpu:test")
+        self.layout = {"batch_size": 256, "world_size": 1, "device_type": "cpu", "torch_version": "test",
+                           "backend": "PyTorch SDPA", "dtype": "torch.float32", "device": "cpu:test"}
         sources = diagnosis.fixed_source_sha256()
         course_sources = decision.check_course_files(decision.EVALUATOR_COURSE_PATHS)
-        self.receipt = dict(tool="official-eval", schema_version=1, status="ok", run_id="official",
-                            scope="measured_unchanged_official_evaluator_launch", panel="development",
-                            panel_sha256=self.panel["panel_sha256"], source_revision=self.revision,
-                            fixed_source_sha256=sources, suite=str(self.suite), course_revision=decision.COURSE_REVISION,
-                            protected_course_sha256=course_sources, editable_model_sha256=sources["nanochat/gpt.py"],
-                            suite_file_sha256=self.panel["file_sha256"], checkpoint_id="sft:toy:1", resolved_model="sft:toy:1",
-                            before=self.before, after=self.before, layout=self.layout,
-                            metadata_sha256=self.before["metadata"]["sha256"])
+        self.receipt = {"tool": "official-eval", "schema_version": 1, "status": "ok", "run_id": "official",
+                            "scope": "measured_unchanged_official_evaluator_launch", "panel": "development",
+                            "panel_sha256": self.panel["panel_sha256"], "source_revision": self.revision,
+                            "fixed_source_sha256": sources, "suite": str(self.suite), "course_revision": decision.COURSE_REVISION,
+                            "protected_course_sha256": course_sources, "editable_model_sha256": sources["nanochat/gpt.py"],
+                            "suite_file_sha256": self.panel["file_sha256"], "checkpoint_id": "sft:toy:1", "resolved_model": "sft:toy:1",
+                            "before": self.before, "after": self.before, "layout": self.layout,
+                            "metadata_sha256": self.before["metadata"]["sha256"]}
         self._pin_outputs()
 
     @staticmethod
@@ -100,9 +100,9 @@ class DiagnosisTests(unittest.TestCase):
         self._json(self.launch, self.receipt)
 
     def _args(self, *rows, **options):
-        args = dict(released=self.released, suite=self.suite, trace_dir=self.root / "traces", run_id="diagnosis",
-                    output=self.root / "index.json", replay=False, isolated_offline=False, execute_code=False,
-                    target=[(self.launch, decision.sha256(self.launch), row["id"]) for row in rows])
+        args = {"released": self.released, "suite": self.suite, "trace_dir": self.root / "traces", "run_id": "diagnosis",
+                    "output": self.root / "index.json", "replay": False, "isolated_offline": False, "execute_code": False,
+                    "target": [(self.launch, decision.sha256(self.launch), row["id"]) for row in rows]}
         args.update(options)
         return SimpleNamespace(**args)
 
@@ -170,9 +170,9 @@ class DiagnosisTests(unittest.TestCase):
         args = self._args(self.code, replay=True, isolated_offline=True)
         with (patch.dict("os.environ", clear=True),
               patch.object(decision, "check_course_files", side_effect=ValueError("protected course file drift")),
-              patch.object(diagnosis, "_replay") as replay):
-            with self.assertRaisesRegex(ValueError, "protected course file drift"):
-                diagnosis._diagnose(args)
+              patch.object(diagnosis, "_replay") as replay,
+              self.assertRaisesRegex(ValueError, "protected course file drift")):
+            diagnosis._diagnose(args)
         replay.assert_not_called()
         self.assertFalse(args.trace_dir.exists())
 

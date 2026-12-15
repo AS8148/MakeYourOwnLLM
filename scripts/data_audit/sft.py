@@ -2,6 +2,13 @@
 
 import argparse
 import ast
+import json
+import multiprocessing
+import operator
+import os
+import random
+import re
+import sqlite3
 from collections import Counter, deque
 from concurrent.futures import CancelledError, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -9,16 +16,8 @@ from contextlib import closing, nullcontext
 from fractions import Fraction
 from hashlib import sha256
 from itertools import islice
-import json
-import multiprocessing
-import operator
-import os
 from pathlib import Path
-import random
-import re
-import sqlite3
 from tempfile import TemporaryDirectory
-
 
 # The approved input splits and task-level selections in prepare_data._sft_registry.
 CATALOG = {
@@ -528,7 +527,7 @@ def check_raw_batch(source, conversations, context):
 class _MaterializedColumn:
     """Reuse Python values while exposing the stock formatter's scalar interface."""
 
-    __slots__ = ("values", "_value")
+    __slots__ = ("_value", "values")
 
     def __init__(self, column):
         self.values = column.to_pylist()
@@ -646,6 +645,7 @@ def audit_raw(args, db, source, tokenizer, index_built, errors, pool=None):
             report["splits"][split] = {"status": "unavailable", "counts": None}
             continue
         from importlib import import_module
+
         import pyarrow as pa
 
         cls = getattr(import_module(f"tasks.{module}"), name)
@@ -654,7 +654,7 @@ def audit_raw(args, db, source, tokenizer, index_built, errors, pool=None):
         complete = True
         family_rows, rendered_rows = [], []
 
-        def readable_batches(path):
+        def readable_batches(path, split=split, task=task):
             nonlocal complete
             try:
                 yield from format_raw_batches(path, source, split, task, field)

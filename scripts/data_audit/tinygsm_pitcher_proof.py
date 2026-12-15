@@ -1,10 +1,18 @@
 """Closed stock-pitcher initial-quantity check for the progressive recipe lane."""
-from fractions import Fraction
 import math
+from fractions import Fraction
 
 from scripts.data_audit.tinygsm_source_proofs import (
-    Claim, COUNT, D, NAME, bounded_reference, count, norm, progressive_recipe,
-    rx, unpack,
+    COUNT,
+    NAME,
+    Claim,
+    D,
+    bounded_reference,
+    count,
+    norm,
+    progressive_recipe,
+    rx,
+    unpack,
 )
 
 # The explicit opening amount answers this exact initial-quantity ask. No default

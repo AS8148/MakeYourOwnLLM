@@ -13,7 +13,6 @@ from pathlib import Path
 from time import perf_counter
 from unittest.mock import patch
 
-
 _DOMAINS = ("math", "code")
 _RL_LOG = re.compile(
     r"^Step (\d+) \| (math|code) \| mean reward (\S+) \| math (\S+)/(\S+) "
@@ -277,7 +276,12 @@ def _domain_summary(steps, native, mode):
 
 
 def _accounting_credit(args):
-    from .rl_accounting import CREDIT_FIELDS, CREDIT_SCOPE, FULL_STREAM_SCOPE, LEDGER_ONLY_SCOPE
+    from .rl_accounting import (
+        CREDIT_FIELDS,
+        CREDIT_SCOPE,
+        FULL_STREAM_SCOPE,
+        LEDGER_ONLY_SCOPE,
+    )
 
     if not args.accounting or not args.accounting_sha256:
         raise ValueError("Supply both --accounting and --accounting-sha256")
@@ -376,8 +380,8 @@ def _rl_command(args):
                       "A synthetic assistant_end or short completion is not proof of observed EOS. Calculator exclusions are policy masks.",
                       "Physical columns include idle rows; the logical generation meter does not charge idle prompts.",
                       "Positive LR with nonzero centered credit is not proof of parameter movement or generalization.",
-                      "Fixed RL uses sampled 16-way generation (temperature 1, top-k 50, cap 256), parsed GSM8K reward, "
-                      "TinyGSM reference execution, and MBPP training-prompt tests. This tool executes none of them.",
+                      ("Fixed RL uses sampled 16-way generation (temperature 1, top-k 50, cap 256), parsed GSM8K reward, "
+                      "TinyGSM reference execution, and MBPP training-prompt tests. This tool executes none of them."),
                       _OFFICIAL_DIFFERENCE]}
 
 
@@ -407,7 +411,7 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
         return {"status": "not_observed", "loop_extension": False, "examples": [],
                 "reason": "No explicit diagnostic_loop_logits implementation; no recurrence evidence"}
     if not callable(hook):
-        raise ValueError("diagnostic_loop_logits must be callable")
+        raise ValueError("diagnostic_loop_logits must be callable")  # noqa: TRY004
     if examples is None:
         return {"status": "not_observed", "loop_extension": True, "examples": [],
                 "reason": "Supply frozen token examples for a one-versus-two-pass comparison"}
@@ -517,10 +521,11 @@ def compare_loop(model, examples, device, *, tolerance=1e-5):
 
 def _loop_command(args):
     import torch
+
     from nanochat import flash_attention
     from nanochat.checkpoint_manager import build_model, checkpoint_dir_of
-    from nanochat.gpt import GPT
     from nanochat.common import get_base_dir
+    from nanochat.gpt import GPT
 
     from .runtime import _input_identities, sha256_file, source_revision
 

@@ -1,10 +1,10 @@
+import json
+import unittest
 from collections import Counter
 from contextlib import closing
 from hashlib import sha256
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import numpy as np

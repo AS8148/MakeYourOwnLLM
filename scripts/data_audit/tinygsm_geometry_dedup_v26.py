@@ -1,14 +1,19 @@
 """Keep the first proved forward triangle per commutative task key."""
-from functools import lru_cache
 import re
+from functools import lru_cache
 
 import pyarrow.parquet as pq
 
 from nanochat.common import get_base_dir
 from nanochat.datapipe import doc_key
-from scripts.data_audit.tinygsm_cohort_v22 import _cohort_rank, _REMAINDER
+from scripts.data_audit.tinygsm_cohort_v22 import _REMAINDER, _cohort_rank
 from scripts.data_audit.tinygsm_cohort_v23 import keep_other_remainder_cohort_v23
-from scripts.data_audit.tinygsm_families import _broad_stratum_v18, _identity, _raw_path, keep_family_geometry_v10
+from scripts.data_audit.tinygsm_families import (
+    _broad_stratum_v18,
+    _identity,
+    _raw_path,
+    keep_family_geometry_v10,
+)
 from scripts.data_audit.tinygsm_geometry import geometry_integer, geometry_key
 from scripts.data_audit.tinygsm_stratified import _stratum
 from scripts.data_audit.tinygsm_verified import _has_exact_dyadic_reference

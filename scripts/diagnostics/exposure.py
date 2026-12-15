@@ -1,19 +1,25 @@
 """Stock loader tensor observations, explicit consumed receipts, and stream comparison."""
 
+import json
+import math
+import re
 from bisect import bisect_right, insort
 from collections import Counter, defaultdict, deque
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 from itertools import islice
-import json
-import math
 from pathlib import Path
-import re
 from unittest.mock import patch
 
+from scripts.mini_views import (
+    add_view_arguments,
+    sft_qualified_cap,
+    sft_train_view,
+    view_for_args,
+)
+
 from .runtime import sha256_file, source_revision
-from scripts.mini_views import add_view_arguments, sft_qualified_cap, sft_train_view, view_for_args
 
 
 @dataclass(frozen=True)
@@ -696,10 +702,8 @@ def _stream_spans(artifact):
         for key in digests:
             if not key.isdecimal() or (i := int(key)) < 1 or str(i) != key:
                 raise ValueError("invalid batch index roster")
-            if i < first:
-                first = i
-            if i > last:
-                last = i
+            first = min(first, i)
+            last = max(last, i)
         if last - first + 1 != len(digests):
             raise ValueError("tensor digest index roster contains a gap")
         for digest in digests.values():
@@ -969,7 +973,7 @@ class _ConsumedWriter:
                     if not info["model_present"]:
                         raise ValueError("saved checkpoint model file is missing")
                     metadata_sha256 = info["meta_sha256"]
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 error = f"consumed receipt binding for step {step}: {exc}"
 
         # Send rank zero's metadata pin with all ranks' save and validation results.
@@ -985,7 +989,7 @@ class _ConsumedWriter:
             with path.open("x", encoding="utf-8") as output:
                 json.dump(artifact, output, indent=2, sort_keys=True, allow_nan=False)
                 output.write("\n")
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             error = f"writing consumed receipt {path}: {exc}"
         # Check every rank's write result before any trainer rank enters the next collective.
         check_errors(gather(error))
@@ -1056,6 +1060,7 @@ def _sft_roster(mixture):
 
 def _run_exposure(args):
     import torch
+
     from nanochat.tokenizer import get_token_bytes, get_tokenizer
 
     stage = args.stage
@@ -1187,9 +1192,7 @@ def _run_replay(args):
     differs = result == "mismatch" or lookahead is not None and lookahead["result"] == "mismatch"
     unexpected = ((args.expect == "match" and differs and not approximate)
                   or (args.expect == "difference" and result == "match" and not differs))
-    if result == "incompatible_layout" or unexpected:
-        status = "failed"
-    elif checks and any(check["matches"] is False for check in checks.values()):
+    if result == "incompatible_layout" or unexpected or checks and any(check["matches"] is False for check in checks.values()):
         status = "failed"
     elif result in ("no_overlap", "diagnostic_only"):
         status = "not_observed"

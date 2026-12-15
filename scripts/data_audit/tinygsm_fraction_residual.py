@@ -1,16 +1,26 @@
 """Prompt-only residual fraction contracts; each reducer consumes every clause."""
 
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
 from .tinygsm_ordered_events import (
-    EventClaim, _FRAC, _INGREDIENT, _INT, _NOUN_UNIT, _NUMBER, _QUANTITY,
-    _RESERVED, _int, _is_event_question, _unit, _value,
+    _FRAC,
+    _INGREDIENT,
+    _INT,
+    _NOUN_UNIT,
+    _NUMBER,
+    _QUANTITY,
+    _RESERVED,
+    EventClaim,
+    _int,
+    _is_event_question,
+    _unit,
+    _value,
 )
 
 
 def _rx(pattern):
-    return re.compile(pattern, re.I | re.ASCII)
+    return re.compile(pattern, re.IGNORECASE | re.ASCII)
 
 
 _NAME = r'(?-i:[A-Z][a-z]{1,20})'
@@ -36,10 +46,10 @@ _START = _rx(
 )
 _OUTFLOW = r'gave(?: away)?|gives?(?: away)?|donates?|donated|sells?|sold|eats?|ate|drinks?|drank|loses?|lost|uses?|used|spends?|spent'
 _INFLOW = r'bought|buys?|received|receives?|found|finds?|collected|collects?'
-_DAYS = 'monday tuesday wednesday thursday friday saturday sunday'.split()
-_PERIODS = 'first second third fourth fifth'.split()
+_DAYS = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday']
+_PERIODS = ['first', 'second', 'third', 'fourth', 'fifth']
 _WHEN = _rx(rf'(?:on (?P<day>{"|".join(_DAYS)})|(?:on|in|after) the (?P<ordinal>{"|".join(_PERIODS)}) (?P<period>day|week|hour)|(?P<noon>before noon|after noon))')
-_TIMES = re.compile(rf'(?:on (?:{"|".join(_DAYS)})|(?:on|in|after) the (?:{"|".join(_PERIODS)}) (?:day|week|hour)|before noon|after noon)', re.I | re.ASCII)
+_TIMES = re.compile(rf'(?:on (?:{"|".join(_DAYS)})|(?:on|in|after) the (?:{"|".join(_PERIODS)}) (?:day|week|hour)|before noon|after noon)', re.IGNORECASE | re.ASCII)
 _MAIN_CUT = _rx(
     rf'\.(?: |$)|; |,? and (?=(?:then\b|(?:{_REF}|{_TIMES.pattern}) |'
     rf'(?:{_OUTFLOW}|{_INFLOW}|{_SHARE})\b|\$))'
@@ -72,7 +82,7 @@ _CLOSED_PURPOSES = frozenset((
     'art supplies', 'sports items', 'toys', 'a book', 'a game', 'a cake', 'a vacation', 'vacation',
     'scrambled eggs', 'bread', 'baking', 'transportation', 'a car', 'bills',
 ))
-_EDIBLE = frozenset('apple berry candy chocolate cookie cracker cupcake donut egg grape gummy muffin orange pear potato'.split()) | {
+_EDIBLE = frozenset(['apple', 'berry', 'candy', 'chocolate', 'cookie', 'cracker', 'cupcake', 'donut', 'egg', 'grape', 'gummy', 'muffin', 'orange', 'pear', 'potato']) | {
     'pack of chips', 'piece of candy',
 }
 _ROLE_PRONOUNS = {'boy': 'he', 'man': 'he', 'girl': 'she', 'woman': 'she', 'family': 'they'}
@@ -130,15 +140,14 @@ def _inventory_parts(facts):
 
 
 def _event_clause(text):
-    text = re.sub(r'^(?:then|finally|after that),? ', '', text, flags=re.I)
+    text = re.sub(r'^(?:then|finally|after that),? ', '', text, flags=re.IGNORECASE)
     when = None
     if m := _TIMES.match(text):
         when = _WHEN.fullmatch(m[0])
         text = text[m.end():].lstrip(', ')
     for m in _TIMES.finditer(text):
-        if m.end() == len(text) and m.start() and text[m.start() - 1] == ' ':
-            if event := _EVENT.fullmatch(text[:m.start() - 1]):
-                return (event, _WHEN.fullmatch(m[0])) if when is None else (None, None)
+        if m.end() == len(text) and m.start() and text[m.start() - 1] == ' ' and (event := _EVENT.fullmatch(text[:m.start() - 1])):
+            return (event, _WHEN.fullmatch(m[0])) if when is None else (None, None)
     return _EVENT.fullmatch(text), when
 
 
@@ -169,14 +178,14 @@ def _inventory(facts, ask):
             raise _OpenContract
         owner, pronouns, introduced = _person(opening['who']), set(), False
         left, receipts, prior, last_move = initial, {}, None, None
-        sale_only = request.re is _ASK_LEFT and re.search(r'\b(?:unsold|not sold)\b', ask, re.I)
+        sale_only = request.re is _ASK_LEFT and re.search(r'\b(?:unsold|not sold)\b', ask, re.IGNORECASE)
         for i, (event, when) in enumerate(clauses):
             previous_time = prior
             if when:
                 time = _time_index(when)
                 if prior is not None and (time[0] != prior[0] or time[1] < prior[1]):
                     raise _OpenContract
-                if when['ordinal'] and re.match(rf'after the {when["ordinal"]}', when[0], re.I):
+                if when['ordinal'] and re.match(rf'after the {when["ordinal"]}', when[0], re.IGNORECASE):
                     raise _OpenContract  # An after-date is not a closed period.
                 prior = time
             if event['who']:
@@ -389,7 +398,7 @@ def _recipe(facts, ask):
             elif step and step['verb']:
                 factor = {'halve': F(1, 2), 'double': F(2), 'triple': F(3), 'quadruple': F(4)}[step['verb'].lower()]
             elif step and step['scale']:
-                factor = _value(re.sub(r' times?$', '', step['scale'], flags=re.I))
+                factor = _value(re.sub(r' times?$', '', step['scale'], flags=re.IGNORECASE))
             elif step and step['serve'] and recipe['serves']:
                 factor = F(_int(step['serve']), _int(recipe['serves']))
             elif step and step['batch'] and not yields and not recipe['serves']:
@@ -563,7 +572,7 @@ _MOTION_VERBS = {word: verb for verb, words in {
 }.items() for word in words.split()}
 _TRAVEL = '|'.join(_MOTION_VERBS)
 _TRAVEL_VERB = '|'.join(sorted(set(_MOTION_VERBS.values())))
-_VEHICLES = 'car bus train truck plane boat motorcycle bicycle'.split()
+_VEHICLES = ['car', 'bus', 'train', 'truck', 'plane', 'boat', 'motorcycle', 'bicycle']
 _TRAVELER = rf'{_ACTOR}|(?:a|the) (?:{"|".join(_VEHICLES)})'
 _ROUTE = _rx(
     rf'(?P<who>{_TRAVELER}) (?:{_TRAVEL}) (?:a total of |a distance of )?(?P<n>{_QUANTITY}) ?(?P<unit>{_DIST})'
@@ -719,12 +728,13 @@ def _distance(facts, ask):
                 raise _OpenContract
             when = leg['when'].lower().split(' ', 1) if leg['when'] else None
             timing = tuple(when) if when else None
-            if i and not leg['additional']:
-                # Distinct weekday bins (or distinct times of day) are
-                # disjoint; a time of day can be inside a named weekday.
-                if timing is None or any(previous is None or previous[0] != timing[0] or previous == timing
-                                         for previous in prior_bins):
-                    raise _OpenContract
+            # Distinct weekday bins (or distinct times of day) are
+            # disjoint; a time of day can be inside a named weekday.
+            if i and not leg['additional'] and (
+                timing is None or any(previous is None or previous[0] != timing[0] or previous == timing
+                                      for previous in prior_bins)
+            ):
+                raise _OpenContract
             prior_bins.append(timing)
             value += _value(leg['n'])
         _owner(request['who'] or request['actor'], owner, pronouns)
@@ -753,14 +763,12 @@ def _fraction_residual_claim(q):
     start = boundaries[-1].start()
     facts, ask = q[:start].rstrip(' .,;'), q[start:-1]
     low = facts.lower()
-    if 'recipe' in low or 'measure' in low or 'that requires' in low:
-        if result := _recipe(facts, ask):
-            return result
-    if 'distance' in low or re.search(r'\b(?:miles?|kilomet(?:er|re)s?|km)\b', low):
-        if result := _trip(facts, ask) or _distance(facts, ask):
-            return result
+    if ('recipe' in low or 'measure' in low or 'that requires' in low) and (result := _recipe(facts, ask)):
+        return result
+    if ('distance' in low or re.search(r'\b(?:miles?|kilomet(?:er|re)s?|km)\b', low)) and (result := _trip(facts, ask) or _distance(facts, ask)):
+        return result
     if result := _partition(facts, ask) or _subset(facts, ask):
         return result
-    if re.search(r'\b(?:left|remain|unsold|not sold|receive|get|still have)\b', ask, re.I):
+    if re.search(r'\b(?:left|remain|unsold|not sold|receive|get|still have)\b', ask, re.IGNORECASE):
         return _inventory(facts, ask)
     return None

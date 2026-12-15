@@ -1,11 +1,11 @@
 """FineWeb span evidence is bound to originals; test fixtures never train a model."""
 
-from hashlib import sha256
 import json
+import unittest
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 from scripts.data_audit import qwen_fineweb_spans as spans

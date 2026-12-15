@@ -1,14 +1,22 @@
 """Prompt-only balance after two ordered, individually grounded stock debits."""
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
-from .tinygsm_fraction_residual import _ACTOR, _EDIBLE, _ITEM, _REF, _count_unit, _owner, _person
-from .tinygsm_ordered_events import EventClaim, _INT, _NUMBER, _int, _value
+from .tinygsm_fraction_residual import (
+    _ACTOR,
+    _EDIBLE,
+    _ITEM,
+    _REF,
+    _count_unit,
+    _owner,
+    _person,
+)
+from .tinygsm_ordered_events import _INT, _NUMBER, EventClaim, _int, _value
 from .tinygsm_stock_closure import _ASK, _BOX, _FRACTION, _PRONOUNS, _fraction
 
 
 def _rx(text):
-    return re.compile(text, re.I | re.ASCII)
+    return re.compile(text, re.IGNORECASE | re.ASCII)
 
 
 _CASH = rf'\$(?P<cash>{_NUMBER}(?:\.[0-9]{{1,2}})?)|(?P<dollars>{_NUMBER}(?:\.[0-9]{{1,2}})?) dollars?'
@@ -127,9 +135,8 @@ def two_event_fraction_claim(question: str) -> EventClaim | None:
     start, first, second = parts
     try:
         owner, pronouns = _person(start['actor']), set()
-        if possessor := start['cash_pos'] or start['stock_pos']:
-            if possessor.lower() in _PRONOUNS:
-                _owner(_PRONOUNS[possessor.lower()], owner, pronouns)
+        if (possessor := start['cash_pos'] or start['stock_pos']) and possessor.lower() in _PRONOUNS:
+            _owner(_PRONOUNS[possessor.lower()], owner, pronouns)
         if cash := start['cash'] or start['dollars']:
             unit, initial, res = 'USD', _value(cash), 100
         else:

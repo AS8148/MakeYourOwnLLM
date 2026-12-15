@@ -1,16 +1,17 @@
 """Closed named-age proof. No dataset access or execution of submitted source."""
+import re
 from dataclasses import dataclass
 from fractions import Fraction as F
-import re
 
-from .reviewed_sft_tiny_fusion import classify_reference as _classify_return
 from scripts.data_audit.tinygsm_other_age import age_claim as _old_claim
 from scripts.data_audit.tinygsm_source_proofs import norm as _old_normalize
 
+from .reviewed_sft_tiny_fusion import classify_reference as _classify_return
+
 _WORD_NUMBERS = {w: i for i, w in enumerate(
-    'zero one two three four five six seven eight nine ten eleven twelve'.split())}
-_ROLES = frozenset('brother sister father mother son daughter grandfather grandmother grandson granddaughter nephew niece cousin friend'.split())
-_NOT_NAMES = _ROLES | frozenset('he she they it we you me him her them us his their our who the this that these those someone anyone everyone nobody one none now today currently'.split())
+    ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'])}
+_ROLES = frozenset(['brother', 'sister', 'father', 'mother', 'son', 'daughter', 'grandfather', 'grandmother', 'grandson', 'granddaughter', 'nephew', 'niece', 'cousin', 'friend'])
+_NOT_NAMES = _ROLES | frozenset(['he', 'she', 'they', 'it', 'we', 'you', 'me', 'him', 'her', 'them', 'us', 'his', 'their', 'our', 'who', 'the', 'this', 'that', 'these', 'those', 'someone', 'anyone', 'everyone', 'nobody', 'one', 'none', 'now', 'today', 'currently'])
 _NOW = frozenset({'now', 'today', 'currently'})
 _TOKEN = re.compile(r"[A-Za-z]+(?:'s)?|[0-9]+(?:/[0-9]+)?|[,?.]|\S")
 _NAME = re.compile(r'[A-Z][a-z]{1,19}')
@@ -26,7 +27,7 @@ class _Outside(ValueError):
 
 
 class _Reader:
-    __slots__ = ('tokens', 'at')
+    __slots__ = ('at', 'tokens')
 
     def __init__(self, tokens):
         self.tokens = tokens
@@ -156,7 +157,7 @@ def _ask(tokens):
 
 
 class _Model:
-    __slots__ = ('actors', 'rows', 'times', 'unanchored', 'group')
+    __slots__ = ('actors', 'group', 'rows', 'times', 'unanchored')
 
     def __init__(self):
         self.actors = set()

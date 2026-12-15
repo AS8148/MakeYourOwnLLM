@@ -2,33 +2,46 @@
 import ast
 import bisect
 import cmath
-from collections import Counter, OrderedDict, defaultdict, deque
-from dataclasses import dataclass
-from itertools import chain, combinations, groupby, tee, zip_longest
 import heapq
 import math
 import operator
 import re
+from collections import Counter, OrderedDict, defaultdict, deque
+from dataclasses import dataclass
+from itertools import chain, combinations, groupby, tee, zip_longest
 
-from .reviewed_sft_machine import (BUILTINS, Builtin, Fault, Frame, Function, ITERABLE, METHODS, Machine,
-                    MathModule, Outside, SIZE, VALUE, BINARY, names)
-from .reviewed_sft_mbpp_regex import Regex, Match, REGEX, REGEX_FLAGS, regex_call
-
+from .reviewed_sft_machine import (
+    BINARY,
+    BUILTINS,
+    ITERABLE,
+    METHODS,
+    SIZE,
+    VALUE,
+    Builtin,
+    Fault,
+    Frame,
+    Function,
+    Machine,
+    MathModule,
+    Outside,
+    names,
+)
+from .reviewed_sft_mbpp_regex import REGEX, REGEX_FLAGS, Match, Regex, regex_call
 
 MAX_WORK = 96_000
 TYPES = {t.__name__: t for t in (*VALUE, Counter, OrderedDict, defaultdict, deque, complex)}
 DICT_TYPES = (dict, Counter, OrderedDict, defaultdict)
 VIEWS = tuple(type(f()) for f in ({}.keys, {}.values, {}.items))
 ITER_TYPES = (*ITERABLE, *DICT_TYPES[1:], deque, *VIEWS)
-EXTRA = frozenset('all any complex enumerate filter frozenset isinstance iter map next pow reversed zip'.split())
-CONSUMERS = frozenset('all any dict frozenset list min max set sorted sum tuple'.split())
+EXTRA = frozenset(['all', 'any', 'complex', 'enumerate', 'filter', 'frozenset', 'isinstance', 'iter', 'map', 'next', 'pow', 'reversed', 'zip'])
+CONSUMERS = frozenset(['all', 'any', 'dict', 'frozenset', 'list', 'min', 'max', 'set', 'sorted', 'sum', 'tuple'])
 TYPE_EXTRA = {t: frozenset() for t in DICT_TYPES}
 for t in DICT_TYPES:
-    TYPE_EXTRA[t] = METHODS[dict] | frozenset('clear items keys popitem update values'.split())
+    TYPE_EXTRA[t] = METHODS[dict] | frozenset(['clear', 'items', 'keys', 'popitem', 'update', 'values'])
 TYPE_EXTRA[Counter] |= frozenset(('elements', 'most_common', 'subtract'))
-TYPE_EXTRA[set] = frozenset('add clear copy difference discard intersection isdisjoint pop remove symmetric_difference union update'.split())
-TYPE_EXTRA[frozenset] = frozenset('copy difference intersection isdisjoint symmetric_difference union'.split())
-TYPE_EXTRA[deque] = frozenset('append appendleft clear count extend extendleft index pop popleft reverse rotate'.split())
+TYPE_EXTRA[set] = frozenset(['add', 'clear', 'copy', 'difference', 'discard', 'intersection', 'isdisjoint', 'pop', 'remove', 'symmetric_difference', 'union', 'update'])
+TYPE_EXTRA[frozenset] = frozenset(['copy', 'difference', 'intersection', 'isdisjoint', 'symmetric_difference', 'union'])
+TYPE_EXTRA[deque] = frozenset(['append', 'appendleft', 'clear', 'count', 'extend', 'extendleft', 'index', 'pop', 'popleft', 'reverse', 'rotate'])
 TYPE_EXTRA[float] = frozenset(('is_integer',))
 TYPE_EXTRA[complex] = frozenset(('conjugate',))
 PRINTF = re.compile(r'(?:[^%]|%%|%(?:[0-9]{1,2})?(?:\.[0-9]{1,2})?[sdfxXo])*')
@@ -115,9 +128,13 @@ class Closed(Machine):
             return self.operation(operator.mod, a, b)
         if type(a) is type(b) is Counter and kind in (ast.Add, ast.Sub, ast.BitOr, ast.BitAnd):
             return self.operation(BINARY[kind], a, b)
-        if complex in (type(a), type(b)) and type(a) in (int, bool, float, complex) and type(b) in (int, bool, float, complex):
-            if kind in (ast.Add, ast.Sub, ast.Mult, ast.Div):
-                return self.operation(BINARY[kind], a, b)
+        if (
+            complex in (type(a), type(b))
+            and type(a) in (int, bool, float, complex)
+            and type(b) in (int, bool, float, complex)
+            and kind in (ast.Add, ast.Sub, ast.Mult, ast.Div)
+        ):
+            return self.operation(BINARY[kind], a, b)
         return super().arithmetic(kind, a, b)
 
     @staticmethod

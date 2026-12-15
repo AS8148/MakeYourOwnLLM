@@ -21,28 +21,46 @@ Every FLOP spent here is recorded in the checkpoint's compute ledger (see nanoch
 """
 
 import os
+
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+import argparse
 import gc
 import json
-import time
 import math
-import argparse
-from dataclasses import asdict
+import time
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
 
-import wandb
 import torch
 import torch.distributed as dist
+import wandb
 
-from nanochat.gpt import (
-    GPT,
-    GPTConfig,
-    Linear,
-    MODEL_ARCHITECTURE_DEFAULTS,
-    add_model_architecture_arguments,
-    build_model_config,
-    build_scaling_reference_config,
+from nanochat.checkpoint_manager import (
+    _patch_missing_config_keys,
+    _patch_missing_keys,
+    find_last_step,
+    load_checkpoint,
+    save_checkpoint,
+)
+from nanochat.common import (
+    COMPUTE_DTYPE,
+    COMPUTE_DTYPE_REASON,
+    DummyWandb,
+    autodetect_device_type,
+    compute_cleanup,
+    compute_init,
+    get_base_dir,
+    get_peak_flops,
+    is_ddp_initialized,
+    print0,
+    print_banner,
+)
+from nanochat.compute import (
+    TOTAL_BUDGET_FLOPS,
+    ledger_add_stage,
+    ledger_from_meta,
+    new_ledger,
 )
 from nanochat.dataloader import (
     ordered_data_identity,
@@ -51,21 +69,30 @@ from nanochat.dataloader import (
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_lossless,
 )
-from nanochat.dataset import load_mixture, format_mixture, list_parquet_files
-from nanochat.compute import new_ledger, ledger_from_meta, ledger_add_stage, TOTAL_BUDGET_FLOPS
 from nanochat.datapipe import fingerprints, read_manifest
-from nanochat.common import compute_init, compute_cleanup, print0, DummyWandb, print_banner, get_base_dir, autodetect_device_type, get_peak_flops, COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
-from nanochat.pt_order import SOURCE as PT_ORDER_SOURCE, load_pt_order_manifest, validate_pt_order_resume
-from nanochat.tokenizer import get_tokenizer, get_token_bytes
-from nanochat.checkpoint_manager import (
-    _patch_missing_config_keys, _patch_missing_keys, find_last_step, load_checkpoint, save_checkpoint,
-)
-from scripts.diagnostics.telemetry import add_training_arguments, open_training_telemetry
-from scripts.mini_views import add_view_arguments, view_for_args
-from scripts.pt_schedule import DEFAULT_MUON_MOMENTUM_WARMUP_STEPS, muon_momentum
-from nanochat.loss_eval import evaluate_bpb
+from nanochat.dataset import format_mixture, list_parquet_files, load_mixture
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3
+from nanochat.gpt import (
+    GPT,
+    MODEL_ARCHITECTURE_DEFAULTS,
+    GPTConfig,
+    Linear,
+    add_model_architecture_arguments,
+    build_model_config,
+    build_scaling_reference_config,
+)
+from nanochat.loss_eval import evaluate_bpb
+from nanochat.pt_order import SOURCE as PT_ORDER_SOURCE
+from nanochat.pt_order import load_pt_order_manifest, validate_pt_order_resume
+from nanochat.tokenizer import get_token_bytes, get_tokenizer
+from scripts.diagnostics.telemetry import (
+    add_training_arguments,
+    open_training_telemetry,
+)
+from scripts.mini_views import add_view_arguments, view_for_args
+from scripts.pt_schedule import DEFAULT_MUON_MOMENTUM_WARMUP_STEPS, muon_momentum
+
 print_banner()
 
 # -----------------------------------------------------------------------------
@@ -229,6 +256,7 @@ print0(f"COMPUTE_DTYPE: {COMPUTE_DTYPE} ({COMPUTE_DTYPE_REASON})")
 
 # Flash Attention status
 from nanochat.flash_attention import USE_FA3
+
 using_fa3 = USE_FA3
 if using_fa3:
     print0("✓ Using Flash Attention 3: efficient, new and awesome.")
@@ -627,9 +655,10 @@ if args.fp8:
         print0("Warning: FP8 training requires CUDA, ignoring --fp8 flag")
     else:
         # our custom fp8 is simpler than torchao, written for exact API compatibility
-        from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
         # from torchao.float8 import Float8LinearConfig, convert_to_float8_training
-        import torch.nn as nn
+        from torch import nn
+
+        from nanochat.fp8 import Float8LinearConfig, convert_to_float8_training
 
         # Filter: dims must be divisible by 16 (FP8 hardware requirement) large enough
         def fp8_module_filter(mod: nn.Module, fqn: str) -> bool:
@@ -637,9 +666,7 @@ if args.fp8:
                 return False
             if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
                 return False
-            if min(mod.in_features, mod.out_features) < 128:
-                return False
-            return True
+            return not min(mod.in_features, mod.out_features) < 128
 
         fp8_config = Float8LinearConfig.from_recipe_name(args.fp8_recipe)
         num_linear = sum(1 for m in model.modules() if isinstance(m, nn.Linear))
@@ -656,7 +683,6 @@ def disable_fp8(model):
     CastConfig is a frozen dataclass, so we can't mutate scaling_type. Instead,
     we swap out Float8Linear modules entirely and restore them after.
     """
-    import torch.nn as nn
 
     # Find all Float8Linear modules and their locations
     fp8_locations = []  # list of (parent_module, attr_name, fp8_module)
@@ -707,7 +733,7 @@ model = torch.compile(model, dynamic=False) # the inputs to model will never cha
 
 # Get the parameter counts of our model
 param_counts = model.num_scaling_params()
-print0(f"Parameter counts:")
+print0("Parameter counts:")
 for key, value in param_counts.items():
     print0(f"{key:24s}: {value:,}")
 print0(f"Matrix weights: {model.num_stored_matmul_params():,} stored, {model.num_matmul_params():,} executed uses/position")
@@ -951,8 +977,7 @@ while True:
         with disable_fp8(model):
             val_bpb = evaluate_bpb(model, val_loader, eval_steps, token_bytes, masked_targets=False)
         print0(f"Step {step:05d} | Validation bpb: {val_bpb:.6f}")
-        if val_bpb < min_val_bpb:
-            min_val_bpb = val_bpb
+        min_val_bpb = min(min_val_bpb, val_bpb)
         wandb_run.log({
             "step": step,
             "total_training_flops": flops_so_far,

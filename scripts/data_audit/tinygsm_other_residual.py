@@ -1,19 +1,30 @@
 """Additional TinyGSM scalar evidence, scoped to selected V6 abstentions."""
 
-from fractions import Fraction as F
 import math
+from fractions import Fraction as F
 
 from scripts.data_audit.tinygsm_other_age import age_claim
-from scripts.data_audit.tinygsm_other_geometry import PiMultiple, geometry_claim, geometry_vector
+from scripts.data_audit.tinygsm_other_geometry import (
+    PiMultiple,
+    geometry_claim,
+    geometry_vector,
+)
 from scripts.data_audit.tinygsm_other_money import money_claim
 from scripts.data_audit.tinygsm_other_rounding import rounded_value, rounding_request
 from scripts.data_audit.tinygsm_other_travel import travel_claim
 from scripts.data_audit.tinygsm_other_units import unit_claim
-from scripts.data_audit.tinygsm_quantity_proofs import _equals, _rounding_compatible, quantity_claim
+from scripts.data_audit.tinygsm_quantity_proofs import (
+    _equals,
+    _rounding_compatible,
+    quantity_claim,
+)
 from scripts.data_audit.tinygsm_source_proofs import norm, unpack
-from scripts.data_audit.tinygsm_static_other import NonNumericReturn, NumericReturn, extended_numeric_return
+from scripts.data_audit.tinygsm_static_other import (
+    NonNumericReturn,
+    NumericReturn,
+    extended_numeric_return,
+)
 from scripts.data_audit.tinygsm_verified import _closed_role_expected, _oracle
-
 
 _GEOMETRY = {'square_area', 'square_side', 'rectangle_missing_width', 'rectangle_missing_length',
              'rectangle_area', 'rectangle_perimeter', 'triangle_area', 'prism_volume'}
@@ -40,17 +51,15 @@ def _contract(q, reason):
 
             if not _EXPLICIT_DISCOUNT.search(q):
                 return None
-        if role := _closed_role_expected(q, with_key=True):
-            if role[0][0] == reason:
-                return reason, role[1], 'USD' if reason == 'discount' else None, False, ()
+        if (role := _closed_role_expected(q, with_key=True)) and role[0][0] == reason:
+            return reason, role[1], 'USD' if reason == 'discount' else None, False, ()
     elif reason in _INHERITED_RATE:
         if (legacy := quantity_claim(q, events=True)) and legacy.family == reason and legacy.expected is not None:
             return reason, legacy.expected, legacy.unit, legacy.discrete, legacy.alternate_values
     elif reason == 'no_closed_contract':
         low = q.lower()
-        if any(word in low for word in ('area', 'perimeter', 'volume', 'radius', 'diameter', 'circumference', 'hypotenuse')):
-            if geometry := geometry_claim(q):
-                return (*geometry, False, ())
+        if any(word in low for word in ('area', 'perimeter', 'volume', 'radius', 'diameter', 'circumference', 'hypotenuse')) and (geometry := geometry_claim(q)):
+            return (*geometry, False, ())
         if travel := travel_claim(q):
             return travel
         if parsed := (age_claim(q) or money_claim(q) or unit_claim(q)):
@@ -104,7 +113,7 @@ def other_evidence(question, response, reason):
     exact_expected = expected
     if precision is not None:
         if isinstance(expected, PiMultiple):
-            lo, hi = map(lambda bound: rounded_value(bound, precision), expected.interval())
+            lo, hi = (rounded_value(bound, precision) for bound in expected.interval())
             if lo is None or lo != hi:
                 return family, 'rounding_ambiguous'
             expected = lo

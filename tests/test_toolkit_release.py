@@ -1,16 +1,16 @@
-from contextlib import contextmanager
-from copy import deepcopy
 import hashlib
 import json
+import subprocess
+import unittest
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import subprocess
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
-from scripts.diagnostics import decision, release as r
-
+from scripts.diagnostics import decision
+from scripts.diagnostics import release as r
 
 SYNTHETIC_WEIGHTS = b"synthetic weight artifact (never deserialized)"
 
@@ -566,7 +566,13 @@ class ReleaseTests(unittest.TestCase):
                                  evaluation, "rev", ident, metadata, "frozen")
 
     def _full_evaluation_fixture(self):
-        from scripts.diagnostics.decision import COURSE_REVISION, EVALUATOR_COURSE_PATHS, OFFICIAL_CONFIG, SUBSETS, check_course_files
+        from scripts.diagnostics.decision import (
+            COURSE_REVISION,
+            EVALUATOR_COURSE_PATHS,
+            OFFICIAL_CONFIG,
+            SUBSETS,
+            check_course_files,
+        )
         from scripts.diagnostics.diagnosis import fixed_source_sha256
 
         sources = fixed_source_sha256()
@@ -787,7 +793,7 @@ class ReleaseTests(unittest.TestCase):
                 files = {"checkpoint": model, "metadata": metadata, "tokenizer": self.tokenizer / "tokenizer.pkl",
                          "token_bytes": self.tokenizer / "token_bytes.pt"}
 
-                def evaluator(command, stdout, stderr, check, cwd):
+                def evaluator(command, stdout, stderr, check, cwd, arguments=arguments, selected=selected):
                     arguments.summary.write_bytes(Path(selected["summary"]).read_bytes())
                     arguments.rows.write_bytes(Path(selected["rows"]).read_bytes())
                     stdout.write("Evaluation time: 0s\n")

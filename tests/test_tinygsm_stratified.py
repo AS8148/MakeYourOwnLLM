@@ -38,16 +38,16 @@ class TinyGSMV21Tests(unittest.TestCase):
 
     def test_closed_arithmetic_keeps_correct_and_unsupported_interpretations(self):
         for question, bad, good, phrase, alternative in (
-            ("A store is having a buy-one-get-one-25%-off sale on books that cost $8 each. "
-             "If Maria buys 5 books, how much will she pay in total?", 24, 36,
+            (("A store is having a buy-one-get-one-25%-off sale on books that cost $8 each. "
+             "If Maria buys 5 books, how much will she pay in total?"), 24, 36,
              "buy-one-get-one-25%-off", "25%-off"),
             ("Ivy can build a table in 45 minutes. How many tables can she build in 3 hours?", 5, 4,
              "3 hours", "3 hours including breaks"),
-            ("A spaceship is loaded with 100kg of fuel and the fuel consumption rate is 90km/short ton. "
-             "How far can the spaceship travel with this amount of fuel?", 9000, "9000/907.18474",
+            (("A spaceship is loaded with 100kg of fuel and the fuel consumption rate is 90km/short ton. "
+             "How far can the spaceship travel with this amount of fuel?"), 9000, "9000/907.18474",
              "100kg", "100 short tons"),
-            ("If Myra drove 180 miles in 3 hours, and she drove one-half of the distance at 45 miles per hour, "
-             "and the rest of the distance at a constant speed, what was her average speed for the entire trip?",
+            (("If Myra drove 180 miles in 3 hours, and she drove one-half of the distance at 45 miles per hour, "
+             "and the rest of the distance at a constant speed, what was her average speed for the entire trip?"),
              67.5, 60, "average speed for the entire trip", "unweighted mean of her two segment speeds"),
         ):
             with self.subTest(question=question):

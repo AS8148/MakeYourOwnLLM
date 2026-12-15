@@ -1,14 +1,14 @@
 """Closed roster and category shares, independent of the reference program."""
 
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
-from .tinygsm_ordered_events import EventClaim, _INT, _NUMBER, _FRAC, _int, _value
+from .tinygsm_ordered_events import _FRAC, _INT, _NUMBER, EventClaim, _int, _value
 from .tinygsm_quantity_proofs import QuantityClaim
 
 
 def _rx(text):
-    return re.compile(text, re.I | re.ASCII)
+    return re.compile(text, re.IGNORECASE | re.ASCII)
 
 
 _ROSTERS = {
@@ -171,7 +171,7 @@ def _roster(parts, ask):
         # Explicitly dividing into groups, or all roster members described as
         # one of the two ordinary mutually exclusive attendance states, is enough.
         # Merely saying that all objects have a color from a palette is not.
-        if whole.get('split') or set((a, b)) in ({'boys', 'girls'}, {'men', 'women'}, {'adults', 'children'}, {'present', 'absent'}):
+        if whole.get('split') or {a, b} in ({'boys', 'girls'}, {'men', 'women'}, {'adults', 'children'}, {'present', 'absent'}):
             partition = {a, b}
     if pct:
         a = _label(evidence['a'], root)
@@ -301,7 +301,7 @@ def _categories(parts, ask):
         return None
     if first:
         fields = first.groupdict()
-        unit = (fields.get('u') or ('coins' if re.fullmatch(_COIN, first['a'], re.I) else 'fruit')).lower()
+        unit = (fields.get('u') or ('coins' if re.fullmatch(_COIN, first['a'], re.IGNORECASE) else 'fruit')).lower()
         kind = (fields.get('kind') or '').lower()
         if kind == 'coins' and unit != 'coins' or kind in ('fruits', 'fruit') and unit != 'fruit':
             return None
@@ -421,7 +421,7 @@ def _games(facts, request):
         if not m:
             return None
         fields = m.groupdict()
-        if not m['a'] and m.re is not _NO_DRAW and not (i and re.search(r'and $', parts[i-1], re.I)):
+        if not m['a'] and m.re is not _NO_DRAW and not (i and re.search(r'and $', parts[i-1], re.IGNORECASE)):
             return None
         team = _game_owner(m['a'], team)
         if team is None:
@@ -502,7 +502,7 @@ def roster_closure_claim(question: str) -> EventClaim | QuantityClaim | None:
         return None
     facts, ask_text = raw[:-2], q[ask_edge.start():-1]
     if not ('ratio' in facts.lower() or 'for every' in facts.lower() or 'percent' in ask_text.lower()
-            or re.search(r'[%/]|\b(?:half|quarter|third|percent)\b', facts, re.I)):
+            or re.search(r'[%/]|\b(?:half|quarter|third|percent)\b', facts, re.IGNORECASE)):
         return None
     try:
         if 'team' in facts.lower() and (games := _games(facts, ask_text)):

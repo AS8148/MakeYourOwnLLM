@@ -1,5 +1,6 @@
 import json
 import os
+import unittest
 from collections import Counter
 from contextlib import closing
 from copy import deepcopy
@@ -7,7 +8,6 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 import pyarrow.parquet as pq
@@ -19,7 +19,12 @@ from nanochat.dataset import write_parquet_docs
 from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
 from scripts.diagnostics import exposure
 from scripts.mini_views import (
-    PT_BLOCK_ROWS, PT_ROW_GROUP_ROWS, build_sft_view, prepare_views, read_view, sft_qualified_cap,
+    PT_BLOCK_ROWS,
+    PT_ROW_GROUP_ROWS,
+    build_sft_view,
+    prepare_views,
+    read_view,
+    sft_qualified_cap,
 )
 from tasks.customjson import CustomJSON
 from tasks.registry import TaskView, build_sft_mixture
@@ -375,7 +380,7 @@ class MiniViewTests(unittest.TestCase):
 
     def test_qualified_cap_requires_native_stop_and_lookahead_on_all_ranks(self):
         ranks = {str(i): {"batches_replayed": 385, "first_stop_flag_batch": stop,
-                          "batch_digests": dict.fromkeys(map(str, range(1, 386)), {})}
+                          "batch_digests": {str(k): {} for k in range(1, 386)}}
                  for i, stop in enumerate((370, 384))}
         report = {"tool": "exposure-sft", "stage": "sft", "resume": None, "stock_sft_num_iterations": 24,
                   "layout": {"accumulation": 16, "world_size": 2},
@@ -393,7 +398,7 @@ class MiniViewTests(unittest.TestCase):
         report["stock_sft_num_iterations"] = 25
         for rank in ranks.values():
             rank.update(batches_replayed=401, first_stop_flag_batch=400,
-                        batch_digests=dict.fromkeys(map(str, range(1, 402)), {}))
+                        batch_digests={str(k): {} for k in range(1, 402)})
         self.assertEqual(sft_qualified_cap(report, ceiling=25), 25)
         self.assertEqual(sft_qualified_cap(report), 24)
 

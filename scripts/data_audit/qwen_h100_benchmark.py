@@ -1334,7 +1334,7 @@ def evaluate_complement_pilot(
             usage.get("metered_usage_calls", int(usage.get("scored", 0)) + int(usage.get("abstained", 0)))
         )
         if avg_prompt_tokens is None and usage["prompt_tokens"] > 0 and metered_calls > 0:
-            avg_prompt_tokens = max(1, int(math.ceil(usage["prompt_tokens"] / metered_calls)))
+            avg_prompt_tokens = max(1, math.ceil(usage["prompt_tokens"] / metered_calls))
         mode0_ok = (
             float(usage["finish_reason_stop_rate"]) >= 0.95
             and float(usage["unusable_rate"]) <= 0.05
@@ -1382,7 +1382,7 @@ def evaluate_complement_pilot(
             f"effective_keep_rate {eff_keep_rate:.4f} <= 0.05 (p_drop_pilot={p_drop:.4f} too high)"
         )
     else:
-        n_draw = int(math.ceil((headroom_factor * target_tokens) / (mean_doc_bpe * eff_keep_rate)))
+        n_draw = math.ceil((headroom_factor * target_tokens) / (mean_doc_bpe * eff_keep_rate))
         if n_draw > max_available_clean_docs:
             reasons.append(
                 f"n_draw {n_draw:,} exceeds available clean COMPLEMENT pool {max_available_clean_docs:,}"
@@ -1455,7 +1455,7 @@ def evaluate_complement_pilot(
         "n_draw": n_draw,
         "avg_prompt_tokens": resolved_prompt_tokens,
         "recommended_num_shards": recommended_shards,
-        "docs_per_shard_est": int(math.ceil(proj_draw / max(1, recommended_shards))),
+        "docs_per_shard_est": math.ceil(proj_draw / max(1, recommended_shards)),
         "max_wall_hours_cap": max_wall_hours,
         "max_gpu_hours_cap": round(max_wall_hours * num_gpus, 1),
         "pilot_receipt_summary": pilot_summary,

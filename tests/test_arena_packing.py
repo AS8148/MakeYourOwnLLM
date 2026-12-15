@@ -166,7 +166,7 @@ class ArenaPackingTests(unittest.TestCase):
         rows = [conversation(101, 5, [0, 0, 1, 0, 1]), conversation(201, 5), conversation(301, 3),
                 conversation(401, 12), conversation(501, 6), conversation(601, 3)]
         order = [5, 0, 4, 1, 2, 2, 0, 3, 1, 4, 3, 0, 2, 5, 1]
-        config = dict(seq_len=7, microbatch=2, rank=1, world_size=2, accumulation=2, num_iterations=1, buffer_size=3)
+        config = {"seq_len": 7, "microbatch": 2, "rank": 1, "world_size": 2, "accumulation": 2, "num_iterations": 1, "buffer_size": 3}
         with TemporaryDirectory() as root, closing(compact_dataset(root, rows, order)) as dataset:
             for reuse in (True, False):
                 with self.subTest(reuse=reuse):
@@ -175,7 +175,7 @@ class ArenaPackingTests(unittest.TestCase):
                     state = sft_packing.SFTPackingState()
                     staged = []
 
-                    def stage(x, y, *, mask):
+                    def stage(x, y, *, mask, staged=staged):
                         staged.append((x.tolist(), y.tolist(), mask.tolist()))
 
                     with closing(sft_packing.sft_data_generator_bos_bestfit(

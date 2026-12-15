@@ -5,7 +5,6 @@ from unittest.mock import patch
 from scripts.data_audit import reviewed_pretrain as filters
 from scripts.data_audit.reviewed_pretrain import CodeParrotStatus, FineMathTier
 
-
 CUE = 'Therefore we total the counts.'
 
 
@@ -113,10 +112,10 @@ class ReviewedCodeParrotTests(unittest.TestCase):
             self.assert_status(header + python, CodeParrotStatus.COMPILES)
         for header in (
             '# Project Euler Problem 24:\n# Find the sum of the digits of the 100th even number.\n',
-            f'"""{url}\n\nWe define a sequence of even integers.\n\n'
-            'What is the sum of all its terms below 100?\n"""\n',
-            f'__problem_url__ = {url!r}\n'
-            '__problem_description__ = "Find the sum of the digits of the 100th even number."\n',
+            (f'"""{url}\n\nWe define a sequence of even integers.\n\n'
+            'What is the sum of all its terms below 100?\n"""\n'),
+            (f'__problem_url__ = {url!r}\n'
+            '__problem_description__ = "Find the sum of the digits of the 100th even number."\n'),
         ):
             with self.subTest(header=header):
                 self.assert_status(header + python, CodeParrotStatus.INELIGIBLE)

@@ -1,10 +1,9 @@
 """Frozen blind FineWeb prompt and byte-offset evidence contract."""
 
+import json
 from bisect import bisect_right
 from itertools import accumulate
-import json
 from typing import Literal, TypedDict
-
 
 MODE = "fineweb-paid-span-v1"
 RUBRIC = (

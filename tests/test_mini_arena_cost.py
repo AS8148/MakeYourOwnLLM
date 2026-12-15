@@ -1,12 +1,11 @@
+import json
+import unittest
 from contextlib import redirect_stdout
 from io import StringIO
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 from scripts.mini_arena_cost import arena_window_controls_match, main, quote_mini_arena
-
 
 _SDPA = "PyTorch SDPA"
 _FA3 = "FA3"
@@ -21,9 +20,9 @@ def _plan(candidate, backend=_SDPA, *, world_size=1):
     layout = {"device": "cuda", "dtype": "bfloat16", "backend": backend, "world_size": world_size}
     cfg = {"sequence_len": 1024, "n_layer": 12, "n_head": 6, "n_kv_head": 6, "n_embd": 192,
            "window_pattern": "SSSL" if candidate == "C10" else "L"}
-    stage_cfg = dict(device_batch_size=2, batch_size=32, max_seq_len=1024, eval_tokens=4_097, matrix_lr=0.02)
-    pt = dict(warmdown_ratio=0.65, muon_momentum_warmup_steps=40)
-    sft = dict(warmdown_ratio=0.5, init_lr_frac=0.8, load_optimizer=1)
+    stage_cfg = {"device_batch_size": 2, "batch_size": 32, "max_seq_len": 1024, "eval_tokens": 4_097, "matrix_lr": 0.02}
+    pt = {"warmdown_ratio": 0.65, "muon_momentum_warmup_steps": 40}
+    sft = {"warmdown_ratio": 0.5, "init_lr_frac": 0.8, "load_optimizer": 1}
     stages = [{"checkpoint_id": f"{label}:{run}:{steps}", "accumulation": 16 // world_size,
                "positions": steps * 32 * 1024, "flops": steps * 123_456, "data": {label: "same locked data"},
                "user_config": stage_cfg | recipe | {"num_iterations": steps, "eval_every": steps if label == "base" else -1}}

@@ -1,15 +1,15 @@
 import contextlib
-from hashlib import sha256
 import io
 import json
+import unittest
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 from nanochat.datapipe import PIPELINE_VERSION, doc_key
+from scripts.data_audit import qwen_sft_selection as selection
 from scripts.data_audit.built import _fingerprint
 from scripts.data_audit.qwen_selection_worker import Case, Receipt
-from scripts.data_audit import qwen_sft_selection as selection
 from tasks.eval_suite import render_python_math_question
 
 
@@ -45,7 +45,7 @@ class QwenSFTSelectionTest(unittest.TestCase):
         self.cross_b = "Ira has four books. How many books does Ira have?"
         self.control_q = "Zoe has two keys. How many keys does Zoe have?"
         self.control_outputs = {self.control_q: ("2", "keys")}
-        for i, actor in enumerate("Abe Ben Cal Dot Eli Flo Gus Hal Ina Jay Kay Lou Mel Ned Ora Pat Ray Sam Ted Val Wes".split(), start=3):
+        for i, actor in enumerate(["Abe", "Ben", "Cal", "Dot", "Eli", "Flo", "Gus", "Hal", "Ina", "Jay", "Kay", "Lou", "Mel", "Ned", "Ora", "Pat", "Ray", "Sam", "Ted", "Val", "Wes"], start=3):
             self.control_outputs[f"{actor} has {i} keys. How many keys does {actor} have?"] = (str(i), "keys")
         native = {"messages": [{"role": "user", "content": "Constant control."}, {"role": "assistant", "content": "1"}]}
         a = [doc(self.same, 3), doc(self.cross_a, 1),

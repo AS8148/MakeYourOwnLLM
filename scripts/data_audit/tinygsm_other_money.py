@@ -1,8 +1,7 @@
 """Exact scoped monetary totals, changes, wage chains and currency conversions."""
 
-from fractions import Fraction as F
 import re
-
+from fractions import Fraction as F
 
 _WORDS = {'a': 1, 'an': 1, 'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,
           'six': 6, 'seven': 7, 'eight': 8, 'nine': 9, 'ten': 10, 'eleven': 11, 'twelve': 12}
@@ -382,9 +381,8 @@ def money_claim(question):
             return None
     if not parts:
         return None
-    if len(parts) == 1 and ask.startswith('if '):
-        if result := _tiered_earnings(parts[0], ask):
-            return result
+    if len(parts) == 1 and ask.startswith('if ') and (result := _tiered_earnings(parts[0], ask)):
+        return result
     if not (_CHANGE.fullmatch(ask) or _TOTAL.fullmatch(ask)):
         prefix, sep, terminal = ask.rpartition(', ')
         if sep and (_CHANGE.fullmatch(terminal) or _TOTAL.fullmatch(terminal)):

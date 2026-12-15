@@ -17,21 +17,25 @@ private audit artifacts; give the scoring worker only the election's queue.
 
 import argparse
 import ast
+import math
+import os
+import pickle
+import re
 from collections import Counter, defaultdict
 from fractions import Fraction
 from hashlib import sha256
 from itertools import chain
-import math
-import os
 from pathlib import Path
-import pickle
-import re
 from tempfile import TemporaryDirectory
 
 from nanochat.datapipe import PIPELINE_VERSION, doc_key
 from scripts.data_v1_filters import (
-    _MBPP_TEST_MARKER, _PYTHON_MATH_PREFIX, _STAFF_EXCLUDE_FILE, _tiny_entry,
-    problem_family, sft_partition,
+    _MBPP_TEST_MARKER,
+    _PYTHON_MATH_PREFIX,
+    _STAFF_EXCLUDE_FILE,
+    _tiny_entry,
+    problem_family,
+    sft_partition,
 )
 from scripts.diagnostics.decision import _pinned_bytes
 from scripts.diagnostics.release import focused_lock_sha256
@@ -44,17 +48,23 @@ from . import reviewed_sft_tiny_semantics as semantics
 from .built import _fingerprint
 from .reviewed_sft import tinygsm_reason
 from .reviewed_sft_tiny_age import prompt_proof as age_proof
-from .reviewed_sft_tiny_fusion import _RATIO, _RECIPE_ASK, _RECIPE_CONDITIONAL, _normalize as _fusion_question
+from .reviewed_sft_tiny_fusion import _RATIO, _RECIPE_ASK, _RECIPE_CONDITIONAL
+from .reviewed_sft_tiny_fusion import _normalize as _fusion_question
 from .reviewed_sft_tiny_named import _ASK as _NAMED_ASK
 from .reviewed_sft_tiny_rectangle import (
-    _QUERY as _RECTANGLE_ASK, _SEPARATORS as _RECTANGLE_CLAUSES, _normalize as _rectangle_question,
+    _QUERY as _RECTANGLE_ASK,
+)
+from .reviewed_sft_tiny_rectangle import (
+    _SEPARATORS as _RECTANGLE_CLAUSES,
+)
+from .reviewed_sft_tiny_rectangle import (
+    _normalize as _rectangle_question,
 )
 from .reviewed_sft_tiny_returns import finite_concordant
 from .sft_holdout import _alias_file, _manifest, _rows, _stable_file
 from .tinygsm_other_geometry import PiMultiple, geometry_claim
 from .tinygsm_other_rounding import rounding_request
 from .tinygsm_static_other import NumericReturn, extended_numeric_return
-
 
 ROOT = Path(__file__).resolve().parents[2]
 CONTEXT = 1024
@@ -65,41 +75,41 @@ PROFILE_NODES = (
     ast.Match, ast.AsyncFor, ast.Await, ast.Yield, ast.YieldFrom, ast.Subscript,
     ast.List, ast.Set, ast.Dict, ast.Tuple, ast.Lambda,
 )
-LOCAL_CALLS = frozenset("abs sum min max round range int float len divmod pow sorted enumerate zip list tuple".split())
-ATTRIBUTE_CALLS = frozenset("ceil floor sqrt log factorial gcd prod append count".split())
+LOCAL_CALLS = frozenset(["abs", "sum", "min", "max", "round", "range", "int", "float", "len", "divmod", "pow", "sorted", "enumerate", "zip", "list", "tuple"])
+ATTRIBUTE_CALLS = frozenset(["ceil", "floor", "sqrt", "log", "factorial", "gcd", "prod", "append", "count"])
 
 _PI = r"(?:\bpi\b|π)"
 _ROUND_SHAPES = (
     r"circles?|circular(?: [a-z]+)?|semi[- ]?circles?|dis[ck]s?|pizzas?|annul(?:us|i)|ellipses?|elliptical|"
     r"cylinders?|cylindrical(?: [a-z]+)?|cones?|conical|spheres?|spherical|hemispheres?|torus"
 )
-_ROUND_FIGURE = re.compile(rf"\b(?:{_ROUND_SHAPES})\b", re.I)
+_ROUND_FIGURE = re.compile(rf"\b(?:{_ROUND_SHAPES})\b", re.IGNORECASE)
 _QUESTION_START = re.compile(
     r"\b(?:what (?:is|are|would be|will be)|how (?:many|much|long|far))\b|"
     r"(?:^|(?<=[.,;?!])\s+)\b(?:find|calculate|compute|determine|"
-    r"express(?!\s+(?:(?:the|your) )?(?:answer|result)\b))\b", re.I,
+    r"express(?!\s+(?:(?:the|your) )?(?:answer|result)\b))\b", re.IGNORECASE,
 )
 _CURVED_QUANTITY = re.compile(
     r"\b(?:circumferences?|areas?|perimeters?|volumes?|arc length|length of (?:the |an? )?arc|"
     r"distance around|length (?:of|around) (?:the |its )?(?:rim|curved edge|boundary)|"
-    r"(?:square|cubic) (?:centi(?:metres?|meters?)|metres?|meters?|inches|feet|yards|units))\b", re.I,
+    r"(?:square|cubic) (?:centi(?:metres?|meters?)|metres?|meters?|inches|feet|yards|units))\b", re.IGNORECASE,
 )
-_CIRCUMFERENCE = re.compile(r"\b(?:circumferences?|arc length)\b", re.I)
+_CIRCUMFERENCE = re.compile(r"\b(?:circumferences?|arc length)\b", re.IGNORECASE)
 _PI_FACT = re.compile(
     rf"\b(?:circumferences?|arc length)\b|\b(?:area|perimeter|volume) of "
     rf"(?:(?:a|an|the|its) )?(?:{_ROUND_SHAPES})\b|\b(?:{_ROUND_SHAPES})(?:'s | (?:has|with) "
-    rf"(?:(?:a|an|the) )?)(?:area|perimeter|volume)\b", re.I,
+    rf"(?:(?:a|an|the) )?)(?:area|perimeter|volume)\b", re.IGNORECASE,
 )
 _POLYGON = r"(?:square|rectangle|triangle|polygon|cube|box|rectangular prism)"
 _POLYGON_QUERY = re.compile(
     rf"\s*(?:(?:the|its|total|exact|surface) )*(?:"
     rf"(?:(?:area|perimeter|circumference|volume) of|distance around) (?:the|a|this) {_POLYGON}|"
     rf"{_POLYGON}(?:'s|’s) (?:area|perimeter|volume))"
-    r"(?: in (?:square |cubic )?[a-z]+)?\s*[?.]?", re.I,
+    r"(?: in (?:square |cubic )?[a-z]+)?\s*[?.]?", re.IGNORECASE,
 )
 _IN_PI = re.compile(
     rf"\b(?:in terms of|as a multiple of|as an? (?:exact )?expression (?:involving|containing|with))\s+{_PI}|"
-    rf"\b(?:leave|keep|retain)\s+{_PI}\s+in (?:your|the) answer\b", re.I,
+    rf"\b(?:leave|keep|retain)\s+{_PI}\s+in (?:your|the) answer\b", re.IGNORECASE,
 )
 _PI_NUMBER = r"(?:[0-9]{1,7}/[1-9][0-9]{0,6}|[0-9]{1,7}(?:\.[0-9]{1,12})?)"
 _PI_BINDING = (
@@ -109,20 +119,20 @@ _PI_BINDING = (
 _PI_CONVENTION = re.compile(
     rf"(?:\b(?:use|using|take|assuming|assume(?: that)?|let|with|if)\s+|(?:^|(?<=[.?!;(]))\s*)"
     rf"{_PI_BINDING}(?=(?:\s*[.?!;)](?:\s|$|[?.])|,?\s+(?:what|how|find|calculate|compute|determine)\b|\s*$))",
-    re.I,
+    re.IGNORECASE,
 )
-_PI_ALTERNATIVES = re.compile(rf"{_PI_BINDING}\s*(?:or\b|,\s*(?:or\b|{_PI_NUMBER}))", re.I)
+_PI_ALTERNATIVES = re.compile(rf"{_PI_BINDING}\s*(?:or\b|,\s*(?:or\b|{_PI_NUMBER}))", re.IGNORECASE)
 _ROUND_PRECISION = re.compile(
     r"(?:[.?!]\s+(?:round(?: (?:the|your) (?:answer|result))?|(?:give|report|express) "
     r"(?:the|your) (?:answer|result))\s+|,\s*(?:round(?:ed)? )?|\b(?:answer|result) (?:rounded )?)to "
     r"(?:(?:the )?nearest (?:whole number|integer|tenth|hundredth|thousandth|ten|hundred|thousand)|"
     r"(?:[0-9]{1,2}|one|two|three|four|five|six|seven|eight|nine|ten) "
     r"(?:decimal places?|significant (?:digits?|figures?)))"
-    r"(?=\s*[.?!]?\s*$)", re.I,
+    r"(?=\s*[.?!]?\s*$)", re.IGNORECASE,
 )
 _ROUND_WITHOUT_PRECISION = re.compile(
     r"\b(?:round(?:ed)?(?: off)? (?:the |your )?(?:answer|result)|round(?:ed)? to|to (?:the )?nearest)\b|"
-    r"[.?!]\s+round(?:\s+off)?[.!]?\s*$", re.I,
+    r"[.?!]\s+round(?:\s+off)?[.!]?\s*$", re.IGNORECASE,
 )
 
 _require, _hash, _digest = election._require, election._hash, election._digest

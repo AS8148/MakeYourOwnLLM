@@ -1,18 +1,17 @@
 """Static MBPP counterexamples from the portable and residual scoped proof receipts."""
 
 import ast
+import re
 from collections import Counter
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import cache
 from ipaddress import IPv4Address
-from itertools import permutations
+from itertools import pairwise, permutations
 from math import factorial, gcd, isqrt, prod
-import re
 
 from .reviewed_sft_machine import Fault, Frame, Function, Machine, Outside, parsed
-from .reviewed_sft_mbpp_machine import Closed, ClosedFrame, DICT_TYPES
-
+from .reviewed_sft_mbpp_machine import DICT_TYPES, Closed, ClosedFrame
 
 COERCE = {'int': int, 'round': round}
 
@@ -382,8 +381,8 @@ def decreasing(args, got):
     values, = args
     if not int_list(values) or len(set(values)) != len(values) or len(values) < 2:
         raise ValueError
-    down = all(a > b for a, b in zip(values, values[1:]))
-    up = all(a < b for a, b in zip(values, values[1:]))
+    down = all(a > b for a, b in pairwise(values))
+    up = all(a < b for a, b in pairwise(values))
     if not (down or up):
         raise ValueError
     return truth(got, down)

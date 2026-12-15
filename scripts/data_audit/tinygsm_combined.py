@@ -10,18 +10,27 @@ from nanochat.common import get_base_dir
 from nanochat.datapipe import doc_key
 from scripts.data_audit import tinygsm_full as base
 from scripts.data_audit.tinygsm_fraction_residual import fraction_residual_claim
-from scripts.data_audit.tinygsm_other_residual import _contract as other_contract
 from scripts.data_audit.tinygsm_other_residual import _SCOPE as _OTHER_SCOPE
+from scripts.data_audit.tinygsm_other_residual import _contract as other_contract
 from scripts.data_audit.tinygsm_other_residual import other_evidence, refine_other
 from scripts.data_audit.tinygsm_other_rounding import rounding_request
-from scripts.data_audit.tinygsm_other_sequences import refine_sequences, sequence_claim, sequence_evidence
-from scripts.data_audit.tinygsm_quantity_proofs import compare_quantity_return, quantity_claim
+from scripts.data_audit.tinygsm_other_sequences import (
+    refine_sequences,
+    sequence_claim,
+    sequence_evidence,
+)
+from scripts.data_audit.tinygsm_quantity_proofs import (
+    compare_quantity_return,
+    quantity_claim,
+)
 from scripts.data_audit.tinygsm_recipe_closure import recipe_closure_claim
-from scripts.data_audit.tinygsm_relation_closure import legacy_joint_reading_claim, relation_closure_claim
+from scripts.data_audit.tinygsm_relation_closure import (
+    legacy_joint_reading_claim,
+    relation_closure_claim,
+)
 from scripts.data_audit.tinygsm_roster_closure import roster_closure_claim
 from scripts.data_audit.tinygsm_stock_closure import stock_closure_claim
 from scripts.data_audit.tinygsm_two_event_fraction import two_event_fraction_claim
-
 
 _UNSUPPORTED = 'no_closed_contract', 'unresolved'
 _EVENT_PRIOR = frozenset({'residual_fractional_inventory', 'ordered_fractional_balance'})
@@ -44,10 +53,9 @@ def _target(claim):
 
 def legacy_vote(question, incumbent):
     """Abstain on V6's over-specific sum of two readings on possibly shared pages."""
-    if incumbent == ('residual_named_actions', 'computed_agreement'):
-        if claim := legacy_joint_reading_claim(question):
-            assert claim.expected is None
-            return claim.family, 'unresolved'
+    if incumbent == ('residual_named_actions', 'computed_agreement') and (claim := legacy_joint_reading_claim(question)):
+        assert claim.expected is None
+        return claim.family, 'unresolved'
     return incumbent
 
 

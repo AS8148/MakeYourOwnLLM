@@ -1,17 +1,30 @@
 """Closed cash and travel chronologies, independent of the frozen other-family grader."""
 
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
 from scripts.data_audit.tinygsm_other_money import _ACTOR, _BAD_ITEM, _NUMBER, _cash
 from scripts.data_audit.tinygsm_other_travel import (
-    _ASK_CUE, _DIST, _N, _PREFIX, _RATE, _SEGMENT_SPLIT, _SUBJ, _TIME, _duration, _leg, _motion_type,
-    _subject, _unit,
+    _ASK_CUE,
+    _DIST,
+    _N,
+    _PREFIX,
+    _RATE,
+    _SEGMENT_SPLIT,
+    _SUBJ,
+    _TIME,
+    _duration,
+    _leg,
+    _motion_type,
+    _subject,
+    _unit,
 )
 from scripts.data_audit.tinygsm_quantity_proofs import _equals, _rounding_compatible
 from scripts.data_audit.tinygsm_source_proofs import norm, unpack
-from scripts.data_audit.tinygsm_static_other import NumericReturn, extended_numeric_return
-
+from scripts.data_audit.tinygsm_static_other import (
+    NumericReturn,
+    extended_numeric_return,
+)
 
 _DOLLARS = rf'(?:\${_NUMBER}|{_NUMBER} (?:us )?dollars?)'
 _CASH_START = re.compile(rf'(?P<actor>{_ACTOR}) (?P<verb>has|had|starts with|started with) (?P<money>{_DOLLARS})(?: in (?P<place>(?:(?:his|her|their) )?(?:bank account|checking account|savings account|account|wallet|piggy bank|the bank)))?')

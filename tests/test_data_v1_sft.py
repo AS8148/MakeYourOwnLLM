@@ -41,7 +41,7 @@ class DataV1SftTest(unittest.TestCase):
         files = ExitStack()
         self.addCleanup(files.close)
         tracked_open = patch("tasks.customjson.open", create=True,
-                             new=lambda *args, **kwargs: files.enter_context(open(*args, **kwargs)))
+                             new=lambda *args, **kwargs: files.enter_context(open(*args, **kwargs)))  # noqa: SIM115
         tracked_open.start()
         self.addCleanup(tracked_open.stop)
 
@@ -146,7 +146,7 @@ class DataV1SftTest(unittest.TestCase):
 
     def test_distributed_cardinality_keeps_only_declared_repeats(self):
         self._lane("repeat", 3, "")
-        layout = dict(seq_len=5, world_size=2, batch_size=6)
+        layout = {"seq_len": 5, "world_size": 2, "batch_size": 6}
         report = self._preflight("repeat:2", **layout)
         counts = report["consumed"]["lanes"]["repeat"]
         self.assertEqual(report["consumed"]["charged_positions"], 30)
@@ -199,7 +199,7 @@ class DataV1SftTest(unittest.TestCase):
     def test_required_warm_start_requires_the_requested_shard(self):
         checkpoint = self.root / "base_checkpoints" / "parent"
         checkpoint.mkdir(parents=True)
-        options = dict(rank=1, model_tag="parent", step=7)
+        options = {"rank": 1, "model_tag": "parent", "step": 7}
         state = {"state": {}, "param_groups": []}
         torch.save(state, checkpoint / "optim_000007_rank0.pt")
         self.assertIsNone(load_sft_optimizer_state("base", "cpu", required=False, **options))

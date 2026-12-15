@@ -6,6 +6,7 @@ from copy import deepcopy
 from hashlib import sha256
 from itertools import chain, islice
 from pathlib import Path
+from typing import ClassVar
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -17,7 +18,12 @@ from nanochat.dataloader import (
     ordered_data_identity,
     tokenizing_distributed_data_loader_with_state_lossless,
 )
-from nanochat.pt_order import SCHEMA, SOURCE, load_pt_order_manifest, validate_pt_order_resume
+from nanochat.pt_order import (
+    SCHEMA,
+    SOURCE,
+    load_pt_order_manifest,
+    validate_pt_order_resume,
+)
 from scripts.make_submission import data_lineage
 
 
@@ -43,13 +49,13 @@ def _targets(batches):
 
 class FineWebNativeOrderTests(unittest.TestCase):
     seed = 42
-    mixture = [(SOURCE, 1.0)]
+    mixture: ClassVar[list[tuple[str, float]]] = [(SOURCE, 1.0)]
     world = 2
     batch = 1
     context = 3
     iterations = 2
     data_flops = 123456789
-    fingerprints = {SOURCE: "b" * 64}
+    fingerprints: ClassVar[dict[str, str]] = {SOURCE: "b" * 64}
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -197,9 +203,8 @@ class FineWebNativeOrderTests(unittest.TestCase):
         self.assertEqual(actual_identity, self.identity)
         plan = self.load(digest, ordered_identity=actual_identity)
         for resume in (None, state):
-            with self.loader(1, plan=plan, state=resume) as loader:
-                with self.assertRaisesRegex(ValueError, "different original text bytes"):
-                    next(loader)
+            with self.loader(1, plan=plan, state=resume) as loader, self.assertRaisesRegex(ValueError, "different original text bytes"):
+                next(loader)
 
     def test_preflight_refuses_unbound_or_invalid_manifest(self):
         digest = self.seal(self.manifest)

@@ -37,7 +37,7 @@ class SelectedSFTRosterTest(unittest.TestCase):
         self._enter_context(patch.dict(os.environ, {"NANOCHAT_BASE_DIR": str(self.root)}))
         files = self._enter_context(ExitStack())
         self._enter_context(patch("tasks.customjson.open", create=True,
-                                  new=lambda *args, **kwargs: files.enter_context(open(*args, **kwargs))))
+                                  new=lambda *args, **kwargs: files.enter_context(open(*args, **kwargs))))  # noqa: SIM115
         self.originals = [doc for i in range(26)
                           if sft_partition(doc := _original(chr(97 + i), chr(65 + i))) == "train"]
         self.pins = {}
@@ -63,22 +63,22 @@ class SelectedSFTRosterTest(unittest.TestCase):
             if docs:
                 raw = b"".join(json.dumps(doc).encode() + b"\n" for doc in docs)
                 self._path(alias, split).write_bytes(raw)
-                outputs.append(dict(file=f"{split}.jsonl", bytes=len(raw), content_sha256=sha256(raw).hexdigest()))
+                outputs.append({"file": f"{split}.jsonl", "bytes": len(raw), "content_sha256": sha256(raw).hexdigest()})
         spec = {"dataset": alias}
-        fingerprint_body = dict(spec=spec, version=PIPELINE_VERSION,
-                                outputs=[(item["file"], item["content_sha256"]) for item in outputs])
+        fingerprint_body = {"spec": spec, "version": PIPELINE_VERSION,
+                                "outputs": [(item["file"], item["content_sha256"]) for item in outputs]}
         pin = sha256(json.dumps(fingerprint_body, sort_keys=True).encode()).hexdigest()
-        (lane / "manifest.json").write_text(json.dumps(dict(
-            name=alias, kind="sft", pipeline_version=PIPELINE_VERSION, fingerprint=pin, spec=spec, outputs=outputs,
-            counts={"train": len(train), "val": len(val)},
-        )), encoding="utf-8")
+        (lane / "manifest.json").write_text(json.dumps({
+            "name": alias, "kind": "sft", "pipeline_version": PIPELINE_VERSION, "fingerprint": pin, "spec": spec, "outputs": outputs,
+            "counts": {"train": len(train), "val": len(val)},
+        }), encoding="utf-8")
         self.train[alias], self.val[alias], self.pins[alias] = train, val, pin
 
     def _rows(self, *locators):
         return [[alias, ordinal, doc_key(self.train[alias][ordinal])] for alias, ordinal in locators]
 
     def _write_roster(self, rows, **overrides):
-        raw = json.dumps(dict(schema_version=1, source_fingerprints=self.pins, rows=rows) | overrides).encode()
+        raw = json.dumps({"schema_version": 1, "source_fingerprints": self.pins, "rows": rows} | overrides).encode()
         self.manifest.write_bytes(raw)
         return sha256(raw).hexdigest()
 
@@ -114,7 +114,7 @@ class SelectedSFTRosterTest(unittest.TestCase):
                 stream.close()
         report = exposure.report(
             summaries, mode="training", mixture=self.mixture, data_seed=None,
-            layout=dict(seq_len=6, microbatch=1, batch_size=2, world_size=2, accumulation=1),
+            layout={"seq_len": 6, "microbatch": 1, "batch_size": 2, "world_size": 2, "accumulation": 1},
             requested_steps=2, completed_steps=2, source_fingerprints=dataset.source_fingerprints,
         )
         return rank_targets, report
@@ -195,9 +195,8 @@ class SelectedSFTRosterTest(unittest.TestCase):
 
     def test_staff_and_reserved_family_training_locators_are_rejected(self):
         digest = self._write_roster(self._rows(("math", 0), ("code", 0)))
-        with patch("scripts.data_v1_filters._staff_exclusions", return_value={doc_key(self.train["math"][0])}):
-            with self.assertRaisesRegex(ValueError, "staff_excluded original"):
-                self._resolve(digest)
+        with patch("scripts.data_v1_filters._staff_exclusions", return_value={doc_key(self.train["math"][0])}), self.assertRaisesRegex(ValueError, "staff_excluded original"):
+            self._resolve(digest)
         reserved_prompt = next(f"holdout fixture {chr(i)}" for i in range(0x100, 0x500)
                                if sft_partition(_original(f"holdout fixture {chr(i)}", "held answer")) == "holdout")
         reserved_train = _original(reserved_prompt, "different original answer")

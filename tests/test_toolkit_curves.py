@@ -1,14 +1,14 @@
-from contextlib import ExitStack
-from dataclasses import asdict, replace
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import pickle
+import unittest
+from contextlib import ExitStack
+from dataclasses import asdict, replace
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 import tiktoken
@@ -195,9 +195,12 @@ class CheckpointCurvesTest(unittest.TestCase):
             stream = open_file(path, *args, **kwargs)
             if path in (weights, str(weights)):
                 for name in ("read", "readinto"):
-                    def guarded_read(*args, read=getattr(stream, name), **kwargs):
+                    orig_read = getattr(stream, name)
+
+                    def guarded_read(*args, read=orig_read, **kwargs):
                         self.assertTrue(torch_load.called, "checkpoint payload read before torch.load")
                         return read(*args, **kwargs)
+
                     setattr(stream, name, guarded_read)
             return stream
 
@@ -279,9 +282,8 @@ class CheckpointCurvesTest(unittest.TestCase):
     def test_freeze_refuses_one_token_geometry_and_distributed_process(self):
         with self.assertRaisesRegex(ValueError, "sequence_length must be at least 2"):
             curves._freeze(self.cache, self.geometry | {"sequence_length": 1})
-        with patch.dict(os.environ, WORLD_SIZE="2"):
-            with self.assertRaisesRegex(ValueError, "single process outside torchrun"):
-                curves._cache()
+        with patch.dict(os.environ, WORLD_SIZE="2"), self.assertRaisesRegex(ValueError, "single process outside torchrun"):
+            curves._cache()
 
     def test_refuses_pins_symlink_drift_and_wrong_ledger(self):
         freeze, _ = self._freeze()
@@ -323,9 +325,8 @@ class CheckpointCurvesTest(unittest.TestCase):
     def test_no_positive_bytes_is_failure(self):
         torch.save(torch.zeros_like(self.token_bytes), self.map_path)
         self.lock["token_bytes_sha256"] = sha256(self.map_path)
-        with patch.object(curves, "focused_lock_sha256", return_value=_json(self.lock_path, self.lock)):
-            with self.assertRaisesRegex(ValueError, "no positive-byte targets"):
-                curves._freeze(self.cache, self.geometry)
+        with patch.object(curves, "focused_lock_sha256", return_value=_json(self.lock_path, self.lock)), self.assertRaisesRegex(ValueError, "no positive-byte targets"):
+            curves._freeze(self.cache, self.geometry)
 
     def test_large_adjacent_charges_do_not_match_even_when_stock_floats_equal(self):
         charge = 2**58

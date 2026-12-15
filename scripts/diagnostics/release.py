@@ -4,16 +4,38 @@ import hashlib
 import json
 import math
 import os
-from pathlib import Path, PurePosixPath
 import re
 import subprocess
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 from .decision import (
-    CAP, COURSE_REVISION, EVALUATOR_COURSE_PATHS, RELEASED_SHA256,
-    _artifact, _artifact_bytes, _artifact_object, _check_suite, _decode, _equal_number,
-    _RECORDER_FLAGS, _launch_binding, _layout, _receipt, build_partitions, checkpoint_id, count,
-    course_file_digests, digest, digest_json, macro, number, read_official_rows, require, sha256, text,
+    _RECORDER_FLAGS,
+    CAP,
+    COURSE_REVISION,
+    EVALUATOR_COURSE_PATHS,
+    RELEASED_SHA256,
+    _artifact,
+    _artifact_bytes,
+    _artifact_object,
+    _check_suite,
+    _decode,
+    _equal_number,
+    _launch_binding,
+    _layout,
+    _receipt,
+    build_partitions,
+    checkpoint_id,
+    count,
+    course_file_digests,
+    digest,
+    digest_json,
+    macro,
+    number,
+    read_official_rows,
+    require,
+    sha256,
+    text,
     validate_official,
 )
 from .runtime import MODEL_TREATMENT_FIELDS
@@ -157,7 +179,7 @@ def _completed_metadata(meta):
     identities = []
     uids = set()
     required_sources = {}
-    totals = dict(pretrain_flops=0.0, sft_flops=0.0, rl_flops=0.0)
+    totals = {"pretrain_flops": 0.0, "sft_flops": 0.0, "rl_flops": 0.0}
     sum_flops = 0.0
     for row in stages:
         require(row.get("stage") in STAGES, "unknown compute ledger stage")
@@ -621,7 +643,7 @@ def _recorded_eval(base, entry, model, ident, metadata_sha256, panel,
     stdout_entry = entry if entry.get("stdout") is not None else launch
     require(stdout_entry.get("stdout_sha256") == launch["stdout_sha256"], "stdout does not match the evaluator launch")
     stdout = _artifact_bytes(base, stdout_entry, "stdout").decode("utf-8")
-    matches = re.findall(r"^Evaluation time: (\d+)s\s*$", stdout, re.M)
+    matches = re.findall(r"^Evaluation time: (\d+)s\s*$", stdout, re.MULTILINE)
     require(len(matches) == 1, "evaluation stdout must record one official elapsed time")
     result["evaluation_seconds_rounded"] = int(matches[0])
     return result, rows
@@ -666,8 +688,8 @@ def _a100_grader_layout(layout):
     return (layout.get("device_type") == "cuda" and type(layout.get("world_size")) is int and layout["world_size"] == 1
             and type(layout.get("batch_size")) is int and layout["batch_size"] == 256
             and layout.get("dtype") == "torch.bfloat16" and layout.get("backend") == "PyTorch SDPA"
-            and isinstance(device, str) and re.search(r"\bMIG\b", device, re.I) is None
-            and re.search(r"\bA100\b(?:[- ](?:SXM4|PCIe))?[- ]+80\s*GB\b", device, re.I) is not None)
+            and isinstance(device, str) and re.search(r"\bMIG\b", device, re.IGNORECASE) is None
+            and re.search(r"\bA100\b(?:[- ](?:SXM4|PCIe))?[- ]+80\s*GB\b", device, re.IGNORECASE) is not None)
 
 
 def _check_runtime(base, config, package_eval, revision, ident, metadata_sha, run_id):

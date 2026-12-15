@@ -5,8 +5,8 @@ metadata and often also evaluation criteria.
 Example tasks: GSM8K, MBPP, SmolTalk, MetaMathQA, TinyGSM (see tasks/registry.py).
 """
 
-import os
 import json
+import os
 import random
 
 import numpy as np

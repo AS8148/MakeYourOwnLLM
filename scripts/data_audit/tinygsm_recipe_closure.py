@@ -1,15 +1,23 @@
 """Exact recipe yields, ingredient ratios, measuring tools and stated capacity."""
 
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
 from .tinygsm_fraction_residual import _ACTOR, _FOOD, _REF, _owner, _person
-from .tinygsm_ordered_events import EventClaim, _FRAC, _INT, _NUMBER, _QUANTITY, _int, _value
+from .tinygsm_ordered_events import (
+    _FRAC,
+    _INT,
+    _NUMBER,
+    _QUANTITY,
+    EventClaim,
+    _int,
+    _value,
+)
 from .tinygsm_quantity_proofs import QuantityClaim
 
 
 def _rx(text):
-    return re.compile(text, re.I | re.ASCII)
+    return re.compile(text, re.IGNORECASE | re.ASCII)
 
 
 _DISH = r'(?:chocolate chip )?cookies?|(?:blueberry )?muffins?|(?:chocolate )?cakes?|cupcakes?|brownies?|pancakes?|pizzas?|pies?|loaves of bread|loaf of bread|servings?|portions?'
@@ -306,9 +314,12 @@ def _tool(parts, ask_text):
         return None
     if ask['scoop_actor'] and tool['tool'].lower() != 'scoop':
         return None
-    if (named_tool := ask['tool']) and named_tool.lower().replace('cup measure', 'measuring cup') != tool['tool'].lower().replace('cup measure', 'measuring cup'):
-        if named_tool.lower() != 'cup' or tool['tool'].lower() not in ('measuring cup', 'cup measure'):
-            return None
+    if (
+        (named_tool := ask['tool'])
+        and named_tool.lower().replace('cup measure', 'measuring cup') != tool['tool'].lower().replace('cup measure', 'measuring cup')
+        and (named_tool.lower() != 'cup' or tool['tool'].lower() not in ('measuring cup', 'cup measure'))
+    ):
+        return None
     if ask['cap'] and (_value(ask['cap']) != capacity or _unit(ask['tool_unit']) != unit):
         return None
     if ask['echo'] and (_value(ask['echo']) != total or _unit(ask['echo_unit']) != unit):

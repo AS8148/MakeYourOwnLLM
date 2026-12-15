@@ -5,16 +5,15 @@ reference admission and code rewards can execute programs; an authorized
 operator must provide isolation outside this tool.
 """
 
+import os
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from pathlib import Path
-import os
-import sys
 
 from . import rl_accounting as accounting
 from .decision import COURSE_REVISION, check_course_files
 from .runtime import sha256_file, source_revision
-
 
 MAX_GROUPS = 4
 MAX_CANDIDATES = 32
@@ -70,7 +69,6 @@ def _take(stream, size):
             attempts += 1
             if attempts > MAX_CANDIDATES:
                 raise ValueError(f"stock RL stream found too few eligible problems in {MAX_CANDIDATES} candidate attempts")
-        return None
 
     try:
         sys.settrace(dispatch)
@@ -140,6 +138,7 @@ def _execute(args, launch, provenance):
     accounting._check_data(base, launch)
     with redirect_stdout(sys.stderr):
         import torch
+
         from nanochat import rl
         from nanochat.checkpoint_manager import load_model
         from nanochat.common import COMPUTE_DTYPE

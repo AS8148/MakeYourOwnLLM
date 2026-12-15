@@ -1,5 +1,5 @@
-from fractions import Fraction as F
 import unittest
+from fractions import Fraction as F
 
 from scripts.data_audit.tinygsm_fraction_residual import fraction_residual_claim
 from scripts.data_audit.tinygsm_ordered_events import EventClaim

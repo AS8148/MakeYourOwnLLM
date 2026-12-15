@@ -1,13 +1,12 @@
 """Independent controls for chronology contracts and frozen-parser repairs."""
 
-from fractions import Fraction as F
 import unittest
+from fractions import Fraction as F
 
 from scripts.data_audit.tinygsm_full import quality
 from scripts.data_audit.tinygsm_other_residual import refine_other
 from scripts.data_audit.tinygsm_other_sequences import refine_sequences, sequence_claim
 from tasks.eval_suite import render_python_math_question
-
 
 _UNRESOLVED = ('no_closed_contract', 'unresolved')
 

@@ -1,10 +1,10 @@
 """Abstaining total-cost, single-day, and stock-reserve proofs for TinyGSM."""
 
 import ast
-from fractions import Fraction
 import math
 import operator
 import re
+from fractions import Fraction
 
 from scripts.data_audit.tinygsm_filters import _reference_scalar
 from scripts.data_audit.tinygsm_recipe_fraction_v25 import keep_broad_recipe_v25
@@ -13,7 +13,7 @@ from scripts.data_audit.tinygsm_verified import _small_scalar
 _N = r"[1-9][0-9]{0,5}"
 _DECIMAL = r"[0-9]{1,6}(?:\.[0-9]{1,3})?"
 _MONEY = r"[0-9]{1,6}(?:\.[0-9]{1,2})?"
-_COUNT_WORDS = dict(zip("one two three four five six seven eight nine ten eleven twelve".split(), range(1, 13)))
+_COUNT_WORDS = dict(zip(["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"], range(1, 13)))
 _COUNT = rf"(?:{_N}|{'|'.join(_COUNT_WORDS)})"
 _WEEKDAY = "Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday"
 _NAME = r"[A-Z][a-z]{1,20}"
@@ -23,13 +23,13 @@ _COST = re.compile(
     rf"(?P<target_count>{_COUNT}) (?P<target>slices of cake|muffins|cookies|cupcakes), "
     rf"spending \$(?P<total>{_MONEY})\. If each (?P<unit>cup of coffee|cup of tea|bottle of water) "
     rf"costs \$(?P<price>{_MONEY}), how much,? (?:in dollars,? )?did they spend on the "
-    rf"(?P<asked>cake slices|slices of cake|muffins|cookies|cupcakes)\?", re.I,
+    rf"(?P<asked>cake slices|slices of cake|muffins|cookies|cupcakes)\?", re.IGNORECASE,
 )
 _DAY = re.compile(
     rf"(?P<name>{_NAME}) works (?:full time )?(?P<days>{_N}) days a week, (?P<daily>{_DECIMAL}) hours per day\. "
     rf"(?P<subject>He|She) also has (?:a )?(?:cooking|baking|music|art) class every (?P<day>{_WEEKDAY}) for "
     rf"(?P<lesson>{_DECIMAL}) hours? and (?P<again>he|she) spends (?P<commute>{_DECIMAL}) hours? commuting\. "
-    rf"How many hours does (?P<ask>he|she) have left for (?:studying|reading|practice) on (?P=day)\?", re.I,
+    rf"How many hours does (?P<ask>he|she) have left for (?:studying|reading|practice) on (?P=day)\?", re.IGNORECASE,
 )
 _RESERVE = re.compile(
     rf"(?P<name>{_NAME}) is (?:making|baking) a (?P<food>cake|pie|loaf) for a (?:party|dinner|celebration)\. "
@@ -37,7 +37,7 @@ _RESERVE = re.compile(
     rf"(?P<item>flour|sugar|butter|rice|oats) to make the (?P=food), but (?P<again>she|he) only has (?P<have>{_DECIMAL}) "
     rf"(?P<have_unit>cups?|ounces?|pounds?|grams?|kilograms?)\. (?P<last>She|He) wants to have (?P<reserve>{_DECIMAL}) "
     rf"(?P<reserve_unit>cups?|ounces?|pounds?|grams?|kilograms?) left after making the (?P=food)\. "
-    rf"How much more (?P=item) does (?P<ask>she|he) need to buy\?", re.I,
+    rf"How much more (?P=item) does (?P<ask>she|he) need to buy\?", re.IGNORECASE,
 )
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv}
 

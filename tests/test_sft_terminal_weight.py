@@ -8,6 +8,7 @@ from datetime import timedelta
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import ClassVar
 from unittest.mock import patch
 
 import tiktoken
@@ -23,8 +24,12 @@ from scripts.data_v1_filters import sft_partition
 from scripts.data_v1_sft import ExactSFTStream, SFTExposure
 from scripts.sft_selected_roster import build_sft_roster
 from scripts.sft_terminal_weight import (
-    add_terminal_weight_arguments, batch_sha256, load_terminal_weights, require_terminal_weight_agreement,
-    terminal_weight_options, terminal_weighted_loss,
+    add_terminal_weight_arguments,
+    batch_sha256,
+    load_terminal_weights,
+    require_terminal_weight_agreement,
+    terminal_weight_options,
+    terminal_weighted_loss,
 )
 
 
@@ -48,7 +53,7 @@ def _original(question, answer):
 
 
 class TerminalSFTWeightsTest(unittest.TestCase):
-    layout = dict(seq_len=9, microbatch=2, batch_size=8, world_size=2, num_iterations=128)
+    layout: ClassVar[dict[str, int]] = {"seq_len": 9, "microbatch": 2, "batch_size": 8, "world_size": 2, "num_iterations": 128}
     accumulation = 2
     alias = "reviewed_tinygsm_fixture"
     mixture = f"{alias}:2"
@@ -83,21 +88,21 @@ class TerminalSFTWeightsTest(unittest.TestCase):
             raw = b"".join(json.dumps(doc).encode() + b"\n" for doc in docs)
             filename = f"{split}.jsonl"
             (source / filename).write_bytes(raw)
-            outputs.append(dict(file=filename, bytes=len(raw), content_sha256=sha256(raw).hexdigest()))
+            outputs.append({"file": filename, "bytes": len(raw), "content_sha256": sha256(raw).hexdigest()})
         spec = {"registry": "tinygsm"}
-        fingerprint = sha256(json.dumps(dict(spec=spec, version=PIPELINE_VERSION,
-                                             outputs=[(o["file"], o["content_sha256"]) for o in outputs]),
+        fingerprint = sha256(json.dumps({"spec": spec, "version": PIPELINE_VERSION,
+                                             "outputs": [(o["file"], o["content_sha256"]) for o in outputs]},
                                        sort_keys=True).encode()).hexdigest()
-        (source / "manifest.json").write_text(json.dumps(dict(
-            name=self.alias, kind="sft", pipeline_version=PIPELINE_VERSION, fingerprint=fingerprint,
-            spec=spec, outputs=outputs, counts={"train": len(train), "val": 1},
-        )), encoding="utf-8")
+        (source / "manifest.json").write_text(json.dumps({
+            "name": self.alias, "kind": "sft", "pipeline_version": PIPELINE_VERSION, "fingerprint": fingerprint,
+            "spec": spec, "outputs": outputs, "counts": {"train": len(train), "val": 1},
+        }), encoding="utf-8")
         self.rows = [[self.alias, ordinal, doc_key(doc)] for ordinal, doc in enumerate(train)]
         # The same original also occurs earlier on rank 1; only its terminal occurrence is weighted.
         self.rows[1] = self.rows[645]
         roster = self.root / "roster.json"
         pins = {self.alias: fingerprint}
-        raw = json.dumps(dict(schema_version=1, source_fingerprints=pins, rows=self.rows)).encode()
+        raw = json.dumps({"schema_version": 1, "source_fingerprints": pins, "rows": self.rows}).encode()
         roster.write_bytes(raw)
         roster_sha = sha256(raw).hexdigest()
         self.dataset, _, _ = build_sft_roster(self.mixture, path=roster, expected_sha256=roster_sha)
@@ -112,13 +117,13 @@ class TerminalSFTWeightsTest(unittest.TestCase):
         selections = []
         for micro, rows in enumerate(([1], [0, 1])):
             inputs, targets = batches[micro]
-            selections.append(dict(rank=1, update=81, micro=micro, row_batch_sha256=batch_sha256(inputs, targets),
-                                   original_targets=int((targets != -1).sum()), occurrences=[
+            selections.append({"rank": 1, "update": 81, "micro": micro, "row_batch_sha256": batch_sha256(inputs, targets),
+                                   "original_targets": int((targets != -1).sum()), "occurrences": [
                                        self._occurrence(micro, row) for row in rows
-                                   ]))
-        self.plan = dict(schema="sft-terminal-weight-v1", roster_sha256=roster_sha, source_fingerprints=pins,
-                         tokenizer_sha256=sha256(self.tokenizer_path.read_bytes()).hexdigest(), layout=self.layout.copy(),
-                         proof_sha256=sha256(b"reviewed fixture proof receipt").hexdigest(), batches=selections)
+                                   ]})
+        self.plan = {"schema": "sft-terminal-weight-v1", "roster_sha256": roster_sha, "source_fingerprints": pins,
+                         "tokenizer_sha256": sha256(self.tokenizer_path.read_bytes()).hexdigest(), "layout": self.layout.copy(),
+                         "proof_sha256": sha256(b"reviewed fixture proof receipt").hexdigest(), "batches": selections}
 
     def _stream(self, rank, *, tokenizer=None, exposure=None, transform=None):
         return ExactSFTStream(self.dataset, self.tokenizer if tokenizer is None else tokenizer,
@@ -132,8 +137,8 @@ class TerminalSFTWeightsTest(unittest.TestCase):
     def _occurrence(self, micro, row):
         index = 641 + 4 * micro + 2 * row  # rank 1, update 81, equal-length FIFO conversations
         alias, ordinal, key = self.rows[index]
-        return dict(index=index, alias=alias, ordinal=ordinal, key=key, row=row, begin=0,
-                    end=self.layout["seq_len"], removed=2, rule="off_integer_lattice")
+        return {"index": index, "alias": alias, "ordinal": ordinal, "key": key, "row": row, "begin": 0,
+                    "end": self.layout["seq_len"], "removed": 2, "rule": "off_integer_lattice"}
 
     def _load(self, plan=None):
         raw = json.dumps(self.plan if plan is None else plan).encode()
@@ -141,13 +146,13 @@ class TerminalSFTWeightsTest(unittest.TestCase):
         return load_terminal_weights(self.artifact, sha256(raw).hexdigest())
 
     def _bind(self, weights, **overrides):
-        return weights.bind(self.dataset, **(dict(tokenizer_path=self.tokenizer_path, layout=self.layout) | overrides))
+        return weights.bind(self.dataset, **({"tokenizer_path": self.tokenizer_path, "layout": self.layout} | overrides))
 
     def _assert_losses(self, originals, weighted, normalizers, vocab_size):
         for micro, ((_, stock), (inputs, masked)) in enumerate(zip(originals, weighted, strict=True)):
             logits = torch.linspace(-1, 1, stock.numel() * vocab_size).reshape(*stock.shape, vocab_size).requires_grad_()
 
-            def objective(_, labels, *, loss_reduction):
+            def objective(_, labels, *, loss_reduction, logits=logits):
                 return F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=-1, reduction=loss_reduction)
 
             paid = terminal_weighted_loss(objective, inputs, masked, normalizers[micro])
@@ -188,16 +193,16 @@ class TerminalSFTWeightsTest(unittest.TestCase):
                         self._assert_losses(originals, weighted, weighted_stream.loss_normalizers, tokenizer.get_vocab_size())
             stock_summaries.append(stock_exposure.rank_summary())
             weighted_summaries.append(weighted_exposure.rank_summary())
-        kwargs = dict(mode="training", mixture=self.mixture, data_seed=None, layout=self.layout,
-                      requested_steps=128, completed_steps=128, source_fingerprints=self.dataset.source_fingerprints)
+        kwargs = {"mode": "training", "mixture": self.mixture, "data_seed": None, "layout": self.layout,
+                      "requested_steps": 128, "completed_steps": 128, "source_fingerprints": self.dataset.source_fingerprints}
         stock_report = stock_exposure.report(stock_summaries, **kwargs)
         weighted_report = weighted_exposure.report(weighted_summaries, **kwargs)
         self.assertEqual(stock_report["consumed"], weighted_report["consumed"])
         original = stock_report["consumed"]["assistant_targets"]
-        self.assertEqual(weights.exposure_summary(original), dict(
-            sft_terminal_weights_sha256=weights.digest, original_assistant_targets=original,
-            suppressed_assistant_targets=6, effective_assistant_targets=original - 6,
-        ))
+        self.assertEqual(weights.exposure_summary(original), {
+            "sft_terminal_weights_sha256": weights.digest, "original_assistant_targets": original,
+            "suppressed_assistant_targets": 6, "effective_assistant_targets": original - 6,
+        })
 
     def test_rejected_second_microbatch_does_not_pay_a_partial_update(self):
         cases = [

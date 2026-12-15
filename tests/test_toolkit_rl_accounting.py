@@ -3,25 +3,27 @@
 The native renderer and bounded stock engine tests use synthetic inputs on CPU.
 """
 
+import json
+import os
+import subprocess
+import tempfile
+import unittest
 from builtins import open as open_file
 from contextlib import ExitStack
 from copy import deepcopy
 from io import BytesIO
-import json
-import os
 from pathlib import Path
-import subprocess
-import tempfile
 from types import SimpleNamespace as NS
-import unittest
+from typing import ClassVar
 from unittest.mock import patch
 
-from scripts.diagnostics import decision, probes, release, rl_accounting as accounting
+from scripts.diagnostics import decision, probes, release
+from scripts.diagnostics import rl_accounting as accounting
 
 
 class FullRLAccountingTest(unittest.TestCase):
-    CONFIG = {"sequence_len": 24, "n_embd": 8, "n_head": 2, "n_layer": 2}
-    WINDOWS = [4, 24]
+    CONFIG: ClassVar[dict[str, int]] = {"sequence_len": 24, "n_embd": 8, "n_head": 2, "n_layer": 2}
+    WINDOWS: ClassVar[list[int]] = [4, 24]
     ATTENDED_KEYS = (5, 24)
     WEIGHTS = 120
     UNIT = 6 * WEIGHTS + 12 * CONFIG["n_embd"] * sum(ATTENDED_KEYS)
@@ -203,11 +205,11 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertEqual(receipt["manifest_sha256"], accounting.sha256_file(self.manifest))
 
     def verify(self, **overrides):
-        arguments = dict(source_revision=self.launch["source_revision"], checkpoint_id=self.final_id,
-                         metadata_sha256=self.final_pin[1], metadata=self.final_meta,
-                         parent_checkpoint_id=self.parent_id,
-                         parent_metadata_sha256=self.launch["parent_metadata_sha256"], parent_metadata=self.parent_meta,
-                         model=self.model, world_size=self.WORLD)
+        arguments = {"source_revision": self.launch["source_revision"], "checkpoint_id": self.final_id,
+                         "metadata_sha256": self.final_pin[1], "metadata": self.final_meta,
+                         "parent_checkpoint_id": self.parent_id,
+                         "parent_metadata_sha256": self.launch["parent_metadata_sha256"], "parent_metadata": self.parent_meta,
+                         "model": self.model, "world_size": self.WORLD}
         arguments["manifest_sha256"] = accounting.sha256_file(self.manifest)
         return accounting.verify_lineage(self.manifest, **(arguments | overrides))
 
@@ -514,10 +516,10 @@ class FullRLAccountingTest(unittest.TestCase):
 
     def test_bad_manifest_pin_precedes_decoding_and_rank_io(self):
         bad_pin = "0" * 64
-        with patch.object(accounting, "_json", side_effect=AssertionError("decoded before checking manifest pin")), \
-             patch.object(accounting, "_rank_path", side_effect=AssertionError("looked for rank streams")):
-            with self.assertRaisesRegex(ValueError, "RL manifest SHA-256 pin mismatch"):
-                self.verify(manifest_sha256=bad_pin)
+        with (patch.object(accounting, "_json", side_effect=AssertionError("decoded before checking manifest pin")),
+              patch.object(accounting, "_rank_path", side_effect=AssertionError("looked for rank streams")),
+              self.assertRaisesRegex(ValueError, "RL manifest SHA-256 pin mismatch")):
+            self.verify(manifest_sha256=bad_pin)
 
     def test_committed_observer_stays_verifiable_across_revisions(self):
         root = self.base / "history"
@@ -621,10 +623,10 @@ class FullRLAccountingTest(unittest.TestCase):
         self.preflight_path.write_bytes(accounting._encode(proof))
         args = NS(execute=True, isolated_offline=True, launch=self.launch_path, run_id=self.launch["run_id"],
                   preflight=self.preflight_path, preflight_sha256=accounting.sha256_file(self.preflight_path))
-        with patch.object(accounting, "_origin", return_value=self.core), \
-                patch.object(accounting, "_base_dir", side_effect=AssertionError("cache must not be accessed")):
-            with self.assertRaisesRegex(ValueError, "conservative RL preflight bound exceeds"):
-                accounting._capture(args)
+        with (patch.object(accounting, "_origin", return_value=self.core),
+              patch.object(accounting, "_base_dir", side_effect=AssertionError("cache must not be accessed")),
+              self.assertRaisesRegex(ValueError, "conservative RL preflight bound exceeds")):
+            accounting._capture(args)
 
     def test_reservation_is_exclusive_and_preserves_existing_checkpoint(self):
         candidate = self.base / "fresh-tag"
@@ -681,8 +683,8 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertEqual(accounting._budget_mode(rc_launch), ("realized_cap", accounting.CAP))
 
     def test_realized_cap_preflight_exact_1p75x_accept_and_reject(self):
-        from fractions import Fraction
         import math as pymath
+        from fractions import Fraction
 
         # Exact 1.75x F arithmetic on synthetic model
         total_tokens = self.budget["math"] + self.budget["code"]
@@ -696,7 +698,7 @@ class FullRLAccountingTest(unittest.TestCase):
         self.assertGreater(inherited + bound_test["upper_lineage_flops"], accounting.CAP)
 
         rc_launch = self.launch | {"budget_mode": "realized_cap", "realized_cap_flops": exact_cap}
-        rc_core = accounting._origin(rc_launch)
+        accounting._origin(rc_launch)
         rc_launch_path = self.base / "rc_launch.json"
         rc_launch_path.write_bytes(accounting._encode(rc_launch))
 
@@ -754,8 +756,8 @@ class FullRLAccountingTest(unittest.TestCase):
     def test_realized_cap_verify_lineage_and_release_compute_proof(self):
         # Set up a full realized_cap capture where upper_lineage_flops > CAP,
         # exact 1.75x preflight fits realized_cap_flops, and realized terminal_lineage_flops <= realized_cap_flops.
-        from fractions import Fraction
         import math as pymath
+        from fractions import Fraction
 
         total_tokens = self.budget["math"] + self.budget["code"]
         est_1p75 = pymath.ceil(Fraction(total_tokens * self.UNIT * 175, 100))
@@ -1135,25 +1137,27 @@ class DevelopmentRLQualificationTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "pin mismatch"):
                 preflight(self.core)
             args.extrema_sha256 = receipt_pin
-            with patch.object(accounting, "version", return_value="changed"):
-                with self.assertRaisesRegex(ValueError, "tokenizer file or renderer runtime changed"):
-                    preflight(self.core)
+            with patch.object(accounting, "version", return_value="changed"), self.assertRaisesRegex(ValueError, "tokenizer file or renderer runtime changed"):
+                preflight(self.core)
         tokenizer.write_bytes(b"changed tokenizer bytes")
-        with patch.object(accounting, "version", return_value="stub-test"), patch.object(Path, "open", open_without_payloads):
-            with self.assertRaisesRegex(ValueError, "tokenizer file or renderer runtime changed"):
-                accounting._preflight_extrema(args, self.base, self.core)
+        with (patch.object(accounting, "version", return_value="stub-test"),
+              patch.object(Path, "open", open_without_payloads),
+              self.assertRaisesRegex(ValueError, "tokenizer file or renderer runtime changed")):
+            accounting._preflight_extrema(args, self.base, self.core)
         prepared[0].write_bytes(b"changed data bytes")
-        with patch.object(accounting, "version", return_value="stub-test"), patch.object(Path, "open", open_without_payloads):
-            with self.assertRaisesRegex(ValueError, "artifacts changed identity"):
-                accounting._preflight_extrema(args, self.base, self.core)
+        with (patch.object(accounting, "version", return_value="stub-test"),
+              patch.object(Path, "open", open_without_payloads),
+              self.assertRaisesRegex(ValueError, "artifacts changed identity")):
+            accounting._preflight_extrema(args, self.base, self.core)
         with self.assertRaisesRegex(ValueError, "must be paired"):
             accounting._preflight_extrema(NS(extrema=shared), self.base, self.core)
 
     def test_native_extrema_match_stock_problem_and_tokenizer_without_running_tinygsm(self):
         try:
-            from nanochat import rl
-            from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
             from tiktoken import Encoding
+
+            from nanochat import rl
+            from nanochat.tokenizer import SPECIAL_TOKENS, RustBPETokenizer
         except ModuleNotFoundError as e:
             self.skipTest(f"native benchmark dependencies unavailable: {e}")
         vocab = {name: 256 + i for i, name in enumerate(SPECIAL_TOKENS)}
@@ -1181,14 +1185,15 @@ class DevelopmentRLQualificationTest(unittest.TestCase):
         prefix = [vocab["<|bos|>"], vocab["<|user_start|>"], 97, 98, 99,
                   vocab["<|user_end|>"], vocab["<|assistant_start|>"]]
         self.assertEqual(tokenizer.render_for_completion(short), prefix)
-        with patch.object(rl, "make_problem", return_value={"id": "tinygsm/0",
-                          "conversation": accounting._stock_conversation({"question": "changed", "answer": "none"})}):
-            with self.assertRaisesRegex(ValueError, "does not match preflight rendering"):
-                accounting._verify_prompt_handoff("tinygsm", [(0, short, prefix)], tokenizer)
+        with (patch.object(rl, "make_problem", return_value={"id": "tinygsm/0",
+                          "conversation": accounting._stock_conversation({"question": "changed", "answer": "none"})}),
+              self.assertRaisesRegex(ValueError, "does not match preflight rendering")):
+            accounting._verify_prompt_handoff("tinygsm", [(0, short, prefix)], tokenizer)
 
     def test_probe_uses_native_engine_and_forwards_the_last_column_for_all_rows(self):
         try:
             import torch
+
             from nanochat import engine, rl
         except ModuleNotFoundError as e:
             self.skipTest(f"native benchmark dependencies unavailable: {e}")

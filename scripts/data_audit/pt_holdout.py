@@ -11,11 +11,6 @@ metadata matching does not attest which training inputs the optimizer saw.
 
 import argparse
 import ast
-from array import array
-from collections import Counter, defaultdict, deque
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import nullcontext
-from functools import lru_cache
 import hashlib
 import itertools
 import json
@@ -23,20 +18,36 @@ import math
 import multiprocessing as mp
 import os
 import pickle
-from pathlib import Path
 import random
+from array import array
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import nullcontext
+from functools import lru_cache
+from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
 import pyarrow.parquet as pq
 
-from nanochat.datapipe import NGRAM, NGRAM_SHORT, PIPELINE_VERSION, doc_key, load_filter, sha256_file
+from nanochat.datapipe import (
+    NGRAM,
+    NGRAM_SHORT,
+    PIPELINE_VERSION,
+    doc_key,
+    load_filter,
+    sha256_file,
+)
 from nanochat.dataset import write_parquet_docs
 from nanochat.tokenizer import RustBPETokenizer
 from scripts.prepare_data import SOURCES
-from .pretrain_quality import _has_local_example, _has_worked_arithmetic, _tree_has_own_logic
 
+from .pretrain_quality import (
+    _has_local_example,
+    _has_worked_arithmetic,
+    _tree_has_own_logic,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "configs/data/focused.json"
@@ -1060,9 +1071,14 @@ def evaluate(panel_dir, panel_sha256, arm, checkpoint_dir, step, metadata_sha256
              device, length, batch_size):
     """Metadata-matched finite diagnostic, never a training-origin attestation."""
     import torch
+
     from nanochat.loss_eval import evaluate_bpb
     from scripts.diagnostics.curves import _load_model, _stable_file
-    from scripts.diagnostics.decision import _pinned_bytes, _stream_sha256, checkpoint_id
+    from scripts.diagnostics.decision import (
+        _pinned_bytes,
+        _stream_sha256,
+        checkpoint_id,
+    )
 
     _require(not any(k in os.environ for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE")) and not torch.distributed.is_initialized(),
              "PT panel evaluate must be launched in one process, without distributed initialization")

@@ -106,7 +106,7 @@ def extract_tinygsm_candidate(
         return None
     prompt = doc["messages"][0]["content"]
     resp = doc["messages"][1]["content"]
-    question = (prompt[len(_TINY_PREFIX):] if prompt.startswith(_TINY_PREFIX) else prompt).strip()
+    question = (prompt.removeprefix(_TINY_PREFIX)).strip()
     if not question:
         return None
     if paid_domain_contradiction(question, resp) is not None:
@@ -271,7 +271,7 @@ def _allocate_stratum_quotas(baseline_counts: Counter, target_dose: int) -> dict
     if total <= 0 or target_dose <= 0:
         raise ValueError("baseline_counts and target_dose must be positive")
     exact = {k: (v * target_dose) / total for k, v in baseline_counts.items()}
-    quotas = {k: int(math.floor(val)) for k, val in exact.items()}
+    quotas = {k: math.floor(val) for k, val in exact.items()}
     rem = target_dose - sum(quotas.values())
     order = sorted(exact.keys(), key=lambda k: (-(exact[k] - quotas[k]), str(k)))
     for k in order[:rem]:

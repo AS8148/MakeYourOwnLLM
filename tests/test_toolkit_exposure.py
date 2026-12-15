@@ -1,31 +1,40 @@
+import io
+import json
+import os
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from copy import deepcopy
 from dataclasses import asdict
 from hashlib import sha256
 from itertools import islice
-import io
-import json
-import os
 from pathlib import Path
 from random import Random
 from struct import pack
 from tempfile import TemporaryDirectory
 from threading import Barrier, local
-import unittest
 from types import SimpleNamespace
+from typing import ClassVar
 from unittest.mock import patch
 
 import torch
 
-from nanochat import dataloader
+from nanochat import dataloader, sft_packing
 from nanochat.dataset import write_parquet_docs
-from nanochat import sft_packing
-from scripts.diagnostics.exposure import (
-    ConsumedReceipt, Layout, _pt_batches, _run_exposure_match, _run_replay, _sft_batches, batch_digest, compare_streams,
-    open_consumed_writer, trace_batches, verify_consumed,
-)
 from scripts.diagnostics import exposure
+from scripts.diagnostics.exposure import (
+    ConsumedReceipt,
+    Layout,
+    _pt_batches,
+    _run_exposure_match,
+    _run_replay,
+    _sft_batches,
+    batch_digest,
+    compare_streams,
+    open_consumed_writer,
+    trace_batches,
+    verify_consumed,
+)
 
 
 @contextmanager
@@ -52,7 +61,7 @@ class PTTokens:
 
 
 class SFTTokens:
-    specials = dict(assistant_start=1, assistant_end=2, python_start=3, python_end=4, output_start=5, output_end=6)
+    specials: ClassVar[dict[str, int]] = {"assistant_start": 1, "assistant_end": 2, "python_start": 3, "python_end": 4, "output_start": 5, "output_end": 6}
 
     def get_bos_token_id(self):
         return 0
@@ -122,9 +131,8 @@ class ExposureTests(unittest.TestCase):
                 for x, y, state in stock(*args, **kwargs):
                     y[0, 1] += 1
                     yield x, y, state
-            with patch.object(dataloader, "tokenizing_distributed_data_loader_with_state_bos_bestfit", corrupt):
-                with self.assertRaisesRegex(ValueError, "differs from stock tensors"):
-                    trace_batches(stage="base", layout=layout, horizon=1, max_batches=1, rank_factory=make)
+            with patch.object(dataloader, "tokenizing_distributed_data_loader_with_state_bos_bestfit", corrupt), self.assertRaisesRegex(ValueError, "differs from stock tensors"):
+                trace_batches(stage="base", layout=layout, horizon=1, max_batches=1, rank_factory=make)
 
     def test_pt_resume_exposure_rejects_rank_cursors_and_replays_legacy_cursor(self):
         with TemporaryDirectory() as tmp, patch.dict(os.environ, {"NANOCHAT_BASE_DIR": tmp}):
@@ -260,9 +268,8 @@ class ExposureTests(unittest.TestCase):
             for x, y in stock(*args, **kwargs):
                 y[0, -1] = 0  # leak a padded target into the loss
                 yield x, y
-        with patch.object(sft_packing, "sft_data_generator_bos_bestfit", corrupt):
-            with self.assertRaisesRegex(ValueError, "shifted tokens/mask"):
-                trace([short] * 6)
+        with patch.object(sft_packing, "sft_data_generator_bos_bestfit", corrupt), self.assertRaisesRegex(ValueError, "shifted tokens/mask"):
+            trace([short] * 6)
 
     def _assert_sft_staging(self, device):
         dataset = [
@@ -279,9 +286,9 @@ class ExposureTests(unittest.TestCase):
             accumulation=2, num_iterations=2, device=device, state=state, buffer_size=1,
         )
         first = next(batches)
-        self.assertEqual(asdict(state), dict(last_step=False, approx_progress=0.25, current_epoch=1))
+        self.assertEqual(asdict(state), {"last_step": False, "approx_progress": 0.25, "current_epoch": 1})
         second = next(batches)
-        self.assertEqual(asdict(state), dict(last_step=True, approx_progress=0.5, current_epoch=2))
+        self.assertEqual(asdict(state), {"last_step": True, "approx_progress": 0.5, "current_epoch": 2})
         # Keep both batches alive while subsequent staging buffers can be reused.
         for _ in range(8):
             next(batches)
@@ -546,7 +553,7 @@ class ExposureTests(unittest.TestCase):
             checkpoint_dir.mkdir()
             meta_bytes = b'{"step": 1}\n'
             (checkpoint_dir / "meta_000001.json").write_bytes(meta_bytes)
-            options = dict(stage="sft", rank=0, world_size=1, accumulation=1, start_step=0, resolved_mixture="example")
+            options = {"stage": "sft", "rank": 0, "world_size": 1, "accumulation": 1, "start_step": 0, "resolved_mixture": "example"}
             disabled = SimpleNamespace(consumed_receipts=None)
             with patch("scripts.diagnostics.exposure._read_inputs") as read_inputs:
                 self.assertIsNone(open_consumed_writer(disabled, **options))

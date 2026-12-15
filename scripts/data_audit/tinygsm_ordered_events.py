@@ -5,12 +5,11 @@ Grammars consume whole clauses; no quantities, roles, or verbs are inferred
 from the reference program. A closed but inconsistent premise abstains.
 """
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from fractions import Fraction as F
-import re
 from typing import NamedTuple
-
 
 _UNSUPPORTED_CONTROL = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 
@@ -27,7 +26,7 @@ class EventClaim(NamedTuple):
     discrete: bool = False
 
 
-_WORDS = dict(zip('zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty'.split(), range(21)))
+_WORDS = dict(zip(['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'thirteen', 'fourteen', 'fifteen', 'sixteen', 'seventeen', 'eighteen', 'nineteen', 'twenty'], range(21)))
 _NUMBER = r'(?:0|[1-9][0-9]{0,5}|[1-9][0-9]{0,2}(?:,[0-9]{3}){1,2})'
 _INT = rf'(?:{_NUMBER}|{"|".join(_WORDS)})'
 _RAT = rf'{_NUMBER}/{_NUMBER}'
@@ -58,7 +57,7 @@ _NOUN = '|'.join(sorted(_NOUN_UNIT, key=lambda s: (-len(s), s)))
 
 
 def _rx(s):
-    return re.compile(s, re.I | re.ASCII)
+    return re.compile(s, re.IGNORECASE | re.ASCII)
 
 
 def _int(text):
@@ -161,7 +160,7 @@ def _group(text, roles):
         if len(roles) < 2 or len(roles) > 2 and (not text or text.lower() != 'they all'):
             raise ValueError('ambiguous group referent')
         return tuple(sorted(roles))
-    names = tuple(_name(s) for s in re.split(r',? and |, ', text, flags=re.I | re.ASCII))
+    names = tuple(_name(s) for s in re.split(r',? and |, ', text, flags=re.IGNORECASE | re.ASCII))
     if len(names) != len(set(names)) or not set(names) <= roles:
         raise ValueError('group contains a duplicate or unknown actor')
     return names
@@ -198,7 +197,7 @@ def _relative(q):
     verb = _VERBS[m['v'].lower()]
     roles, facts, links, totals = set(), [], [], []
     for raw in clauses:
-        raw = re.sub(r'^if ', '', raw, flags=re.I | re.ASCII)
+        raw = re.sub(r'^if ', '', raw, flags=re.IGNORECASE | re.ASCII)
         if entry := _SAME_COUNT.fullmatch(raw):
             if entry['u'].lower() not in _COUNT_NOUNS:
                 return None
@@ -300,9 +299,7 @@ _RECIPIENT_PRONOUNS = {
 }
 _ALL_PRONOUNS = frozenset(('he', 'she', 'they'))
 _PURCHASE_OBJECTS = frozenset(
-    'bicycle bike book books case clothes computer console dinner equipment food furniture game groceries '
-    'headphones laptop lunch movies necklace phone rent shirt shoes shopping sweater tickets ticket toy '
-    'vacation watch'.split()
+    ['bicycle', 'bike', 'book', 'books', 'case', 'clothes', 'computer', 'console', 'dinner', 'equipment', 'food', 'furniture', 'game', 'groceries', 'headphones', 'laptop', 'lunch', 'movies', 'necklace', 'phone', 'rent', 'shirt', 'shoes', 'shopping', 'sweater', 'tickets', 'ticket', 'toy', 'vacation', 'watch']
 )
 _PURPOSE = rf'(?:(?: to (?:{_NAME}|(?:(?:{_OWNER_REF}|a|another|the) )?(?:friend|friends|brother|sister|neighbor|neighbour|mother|father|parents?)))|(?: on (?:an? |the |new )?[a-z]{{2,18}}(?: [a-z]{{2,18}}){{0,2}})| away)?'
 _EVENT = _rx(
@@ -529,9 +526,8 @@ def event_claim(question):
     try:
         if question.count('$') >= 2 and (' each' in low or ' apiece' in low) and (claim := _purchase(question)):
             return claim
-        if 'how many' in low and (' as many ' in low or ' more ' in low or ' fewer ' in low or ' less ' in low):
-            if claim := _relative(question):
-                return claim
+        if 'how many' in low and (' as many ' in low or ' more ' in low or ' fewer ' in low or ' less ' in low) and (claim := _relative(question)):
+            return claim
         if 'recipe' in low and ' cup' in low and (claim := _cups(question[:-1])):
             return claim
         if 'remaining' in low and 'there are ' in low and (claim := _partition(question[:-1])):

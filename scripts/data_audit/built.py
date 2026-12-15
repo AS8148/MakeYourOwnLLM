@@ -1,32 +1,39 @@
 """Audit built artifacts and measure what the official training loaders retain."""
 
 import argparse
-from collections import Counter, deque
-from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack, closing
 import hashlib
 import json
 import math
-from multiprocessing import get_context
 import os
 import pickle
-from pathlib import Path
 import random
 import re
 import sqlite3
 import sys
+from collections import Counter, deque
+from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack, closing
+from multiprocessing import get_context
+from pathlib import Path
 from tempfile import TemporaryDirectory
-from urllib.parse import unquote, urlsplit
 from unittest.mock import patch
+from urllib.parse import unquote, urlsplit
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from nanochat.datapipe import NGRAM, NGRAM_SHORT, PIPELINE_VERSION, doc_key, doc_text, sha256_file, suite_signature
-from scripts.decontaminate import build_index, doc_hits
+from nanochat.datapipe import (
+    NGRAM,
+    NGRAM_SHORT,
+    PIPELINE_VERSION,
+    doc_key,
+    doc_text,
+    sha256_file,
+    suite_signature,
+)
 from scripts import prepare_data
+from scripts.decontaminate import build_index, doc_hits
 from tasks.eval_suite import load_suite
-
 
 SUITE_DIR = Path(__file__).resolve().parents[2] / "data" / "val"
 COUNT_FIELDS = ("raw", "empty", "filtered", "duplicates", "contaminated", "train", "val")
@@ -69,7 +76,7 @@ def _catalog_declaration(kind, name, spec, inputs):
     """Check declarations without fetching raw data or trusting a URL as membership proof."""
     try:
         if not isinstance(spec, dict):
-            raise ValueError("manifest spec is not an object")
+            raise ValueError("manifest spec is not an object")  # noqa: TRY004
         prepare_data.check_catalog(kind, name, spec)
         if kind != "pretrain":
             parts, _ = prepare_data.sft_parts(name, spec)  # constructs reader closures, not datasets
@@ -207,7 +214,7 @@ def _records(path, digest):
             for batch in parquet.iter_batches(columns=["text"], batch_size=1024):
                 for text in batch.column(0).to_pylist():
                     if not isinstance(text, str):
-                        raise ValueError("parquet text column contains a non-string record")
+                        raise ValueError("parquet text column contains a non-string record")  # noqa: TRY004
                     digest.update(text.encode("utf-8"))
                     digest.update(b"\x00")
                     yield text, None
@@ -485,7 +492,7 @@ def _scan(db, root, kind, name, registry, split, paths, declared, checks, args, 
         texts, locators = [], []
         try:
             future = pool.submit(_decontam_batch, batch)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             batch_failed(locations, exc)
         else:
             pending.append((future, locations))
@@ -494,7 +501,7 @@ def _scan(db, root, kind, name, registry, split, paths, declared, checks, args, 
         future, locations = pending.popleft()
         try:
             hits = future.result()
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             batch_failed(locations, exc)
             return
         for pos, item_ids in hits:

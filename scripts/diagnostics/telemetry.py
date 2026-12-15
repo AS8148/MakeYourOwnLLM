@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -83,7 +84,7 @@ class _TrainingTelemetry:
         error = None
         if rank == 0:
             try:
-                self.output = Path(args.telemetry).open("x", encoding="utf-8")
+                self.output = Path(args.telemetry).open("x", encoding="utf-8")  # noqa: SIM115
             except OSError as exc:
                 error = exc
         if world_size > 1:
@@ -424,7 +425,7 @@ def _telemetry_command(args):
     }
     first_lr_decrease = None
     if args.metrics:
-        for a, b in zip(rows, rows[1:]):
+        for a, b in itertools.pairwise(rows):
             if b["loop_index"] == a["loop_index"] + 1 and b["lr_multiplier"] < a["lr_multiplier"]:
                 first_lr_decrease = b["loop_index"]
                 break

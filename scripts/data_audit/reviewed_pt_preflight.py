@@ -17,13 +17,12 @@ current manifests, file sizes and Parquet footers, not full local payload hashes
 """
 
 import argparse
+import json
+import os
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from hashlib import sha256
-import json
-import os
 from pathlib import Path
-
 
 ROOT = Path(__file__).resolve().parents[2]
 CONFIG = ROOT / "configs/data/reviewed_pt.json"
@@ -230,8 +229,8 @@ def _receipt(path, expected, pins, aliases):
 def _geometry(base, name, spec, raw, source, suite):
     from pyarrow.parquet import read_metadata
 
-    from scripts.data_audit.built import _files, _manifest
     from nanochat.datapipe import sha256_file
+    from scripts.data_audit.built import _files, _manifest
 
     root = base / "data" / name
     _require(sha256_file(root / "manifest.json") == source["manifest_sha256"], f"{name}: manifest SHA-256 mismatch")

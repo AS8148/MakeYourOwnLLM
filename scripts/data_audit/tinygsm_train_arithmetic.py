@@ -1,8 +1,8 @@
 """Exact train-derived witnesses for four closed TinyGSM arithmetic contracts."""
 
-from fractions import Fraction
 import math
 import re
+from fractions import Fraction
 
 from scripts.data_audit.tinygsm_filters import _reference_scalar
 from scripts.data_audit.tinygsm_verified import _small_scalar
@@ -12,20 +12,20 @@ _PRICE = rf"{_INT}(?:\.[0-9]{{1,2}})?"
 _NAME = r"[A-Z][a-z]{1,20}"
 _PACK, _COFFEE, _RECTANGLE, _SALES = tuple((cue, re.compile(r"(?:Student: )?" + syntax)) for cue, syntax in (
     ("How much will it cost to buy all the soda?",
-     rf"{_NAME} is buying drinks for her party\. (?:Her|She) and her friends will each drink ({_INT}) cans of soda\. "
+     (rf"{_NAME} is buying drinks for her party\. (?:Her|She) and her friends will each drink ({_INT}) cans of soda\. "
      rf"There are ({_INT}) of them in total\. It costs \$({_PRICE}) to buy a pack of ({_INT}) cans\. "
-     r"How much will it cost to buy all the soda\?"),
+     r"How much will it cost to buy all the soda\?")),
     ("ounces of coffee did",
-     rf"{_NAME} has been drinking coffee lately\. In the past week, she only drank ({_INT}) ounces of coffee on "
+     (rf"{_NAME} has been drinking coffee lately\. In the past week, she only drank ({_INT}) ounces of coffee on "
      rf"({_INT}) of the days and on the remaining days she only drank ({_INT})% of the recommended ({_INT}) ounces\. "
-     r"How many ounces of coffee did she drink this week\?"),
+     r"How many ounces of coffee did she drink this week\?")),
     ("longer than twice its width",
-     rf"A rectangle has a perimeter of ({_INT}) (cm|meters|feet)\. If the length of the rectangle is ({_INT}) "
-     r"\2 longer than twice its width, calculate the area of the rectangle\."),
+     (rf"A rectangle has a perimeter of ({_INT}) (cm|meters|feet)\. If the length of the rectangle is ({_INT}) "
+     r"\2 longer than twice its width, calculate the area of the rectangle\.")),
     ("in the last 3 months.",
-     rf"A company made a total of ({_INT}) sales in the last 3 months\. In the first month, they made "
+     (rf"A company made a total of ({_INT}) sales in the last 3 months\. In the first month, they made "
      rf"({_INT})/({_INT}) of the sales\. In the second month, they made ({_INT})/({_INT}) of the sales\. "
-     r"In the third month, they made the remaining sales\. How many sales did the company make in the third month\?"),
+     r"In the third month, they made the remaining sales\. How many sales did the company make in the third month\?")),
 ))
 
 

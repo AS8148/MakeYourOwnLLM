@@ -10,7 +10,13 @@ from unittest.mock import patch
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from nanochat.datapipe import PIPELINE_VERSION, content_sha256, doc_key, load_filter, sha256_file
+from nanochat.datapipe import (
+    PIPELINE_VERSION,
+    content_sha256,
+    doc_key,
+    load_filter,
+    sha256_file,
+)
 from scripts.data_audit import pt_holdout as holdout
 
 
@@ -239,9 +245,8 @@ class TestHoldout(unittest.TestCase):
             self.assertFalse(keep("legit new original", {"prefix": "reject"}))
             self.assertFalse(keep("trim\n   here", {"prefix": "trim"}))
             self.assertFalse(keep("math val", {"prefix": "math"}))
-            with patch.dict(os.environ, {"NANOCHAT_PT_EXCLUSIONS_SHA256": "0" * 64}):
-                with self.assertRaisesRegex(ValueError, "exclusion pin differs"):
-                    load_filter(spec["filter"])
+            with patch.dict(os.environ, {"NANOCHAT_PT_EXCLUSIONS_SHA256": "0" * 64}), self.assertRaisesRegex(ValueError, "exclusion pin differs"):
+                load_filter(spec["filter"])
 
     def test_omitting_focused_does_not_skip_sampled_stock_key_authentication(self):
         self._profile()
@@ -320,9 +325,8 @@ class TestHoldout(unittest.TestCase):
                 raise ValueError("second alias rejected")
             return read_rows(path, rows)
 
-        with patch.object(holdout, "_read_rows", side_effect=fail_second_alias):
-            with self.assertRaisesRegex(ValueError, "second alias rejected"):
-                self._materialize(self.verification_path, "stock", self.panels / "broken", verified_subset=True)
+        with patch.object(holdout, "_read_rows", side_effect=fail_second_alias), self.assertRaisesRegex(ValueError, "second alias rejected"):
+            self._materialize(self.verification_path, "stock", self.panels / "broken", verified_subset=True)
         self.assertEqual([p.name for p in self.panels.iterdir()], ["symlink"])
 
     def test_full_verifier_rejects_same_size_tampering(self):
@@ -380,7 +384,9 @@ class TestHoldout(unittest.TestCase):
 
     def test_evaluate_loads_selected_weights_once_and_requires_metadata_arm_binding(self):
         from dataclasses import asdict
+
         import torch
+
         from nanochat import flash_attention
         from nanochat.gpt import GPT, GPTConfig
         from nanochat.tokenizer import SPECIAL_TOKENS

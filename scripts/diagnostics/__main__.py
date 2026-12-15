@@ -2,10 +2,21 @@
 
 import argparse
 import json
-from pathlib import Path
 import sys
+from pathlib import Path
 
-from . import curves, decision, defaults_probe, diagnosis, exposure, probes, release, rl_accounting, runtime, telemetry
+from . import (
+    curves,
+    decision,
+    defaults_probe,
+    diagnosis,
+    exposure,
+    probes,
+    release,
+    rl_accounting,
+    runtime,
+    telemetry,
+)
 
 
 def main(argv=None):

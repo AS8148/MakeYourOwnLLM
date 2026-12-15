@@ -21,27 +21,36 @@ It loads but never updates the pinned SFT parent or executes dataset programs.
 """
 
 import ast
-from contextlib import ExitStack, redirect_stdout
-from dataclasses import asdict
-from fractions import Fraction
-from functools import lru_cache
 import hashlib
-from importlib.metadata import version
-from itertools import islice
 import json
 import math
 import os
-from pathlib import Path
 import re
 import runpy
 import subprocess
 import sys
+from contextlib import ExitStack, redirect_stdout
+from dataclasses import asdict
+from fractions import Fraction
+from functools import lru_cache
+from importlib.metadata import version
+from itertools import islice
+from pathlib import Path
 from time import perf_counter
 from unittest.mock import patch
 
-from .decision import COURSE_REVISION, _official_layout, _stat_identity, check_course_files
-from .runtime import _checked_identity, fa3_kernel_identity, sha256_file, source_revision
-
+from .decision import (
+    COURSE_REVISION,
+    _official_layout,
+    _stat_identity,
+    check_course_files,
+)
+from .runtime import (
+    _checked_identity,
+    fa3_kernel_identity,
+    sha256_file,
+    source_revision,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 STOCK = ROOT / "scripts/chat_rl.py"
@@ -358,6 +367,7 @@ def _model_description(graph):
 def _meta_graph(meta):
     """Build the fixed loader's actual module structure without weights or forwards."""
     import torch
+
     from nanochat.checkpoint_manager import _patch_missing_config_keys
     from nanochat.gpt import GPT, GPTConfig
 
@@ -565,6 +575,7 @@ def _no_distributed_qualification():
 
 def _observe_runtime(attention_backend):
     import torch
+
     from nanochat import flash_attention
 
     _no_distributed_qualification()
@@ -647,6 +658,7 @@ def validate_runtime_qualification(receipt_path, *, receipt_sha256, launch_path,
 
 def _resident_optimizer_state(model):
     import torch
+
     from nanochat.rl import setup_optimizer
 
     # The single-rank stock optimizer lazily creates these persistent buffers
@@ -668,6 +680,7 @@ def _resident_optimizer_state(model):
 
 def _probe_rollout(model, tokenizer, workload, ordinary, assistant_end):
     import torch
+
     from nanochat import engine, rl
 
     model.eval()

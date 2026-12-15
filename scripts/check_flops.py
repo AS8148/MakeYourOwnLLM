@@ -18,13 +18,18 @@ Graders run this check on your final architecture; estimates must be within 5%.
 import argparse
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
-from torch.nn.attention import sdpa_kernel, SDPBackend
 
 from nanochat import flash_attention
-from nanochat.gpt import GPT, MODEL_ARCHITECTURE_DEFAULTS, add_model_architecture_arguments, build_model_config
-from nanochat.engine import KVCache
 from nanochat.common import COMPUTE_DTYPE
+from nanochat.engine import KVCache
+from nanochat.gpt import (
+    GPT,
+    MODEL_ARCHITECTURE_DEFAULTS,
+    add_model_architecture_arguments,
+    build_model_config,
+)
 
 parser = argparse.ArgumentParser(description="Verify the analytical FLOP estimates of the model")
 add_model_architecture_arguments(parser, depth=4, max_seq_len=256)
@@ -44,9 +49,8 @@ T = args.max_seq_len
 idx = torch.randint(0, args.vocab_size, (1, T))
 
 def measure(fn):
-    with sdpa_kernel(SDPBackend.MATH):
-        with FlopCounterMode(display=False) as counter:
-            fn()
+    with sdpa_kernel(SDPBackend.MATH), FlopCounterMode(display=False) as counter:
+        fn()
     return counter.get_total_flops()
 
 # 1) training

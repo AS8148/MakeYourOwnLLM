@@ -754,7 +754,7 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         pb_cands, pb_replies = [], {}
         pidx = 0
         for btok, ndocs, rej_pct in ((500, 300, 0.40), (1000, 150, 0.10), (2500, 60, 0.10)):
-            n_rej = int(round(ndocs * rej_pct))
+            n_rej = round(ndocs * rej_pct)
             for j in range(ndocs):
                 c = FineMathCandidate(f"pb_{pidx}", f"h_{pidx % 40}.edu", btok, length_bucket(btok), 5, doc_key=f"{3000 + pidx:040x}")
                 pb_cands.append(c)
@@ -778,7 +778,7 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         b2_cands, b2_replies = [], {}
         bidx = 0
         for btok, ndocs, rej_pct in ((500, 240, 0.50), (1000, 160, 0.10), (2500, 64, 0.10)):
-            n_rej = int(round(ndocs * rej_pct))
+            n_rej = round(ndocs * rej_pct)
             for j in range(ndocs):
                 c = FineMathCandidate(f"b2_{bidx}", f"h_{bidx % 40}.edu", btok, length_bucket(btok), 5, doc_key=f"{4000 + bidx:040x}")
                 b2_cands.append(c)
@@ -932,7 +932,7 @@ class TestQwenFineMathPrepack(unittest.TestCase):
 
         total_toks = sum(c.token_count for c in cands)
         # ~2.45x raw supply ratio (matching 1.60M Lane 4 draw over 994.3M target)
-        target_tokens = int(round(total_toks / 2.45))
+        target_tokens = round(total_toks / 2.45)
         passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
         res = select_finemath_checked_prepack(
             cands, replies, target_tokens=target_tokens, check_report=passed, seed=42,

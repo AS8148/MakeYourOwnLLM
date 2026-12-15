@@ -1,20 +1,19 @@
 """Exercise the production receipt contract without a model or hosted service."""
 
+import json
+import tempfile
+import time
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, redirect_stderr
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from io import StringIO
-import json
 from pathlib import Path
-import tempfile
 from threading import Event, Lock, Thread
-import time
-import unittest
 from unittest.mock import patch
 
 from scripts.data_audit import qwen_selection_worker as worker
-
 
 CHECKPOINT = "Qwen/offline-fixture"
 REVISION = "12" * 20

@@ -1,12 +1,18 @@
 """Additional proved return paths for closed scalar TinyGSM contracts."""
 
 import ast
-from enum import Enum
-from fractions import Fraction as F
 import math
 import re
+from enum import Enum
+from fractions import Fraction as F
 
-from scripts.data_audit.tinygsm_static_numeric import NumericReturn, _Reader, _Unsupported, _binary, _numeric_return
+from scripts.data_audit.tinygsm_static_numeric import (
+    NumericReturn,
+    _binary,
+    _numeric_return,
+    _Reader,
+    _Unsupported,
+)
 from tasks.eval_suite import extract_program
 
 

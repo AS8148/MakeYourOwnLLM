@@ -26,22 +26,22 @@ ranges. The receipt stores only the supported byte intervals and their labels.
 """
 
 import argparse
+import json
+import math
+import os
+import re
+import socket
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from fcntl import LOCK_EX, LOCK_NB, flock
 from fractions import Fraction
 from hashlib import sha256
 from http.client import HTTPConnection, HTTPException
-import json
-import math
-import os
 from pathlib import Path, PurePosixPath
 from queue import Empty, SimpleQueue
-import re
-import socket
-import sys
 from threading import Event, Lock, Timer
-import time
 from urllib.parse import urlsplit
 
 if __package__:
@@ -144,7 +144,7 @@ class Case:
 def _parse_worker_number(raw):
     """Parse strict numeric reply (including commas, leading $, scientific notation) to exact Fraction."""
     if not isinstance(raw, str):
-        raise ValueError
+        raise ValueError  # noqa: TRY004
     cleaned = raw.strip()
     if len(cleaned) > 128 or not NUMBER.fullmatch(cleaned):
         raise ValueError
@@ -172,9 +172,7 @@ def _valid_worker_unit(unit):
     if unit.count("(") != unit.count(")") or unit.count("(") > 1:
         return False
     tokens = re.findall(r"[a-z]+", unit.lower())
-    if set(tokens) & {"or", "about", "approximately", "unknown"}:
-        return False
-    return True
+    return not set(tokens) & {"or", "about", "approximately", "unknown"}
 
 
 def _load_queue(args):
@@ -466,10 +464,10 @@ def _check_model(endpoint, model, revision, deadline, timeout):
 
 def _scoring_value(case, content):
     if not isinstance(content, str):
-        raise ValueError
+        raise ValueError  # noqa: TRY004
     result = _decode(content)
     if not isinstance(result, dict):
-        raise ValueError
+        raise ValueError  # noqa: TRY004
     if case.type == "fineweb_span":
         return qwen_fineweb_spans.parse_evidence(case.prompt, result)
     if result == {"status": "abstain"}:

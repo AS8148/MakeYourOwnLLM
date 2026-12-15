@@ -1,32 +1,34 @@
 """
-GPT model (rewrite, a lot simpler)
+GPT decoder-only Transformer model for CS433.
+
 Notable features:
-- rotary embeddings (and no positional embeddings)
-- QK norm
-- untied weights for token embedding and lm_head
-- relu^2 activation in MLP
-- norm after token embedding
-- no learnable params in rmsnorm
-- no bias in linear layers
-- Group-Query Attention (GQA) support for more efficient inference
-- Flash Attention 3 integration
+- Rotary position embeddings (RoPE) with configurable base and QK RMSNorm + scaling
+- Untied token embedding and lm_head weights with configurable logit softcap
+- Configurable MLP activation (`relu2` or SwiGLU) and optional MoE routing
+- Grouped-Query Attention (GQA) with tiled sliding-window patterns (`L` / `S`)
+- Block Attention Residuals (`attn_res_blocks`) and optional residual/depth-skip variants
+- Flash Attention 3 (FA3) on Hopper GPUs with SDPA fallback and FlexAttention `--doc-mask`
+  per-document isolation for packed SFT sequences
+- Analytic parameter and FLOP accounting (`num_scaling_params`, `estimate_flops`)
 """
 
-from argparse import BooleanOptionalAction
-from functools import partial
-from dataclasses import dataclass
+from __future__ import annotations
+
 import struct
+from argparse import BooleanOptionalAction
+from dataclasses import dataclass
 from sys import float_info
+from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 
-from nanochat.common import get_dist_info, print0, COMPUTE_DTYPE
-from nanochat.optim import MuonAdamW
+from nanochat.common import COMPUTE_DTYPE, print0
 
 # Our custom Flash Attention module that automatically uses FA3 when compatible and SDPA fallback otherwise
 from nanochat.flash_attention import flash_attn
+from nanochat.optim import MuonAdamW
 
 _COMPILED_CREATE_BLOCK_MASK = None
 
@@ -39,7 +41,7 @@ def _get_compiled_create_block_mask():
     return _COMPILED_CREATE_BLOCK_MASK
 
 
-def build_sft_doc_mask_kwargs(x, bos_id):
+def build_sft_doc_mask_kwargs(x: torch.Tensor, bos_id: int) -> dict[str, Any]:
     """Build per-document isolation kwargs (`block_mask`, `doc_pos`, `doc_start`) for SFT.
 
     Runs outside `torch.compile(model, dynamic=False)` once per microbatch using pure
@@ -281,7 +283,7 @@ def _architecture_options(overrides):
     return {**MODEL_ARCHITECTURE_DEFAULTS, **overrides}
 
 
-def build_model_config(*, vocab_size=32768, **architecture):
+def build_model_config(*, vocab_size: int = 32768, **architecture: Any) -> GPTConfig:
     """Resolve base-train-style options to the exact checkpoint model configuration."""
     spec = _architecture_options(architecture)
     depth, aspect_ratio, head_dim, seq_len = (spec[k] for k in ("depth", "aspect_ratio", "head_dim", "max_seq_len"))
@@ -308,7 +310,7 @@ def build_model_config(*, vocab_size=32768, **architecture):
     )
 
 
-def model_architecture_argv(**architecture):
+def model_architecture_argv(**architecture: Any) -> list[str]:
     """Render base trainer flags without losing non-stock architecture settings."""
     spec = _architecture_options(architecture)
     argv = ["--depth", str(spec["depth"])]
@@ -324,7 +326,7 @@ def model_architecture_argv(**architecture):
     return argv
 
 
-def build_scaling_reference_config(config, *, aspect_ratio):
+def build_scaling_reference_config(config: GPTConfig, *, aspect_ratio: int) -> GPTConfig:
     """Resolve the stock d12 scaling anchor at the run's shape settings."""
     return build_model_config(
         aspect_ratio=aspect_ratio, head_dim=config.n_embd // config.n_head,
@@ -439,7 +441,7 @@ class CausalSelfAttention(nn.Module):
         if block_mask is not None and kv_cache is not None:
             raise ValueError("block_mask is incompatible with kv_cache")
         source = self if source is None else source
-        B, T, C = x.size()
+        B, T, _C = x.size()
 
         # Project the input to get queries, keys, and values
         # Shape: (B, T, H, D) - FA3's native layout, no transpose needed!
@@ -1175,41 +1177,41 @@ class GPT(nn.Module):
         # All AdamW groups MUST precede the Muon loop (base_train indexes param_groups[-1]).
         param_groups = [
             # AdamW groups (embeddings, lm_head, scalars)
-            dict(kind='adamw', params=lm_head_params, lr=unembedding_lr * dmodel_lr_scale, betas=(0.8, 0.96), eps=1e-10, weight_decay=0.01),
-            dict(kind='adamw', params=embedding_params, lr=embedding_lr * dmodel_lr_scale, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.001),
-            dict(kind='adamw', params=value_embeds_params, lr=embedding_lr * dmodel_lr_scale * 0.5, betas=(0.8, 0.995), eps=1e-10, weight_decay=0.01),
-            dict(kind='adamw', params=resid_params, lr=scalar_lr * 0.01, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.05),
-            dict(kind='adamw', params=x0_params, lr=scalar_lr, betas=(0.96, 0.95), eps=1e-10, weight_decay=0.0),  # higher beta1 for x0
-            dict(kind='adamw', params=small_params, lr=0.2, betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0),
+            {"kind": 'adamw', "params": lm_head_params, "lr": unembedding_lr * dmodel_lr_scale, "betas": (0.8, 0.96), "eps": 1e-10, "weight_decay": 0.01},
+            {"kind": 'adamw', "params": embedding_params, "lr": embedding_lr * dmodel_lr_scale, "betas": (0.8, 0.995), "eps": 1e-10, "weight_decay": 0.001},
+            {"kind": 'adamw', "params": value_embeds_params, "lr": embedding_lr * dmodel_lr_scale * 0.5, "betas": (0.8, 0.995), "eps": 1e-10, "weight_decay": 0.01},
+            {"kind": 'adamw', "params": resid_params, "lr": scalar_lr * 0.01, "betas": (0.8, 0.95), "eps": 1e-10, "weight_decay": 0.05},
+            {"kind": 'adamw', "params": x0_params, "lr": scalar_lr, "betas": (0.96, 0.95), "eps": 1e-10, "weight_decay": 0.0},  # higher beta1 for x0
+            {"kind": 'adamw', "params": small_params, "lr": 0.2, "betas": (0.8, 0.95), "eps": 1e-10, "weight_decay": 0.0},
         ]
         if mem_scalar_params:
-            param_groups.append(dict(
-                kind='adamw', params=mem_scalar_params, lr=scalar_lr * 0.01,
-                betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01,
-            ))
+            param_groups.append({
+                "kind": 'adamw', "params": mem_scalar_params, "lr": scalar_lr * 0.01,
+                "betas": (0.8, 0.95), "eps": 1e-10, "weight_decay": 0.01,
+            })
         if attn_res_params:
-            param_groups.append(dict(
-                kind='adamw', params=attn_res_params, lr=0.01,
-                betas=(0.8, 0.95), eps=1e-10, weight_decay=0.01,
-            ))
+            param_groups.append({
+                "kind": 'adamw', "params": attn_res_params, "lr": 0.01,
+                "betas": (0.8, 0.95), "eps": 1e-10, "weight_decay": 0.01,
+            })
         if moe_router_params:
-            param_groups.append(dict(
-                kind='adamw', params=moe_router_params, lr=unembedding_lr * dmodel_lr_scale,
-                betas=(0.9, 0.95), eps=1e-10, weight_decay=0.01,
-            ))
+            param_groups.append({
+                "kind": 'adamw', "params": moe_router_params, "lr": unembedding_lr * dmodel_lr_scale,
+                "betas": (0.9, 0.95), "eps": 1e-10, "weight_decay": 0.01,
+            })
         if matrix_optimizer == "adamw":
-            param_groups.append(dict(
-                kind='adamw', params=matrix_params, lr=matrix_lr,
-                betas=(0.9, 0.95), eps=1e-10, weight_decay=weight_decay,
-            ))
+            param_groups.append({
+                "kind": 'adamw', "params": matrix_params, "lr": matrix_lr,
+                "betas": (0.9, 0.95), "eps": 1e-10, "weight_decay": weight_decay,
+            })
         elif matrix_optimizer == "muon":
             # Muon batches weights of the same shape for stacking.
             for shape in sorted({p.shape for p in matrix_params}):
                 group_params = [p for p in matrix_params if p.shape == shape]
-                param_groups.append(dict(
-                    kind='muon', params=group_params, lr=matrix_lr,
-                    momentum=0.95, ns_steps=5, beta2=0.9, weight_decay=weight_decay,
-                ))
+                param_groups.append({
+                    "kind": 'muon', "params": group_params, "lr": matrix_lr,
+                    "momentum": 0.95, "ns_steps": 5, "beta2": 0.9, "weight_decay": weight_decay,
+                })
         else:
             raise ValueError(f"Unknown matrix optimizer: {matrix_optimizer}")
 
@@ -1265,7 +1267,7 @@ class GPT(nn.Module):
             raise ValueError("doc-mask kwargs are incompatible with kv_cache")
         if defaults_observer is not None and kv_cache is not None:
             raise ValueError("Defaults observations require an uncached forward")
-        B, T = idx.size()
+        _B, T = idx.size()
 
         cos_sin = None
         if self.cos is not None:

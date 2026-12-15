@@ -1,15 +1,15 @@
 """Selection-only filters for official SFT conversations."""
 
 import ast
-from ipaddress import IPv4Address
 import re
+from ipaddress import IPv4Address
 from symtable import symtable
 
 from scripts.data_audit.mbpp_boundary import has_boundary_defect
 from scripts.data_audit.mbpp_coordinates import has_coordinate_defect
 
 _FENCE = re.compile(r"^```([^`\r\n]*)\r?\n(.*?)^```[ \t]*\r?$", re.MULTILINE | re.DOTALL)
-_NON_PYTHON = frozenset("java c c++ cpp c# csharp js javascript ts typescript rust go golang ruby php swift kotlin scala prolog".split())
+_NON_PYTHON = frozenset(["java", "c", "c++", "cpp", "c#", "csharp", "js", "javascript", "ts", "typescript", "rust", "go", "golang", "ruby", "php", "swift", "kotlin", "scala", "prolog"])
 _PYTHON = frozenset({"py", "python", "python3"})
 _IMPLEMENTATION = re.compile(r"\b(?:class|def|function|fn)\s+\w|^\s*#\s*include\b|\)\s*\{|:-", re.MULTILINE)
 _PORT_VERB = r"\b(?:convert|translate|port|rewrite|migrate)\b"
@@ -100,13 +100,17 @@ _LEETCODE_929_EXAMPLE = re.compile(
 def _reproduces_magicoder_benchmark(prompt):
     if "square laminae" in prompt and _EULER_173_QUESTION.search(prompt):
         return True
-    if ("linked list" in prompt and "palindrom" in prompt
-            and _LINKED_LIST_PALINDROME.search(prompt) and _BOOLEAN_RESULT.search(prompt)):
-        if _LEETCODE_234_SOURCE.search(prompt) or all(example.search(prompt) for example in _LEETCODE_234_EXAMPLES):
-            return True
-    if "loveleetcode" in prompt and _FIRST_UNIQUE_INDEX.search(prompt) and _NO_UNIQUE_INDEX.search(prompt):
-        if all(example.search(prompt) for example in _FIRST_UNIQUE_EXAMPLES):
-            return True
+    if (
+        "linked list" in prompt and "palindrom" in prompt
+        and _LINKED_LIST_PALINDROME.search(prompt) and _BOOLEAN_RESULT.search(prompt)
+        and (_LEETCODE_234_SOURCE.search(prompt) or all(example.search(prompt) for example in _LEETCODE_234_EXAMPLES))
+    ):
+        return True
+    if (
+        "loveleetcode" in prompt and _FIRST_UNIQUE_INDEX.search(prompt) and _NO_UNIQUE_INDEX.search(prompt)
+        and all(example.search(prompt) for example in _FIRST_UNIQUE_EXAMPLES)
+    ):
+        return True
     return (
         "testemail+david@lee.tcode.com" in prompt and _LEETCODE_929_EXAMPLE.search(prompt) is not None
         and _UNIQUE_EMAIL_COUNT.search(prompt) is not None

@@ -1,7 +1,7 @@
 """Closed recipe grammars for batch rates and indivisible quantities."""
 
-from fractions import Fraction
 import re
+from fractions import Fraction
 
 _N = r"[1-9][0-9]{0,5}"
 _NAME = r"[A-Z][a-z]{1,20}"
@@ -11,7 +11,7 @@ _UNIT = r"cups?|tablespoons?|teaspoons?|ounces?|pounds?|grams?"
 
 
 def _p(body):
-    return re.compile(body + r"\?", re.I | re.ASCII)
+    return re.compile(body + r"\?", re.IGNORECASE | re.ASCII)
 
 
 _DOZEN = _p(

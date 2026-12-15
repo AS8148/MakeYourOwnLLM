@@ -174,7 +174,7 @@ def build_metamath_candidate_pool(
                 if dk in bucket:
                     continue
                 total_clean_pool += 1
-                tie = sha256(f"{orig_q}\0{dk}".encode("utf-8")).hexdigest()
+                tie = sha256(f"{orig_q}\0{dk}".encode()).hexdigest()
                 tier = 0 if is_gpt3 else 1
                 cand = MetaMathCandidate(
                     row_id=f"mm:prod:{cur_idx}:{dk[:12]}",
@@ -298,7 +298,7 @@ def select_metamath_prepack(
         by_parent[c.parent_question].append(c)
 
     def _baseline_sort_key(c: MetaMathCandidate) -> tuple[int, str]:
-        return (0 if c.is_gpt3_arith else 1, sha256(f"{c.parent_question}\0{c.doc_key}".encode("utf-8")).hexdigest())
+        return (0 if c.is_gpt3_arith else 1, sha256(f"{c.parent_question}\0{c.doc_key}".encode()).hexdigest())
 
     # Deterministic hash-order baseline (identical logic to _approved_metamath_arith_keys)
     baseline: list[MetaMathCandidate] = []
@@ -349,7 +349,7 @@ def select_metamath_prepack(
 
     def _qwen_rank_key(c: MetaMathCandidate) -> tuple[int, int, str]:
         sub_rank = 0 if substance[c.row_id] == "high" else (1 if substance[c.row_id] == "medium" else 2)
-        return (sub_rank, 0 if c.is_gpt3_arith else 1, sha256(f"{seed}\0{c.doc_key}".encode("utf-8")).hexdigest())
+        return (sub_rank, 0 if c.is_gpt3_arith else 1, sha256(f"{seed}\0{c.doc_key}".encode()).hexdigest())
 
     selected: list[MetaMathCandidate] = []
     selected_ids: set[str] = set()

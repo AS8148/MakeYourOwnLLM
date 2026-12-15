@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from hashlib import sha256
 import os
 import shutil
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from unittest import mock
 

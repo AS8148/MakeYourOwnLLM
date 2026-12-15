@@ -7,7 +7,6 @@ from scripts.data_audit.tinygsm_ordered_events import EventClaim, _is_event_ques
 from scripts.data_audit.tinygsm_quantity_proofs import compare_quantity_return
 from tasks.eval_suite import render_python_math_question
 
-
 UNSUPPORTED = 'What scalar does this fixture ask for?'
 
 
@@ -16,8 +15,8 @@ def response(expression):
 
 
 def document(question, expression):
-    return dict(messages=[dict(role='user', content=render_python_math_question(question)),
-                          dict(role='assistant', content=response(expression))])
+    return {'messages': [{'role': 'user', 'content': render_python_math_question(question)},
+                          {'role': 'assistant', 'content': response(expression)}]}
 
 
 class ResidualIntegration(TestCase):

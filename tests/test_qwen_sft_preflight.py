@@ -1,11 +1,11 @@
 """The fixture exercises native bytes, ordinal joins, publisher formatting and stock rendering."""
 
-from hashlib import sha256
 import json
-from pathlib import Path
 import pickle
-from tempfile import TemporaryDirectory
 import unittest
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -17,7 +17,6 @@ from nanochat.tokenizer import SPECIAL_TOKENS
 from scripts.data_audit import qwen_sft_preflight as preflight
 from scripts.data_v1_filters import problem_family, sft_partition
 from tasks.tinygsm import TinyGSM
-
 
 TINY, GSM = "reviewed_tinygsm", "reviewed_gsm8k"
 QUESTION = "Ari started with a secret number and accidentally omitted the rest of the calculation. What number did Ari end with?"
@@ -179,7 +178,7 @@ class QwenPreflightTests(unittest.TestCase):
                 break
         else:
             self.fail("fixture needs a nonreserved circular family")
-        options = dict(incumbent_question=question, incumbent="64 * 3.1400", reserve="64 * 3.1416", unit="square cm")
+        options = {"incumbent_question": question, "incumbent": "64 * 3.1400", "reserve": "64 * 3.1416", "unit": "square cm"}
         with self.assertRaisesRegex(ValueError, "unbound pi approximation"):
             self._case(**options)
         pending, _, _ = self._case(propose=False, **options)

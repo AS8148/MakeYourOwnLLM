@@ -1,10 +1,9 @@
 """Closed geometry contracts with role-bound dimensions and explicit unit checks."""
 
+import re
 from dataclasses import dataclass
 from fractions import Fraction as F
 from math import isqrt
-import re
-
 
 _N = r'[0-9]{1,7}(?:\.[0-9]{1,4})?'
 _U = r'centimeters|cm|meters|m|inches|feet|ft|yards|yd|units'

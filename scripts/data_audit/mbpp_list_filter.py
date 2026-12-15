@@ -3,7 +3,6 @@
 import ast
 from itertools import groupby
 
-
 _DIVIDER = "\nYour code should pass this test:\n"
 _CONTRACTS = {
     "write a python function to remove even numbers from a given list.": True,

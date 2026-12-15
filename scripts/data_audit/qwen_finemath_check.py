@@ -137,8 +137,8 @@ def build_bounded_finemath_excerpt(
     else:
         h, m, t = head_chars, mid_chars, tail_chars
         if h + m + t > max_full_chars:
-            h = int(round(max_full_chars * 13 / 35))
-            m = int(round(max_full_chars * 11 / 35))
+            h = round(max_full_chars * 13 / 35)
+            m = round(max_full_chars * 11 / 35)
             t = max(1, max_full_chars - h - m)
     head = document[:h]
     mid_start = max(h, (n - m) // 2)
@@ -588,12 +588,12 @@ def evaluate_finemath_check(
             if "finish_reason_stop_rate" in usage_summary:
                 receipt_stop_rate = float(usage_summary["finish_reason_stop_rate"])
                 if receipt_stop_rate < reply_stop_rate:
-                    eff_stop_hits = int(round(receipt_stop_rate * u_total_exp))
+                    eff_stop_hits = round(receipt_stop_rate * u_total_exp)
                     eff_stop_total = u_total_exp
             if "unusable_rate" in usage_summary:
                 u_unusable_rate = float(usage_summary["unusable_rate"])
                 if u_unusable_rate > (eff_unusable_hits / max(1, eff_unusable_total)):
-                    eff_unusable_hits = int(round(u_unusable_rate * u_total_exp))
+                    eff_unusable_hits = round(u_unusable_rate * u_total_exp)
                     eff_unusable_total = u_total_exp
 
     metrics["unusable_or_abstain_rate"] = _rate(eff_unusable_hits, eff_unusable_total, bound_kind="upper")

@@ -5,12 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, ClassVar
 from unittest.mock import call, patch
 
 import torch
 
 from scripts.diagnostics import probes
-
 
 _SPECIAL = {"assistant_end": 30, "python_end": 31, "output_start": 32, "output_end": 33}
 
@@ -219,7 +219,7 @@ class _Loop(torch.nn.Module):
 
 
 class LoopProbeTest(unittest.TestCase):
-    _examples = [{"id": "fixed", "tokens": [0, 1, 2], "mask": [1, 0, 1]}]
+    _examples: ClassVar[list[dict[str, Any]]] = [{"id": "fixed", "tokens": [0, 1, 2], "mask": [1, 0, 1]}]
 
     def test_marks_nonrecurrent_unknown_without_a_hook(self):
         result = probes.compare_loop(torch.nn.Identity(), self._examples, "cpu")

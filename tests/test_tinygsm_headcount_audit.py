@@ -14,10 +14,10 @@ def _grade(question, expression):
 class TinyGSMHeadcountAudit(unittest.TestCase):
     def test_exact_class_partitions_require_whole_students(self):
         cases = (
-            ('In a school, there are 11 students in 2 classes. Each class has the same number of students. '
-             'How many students are there in each class?', '11 / 2'),
-            ('There are 11 students in a class, and 1/2 of them are boys. '
-             'How many girls are in the class?', '11 * (1 - 1 / 2)'),
+            (('In a school, there are 11 students in 2 classes. Each class has the same number of students. '
+             'How many students are there in each class?'), '11 / 2'),
+            (('There are 11 students in a class, and 1/2 of them are boys. '
+             'How many girls are in the class?'), '11 * (1 - 1 / 2)'),
         )
         for question, expression in cases:
             with self.subTest(question=question):
@@ -37,12 +37,12 @@ class TinyGSMHeadcountAudit(unittest.TestCase):
 
     def test_nonexact_or_ambiguous_class_questions_are_not_premise_defects(self):
         cases = (
-            ('In a class of 24 students, the ratio of boys to girls is approximately 2:3. '
-             'About how many boys are in the class?', 'round(24 * 2 / 5)'),
-            ('In a school, there are 24 students in 5 classes. '
-             'How many students are there on average in each class?', '24 / 5'),
-            ('In a school, there are 24 students in 5 classes. '
-             'How many students are there in each class?', '24 / 5'),
+            (('In a class of 24 students, the ratio of boys to girls is approximately 2:3. '
+             'About how many boys are in the class?'), 'round(24 * 2 / 5)'),
+            (('In a school, there are 24 students in 5 classes. '
+             'How many students are there on average in each class?'), '24 / 5'),
+            (('In a school, there are 24 students in 5 classes. '
+             'How many students are there in each class?'), '24 / 5'),
         )
         for question, expression in cases:
             with self.subTest(question=question):

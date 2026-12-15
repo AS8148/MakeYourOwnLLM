@@ -346,9 +346,9 @@ def build_canonical_tinygsm_check_benchmark(
 ) -> dict[str, Any]:
     """Build the canonical frozen Lane 1 `tinygsm` check suite matching the receipt SHA-256."""
     from scripts.data_audit import reviewed_pretrain
+    from scripts.data_audit._qwen_prepack_workers import _prescan_raw_tinygsm_chunk
     from scripts.data_audit.qwen_tinygsm_check import build_tinygsm_check_benchmark
     from scripts.data_audit.reviewed_sft import keep_gsm8k
-    from scripts.data_audit._qwen_prepack_workers import _prescan_raw_tinygsm_chunk
     from tasks.gsm8k import GSM8K
     from tasks.tinygsm import TinyGSM
 
@@ -414,6 +414,7 @@ def emit_tinygsm_candidates_jsonl(
     from fractions import Fraction
 
     from scripts.data_audit import reviewed_pretrain
+    from scripts.data_audit._qwen_prepack_workers import _exec_tinygsm_worker
     from scripts.data_audit.qwen_tinygsm_check import (
         _is_natural_proved_correct,
         extract_dual_static_return,
@@ -421,7 +422,6 @@ def emit_tinygsm_candidates_jsonl(
     from scripts.data_audit.qwen_tinygsm_prepack import extract_tinygsm_candidate
     from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
     from scripts.data_audit.reviewed_sft_clean import MAX_SFT_BPE_TOKENS
-    from scripts.data_audit._qwen_prepack_workers import _exec_tinygsm_worker
     from scripts.data_v1_filters import sft_partition
     from tasks.tinygsm import TinyGSM
 
@@ -475,7 +475,7 @@ def emit_tinygsm_candidates_jsonl(
             if len(rows) >= int(max_candidates):
                 break
             prompt = d["messages"][0]["content"]
-            question = (prompt[len(_TINY_PREFIX) :] if prompt.startswith(_TINY_PREFIX) else prompt).strip()
+            question = (prompt.removeprefix(_TINY_PREFIX)).strip()
             resp = d["messages"][1]["content"]
             rid = f"rtg_{idx}"
             proved_ok = _is_natural_proved_correct(question, resp) is not None
@@ -533,6 +533,15 @@ def build_canonical_python_synth_benchmark_and_candidates(
     import random
 
     from scripts.data_audit import reviewed_pretrain
+    from scripts.data_audit._qwen_prepack_workers import (
+        V5_AUDITED_MAGICODER_CLEAN_POS_INDICES,
+        V5_AUDITED_SMOLTALK_CLEAN_POS_INDICES,
+        _detect_bug_worker,
+        _exec_prompt_harness_worker,
+        _exec_snippet_worker,
+        _has_pass_stub_def,
+        _is_clean_in_fn_bug,
+    )
     from scripts.data_audit.qwen_python_synth_check import (
         build_python_synth_check_benchmark,
         classify_mbpp_rule_family,
@@ -552,15 +561,6 @@ def build_canonical_python_synth_benchmark_and_candidates(
         is_docstring_only_prompt,
         is_trivial_constant_return_stub,
         is_unit_test_writing_prompt,
-    )
-    from scripts.data_audit._qwen_prepack_workers import (
-        V5_AUDITED_MAGICODER_CLEAN_POS_INDICES,
-        V5_AUDITED_SMOLTALK_CLEAN_POS_INDICES,
-        _detect_bug_worker,
-        _exec_prompt_harness_worker,
-        _exec_snippet_worker,
-        _has_pass_stub_def,
-        _is_clean_in_fn_bug,
     )
     from scripts.data_v1_filters import sft_partition
     from scripts.decontaminate import build_index, doc_hits
@@ -1003,7 +1003,7 @@ def stream_emit_finemath_complement_queues(
                 est_rows = max(1, pf.metadata.num_rows)
                 est_clean = max(1, int(est_rows * 0.85))
                 target_total = pq_quota + pq_pilot_quota
-                oversample = max(target_total + 32, int(math.ceil(target_total * 1.60)))
+                oversample = max(target_total + 32, math.ceil(target_total * 1.60))
                 accept_prob = min(1.0, oversample / est_clean)
                 hash_cutoff = int(accept_prob * (1 << 32))
                 pilot_cutoff = int((pq_pilot_quota / max(1, target_total)) * (1 << 32)) if pq_pilot_quota > 0 else 0
@@ -1034,7 +1034,7 @@ def stream_emit_finemath_complement_queues(
                                 continue
                             url_s = url if isinstance(url, str) else ""
                             # Deterministic O(1) hash gate before expensive clean check when accept_prob < 1.0
-                            h_bytes = sha256(f"{seed}:{_pq_idx}:{cur_row}".encode("utf-8")).digest()
+                            h_bytes = sha256(f"{seed}:{_pq_idx}:{cur_row}".encode()).digest()
                             h_val = int.from_bytes(h_bytes[:4], "big")
                             if not fallback_pass and h_val >= _hash_cutoff:
                                 continue
@@ -1276,7 +1276,7 @@ def stream_emit_finemath_complement_queues(
                                         if not isinstance(text, str) or not text:
                                             continue
                                         url_s = url if isinstance(url, str) else ""
-                                        h_bytes = sha256(f"{seed}:{_pq_idx}:{cur_row}".encode("utf-8")).digest()
+                                        h_bytes = sha256(f"{seed}:{_pq_idx}:{cur_row}".encode()).digest()
                                         h_val = int.from_bytes(h_bytes[:4], "big")
                                         if not fallback_pass and h_val >= _hash_cutoff:
                                             continue

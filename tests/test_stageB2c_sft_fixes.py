@@ -7,7 +7,6 @@ import gzip
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -652,10 +651,10 @@ class ChatSFTScheduleWDAndSWATests(unittest.TestCase):
                 return ()
             if k == 1:
                 return (n,)
-            start = max(1, min(n, int(round(start_frac * n))))
+            start = max(1, min(n, round(start_frac * n)))
             if k >= n - start + 1:
                 return tuple(range(start, n + 1))
-            steps = {int(round(start + i * (n - start) / (k - 1))) for i in range(k)}
+            steps = {round(start + i * (n - start) / (k - 1)) for i in range(k)}
             steps.add(n)
             return tuple(sorted(steps))
 
@@ -704,7 +703,7 @@ class ReviewedSFTCleanFilterAndConfigTests(unittest.TestCase):
 
             # 3. Line-delimited 40-hex .txt.gz
             p_tgz = root / "c.txt.gz"
-            raw_tgz = gzip.compress(f"{k1}\n\n{k2}\n".encode("utf-8"))
+            raw_tgz = gzip.compress(f"{k1}\n\n{k2}\n".encode())
             p_tgz.write_bytes(raw_tgz)
             self.assertEqual(rsc._load_pinned_allowlist(str(p_tgz), sha256(raw_tgz).hexdigest()), frozenset({k1, k2}))
 
@@ -737,7 +736,7 @@ class ReviewedSFTCleanFilterAndConfigTests(unittest.TestCase):
 
             # Invalid non-hex line in .txt.gz must raise ValueError
             p_bad_tgz = root / "bad.txt.gz"
-            raw_bad_tgz = gzip.compress(f"{k1}\nNOT_A_VALID_40_HEX_KEY\n".encode("utf-8"))
+            raw_bad_tgz = gzip.compress(f"{k1}\nNOT_A_VALID_40_HEX_KEY\n".encode())
             p_bad_tgz.write_bytes(raw_bad_tgz)
             with self.assertRaisesRegex(ValueError, "Invalid line-delimited 40-hex"):
                 rsc._load_pinned_allowlist(str(p_bad_tgz), sha256(raw_bad_tgz).hexdigest())

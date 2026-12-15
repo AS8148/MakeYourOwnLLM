@@ -1,6 +1,7 @@
 """Static witnesses for a few explicit MBPP contracts; unsupported shapes are kept."""
 
 import ast
+import itertools
 import math
 import re
 
@@ -478,5 +479,5 @@ def has_visible_structure_contract_defect(prompt):
     if type(seq) not in (list, tuple) or len(seq) < 2 or not all(type(item) is int for item in seq):
         return False
     # Both strict and non-strict decreasing semantics agree on strictly monotone inputs.
-    return ((expected is True and all(left < right for left, right in zip(seq, seq[1:])))
-            or (expected is False and all(left > right for left, right in zip(seq, seq[1:]))))
+    return ((expected is True and all(left < right for left, right in itertools.pairwise(seq)))
+            or (expected is False and all(left > right for left, right in itertools.pairwise(seq))))

@@ -1,8 +1,7 @@
 """Travel and work-rate contracts with bound quantities and no inferred stop durations."""
 
-from fractions import Fraction as F
 import re
-
+from fractions import Fraction as F
 
 _N = r'[0-9]{1,7}(?:\.[0-9]{1,4})?'
 _WORDED = {'a': 1, 'an': 1, 'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5,

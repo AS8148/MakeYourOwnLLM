@@ -1,7 +1,7 @@
-from fractions import Fraction
-from pathlib import Path
 import tempfile
 import unittest
+from fractions import Fraction
+from pathlib import Path
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -9,7 +9,6 @@ import pyarrow.parquet as pq
 from scripts.data_audit import tinygsm_full as full
 from scripts.data_audit.tinygsm_quantity_proofs import quantity_claim, quantity_evidence
 from tasks.eval_suite import render_python_math_question
-
 
 MOTION = 'A train travels 60 miles per hour. How far will it travel in 3 hours?'
 JOINT = ('Ada can paint a fence in 4 hours and Ben can paint the same fence in 12 hours. '

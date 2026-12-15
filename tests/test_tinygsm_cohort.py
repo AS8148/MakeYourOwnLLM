@@ -1,7 +1,7 @@
 """Portable regressions for TinyGSM's frozen cohort and narrow stub proof."""
 
-from hashlib import blake2b
 import unittest
+from hashlib import blake2b
 from unittest.mock import patch
 
 from scripts.data_audit import tinygsm_cohort_v22 as cohort

@@ -1,7 +1,7 @@
 """Exact scalar geometry proofs for fully specified TinyGSM questions."""
 
-from fractions import Fraction
 import re
+from fractions import Fraction
 
 from scripts.data_audit.tinygsm_filters import _reference_integer
 from scripts.data_audit.tinygsm_verified import NumericProof

@@ -11,9 +11,18 @@ from struct import pack
 
 from nanochat.datapipe import fingerprints
 from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
-from scripts.sft_selected_roster import add_roster_arguments, build_sft_roster, sft_roster_options
+from scripts.sft_selected_roster import (
+    add_roster_arguments,
+    build_sft_roster,
+    sft_roster_options,
+)
 from scripts.sft_validation import match_validation
-from tasks.registry import DEFAULT_SFT_DATA_SEED, TaskView, build_sft_mixture, mixture_sources
+from tasks.registry import (
+    DEFAULT_SFT_DATA_SEED,
+    TaskView,
+    build_sft_mixture,
+    mixture_sources,
+)
 
 
 def add_exposure_arguments(parser):
@@ -257,8 +266,8 @@ def preflight(dataset, tokenizer, *, mixture, data_seed, seq_len, microbatch, ba
             for exposure in exposures:
                 for _ in range(accumulation):
                     exposure.pay_batch()
-    layout = dict(seq_len=seq_len, microbatch=microbatch, batch_size=batch_size,
-                  world_size=world_size, accumulation=accumulation)
+    layout = {"seq_len": seq_len, "microbatch": microbatch, "batch_size": batch_size,
+                  "world_size": world_size, "accumulation": accumulation}
     return exposures[0].report([exposure.rank_summary() for exposure in exposures], mode="preflight", mixture=mixture,
                                data_seed=data_seed, layout=layout, requested_steps=num_iterations,
                                completed_steps=num_iterations, source_fingerprints=source_fingerprints)

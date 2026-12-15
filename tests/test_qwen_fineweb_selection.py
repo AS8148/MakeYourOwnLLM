@@ -1,6 +1,7 @@
 import hashlib
 import json
 from pathlib import Path
+from typing import ClassVar
 
 import pyarrow as pa
 import pytest
@@ -27,8 +28,8 @@ class Cut:
     byte_offsets = ((0, 1, 2, 3, 4), (0, 2, 3, 4, 5), (0, 1, 2, 3, 4), (0, 1, 2, 3, 4))
     token_ranges = ((1, 5), (1, 5), (1, 5))
     paid_in_group = 5
-    challenger = [[0, 1], [1, 0]]
-    neutral = [[0, 2], [2, 0]]
+    challenger: ClassVar[list[list[int]]] = [[0, 1], [1, 0]]
+    neutral: ClassVar[list[list[int]]] = [[0, 2], [2, 0]]
 
     def __init__(self, tmp, monkeypatch):
         self.tmp = tmp
@@ -269,7 +270,7 @@ class SharedRosterCut(Cut):
     byte_offsets = None
     token_ranges = ((1, 10), (1, 6), (1, 6))
     paid_in_group = 10
-    challenger = [[0, 1], [1, 2], [2, 0]]
+    challenger: ClassVar[list[list[int]]] = [[0, 1], [1, 2], [2, 0]]
 
 
 def test_shared_roster_neutral_has_distinct_paid_tails(tmp_path, monkeypatch):

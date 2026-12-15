@@ -5,7 +5,6 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
-import os
 import subprocess
 import tempfile
 import unittest
@@ -15,7 +14,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from scripts.data_audit import reviewed_pretrain, reviewed_sft_clean
-from scripts.diagnostics import decision, release as r
+from scripts.diagnostics import decision
+from scripts.diagnostics import release as r
 from scripts.plan_budget import cost as plan_cost
 
 REPO_ROOT = Path(__file__).resolve().parents[1]

@@ -19,15 +19,24 @@ here. None of these phases run inference or produce training content.
 """
 
 import argparse
-from collections import defaultdict
-from fractions import Fraction
 import hmac
 import math
+from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 
 from scripts.data_audit import qwen_fineweb_selection as election
 from scripts.data_audit.fineweb_audit_bounds import upper_errors
-from scripts.data_audit.qwen_fineweb_selection import _digest, _fields, _hash, _int, _json, _name, _pinned, _require
+from scripts.data_audit.qwen_fineweb_selection import (
+    _digest,
+    _fields,
+    _hash,
+    _int,
+    _json,
+    _name,
+    _pinned,
+    _require,
+)
 from scripts.data_audit.qwen_selection_worker import _decode
 
 PROTOCOL_SCHEMA = "fineweb-sparse-audit-protocol-v1"

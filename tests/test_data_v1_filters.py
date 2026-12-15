@@ -1,17 +1,16 @@
-from hashlib import sha256
 import json
+import unittest
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 from tiktoken import Encoding
 
 from nanochat.datapipe import doc_key, load_filter
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS, SPLIT_PATTERN
+from nanochat.tokenizer import SPECIAL_TOKENS, SPLIT_PATTERN, RustBPETokenizer
 from scripts import data_v1_filters as filters
 from tasks.eval_suite import render_mbpp_question, render_python_math_question
-
 
 ROOT = Path(__file__).resolve().parents[1]
 

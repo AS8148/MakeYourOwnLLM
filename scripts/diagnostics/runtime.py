@@ -1,20 +1,20 @@
 """Measure a GPT graph on bounded inputs without stepping an optimizer."""
 
-from contextlib import ExitStack, contextmanager, redirect_stdout
-from dataclasses import asdict
-from hashlib import sha256
 import json
 import math
 import os
-from pathlib import Path
 import stat
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager, redirect_stdout
+from dataclasses import asdict
+from hashlib import sha256
+from pathlib import Path
 from time import perf_counter
+from typing import ClassVar
 from unittest.mock import patch
 
 from .decision import _stat_identity, require
-
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_PATHS = ("scripts", "nanochat", "tasks", "solvers")
@@ -125,6 +125,7 @@ def _input_identities(paths):
 def fa3_kernel_identity():
     """Fingerprint the loaded stock FA3 package, without searching the kernel cache."""
     import torch
+
     from nanochat import flash_attention
 
     interface = flash_attention._fa3
@@ -189,8 +190,8 @@ def causal_pairs(length, keys_including_current):
 
 def _measure(model, call, *, train=False, cache_starts=None):
     import torch
-    import torch.nn as nn
     import torch.nn.functional as F
+    from torch import nn
     from torch.utils.flop_counter import FlopCounterMode
 
     projections, attention = [], []
@@ -266,7 +267,7 @@ def _measure(model, call, *, train=False, cache_starts=None):
                           "matches_independent_causal_window": expected, "logical_query_key_pairs": kept_pairs})
         return sdpa(q, k, v, *args, **kwargs)
 
-    names = dict((module, name) for name, module in model.named_modules() if isinstance(module, nn.Linear))
+    names = {module: name for name, module in model.named_modules() if isinstance(module, nn.Linear)}
     with ExitStack() as stack:
         for module in names:
             stack.callback(module.register_forward_hook(record_projection).remove)
@@ -373,6 +374,7 @@ class _CacheParity:
     def forward(self, model, ids, cache, shadow, starts, *, measure=False):
         import torch
         import torch.nn.functional as F
+
         from nanochat.flash_attention import flash_attn
 
         rows, queries = ids.shape
@@ -607,9 +609,10 @@ def _parity(model, ids, make_cache, atol, rtol):
 
 
 def _engine_parity(model, tokenizer, ids, *, greedy_only=False):
+    import torch
+
     from nanochat import engine
     from nanochat.compute import generation_flops
-    import torch
 
     runner = engine.Engine(model, tokenizer)
     special = tokenizer.encode_special
@@ -695,6 +698,7 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
     """Probe a materialized GPT-compatible graph and preserve its training mode and .grad fields."""
     import torch
     from torch.nn.attention import SDPBackend, sdpa_kernel
+
     from nanochat import flash_attention
     from nanochat.common import COMPUTE_DTYPE
     from nanochat.compute import train_flops
@@ -790,6 +794,7 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
         limits.append("Tokenizer did not produce the bounded, exactly round-tripped synthetic calculator expression")
     if missed_windows:
         limits.append("Some short-window edges are beyond the bounded probe")
+    scaling_params = model.num_scaling_params()
     return {
         "status": "failed" if not ok else "partial" if limits else "ok", "limits": limits,
         "model": {"type": f"{type(model).__module__}.{type(model).__qualname__}", "config": asdict(cfg),
@@ -798,7 +803,7 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
                   len(model.transformer.h) if hasattr(model, "transformer") and hasattr(model.transformer, "h") else None,
                   "block_projection_sources": list(model.block_sources) if hasattr(model, "block_sources") else None,
                   "logical_attention_calls": len(prefill["sdpa_calls"]), "head_dim": width,
-                  "scaling_parameters": (lambda p: p["transformer_matrices"] + p["lm_head"])(model.num_scaling_params()),
+                  "scaling_parameters": scaling_params["transformer_matrices"] + scaling_params["lm_head"],
                   "parameters": sum(p.numel() for p in model.parameters()),
                   "official_matmul_parameters": model.num_matmul_params(),
                   "prefill_multiply_active_weight_uses_per_position": prefill["shape_projection_flops"] / (2 * length)},
@@ -823,6 +828,7 @@ def probe_model(model, *, length=16, tokenizer=None, tolerance=0.05, seed=42):
 def provision_model(config, device, seed):
     """Initialize the exact training graph, then activate weights that expose cache errors."""
     import torch
+
     from nanochat.gpt import GPT, GPTConfig
 
     fields = set(GPTConfig.__dataclass_fields__)
@@ -911,6 +917,7 @@ def _load_runtime_checkpoint(spec, device, *, validate_config=None, expected_dig
 def _assign_checkpoint_weights(stream, config, device):
     """Materialize only saved parameters and regenerate the nonpersistent rotary cache."""
     import torch
+
     from nanochat.checkpoint_manager import _patch_missing_keys
     from nanochat.gpt import COMPUTE_DTYPE, GPT, _validate_qk_scale
 
@@ -932,6 +939,7 @@ def _assign_checkpoint_weights(stream, config, device):
 
 def _load_pinned_diagnostic_checkpoint(spec, device, *, expected_digests):
     import pickle
+
     from nanochat.tokenizer import RustBPETokenizer
 
     if expected_digests is None:
@@ -944,14 +952,14 @@ def _load_pinned_diagnostic_checkpoint(spec, device, *, expected_digests):
         tokenizer = RustBPETokenizer(pickle.loads(tokenizer_bytes), "<|bos|>")
         if tokenizer.get_vocab_size() != cfg.vocab_size:
             raise ValueError("Tokenizer vocabulary size does not match checkpoint configuration")
-        with _stable_file(paths["weights"]) as weights:
-            with redirect_stdout(sys.stderr):
-                model = _assign_checkpoint_weights(weights, cfg, device)
+        with _stable_file(paths["weights"]) as weights, redirect_stdout(sys.stderr):
+            model = _assign_checkpoint_weights(weights, cfg, device)
     return model, checkpoint
 
 
 def _run(args):
     import torch
+
     from nanochat.tokenizer import RustBPETokenizer
 
     device = torch.device(args.device)
@@ -988,7 +996,7 @@ def _run(args):
 
 class _FeasibilityTokenizer:
     """Reserved engine IDs; the probe never tokenizes strings or returns generated text."""
-    specials = {f"<|{name}|>": i for i, name in enumerate(
+    specials: ClassVar[dict[str, int]] = {f"<|{name}|>": i for i, name in enumerate(
         ("bos", "assistant_end", "python_start", "python_end", "output_start", "output_end"))}
 
     def encode_special(self, name):
@@ -1029,6 +1037,7 @@ def _validate_eval_context(workload, config):
 
 def _probe_eval_feasibility(model, workload):
     import torch
+
     from nanochat import engine
 
     cfg, device, dtype = model.config, model.get_device(), engine.COMPUTE_DTYPE
@@ -1140,6 +1149,7 @@ def _probe_eval_feasibility(model, workload):
 
 def _run_eval_feasibility(args):
     import re
+
     import torch
 
     workload = _eval_workload(args.group, args.decode_iterations)
@@ -1178,8 +1188,8 @@ def _run_eval_feasibility(args):
             return result
         timing["layout"] = observed
         if (device.type == "cuda" and observed["device_memory_bytes"] >= 80_000_000_000
-                and re.search(r"\bA100\b.*\b80\s*GB\b", observed["device"], re.I)
-                and not re.search(r"\bMIG\b", observed["device"], re.I)):
+                and re.search(r"\bA100\b.*\b80\s*GB\b", observed["device"], re.IGNORECASE)
+                and not re.search(r"\bMIG\b", observed["device"], re.IGNORECASE)):
             target["hardware_observed"] = observed["device"]
             if observed["dtype"] == target["dtype"]:
                 target["backend"] = observed["backend"]
@@ -1265,6 +1275,7 @@ def _independent_window_attention(q, k, v, *, causal, window_size):
 
 def _window_cache_checks(model, ids, *, left, atol, rtol):
     import torch
+
     from nanochat.common import COMPUTE_DTYPE
     from nanochat.engine import KVCache
     from nanochat.flash_attention import flash_attn
@@ -1347,6 +1358,7 @@ def _run_fa3_window(args):
     with patch.dict(os.environ, {"HF_HUB_OFFLINE": "1"}), redirect_stdout(sys.stderr):
         from nanochat.common import COMPUTE_DTYPE
         from nanochat.flash_attention import HAS_FA3, USE_FA3
+
         from .decision import _official_layout
 
         if not HAS_FA3 or not USE_FA3 or COMPUTE_DTYPE != torch.bfloat16:

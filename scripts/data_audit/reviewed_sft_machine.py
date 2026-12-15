@@ -2,9 +2,9 @@
 
 import ast
 import builtins
-from dataclasses import dataclass
 import math
 import operator as op
+from dataclasses import dataclass
 
 TEXT_MAX = 12_000
 TREE_MAX = 1_500
@@ -197,9 +197,8 @@ class Machine:
     def arithmetic(self, n, a, b):
         if n not in BINARY or type(a) not in VALUE or type(b) not in VALUE:
             raise Outside("binary")
-        if n is ast.Pow:
-            if type(a) not in NUMBER or type(b) not in NUMBER or abs(b) > 256:
-                raise Outside("exponent_bound")
+        if n is ast.Pow and (type(a) not in NUMBER or type(b) not in NUMBER or abs(b) > 256):
+            raise Outside("exponent_bound")
         if n in (ast.LShift, ast.RShift) and (type(b) not in (int, bool) or abs(b) > INT_BITS):
             raise Outside("shift_bound")
         if n is ast.Mult:

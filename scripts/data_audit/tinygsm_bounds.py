@@ -1,8 +1,8 @@
 """Static exclusions for two closed TinyGSM resource and money contracts."""
 
 import ast
-from fractions import Fraction
 import re
+from fractions import Fraction
 
 from scripts.data_audit.tinygsm_families import keep_family_broad_other_v18
 

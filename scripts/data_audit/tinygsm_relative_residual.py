@@ -1,10 +1,16 @@
 """Prompt-only relative counts: closed actors, cohorts, and named periods."""
 
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
-from .tinygsm_ordered_events import EventClaim, _COUNT_NOUNS, _INT, _int, _is_event_question, _value
-
+from .tinygsm_ordered_events import (
+    _COUNT_NOUNS,
+    _INT,
+    EventClaim,
+    _int,
+    _is_event_question,
+    _value,
+)
 
 # Case-insensitive grammar, but actual personal names retain their capitalization.
 _NAME = r'(?-i:[A-Z][a-z]{1,20})'
@@ -140,7 +146,7 @@ _AUX = r'does|did'
 
 
 def _rx(pattern):
-    return re.compile(pattern, re.I | re.ASCII)
+    return re.compile(pattern, re.IGNORECASE | re.ASCII)
 
 
 _SIGNAL = _rx(r'\bas many\b|\b(?:double|half|one[- ]\w+) (?:the (?:number of )?)?\w+|\b(?:fewer|more|less)\b')
@@ -289,7 +295,7 @@ def _statements(q):
 
 
 def _unlead(text):
-    return re.sub(r'^(?:if |however,? |but )+', '', text, flags=re.I | re.ASCII)
+    return re.sub(r'^(?:if |however,? |but )+', '', text, flags=re.IGNORECASE | re.ASCII)
 
 
 # Named count snapshots and parallel events. Reference auxiliaries and optional
@@ -667,8 +673,8 @@ def _cohorts(statements, ask):
 # Period comparisons use explicitly named, disjoint bins of one actor, action
 # and unit. "By Wednesday" and inferred previous days do not identify a sum.
 _CALENDARS = (
-    'monday tuesday wednesday thursday friday saturday sunday'.split(),
-    'january february march april may june july august september october november december'.split(),
+    ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'],
+    ['january', 'february', 'march', 'april', 'may', 'june', 'july', 'august', 'september', 'october', 'november', 'december'],
     ('last month', 'this month', 'next month'), ('last year', 'this year', 'next year'),
     ('yesterday', 'today', 'tomorrow'),
 )

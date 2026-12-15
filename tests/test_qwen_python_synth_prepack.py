@@ -702,10 +702,7 @@ class TestQwenPythonSynth(unittest.TestCase):
                 rpath = base / "tf_roster.json"
                 rmeta = write_reviewed_sft_roster(rpath, roster)
                 cli_opts = sft_roster_options(argparse.Namespace(sft_roster=str(rpath), sft_roster_sha256=rmeta["sha256"]))
-                mix = ",".join([
-                    "final_gsm8k:2", "final_mbpp:2", "final_tinygsm_qwen:@6",
-                    "final_metamath_arith:@6", "final_smoltalk_py_clean:@6", "final_magicoder_py_clean:@6",
-                ])
+                mix = "final_gsm8k:2,final_mbpp:2,final_tinygsm_qwen:@6,final_metamath_arith:@6,final_smoltalk_py_clean:@6,final_magicoder_py_clean:@6"
                 ds, val_mix, _ = build_sft_roster(mix, **cli_opts)
                 matched_val, val_rows, no_holdout = match_validation(ds, val_mix, view=None, world_size=8)
                 self.assertEqual(len(ds), len(ordered))

@@ -1,11 +1,12 @@
 """Abstaining exact TinyGSM rectangle witness; never execute the reference source."""
+import re
 from dataclasses import dataclass
 from fractions import Fraction as F
-import re
+
+from scripts.data_audit.tinygsm_other_geometry import geometry_claim
 
 from .reviewed_sft_tiny_fusion import PromptProof, _stock_compatible, classify_reference
 from .reviewed_sft_tiny_numeric import numeric_status, tiny, tiny_source
-from scripts.data_audit.tinygsm_other_geometry import geometry_claim
 
 _MAX_QUESTION = 720
 _ALPHABET = re.compile(r'[a-z0-9 ,.^?]+', re.ASCII)

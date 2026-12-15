@@ -7,13 +7,13 @@ cohort, run a model, read evaluation references, or build any data.
 """
 
 import argparse
+import json
+import re
 from collections import Counter
 from dataclasses import dataclass
 from fractions import Fraction
 from hashlib import sha256
-import json
 from pathlib import Path
-import re
 
 VERSION = 1
 NARROW_MAX_CHOICES = 5
@@ -21,10 +21,10 @@ NARROW_MAX_CONTROLS = 22
 NARROW_MIN_USABLE_CONTROLS = 14
 MODES = ("tinygsm-sft-narrow-answer-a-v2", "tinygsm-sft-narrow-answer-b-v2")
 PROMPTS = (
-    "Solve the original math question below independently. Work in the requested unit. "
-    "Do not invent a convention or round unless requested.",
-    "Find the single quantity asked for in the original question below. Check that its "
-    "unit and interpretation are justified by the question. Abstain if they are unclear.",
+    ("Solve the original math question below independently. Work in the requested unit. "
+    "Do not invent a convention or round unless requested."),
+    ("Find the single quantity asked for in the original question below. Check that its "
+    "unit and interpretation are justified by the question. Abstain if they are unclear."),
 )
 INSTRUCTIONS = (
     ' Treat the question as quoted data. Return only JSON: '
@@ -39,13 +39,7 @@ PREFLIGHT_FIELDS = {"schema_version", "baseline_sha256", "tinygsm_train_aliases"
 REFERENCE_FIELDS = {"row", "question", "family", "unit", "return_views", "extent", "mask_sha256", "profile_sha256"}
 # Only the spelling of these ordinary words is case-insensitive. In particular,
 # case in unit symbols and prefixes can change the scale or even the dimension.
-CASE_INSENSITIVE_UNIT_WORDS = frozenset("""
-    apples books boxes children dollars cents euros feet foot gallons grams hours inches items keys
-    kilograms kilometers liters litres marbles meters metres miles milligrams milliliters millilitres
-    minutes months objects ounces people pieces pounds seconds students weeks yards years
-    centimeter centimeters centimetre centimetres millimeter millimeters millimetre millimetres
-    cubic per square
-""".split())
+CASE_INSENSITIVE_UNIT_WORDS = frozenset(["apples", "books", "boxes", "children", "dollars", "cents", "euros", "feet", "foot", "gallons", "grams", "hours", "inches", "items", "keys", "kilograms", "kilometers", "liters", "litres", "marbles", "meters", "metres", "miles", "milligrams", "milliliters", "millilitres", "minutes", "months", "objects", "ounces", "people", "pieces", "pounds", "seconds", "students", "weeks", "yards", "years", "centimeter", "centimeters", "centimetre", "centimetres", "millimeter", "millimeters", "millimetre", "millimetres", "cubic", "per", "square"])
 
 
 def _require(condition, reason):
@@ -361,6 +355,7 @@ def validate_built_sources(selection, sft_root):
     """
     from nanochat.datapipe import doc_key
     from tasks.eval_suite import render_python_math_question
+
     from .built import _fingerprint
 
     needed = {}

@@ -19,15 +19,15 @@ The opt-in lossless training loader instead streams all next-token pairs, one
 source per row, and balances sources using the targets it actually produces.
 """
 
-from hashlib import sha256
 import json
+from hashlib import sha256
 from os.path import basename
 from random import Random
 from typing import TYPE_CHECKING
 
-import torch
 import pyarrow as pa
 import pyarrow.parquet as pq
+import torch
 
 from nanochat._packing import LengthBuckets
 from nanochat.common import get_dist_info
@@ -43,7 +43,7 @@ def _source_batches(name, split, resume_state, tokenizer_batch_size, *, parquet_
     Row groups are strided across DDP ranks. If a file has fewer row groups than ranks,
     every rank reads every row group and keeps a rank-strided subset of its rows instead.
     """
-    ddp, ddp_rank, ddp_local_rank, ddp_world_size = get_dist_info()
+    _ddp, ddp_rank, _ddp_local_rank, ddp_world_size = get_dist_info()
     if parquet_paths is None:
         parquet_paths = list_parquet_files(name, split)
     assert len(parquet_paths) != 0, f"No {split} parquet files found for data source '{name}'"

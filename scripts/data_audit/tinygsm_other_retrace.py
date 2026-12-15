@@ -1,8 +1,15 @@
 """Additional exact distance/rate contracts for explicitly retraced trips."""
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
-from scripts.data_audit.tinygsm_other_travel import _DIST, _N, _RATE, _TIME, _duration, _unit
+from scripts.data_audit.tinygsm_other_travel import (
+    _DIST,
+    _N,
+    _RATE,
+    _TIME,
+    _duration,
+    _unit,
+)
 from scripts.data_audit.tinygsm_quantity_proofs import compare_quantity_return
 from scripts.data_audit.tinygsm_source_proofs import norm, unpack
 

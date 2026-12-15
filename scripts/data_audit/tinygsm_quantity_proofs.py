@@ -4,10 +4,10 @@ A match consumes the entire prompt. These grammars neither inspect the source
 program to resolve a premise nor identify equivalent prompts for deduplication.
 """
 
-from dataclasses import dataclass
-from fractions import Fraction as F
 import math
 import re
+from dataclasses import dataclass
+from fractions import Fraction as F
 
 from tasks.eval_suite import extract_program
 
@@ -39,7 +39,7 @@ _TIME_IN_HOURS = {'second': F(1, 3600), 'minute': F(1, 60), 'hour': F(1), 'day':
 
 
 def _rx(pattern):
-    return re.compile(pattern + r'\?', re.I | re.ASCII)
+    return re.compile(pattern + r'\?', re.IGNORECASE | re.ASCII)
 
 
 def _get(m, *names):

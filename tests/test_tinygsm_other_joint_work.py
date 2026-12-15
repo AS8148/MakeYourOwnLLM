@@ -1,7 +1,10 @@
-from fractions import Fraction as F
 import unittest
+from fractions import Fraction as F
 
-from scripts.data_audit.tinygsm_other_joint_work import joint_work_scope, refine_joint_work
+from scripts.data_audit.tinygsm_other_joint_work import (
+    joint_work_scope,
+    refine_joint_work,
+)
 from tasks.eval_suite import render_python_math_question
 
 BASE = ('no_closed_contract', 'unresolved')

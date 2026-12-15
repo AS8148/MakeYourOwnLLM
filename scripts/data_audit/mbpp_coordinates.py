@@ -2,7 +2,6 @@
 
 import ast
 
-
 _DIVIDER = "\nYour code should pass this test:\n"
 _POLAR_TO_RECTANGULAR = "write a function to convert polar coordinates to rectangular coordinates."
 

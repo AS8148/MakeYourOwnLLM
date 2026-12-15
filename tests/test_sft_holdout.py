@@ -1,17 +1,22 @@
+import json
+import unittest
 from collections import Counter, defaultdict
 from dataclasses import asdict
-import json
 from math import log
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import torch
 
 from nanochat.gpt import GPT, GPTConfig
 from scripts.data_audit import sft_holdout as holdout
-from scripts.diagnostics.rl_accounting import FORMAT, FULL_STREAM_SCOPE, ISOLATION, _paths
+from scripts.diagnostics.rl_accounting import (
+    FORMAT,
+    FULL_STREAM_SCOPE,
+    ISOLATION,
+    _paths,
+)
 from tasks.eval_suite import render_mbpp_question, render_python_math_question
 
 

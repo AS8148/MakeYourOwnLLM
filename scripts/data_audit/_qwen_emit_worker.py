@@ -93,8 +93,8 @@ def _build_bounded_finemath_excerpt(
     n = len(document)
     h, m, t = HEAD_EXCERPT_CHARS, MID_EXCERPT_CHARS, TAIL_EXCERPT_CHARS
     if h + m + t > max_full_chars:
-        h = int(round(max_full_chars * 13 / 35))
-        m = int(round(max_full_chars * 11 / 35))
+        h = round(max_full_chars * 13 / 35)
+        m = round(max_full_chars * 11 / 35)
         t = max(1, max_full_chars - h - m)
     head = document[:h]
     mid_start = max(h, (n - m) // 2)
@@ -182,7 +182,7 @@ def _emit_complement_parquet_worker(task: dict[str, Any]) -> dict[str, Any]:
         actual_rows = int(pf.metadata.num_rows)
         est_rows = max(1, actual_rows)
         est_clean = max(1, int(est_rows * 0.85))
-        oversample = max(target_total + 32, int(math.ceil(target_total * 1.60)))
+        oversample = max(target_total + 32, math.ceil(target_total * 1.60))
         accept_prob = min(1.0, oversample / est_clean)
         hash_cutoff = int(accept_prob * (1 << 32))
         pilot_cutoff = int((pq_pilot_quota / max(1, target_total)) * (1 << 32)) if pq_pilot_quota > 0 else 0
@@ -238,7 +238,7 @@ def _emit_complement_parquet_worker(task: dict[str, Any]) -> dict[str, Any]:
                         if not isinstance(text, str) or not text:
                             continue
                         url_s = url if isinstance(url, str) else ""
-                        h_bytes = hashlib.sha256(f"{seed}:{pq_idx}:{cur_row}".encode("utf-8")).digest()
+                        h_bytes = hashlib.sha256(f"{seed}:{pq_idx}:{cur_row}".encode()).digest()
                         h_val = int.from_bytes(h_bytes[:4], "big")
                         if not fallback_pass and h_val >= hash_cutoff:
                             continue

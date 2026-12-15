@@ -1,10 +1,13 @@
 """Four closed TinyGSM trip and price contracts; no source execution."""
 
-from fractions import Fraction
 import math
 import re
+from fractions import Fraction
 
-from scripts.data_audit.tinygsm_delivery import keep_family_broad_averages_v20, keep_family_broad_other_v20
+from scripts.data_audit.tinygsm_delivery import (
+    keep_family_broad_averages_v20,
+    keep_family_broad_other_v20,
+)
 from scripts.data_audit.tinygsm_filters import _reference_scalar
 from scripts.data_audit.tinygsm_verified import _small_scalar
 
@@ -14,18 +17,18 @@ _PERSON = r"[A-Z][a-z]{1,20}"
 _SHARES = dict(zip(("one-half", "one-third", "two-thirds", "one-quarter", "one-fourth", "three-quarters", "half"),
                    map(Fraction, ("1/2", "1/3", "2/3", "1/4", "1/4", "3/4", "1/2")), strict=True))
 _ROLES = tuple((cue, re.compile(r"(?:Student: )?" + pattern, re.IGNORECASE)) for cue, pattern in (
-    ("buy-one-get-one-", rf"A store is having a buy-one-get-one-({_D})%-off sale on "
+    ("buy-one-get-one-", (rf"A store is having a buy-one-get-one-({_D})%-off sale on "
      rf"(?P<item>shirts|pairs of socks|books|toys) that cost \$({_D}) each\. If {_PERSON} buys ({_N}) "
-     r"(?P=item), how much will (?:he|she|they) pay in total\?"),
-    ("can build a table in ", rf"{_PERSON} can build a table in ({_N}) minutes\. "
-     rf"How many tables can (?:he|she|they) build in ({_N}) hours?\?"),
-    ("loaded with ", rf"A spaceship is loaded with ({_D}) ?(?:kg|kilograms) of fuel and the fuel consumption rate is "
+     r"(?P=item), how much will (?:he|she|they) pay in total\?")),
+    ("can build a table in ", (rf"{_PERSON} can build a table in ({_N}) minutes\. "
+     rf"How many tables can (?:he|she|they) build in ({_N}) hours?\?")),
+    ("loaded with ", (rf"A spaceship is loaded with ({_D}) ?(?:kg|kilograms) of fuel and the fuel consumption rate is "
      rf"({_D}) ?(?:km|kilometers)/(?:ton|tonne|metric ton|short ton|long ton)\. "
-     r"How far can the spaceship travel with this amount of fuel\?"),
-    ("average speed for the entire trip?", rf"If {_PERSON} drove (?P<distance>{_D}) (?P<unit>miles|kilometers) "
+     r"How far can the spaceship travel with this amount of fuel\?")),
+    ("average speed for the entire trip?", (rf"If {_PERSON} drove (?P<distance>{_D}) (?P<unit>miles|kilometers) "
      rf"in (?P<hours>{_D}) hours?, and (?:he|she|they) drove (?P<share>{'|'.join(_SHARES)}|{_N}/{_N}) of the "
      rf"distance at (?P<speed>{_D}) (?P=unit) per hour, and the rest of the distance at a constant speed, "
-     r"what was (?:his|her|their) average speed for the entire trip\?"),
+     r"what was (?:his|her|their) average speed for the entire trip\?")),
 ))
 
 

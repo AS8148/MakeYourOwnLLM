@@ -1,14 +1,13 @@
 """Prompt-only nearest rounding when the precision is explicit and unambiguous."""
 
-from fractions import Fraction as F
 import re
-
+from fractions import Fraction as F
 
 _PLACES = {'zero': 0, 'one': 1, 'two': 2, 'three': 3, 'four': 4, 'five': 5, 'six': 6}
 _NEAREST = {'whole number': 0, 'integer': 0, 'tenth': 1, 'hundredth': 2, 'thousandth': 3}
 _PRECISION = rf'(?:the nearest (?P<nearest>{"|".join(_NEAREST)})|(?P<places>[0-6]|{"|".join(_PLACES)}) decimal places?)'
-_INSTRUCTION = re.compile(rf'(?P<question>.+[?.]) round(?: (?:your|the) (?:answer|result))? to {_PRECISION}(?: if necessary)?\.?', re.I)
-_INLINE = re.compile(rf'(?P<question>.+?)(?: \(rounded? to {_PRECISION}\)|,? to {_PRECISION.replace("?P<nearest>", "?P<unit>").replace("?P<places>", "?P<digits>")})(?P<stop>[?.])', re.I)
+_INSTRUCTION = re.compile(rf'(?P<question>.+[?.]) round(?: (?:your|the) (?:answer|result))? to {_PRECISION}(?: if necessary)?\.?', re.IGNORECASE)
+_INLINE = re.compile(rf'(?P<question>.+?)(?: \(rounded? to {_PRECISION}\)|,? to {_PRECISION.replace("?P<nearest>", "?P<unit>").replace("?P<places>", "?P<digits>")})(?P<stop>[?.])', re.IGNORECASE)
 
 
 def rounding_request(question):

@@ -1,16 +1,17 @@
 import argparse
+import unittest
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import torch
 from torch.nn import functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from nanochat.checkpoint_manager import build_model as load_checkpoint_model, save_checkpoint
+from nanochat.checkpoint_manager import build_model as load_checkpoint_model
+from nanochat.checkpoint_manager import save_checkpoint
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.engine import KVCache
 from nanochat.gpt import (
@@ -21,13 +22,12 @@ from nanochat.gpt import (
     build_model_config,
     model_architecture_argv,
 )
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
+from nanochat.tokenizer import SPECIAL_TOKENS, RustBPETokenizer
 
-
-TINY = dict(depth=2, aspect_ratio=16, head_dim=8, max_seq_len=8, n_kv_head=2)
+TINY = {"depth": 2, "aspect_ratio": 16, "head_dim": 8, "max_seq_len": 8, "n_kv_head": 2}
 IDS = torch.tensor([[1, 3, 14, 31, 28, 47]])
-STOCK = dict(rope_base=100_000.0, qk_norm=True, qk_scale=1.2, attn_output_init_std=0.0,
-             mlp_output_init_std=0.0, logit_softcap=15.0)
+STOCK = {"rope_base": 100_000.0, "qk_norm": True, "qk_scale": 1.2, "attn_output_init_std": 0.0,
+             "mlp_output_init_std": 0.0, "logit_softcap": 15.0}
 
 
 def make_model(config, seed=42):
@@ -61,13 +61,13 @@ class ModelDefaultsTest(unittest.TestCase):
             self.assertEqual(getattr(GPTConfig(), key), value)
             self.assertEqual(getattr(parser.parse_args([]), key), value)
         self.assertEqual(model_architecture_argv(**STOCK), ["--depth", "12"])
-        disabled = dict(rope_base=None, qk_norm=False, qk_scale=1, logit_softcap=None)
+        disabled = {"rope_base": None, "qk_norm": False, "qk_scale": 1, "logit_softcap": None}
         self.assertEqual(model_architecture_argv(**disabled), [
             "--depth", "12", "--rope-base", "none", "--no-qk-norm",
             "--qk-scale", "1", "--logit-softcap", "none",
         ])
-        for options in (disabled, dict(rope_base=10_000, attn_output_init_std=0.03,
-                                       mlp_output_init_std=0.04, logit_softcap=20)):
+        for options in (disabled, {"rope_base": 10_000, "attn_output_init_std": 0.03,
+                                       "mlp_output_init_std": 0.04, "logit_softcap": 20}):
             direct = build_model_config(**TINY, **options)
             parsed = parser.parse_args(model_architecture_argv(**TINY, **options))
             resolved = build_model_config(**vars(parsed))
@@ -167,8 +167,8 @@ class ModelDefaultsTest(unittest.TestCase):
 
     @torch.inference_mode()
     def test_observer_matches_native_qk_and_readout(self):
-        variations = ({}, dict(rope_base=10_000, qk_norm=False, qk_scale=0.75, logit_softcap=20),
-                      dict(rope_base=None, qk_norm=False, qk_scale=1.0, logit_softcap=None))
+        variations = ({}, {"rope_base": 10_000, "qk_norm": False, "qk_scale": 0.75, "logit_softcap": 20},
+                      {"rope_base": None, "qk_norm": False, "qk_scale": 1.0, "logit_softcap": None})
         for variation in variations:
             expected = STOCK | variation
             with self.subTest(variation=variation), patch("nanochat.flash_attention.USE_FA3", False):
@@ -181,7 +181,7 @@ class ModelDefaultsTest(unittest.TestCase):
                 with ExitStack() as hooks, sdpa_kernel(SDPBackend.MATH):
                     for name, module in (("q", first.c_q), ("k", first.c_k), ("logits", model.lm_head)):
                         hooks.enter_context(module.register_forward_hook(
-                            lambda _m, _args, result, name=name: captured.__setitem__(name, result)))
+                            lambda _m, _args, result, name=name, captured=captured: captured.__setitem__(name, result)))
                     output = model._forward_logits(IDS, None, defaults_observer=observer)
                 self.assertEqual(len(observer.attention_calls), config.n_layer)
                 self.assertEqual([entry[0] for entry in observer.attention_calls], list(range(config.n_layer)))
@@ -227,7 +227,7 @@ class ModelDefaultsTest(unittest.TestCase):
             return KVCache(rows, config.n_kv_head, config.sequence_len, TINY["head_dim"], config.n_layer,
                            device="cpu", dtype=COMPUTE_DTYPE, ragged=ragged)
 
-        tol = dict(atol=1e-6, rtol=2e-5) if COMPUTE_DTYPE == torch.float32 else dict(atol=3e-4, rtol=1e-2)
+        tol = {"atol": 1e-6, "rtol": 2e-5} if COMPUTE_DTYPE == torch.float32 else {"atol": 3e-4, "rtol": 1e-2}
         with (TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]), sdpa_kernel(SDPBackend.MATH),
               patch("nanochat.flash_attention.USE_FA3", False),
               patch.object(GPT, "_precompute_rotary_embeddings", side_effect=AssertionError("rotary allocation")),

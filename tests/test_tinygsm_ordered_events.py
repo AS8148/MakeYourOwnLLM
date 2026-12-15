@@ -1,5 +1,5 @@
-from fractions import Fraction as F
 import unittest
+from fractions import Fraction as F
 
 from scripts.data_audit.tinygsm_full import family_key, quality
 from scripts.data_audit.tinygsm_quantity_proofs import quantity_claim, quantity_evidence

@@ -1,26 +1,39 @@
 import argparse
 import json
+import sys
+import unittest
 from dataclasses import asdict
 from pathlib import Path
-import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
-import unittest
+from typing import ClassVar
 from unittest.mock import patch
 
 import torch
 
 from nanochat.gpt import GPT, GPTConfig, Linear
 from scripts.diagnostics.runtime import (
-    _c10_fa3_config, _eval_workload, _probe_eval_feasibility, _run_eval_feasibility,
-    _independent_window_attention, _load_runtime_checkpoint, _run, _run_fa3_window, _window_cache_checks,
-    MODEL_TREATMENT_FIELDS, causal_pairs, fa3_kernel_identity, probe_model, provision_model, sha256_file,
+    MODEL_TREATMENT_FIELDS,
+    _c10_fa3_config,
+    _eval_workload,
+    _independent_window_attention,
+    _load_runtime_checkpoint,
+    _probe_eval_feasibility,
+    _run,
+    _run_eval_feasibility,
+    _run_fa3_window,
+    _window_cache_checks,
+    causal_pairs,
+    fa3_kernel_identity,
+    probe_model,
+    provision_model,
+    sha256_file,
 )
 
 
 class TinyTokenizer:
     """Controlled tokens for exercising the actual Engine calculator state machine."""
-    specials = {f"<|{name}|>": i for i, name in enumerate(
+    specials: ClassVar[dict[str, int]] = {f"<|{name}|>": i for i, name in enumerate(
         ("bos", "assistant_end", "python_start", "python_end", "output_start", "output_end"))}
 
     def encode_special(self, name):
@@ -182,7 +195,7 @@ class RuntimeTests(unittest.TestCase):
 
         for region, index in (("past", 0), ("written", 1), ("untouched", 2)):
             with self.subTest(region=region):
-                def corrupt(ids, targets=None, kv_cache=None, **kwargs):
+                def corrupt(ids, targets=None, kv_cache=None, index=index, **kwargs):
                     logits = original(ids, targets, kv_cache, **kwargs)
                     if kv_cache is not None and not kv_cache.ragged and ids.shape[1] == 1 and kv_cache.get_pos() == 2:
                         kv_cache.k_cache[0, 0, index].add_(1)
@@ -215,8 +228,9 @@ class RuntimeTests(unittest.TestCase):
         self.assertFalse(cache["attended_k"]["ok"])
 
     def test_mask_check_rejects_same_number_of_wrong_keys(self):
-        from nanochat import flash_attention
         from torch.nn import functional as F
+
+        from nanochat import flash_attention
 
         model = provision_model(config(), "cpu", 11)
         original = flash_attention._sdpa_attention
@@ -325,8 +339,8 @@ class RuntimeTests(unittest.TestCase):
                 probe.assert_not_called()
 
     def test_eval_feasibility_exercises_stock_engine_at_exact_mixed_geometry(self):
-        from scripts.diagnostics.__main__ import main
         from nanochat.engine import COMPUTE_DTYPE
+        from scripts.diagnostics.__main__ import main
 
         groups = [(240, 2, 4), (16, 5, 1)]
         with TemporaryDirectory() as tmp:
@@ -365,7 +379,7 @@ class RuntimeTests(unittest.TestCase):
         stock_zeros = torch.zeros
         for error, kind in ((torch.OutOfMemoryError, "ragged_cache_allocator_oom"), (RuntimeError, "infrastructure")):
             with self.subTest(kind=kind):
-                def injected_alloc(*shape, **kwargs):
+                def injected_alloc(*shape, error=error, **kwargs):
                     if shape == (2, 256, 10, 1, 24):
                         raise error("allocation out of memory")
                     return stock_zeros(*shape, **kwargs)
@@ -416,6 +430,7 @@ class RuntimeTests(unittest.TestCase):
     def test_cli_rejects_existing_output_before_running_a_probe(self):
         from contextlib import redirect_stderr
         from io import StringIO
+
         from scripts.diagnostics.__main__ import main
 
         with TemporaryDirectory() as tmp:
@@ -492,17 +507,17 @@ class RuntimeTests(unittest.TestCase):
             path = Path(tmp) / "config.json"
             path.write_text(json.dumps(asdict(build_model_config(window_pattern="SSSL"))))
             args = argparse.Namespace(world_size=1, config=path)
-            with patch("torch.cuda.is_available", return_value=True), \
-                    patch("nanochat.flash_attention.HAS_FA3", True), \
-                    patch("nanochat.flash_attention.USE_FA3", True), \
-                    patch("nanochat.common.COMPUTE_DTYPE", torch.bfloat16), \
-                    patch("scripts.diagnostics.decision._official_layout"), \
-                    patch("scripts.diagnostics.runtime.source_revision", return_value=revision), \
-                    patch("scripts.diagnostics.runtime.subprocess.check_output", return_value=b" M scripts/base_train.py\n") as status, \
-                    patch("scripts.diagnostics.runtime.fa3_kernel_identity") as identity, \
-                    patch("scripts.diagnostics.runtime.provision_model") as provision:
-                with self.assertRaisesRegex(ValueError, "committed, clean executable source"):
-                    _run_fa3_window(args)
+            with (patch("torch.cuda.is_available", return_value=True),
+                  patch("nanochat.flash_attention.HAS_FA3", True),
+                  patch("nanochat.flash_attention.USE_FA3", True),
+                  patch("nanochat.common.COMPUTE_DTYPE", torch.bfloat16),
+                  patch("scripts.diagnostics.decision._official_layout"),
+                  patch("scripts.diagnostics.runtime.source_revision", return_value=revision),
+                  patch("scripts.diagnostics.runtime.subprocess.check_output", return_value=b" M scripts/base_train.py\n") as status,
+                  patch("scripts.diagnostics.runtime.fa3_kernel_identity") as identity,
+                  patch("scripts.diagnostics.runtime.provision_model") as provision,
+                  self.assertRaisesRegex(ValueError, "committed, clean executable source")):
+                _run_fa3_window(args)
             self.assertEqual(status.call_args.args[0][:3], ["git", "status", "--porcelain"])
             identity.assert_not_called()
             provision.assert_not_called()

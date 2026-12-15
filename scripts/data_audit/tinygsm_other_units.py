@@ -1,8 +1,7 @@
 """Exact standalone measure conversions and elapsed clock intervals."""
 
-from fractions import Fraction as F
 import re
-
+from fractions import Fraction as F
 
 _N = r'[0-9]{1,7}(?:\.[0-9]{1,4})?'
 _MEASURES = {
@@ -38,22 +37,21 @@ def _minutes(clock):
 def unit_claim(question):
     """Return an exact value only for an explicit compatible source and target unit."""
     low = question.lower()
-    if low.startswith(('how many ', 'convert ')):
-        if m := _ASK.fullmatch(low):
-            name = m['target'] or m['out']
-            kind, divisor = _scale(name)
-            measures = (m['source'] or m['given']).split(' and ')
-            if len(measures) > 3:
+    if low.startswith(('how many ', 'convert ')) and (m := _ASK.fullmatch(low)):
+        name = m['target'] or m['out']
+        kind, divisor = _scale(name)
+        measures = (m['source'] or m['given']).split(' and ')
+        if len(measures) > 3:
+            return None
+        total = F(0)
+        for term in measures:
+            if not (value := _TERM.fullmatch(term)):
                 return None
-            total = F(0)
-            for term in measures:
-                if not (value := _TERM.fullmatch(term)):
-                    return None
-                unit, factor = _scale(value['unit'])
-                if unit != kind:
-                    return None
-                total += F(value['number']) * factor
-            return 'other_unit_conversion', total/divisor, name, False
+            unit, factor = _scale(value['unit'])
+            if unit != kind:
+                return None
+            total += F(value['number']) * factor
+        return 'other_unit_conversion', total/divisor, name, False
     if ':' in low and (m := _INTERVAL.fullmatch(low)):
         elapsed = _minutes(m['end']) - _minutes(m['start']) + (1440 if m['tomorrow'] else 0)
         if elapsed > 0:

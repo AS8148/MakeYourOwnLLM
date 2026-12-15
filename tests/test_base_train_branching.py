@@ -19,7 +19,6 @@ from nanochat.dataset import write_parquet_docs
 from nanochat.tokenizer import RustBPETokenizer
 from scripts.diagnostics import release
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 

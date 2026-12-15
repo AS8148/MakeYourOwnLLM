@@ -70,7 +70,7 @@ generates a different graph. Numerics are bitwise identical in eager mode.
 """
 
 import torch
-import torch.nn as nn
+from torch import nn
 
 from nanochat.common import COMPUTE_DTYPE
 
@@ -258,9 +258,8 @@ def convert_to_float8_training(module, *, config=None, module_filter_fn=None):
         for name, child in mod.named_children():
             fqn = f"{prefix}.{name}" if prefix else name
             _convert(child, fqn)
-            if isinstance(child, nn.Linear) and not isinstance(child, Float8Linear):
-                if module_filter_fn is None or module_filter_fn(child, fqn):
-                    setattr(mod, name, Float8Linear.from_float(child))
+            if isinstance(child, nn.Linear) and not isinstance(child, Float8Linear) and (module_filter_fn is None or module_filter_fn(child, fqn)):
+                setattr(mod, name, Float8Linear.from_float(child))
 
     _convert(module)
     return module

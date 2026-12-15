@@ -1,13 +1,13 @@
-from contextlib import redirect_stderr, redirect_stdout
-from dataclasses import asdict
-from io import StringIO
 import json
 import math
 import os
 import platform
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import asdict
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import torch
@@ -16,10 +16,14 @@ from nanochat import flash_attention
 from nanochat.checkpoint_manager import save_checkpoint
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.gpt import GPT, GPTConfig
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
-from scripts.diagnostics.__main__ import main
+from nanochat.tokenizer import SPECIAL_TOKENS, RustBPETokenizer
 from scripts.diagnostics import runtime
-from scripts.diagnostics.defaults_probe import _Observation, _key_spans, _validate_examples
+from scripts.diagnostics.__main__ import main
+from scripts.diagnostics.defaults_probe import (
+    _key_spans,
+    _Observation,
+    _validate_examples,
+)
 from scripts.diagnostics.runtime import sha256_file
 
 
@@ -198,9 +202,12 @@ class DefaultsProbeTests(unittest.TestCase):
                 stream = open_file(path, *args, **kwargs)
                 if path in (weights, str(weights)):
                     for name in ("read", "readinto"):
-                        def guarded_read(*args, read=getattr(stream, name), **kwargs):
+                        orig_read = getattr(stream, name)
+
+                        def guarded_read(*args, read=orig_read, **kwargs):
                             self.assertTrue(torch_load.called, "checkpoint payload read before torch.load")
                             return read(*args, **kwargs)
+
                         setattr(stream, name, guarded_read)
                 return stream
 

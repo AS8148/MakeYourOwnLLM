@@ -533,6 +533,7 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
 
     def test_pt_qwen_filters_short_circuit_allowlist_before_clean_classifier(self):
         from unittest import mock
+
         from scripts.data_audit import reviewed_pretrain as rp
 
         admitted_doc = "Theorem: For every prime p, p >= 2. Proof: By definition, primes exceed 1. Therefore p >= 2."

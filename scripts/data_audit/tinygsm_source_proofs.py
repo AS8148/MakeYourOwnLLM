@@ -1,10 +1,10 @@
 """Exclude contradicted TinyGSM references and elect canonical proved originals."""
 import ast
+import math
+import re
 from dataclasses import dataclass
 from fractions import Fraction as F
 from functools import lru_cache
-import math
-import re
 
 import pyarrow.parquet as pq
 
@@ -14,8 +14,17 @@ from scripts.data_audit.tinygsm_cohort_v23 import keep_other_remainder_cohort_v2
 from scripts.data_audit.tinygsm_families import _identity, _raw_path
 from scripts.data_audit.tinygsm_geometry import geometry_integer, geometry_key
 from scripts.data_audit.tinygsm_geometry_dedup_v26 import _triangle
-from scripts.data_audit.tinygsm_recipe_batch_probe import _CHAIN, _DOZEN, _SHARE, _TIMES, batch_claim
-from scripts.data_audit.tinygsm_recipe_total_v26 import keep_broad_recipe_v26, recipe_contract
+from scripts.data_audit.tinygsm_recipe_batch_probe import (
+    _CHAIN,
+    _DOZEN,
+    _SHARE,
+    _TIMES,
+    batch_claim,
+)
+from scripts.data_audit.tinygsm_recipe_total_v26 import (
+    keep_broad_recipe_v26,
+    recipe_contract,
+)
 from scripts.data_audit.tinygsm_verified import _closed_role_expected
 from tasks.tinygsm import TinyGSM
 
@@ -24,12 +33,12 @@ D = rf'(?:{I}(?:\.[0-9]{{1,4}})?|0\.[0-9]{{1,4}})'
 NAME = r'[A-Z][a-z]{1,20}'
 GOOD = r'cakes|cupcakes|cookies|muffins|pizzas|pies|loaves'
 ITEM = r'cars|toys|books|apples|marbles|stickers|balls|pencils'
-DIGITS = dict(zip('one two three four five six seven eight nine ten eleven twelve'.split(), range(1, 13)))
+DIGITS = dict(zip(['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve'], range(1, 13)))
 COUNT = rf'(?:{I}|{"|".join(DIGITS)})'
 
 
 def rx(s):
-    return re.compile(s + r'\?', re.I | re.ASCII)
+    return re.compile(s + r'\?', re.IGNORECASE | re.ASCII)
 
 
 _PROGRESS = rx(rf'(?:Three days ago|Yesterday|Earlier today), {NAME} and {NAME} baked ({I}) ({GOOD}) for a (?:charity event|bake sale|fundraiser)\. Today, they (?:aim|plan) to bake ({I})% (?:of )?the remaining \2\. If they want to bake a total of ({I}) \2 for the (?:event|sale|fundraiser), how many \2 do they need to bake today')
@@ -95,11 +104,10 @@ def claim(q):
             return Claim(family, m['unit'].lower().rstrip('s'), tuple(map(F, m.group('n','amt'))), wanted, 'mul')
         m = _CHAIN.fullmatch(q)
         return Claim(family, 'cup', (*map(F, m.group('a','b','c','d')), m['target'].lower()), wanted, 'mul+div')
-    if '% the remaining ' in lo or '% of the remaining ' in lo:
-        if m := _PROGRESS.fullmatch(q):
-            old, rate, total = map(F, m.group(1,3,4))
-            if old < total and rate <= 100:
-                return Claim('remaining_percent', 'count', (old, rate, total), (total-old)*rate/100, 'sub+percent')
+    if ('% the remaining ' in lo or '% of the remaining ' in lo) and (m := _PROGRESS.fullmatch(q)):
+        old, rate, total = map(F, m.group(1,3,4))
+        if old < total and rate <= 100:
+            return Claim('remaining_percent', 'count', (old, rate, total), (total-old)*rate/100, 'sub+percent')
     if 'mini-sized' in lo and (m := _DIFFERENCE.fullmatch(q)):
         std, mini = map(F, m.group(3,4))
         if mini > std:
@@ -163,9 +171,8 @@ def claim(q):
             return Claim('equal_distribution', 'count', (whole,groups,m[2].lower()), F(whole,groups), 'div')
     if 'triangle' in lo and (g := _triangle(q)) and g[1] is not None:
         return Claim('triangle_area',g[0][0],g[0][1:],F(g[1]),'mul+div')
-    if 'area' in lo or 'perimeter' in lo or 'volume' in lo:
-        if (g := geometry_key(q)) and (want := geometry_integer(g)) is not None:
-            return Claim(g[0],g[1],g[2:],F(want),'geometry')
+    if ('area' in lo or 'perimeter' in lo or 'volume' in lo) and (g := geometry_key(q)) and (want := geometry_integer(g)) is not None:
+        return Claim(g[0],g[1],g[2:],F(want),'geometry')
     if (g := _closed_role_expected(q, with_key=True)):
         k,want=g
         return Claim(k[0],k[1],k[2:],want,{'speed':'div','recipe':'mul+div','discount':'percent'}[k[0]])
@@ -315,9 +322,8 @@ def _compare_claim(c, response):
         return c,'unresolved_yield',None
     stmts = shape(response)
     outcome = _reduce_straight_line(stmts, augmented=False)
-    if outcome is None and c.family=='remaining_percent':
-        if (actual := _recurrence_overshoot(stmts, *c.operands)) is not None:
-            outcome = actual, True
+    if outcome is None and c.family=='remaining_percent' and (actual := _recurrence_overshoot(stmts, *c.operands)) is not None:
+        outcome = actual, True
     if outcome is None:
         return c,'unresolved_reference',None
     actual, worked = outcome

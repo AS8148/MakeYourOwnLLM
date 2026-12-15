@@ -3,9 +3,13 @@ from fractions import Fraction as F
 
 from scripts.data_audit.tinygsm_quantity_proofs import compare_quantity_return
 from scripts.data_audit.tinygsm_recipe_closure import recipe_closure_claim as recipe
-from scripts.data_audit.tinygsm_relation_closure import relation_closure_claim as relation
 from scripts.data_audit.tinygsm_relation_closure import legacy_joint_reading_claim
-from scripts.data_audit.tinygsm_relative_residual import relative_residual_claim as v6_relative
+from scripts.data_audit.tinygsm_relation_closure import (
+    relation_closure_claim as relation,
+)
+from scripts.data_audit.tinygsm_relative_residual import (
+    relative_residual_claim as v6_relative,
+)
 from scripts.data_audit.tinygsm_roster_closure import roster_closure_claim as roster
 from scripts.data_audit.tinygsm_stock_closure import stock_closure_claim as stock
 

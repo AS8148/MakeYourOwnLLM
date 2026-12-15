@@ -1,12 +1,11 @@
 """Closed same-line rational GSM8K contradiction (cs433-gsm-worked-truth/same_context)."""
 
 import ast
-from fractions import Fraction
 import io
 import operator
 import re
 import tokenize
-
+from fractions import Fraction
 
 UNSIGNED = r'(?:(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?|\.[0-9]+)'
 NUM = rf'[+\-−]?{UNSIGNED}'
@@ -17,8 +16,8 @@ TOKEN = re.compile(rf'{UNSIGNED}|\*\*|//|[-+*/%()]')
 ECHO = re.compile(rf'^[ \t]*\$?({NUM}){NOT_TAIL}')
 NUMBER = re.compile(rf'(?<![\w.,]){NUM}{NOT_TAIL}(?!\w)')
 CALL_MIRROR = re.compile(
-    rf'(?<![\w.$%,+*/=\-−])(?P<left>[-+−()0-9., \t*/×÷x–−]*[0-9)])'
-    rf'[ \t]*=[ \t]*\$?[ \t]*$')
+    r'(?<![\w.$%,+*/=\-−])(?P<left>[-+−()0-9., \t*/×÷x–−]*[0-9)])'
+    r'[ \t]*=[ \t]*\$?[ \t]*$')
 
 
 def number(text):
@@ -146,8 +145,8 @@ def second_math(expression):
 CLOSING_ECHO = re.compile(r'[ \t]*[.!]?[ \t]*$')
 PRECEDING_MATH = re.compile(
     r'[0-9.$%+*/=×÷−\-(]$|\b(?:and|or|minus|plus|times|over|divided by|multiplied by|'
-    r'from|than|with|between|per|by|at|of|to|as)\s*[:,]?$', re.I)
-PREVIOUS_OPEN = re.compile(r'[+*/=×÷−\-(]$|\b(?:and|or|minus|plus|times|over| divided by)\s*[:,]?$', re.I)
+    r'from|than|with|between|per|by|at|of|to|as)\s*[:,]?$', re.IGNORECASE)
+PREVIOUS_OPEN = re.compile(r'[+*/=×÷−\-(]$|\b(?:and|or|minus|plus|times|over| divided by)\s*[:,]?$', re.IGNORECASE)
 QUALIFIED = re.compile(
     r"""["“”`]|(?<!\w)['‘’]|['‘’](?!\w)|"""
     r'\b(?:wrong\w*|incorrect\w*|false|invalid|mistak\w*|error\w*|miscalculat\w*|'
@@ -156,10 +155,10 @@ QUALIFIED = re.compile(
     r'claim\w*|said|writes?|wrote|thought|thinks?|read[s]?|recalls?|originally|initially|'
     r'previously|earlier|first attempt|try|tried|would|could|might|should|maybe|perhaps|'
     r'about|approx\w*|roughly|around|round\w*|estimat\w*|range|between|example\w*|'
-    r'either|at least|at most|more or less|in fact)\b', re.I)
+    r'either|at least|at most|more or less|in fact)\b', re.IGNORECASE)
 QUESTION_EXHIBIT = re.compile(
     r'\b(?:wrong\w*|incorrect\w*|false|invalid|mistak\w*|error\w*|miscalculat\w*|'
-    r'miscount\w*|corrected|correct the|fix the|on paper|wrote|first attempt|work shown)\b', re.I)
+    r'miscount\w*|corrected|correct the|fix the|on paper|wrote|first attempt|work shown)\b', re.IGNORECASE)
 
 
 def read_expression(text):

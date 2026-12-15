@@ -1,15 +1,9 @@
 """Frozen suite partitions, paired official scores, and next-round decisions."""
 
-import argparse
-from collections import Counter
-from collections.abc import Mapping
-from fractions import Fraction
-from functools import lru_cache
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
 import platform
 import random
 import re
@@ -17,8 +11,12 @@ import stat
 import subprocess
 import sys
 import time
+from collections import Counter
+from collections.abc import Mapping
+from fractions import Fraction
+from functools import cache
 from itertools import accumulate
-
+from pathlib import Path
 
 COURSE_REVISION = "a5c7c4a7b1d650e1f2e990788f28ffd1d75088e0"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -54,7 +52,7 @@ _RELEASED_VAL_FILES = ("math_val.jsonl", "code_val.jsonl")
 _KNOWN_COURSE_BLOBS = _COURSE_PATHS | frozenset(f"data/val/{name}" for name in _RELEASED_VAL_FILES)
 
 
-@lru_cache(maxsize=None)
+@cache
 def course_file_sha256(name: str) -> str:
     """Return the SHA-256 digest of a protected course file at COURSE_REVISION from git."""
     require(name in _KNOWN_COURSE_BLOBS, f"no protected course pin for {name}")
@@ -529,6 +527,7 @@ def _snapshot(files):
 
 def _official_layout(device_type, world_size):
     import torch
+
     from nanochat.common import COMPUTE_DTYPE
     from nanochat.flash_attention import USE_FA3
 
@@ -640,8 +639,8 @@ def _capture_eval(args):
             and getattr(args, "compliance_failure", None) is None),
             "reproduction requires full suite, an explicit fresh model and a pinned release manifest/original package; declare any fallback proof in the manifest")
     from .diagnosis import fixed_source_sha256
-    from .strata import launch_binding as strata_launch_binding
     from .runtime import source_revision
+    from .strata import launch_binding as strata_launch_binding
 
     revision = source_revision()
     protected = check_course_files(EVALUATOR_COURSE_PATHS)
@@ -1440,8 +1439,8 @@ def _fresh_replay_comparison(replay, comparison, stage, run_id):
 
 
 def _trial(base, trial, source_revision, panel, cache):
-    from .strata import next_evidence as strata_evidence
     from .rl_accounting import CREDIT_SCOPE
+    from .strata import next_evidence as strata_evidence
 
     ident = trial.get("checkpoint_id")
     metadata_sha = trial.get("metadata_sha256")
@@ -1818,8 +1817,8 @@ def _next_experiment(records, focus, exposures=()):
          "Resolve the first exact consumed difference at the common boundary before attributing the result to extra positions."),
         # A position follow-up is considered after investigating response fit and coverage.
         ("verify_consumed_before_follow_up", "matched_exposure_unresolved",
-         "Collect exact consumed receipts and the common-prefix checkpoint boundary for both arms; "
-         "emitted rows alone do not justify a position-matched follow-up."),
+         ("Collect exact consumed receipts and the common-prefix checkpoint boundary for both arms; "
+         "emitted rows alone do not justify a position-matched follow-up.")),
     ):
         match = next((report for report in relevant if report["follow_up"] == follow_up), None)
         if match is not None:

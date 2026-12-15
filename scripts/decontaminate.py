@@ -16,14 +16,14 @@ ones (e.g. "What is 98 plus 45?") must appear verbatim. The data pipeline (scrip
 applies this check to every source automatically; this script is for ad-hoc checks.
 """
 
+import argparse
+import json
 import os
 import re
-import json
-import argparse
 
 import pyarrow.parquet as pq
 
-from nanochat.dataset import list_parquet_files, write_parquet_docs, source_dir
+from nanochat.dataset import list_parquet_files, source_dir, write_parquet_docs
 from tasks.eval_suite import load_suite
 
 WORD_RE = re.compile(r"[a-z0-9]+")

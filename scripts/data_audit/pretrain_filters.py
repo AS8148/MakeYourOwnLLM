@@ -1,10 +1,9 @@
 """Text-only selection hooks for official pretraining builds."""
 
 import ast
-from io import StringIO
 import re
 import tokenize
-
+from io import StringIO
 
 _CONTEST_FAMILY = r"AMC[ \t]*(?:8|10|12)[AB]?|AIME(?:[ \t]+I{1,2})?|USAMO|USAJMO|IMO|WAEC"
 _BENCHMARK_FAMILY = r"GSM8K|GSM[- ]Symbolic|MAWPS|ASDiv|SVAMP|MBPP(?:\+)?|HumanEval(?:Plus|\+)?|Calc-X"
@@ -56,14 +55,14 @@ _LEETCODE_IMPLEMENTATION = re.compile(r"\bclass[ \t]+Solution[ \t]*\{")
 _LEETCODE_MIRROR = re.compile(
     r"^[ \t]*Formatted question description:[ \t]+"
     r"https?://(?:www\.)?leetcode\.ca/all/([1-9][0-9]*)\.html[ \t]*\r?$",
-    re.I | re.M,
+    re.IGNORECASE | re.MULTILINE,
 )
-_LEETCODE_PAGE = re.compile(r"^[ \t]*#{1,6}[ \t]+([1-9][0-9]*)\.[ \t]+\S[^\r\n]*", re.M)
+_LEETCODE_PAGE = re.compile(r"^[ \t]*#{1,6}[ \t]+([1-9][0-9]*)\.[ \t]+\S[^\r\n]*", re.MULTILINE)
 _LEETCODE_PREAMBLE = re.compile(
-    r"\s*(?:(?:#{1,6}[ \t]+\S[^\r\n]*|(?:easy|medium|hard)[ \t]*)\r?\n\s*){0,3}", re.I,
+    r"\s*(?:(?:#{1,6}[ \t]+\S[^\r\n]*|(?:easy|medium|hard)[ \t]*)\r?\n\s*){0,3}", re.IGNORECASE,
 )
-_LEETCODE_SECTION_END = re.compile(r"^[ \t]*#{1,6}[ \t]+(?![ \t]|examples?\b|constraints\b)", re.I | re.M)
-_LEETCODE_PROSE = re.compile(r"^[ \t]*[^\W\d_][^\r\n]*[.?][ \t]*\r?$", re.M)
+_LEETCODE_SECTION_END = re.compile(r"^[ \t]*#{1,6}[ \t]+(?![ \t]|examples?\b|constraints\b)", re.IGNORECASE | re.MULTILINE)
+_LEETCODE_PROSE = re.compile(r"^[ \t]*[^\W\d_][^\r\n]*[.?][ \t]*\r?$", re.MULTILINE)
 _LEETCODE_INPUT_OUTPUT = (
     r"(?:```[ \t]*)?Input[ \t]*:[ \t]*\S[^\r\n]*\r?\n"
     r"(?:[^\r\n]*\r?\n){0,4}[ \t]*Output[ \t]*:[ \t]*\S"
@@ -71,21 +70,21 @@ _LEETCODE_INPUT_OUTPUT = (
 _LEETCODE_PROBLEM_DATA = re.compile(
     rf"^[ \t]*(?:{_LEETCODE_INPUT_OUTPUT}"
     r"|(?:#{1,6}[ \t]+)?Constraints[ \t]*:?[ \t]*\r?\n(?:[ \t]*\r?\n)*[^\r\n]*\w)",
-    re.I | re.M,
+    re.IGNORECASE | re.MULTILINE,
 )
 _LEETCODE_CA_NOTICE = re.compile(
     r"\A[ \t\r\n]*All contents and pictures on this website come from the Internet and are updated "
     r"regularly every week\. They are for personal study and research only, and should not be used "
     r"for commercial purposes\. Thank you for your cooperation\.[ \t]*\r?\n(?:[ \t]*\r?\n)*"
 )
-_LEETCODE_CA_FOOTER = re.compile(r"^[ \t]*leetcode\.ca[ \t\r\n]*\Z", re.M)
+_LEETCODE_CA_FOOTER = re.compile(r"^[ \t]*leetcode\.ca[ \t\r\n]*\Z", re.MULTILINE)
 _LEETCODE_CA_EXAMPLE = re.compile(
     r"^[ \t]*Example[ \t]+[1-9][0-9]*:[ \t]*\r?\n"
     rf"(?:[ \t]*\r?\n)*(?:[ \t]*```[ \t]*\r?\n)?[ \t]*{_LEETCODE_INPUT_OUTPUT}",
-    re.I | re.M,
+    re.IGNORECASE | re.MULTILINE,
 )
 _LEETCODE_CA_CONSTRAINTS = re.compile(
-    r"^[ \t]*Constraints:[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*[•*-][ \t]+\S", re.I | re.M,
+    r"^[ \t]*Constraints:[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*[•*-][ \t]+\S", re.IGNORECASE | re.MULTILINE,
 )
 # Public copy of the statement and examples: https://leetcode.doocs.org/en/lc/1213/
 _LEETCODE_1213_OPENING = "Given three integer arrays"
@@ -95,8 +94,8 @@ _LEETCODE_1213_STATEMENT = (
 )
 _LEETCODE_1213_EXAMPLES = (
     "Example 1: Input: arr1 = [1,2,3,4,5], arr2 = [1,2,5,7,9], arr3 = [1,3,4,5,8] Output: [1,5]",
-    "Example 2: Input: arr1 = [197,418,523,876,1356], arr2 = [501,880,1593,1710,1870], "
-    "arr3 = [521,682,1337,1395,1764] Output: []",
+    ("Example 2: Input: arr1 = [197,418,523,876,1356], arr2 = [501,880,1593,1710,1870], "
+    "arr3 = [521,682,1337,1395,1764] Output: []"),
 )
 _LEETCODE_MARKUP = str.maketrans("", "", "#*`")
 _LEETCODE_LIST_SPACING = re.compile(r"(?<=\d) *, *(?=\d)")
@@ -125,10 +124,10 @@ _EULER_TASK_HEADING = re.compile(
     re.IGNORECASE,
 )
 _EULER_NUMBERED_TASK = re.compile(r"^problem[ \t]+#?[0-9]{1,5}[ \t]*:[ \t]*", re.IGNORECASE)
-_EULER_SOURCE = re.compile(r"project[ _-]+euler(?:[ \t]+solution)?", re.I)
-_EULER_NUMBER = re.compile(r"^problem[ \t]+#?[0-9]{1,5}(?=[ \t:_-]|$)", re.I)
+_EULER_SOURCE = re.compile(r"project[ _-]+euler(?:[ \t]+solution)?", re.IGNORECASE)
+_EULER_NUMBER = re.compile(r"^problem[ \t]+#?[0-9]{1,5}(?=[ \t:_-]|$)", re.IGNORECASE)
 _EULER_SOLVES = re.compile(r"^(?:this (?:script|program|file)[ \t]+)?solves?[ \t]+(?:the[ \t]+)?"
-                           r"project[ _-]+euler[ \t]+problem\b", re.I)
+                           r"project[ _-]+euler[ \t]+problem\b", re.IGNORECASE)
 _EULER_ASK = re.compile(
     # Do not consume a rejected candidate's punctuation and hide a later request.
     r"(?=(?:^|[.!?:]\s+)\s*("
@@ -421,9 +420,8 @@ def _linked_euler_bundle(document):
         for statement in guard.body:
             name = _printed_call(statement)
             function = functions.get(name)
-            if function is not None and name not in blocked and function.lineno < guard.lineno:
-                if _returns_calculation(function):
-                    return True
+            if function is not None and name not in blocked and function.lineno < guard.lineno and _returns_calculation(function):
+                return True
     return False
 
 
@@ -500,9 +498,13 @@ def _euler_docstring_task(document, linked):
             or (_EULER_SOLVES.match(doc) and _euler_has_request(" ".join(doc.split())))):
         return True
     head = "\n".join(lines[:5])
-    if linked and (link := _EULER_TASK_URL.search(head)):
-        if len(_EULER_TASK_URL.findall(doc)) == 1 and _euler_has_request(doc[link.end():]):
-            return True
+    if (
+        linked
+        and (link := _EULER_TASK_URL.search(head))
+        and len(_EULER_TASK_URL.findall(doc)) == 1
+        and _euler_has_request(doc[link.end():])
+    ):
+        return True
     if linked:
         statement, _, attribution = doc.rpartition("\n")
         if (_EULER_TASK_URL.fullmatch(attribution.strip()) and _EULER_TASK_URL.search(statement) is None

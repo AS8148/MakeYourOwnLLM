@@ -51,7 +51,7 @@ DEFAULT_LANE4_PILOT_DOCS = 1_000
 MAX_LANE4_WALL_HOURS = 22.0
 MAX_SCORED_DOC_TOKENS = 16_384
 
-_HOST_RE = re.compile(r"^[a-z]+://([^/]+)", re.I)
+_HOST_RE = re.compile(r"^[a-z]+://([^/]+)", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -697,7 +697,7 @@ def select_finemath_checked_prepack(
             cap_share = base_share + 0.01
         else:
             cap_share = min(max_host_share_ceiling, max(max_host_share_floor, max_host_multiplier * base_share))
-        host_cap_tokens[host] = int(math.ceil(cap_share * target_tokens))
+        host_cap_tokens[host] = math.ceil(cap_share * target_tokens)
 
     selected: list[FineMathCandidate] = []
     selected_ids: set[str] = set()
@@ -746,7 +746,7 @@ def select_finemath_checked_prepack(
     # remaining admitted docs first, and only fall back to `abstain` if total host-capped admitted
     # supply across ALL buckets cannot reach `target_tokens`.
     for bucket in sorted(base_len_toks.keys()):
-        b_budget = int(round(target_tokens * (base_len_toks[bucket] / max(1, base_toks))))
+        b_budget = round(target_tokens * (base_len_toks[bucket] / max(1, base_toks)))
         got = _fill_host_diverse(high_by_bucket[bucket], b_budget)
         if got < b_budget:
             got += _fill_host_diverse(med_by_bucket[bucket], b_budget - got)
@@ -880,8 +880,8 @@ def select_finemath_checked_prepack(
             cap_share = min(max_host_share_ceiling, max(max_host_share_floor, max_host_multiplier * base_share))
         host_cap_shares[host] = cap_share
 
-    build_target_tokens = int(round(target_tokens * build_headroom_multiplier))
-    min_zero_wrap_tokens = int(math.ceil(1.25 * target_tokens))
+    build_target_tokens = round(target_tokens * build_headroom_multiplier)
+    min_zero_wrap_tokens = math.ceil(1.25 * target_tokens)
     total_admitted_tokens = sum(admitted_host_toks.values())
 
     def _fill_stratified_build(
@@ -889,7 +889,7 @@ def select_finemath_checked_prepack(
         target_fill_tokens: int,
     ) -> tuple[list[FineMathCandidate], set[str], Counter, Counter, int]:
         caps: dict[str, int] = {
-            host: max(sel_host_toks[host], int(math.floor(cap_share * cap_scale)))
+            host: max(sel_host_toks[host], math.floor(cap_share * cap_scale))
             for host, cap_share in host_cap_shares.items()
         }
         b_docs: list[FineMathCandidate] = list(selected)
@@ -941,7 +941,7 @@ def select_finemath_checked_prepack(
 
         # Pass B1: stratified fill proportional to baseline length shares (`high` before `medium`, unseen hosts first)
         for bucket in sorted(base_len_toks.keys()):
-            b_quota = int(round(target_fill_tokens * (base_len_toks[bucket] / max(1, base_toks))))
+            b_quota = round(target_fill_tokens * (base_len_toks[bucket] / max(1, base_toks)))
             extra_need = max(0, b_quota - b_len_toks[bucket])
             if extra_need <= 0:
                 continue
@@ -1027,7 +1027,7 @@ def select_finemath_checked_prepack(
         cap_scale = min(target_fill_tokens, max(target_tokens, total_admitted_tokens))
         for _ in range(16):
             capped_total = sum(
-                max(sel_host_toks[h], min(toks, int(math.floor(host_cap_shares[h] * cap_scale))))
+                max(sel_host_toks[h], min(toks, math.floor(host_cap_shares[h] * cap_scale)))
                 for h, toks in admitted_host_toks.items()
             )
             next_scale = min(target_fill_tokens, max(target_tokens, capped_total))

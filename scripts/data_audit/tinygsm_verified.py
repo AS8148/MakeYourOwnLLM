@@ -1,13 +1,17 @@
 """Verified non-geometry scalar tasks from the official TinyGSM formatter."""
 
 import ast
-from enum import IntEnum
-from fractions import Fraction
 import math
 import operator
 import re
+from enum import IntEnum
+from fractions import Fraction
 
-from scripts.data_audit.tinygsm_filters import _reference_integer, _reference_scalar, keep_consistent_numeric_tasks
+from scripts.data_audit.tinygsm_filters import (
+    _reference_integer,
+    _reference_scalar,
+    keep_consistent_numeric_tasks,
+)
 
 _NUM = r"[0-9]{1,8}(?:\.[0-9]{1,4})?"
 _INT = r"[1-9][0-9]{0,6}"
@@ -63,12 +67,15 @@ def _oracle(question):
     if text.endswith(" what is the number?") and (match := _PERCENT.fullmatch(question)):
         percent = Fraction(match[1])
         return (Fraction(match[2]) * 100 / percent, False) if percent else None
-    if text.endswith((" are there?", " are in the class?")) and "ratio of boys to girls" in text:
-        if match := _RATIO_TOTAL.fullmatch(question) or _TOTAL_RATIO.fullmatch(question):
-            total, boys, girls = (int(match[key]) for key in ("total", "boys", "girls"))
-            asked = match["asked"].lower()
-            if asked in ("boys", "girls"):
-                return Fraction(total * int(match[asked]), boys + girls), True
+    if (
+        text.endswith((" are there?", " are in the class?"))
+        and "ratio of boys to girls" in text
+        and (match := _RATIO_TOTAL.fullmatch(question) or _TOTAL_RATIO.fullmatch(question))
+    ):
+        total, boys, girls = (int(match[key]) for key in ("total", "boys", "girls"))
+        asked = match["asked"].lower()
+        if asked in ("boys", "girls"):
+            return Fraction(total * int(match[asked]), boys + girls), True
     if text.endswith(" cost?") and (match := _PRICE.fullmatch(question)):
         return Fraction(match["price"]) * int(match["new"]) / int(match["original"]), False
     if text.endswith((" sale price?", " sale price of the shirt?")) and (match := _DISCOUNT.fullmatch(question)):
@@ -395,9 +402,13 @@ def classify_reference_format(question, response):
     actual = _reference_scalar(response, _scalar_with_literals)
     if actual is _NO_VALUE:
         return NumericProof.WRONG_REFERENCE
-    if kind == "coffee" and isinstance(actual, str) and (match := _AM_TIME.fullmatch(actual.strip())):
-        if 60 * (int(match[1]) % 12) + int(match[2]) != expected:
-            return NumericProof.WRONG_REFERENCE
+    if (
+        kind == "coffee"
+        and isinstance(actual, str)
+        and (match := _AM_TIME.fullmatch(actual.strip()))
+        and 60 * (int(match[1]) % 12) + int(match[2]) != expected
+    ):
+        return NumericProof.WRONG_REFERENCE
     return NumericProof.UNKNOWN
 
 

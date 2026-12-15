@@ -79,8 +79,8 @@ def test_proves_only_nonnegative_magnitudes_or_literal_cardinalities(question, e
 # Frozen natural near-scope cases whose original returns led the scratch matcher
 # to overreach. They are abstentions, not independently attested references.
 @pytest.mark.parametrize(('question', 'source'), [
-    ('A restaurant is planning to make 5 loaves of bread for the day. Each loaf requires 4 cups of flour. '
-     'If there are 16 cups of flour in a bag, how many bags of flour will the restaurant need to make all 5 loaves?',
+    (('A restaurant is planning to make 5 loaves of bread for the day. Each loaf requires 4 cups of flour. '
+     'If there are 16 cups of flour in a bag, how many bags of flour will the restaurant need to make all 5 loaves?'),
      '''def solution() -> int:
     """
     A restaurant is planning to make 5 loaves of bread for the day.
@@ -108,9 +108,9 @@ def test_proves_only_nonnegative_magnitudes_or_literal_cardinalities(question, e
     john_left = john_apples - john_gave
 
     return john_left'''),
-    ('Jillian is taking her cats to the vet. She has carried 7 equal-sized carriers of cats and adds them to the '
+    (('Jillian is taking her cats to the vet. She has carried 7 equal-sized carriers of cats and adds them to the '
      '28 carriers she already had. She is now ready to take 99 cats to the vet. How many cats can each carrier '
-     'in the group hold?', """def solution() -> int:
+     'in the group hold?'), """def solution() -> int:
     '''
     Jillian is taking her cats to the vet.
     She has carried 7 equal-sized carriers of cats and adds them to the 28 carriers she already had.

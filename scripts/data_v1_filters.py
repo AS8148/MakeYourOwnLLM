@@ -8,23 +8,22 @@ catalog conversations for an independent study, not from built val.jsonl files.
 import argparse
 import ast
 import builtins
-from collections.abc import Iterable
-from fractions import Fraction
-from functools import cache
-from hashlib import sha256
 import heapq
-from io import StringIO
 import json
-from pathlib import Path
 import re
 import symtable
 import sys
 import tokenize
+from collections.abc import Iterable
+from fractions import Fraction
+from functools import cache
+from hashlib import sha256
+from io import StringIO
+from pathlib import Path
 from unicodedata import normalize
 
 from nanochat.datapipe import doc_key
 from tasks.eval_suite import render_mbpp_question, render_python_math_question
-
 
 _ROOT = Path(__file__).resolve().parents[1]
 _HOLDOUT_SALT = b"cs433:data-v1:external-sft:2026-12-03\0"
@@ -381,14 +380,13 @@ def _standalone(source, tree):
         if isinstance(node, ast.Import):
             if any(alias.name.split(".", 1)[0] not in sys.stdlib_module_names for alias in node.names):
                 return False
-        elif isinstance(node, ast.ImportFrom):
-            if (node.level or node.module.split(".", 1)[0] not in sys.stdlib_module_names
-                    or any(alias.name == "*" for alias in node.names)):
-                return False
+        elif isinstance(node, ast.ImportFrom) and (
+            node.level or node.module.split(".", 1)[0] not in sys.stdlib_module_names
+            or any(alias.name == "*" for alias in node.names)
+        ):
+            return False
     for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)):
-            continue
-        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)) or isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
             continue
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else (node.target,)
@@ -547,7 +545,13 @@ def export_external_holdout(output: Path, sources, rows_per_source: int, lanes):
     exported or replaced by a pool-dependent selection. No PT overlap claim.
     """
     from nanochat.common import get_base_dir
-    from nanochat.datapipe import NGRAM, NGRAM_SHORT, doc_text, sha256_file, suite_signature
+    from nanochat.datapipe import (
+        NGRAM,
+        NGRAM_SHORT,
+        doc_text,
+        sha256_file,
+        suite_signature,
+    )
     from scripts.decontaminate import build_index, doc_hits
     from scripts.prepare_data import sft_parts
     from tasks.eval_suite import load_suite

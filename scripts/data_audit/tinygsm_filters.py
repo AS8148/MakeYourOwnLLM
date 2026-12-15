@@ -1,9 +1,9 @@
 """Selection-only predicates for official TinyGSM conversations."""
 
 import ast
-from fractions import Fraction
 import operator
 import re
+from fractions import Fraction
 
 _CLASS_QUESTION = "How many students are there in each class?"
 _FRACTION_QUESTIONS = ("How many boys are in the class?", "How many girls are in the class?")

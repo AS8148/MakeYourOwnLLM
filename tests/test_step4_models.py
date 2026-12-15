@@ -1,10 +1,10 @@
 import argparse
+import json
+import unittest
 from contextlib import ExitStack
 from dataclasses import asdict, replace
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import torch
@@ -13,35 +13,37 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
 from nanochat import optim, rl
-from nanochat.checkpoint_manager import build_model as load_checkpoint_model, load_checkpoint, save_checkpoint
+from nanochat.checkpoint_manager import build_model as load_checkpoint_model
+from nanochat.checkpoint_manager import load_checkpoint, save_checkpoint
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.engine import Engine, KVCache
 from nanochat.fp8 import convert_to_float8_training
 from nanochat.gpt import (
     GPT,
-    GPTConfig,
     MODEL_ARCHITECTURE_DEFAULTS,
+    GPTConfig,
     SortedMoESwiGLU,
     add_model_architecture_arguments,
     build_model_config,
     has_ve,
     model_architecture_argv,
 )
-from nanochat.tokenizer import RustBPETokenizer, SPECIAL_TOKENS
+from nanochat.tokenizer import SPECIAL_TOKENS, RustBPETokenizer
 from scripts.diagnostics import decision, probes
 from scripts.diagnostics.runtime import (
     MODEL_TREATMENT_FIELDS,
     MODEL_UPGRADE_FIELDS,
     _checkpoint_model_config,
-    _run as runtime_command,
     probe_model,
     provision_model,
     sha256_file,
 )
+from scripts.diagnostics.runtime import (
+    _run as runtime_command,
+)
 from scripts.plan_budget import cost, training_flags
 
-
-TINY = dict(depth=12, aspect_ratio=4, head_dim=8, max_seq_len=8)
+TINY = {"depth": 12, "aspect_ratio": 4, "head_dim": 8, "max_seq_len": 8}
 IDS = torch.tensor([[1, 3, 14, 31, 28, 47, 9, 7]])
 SOURCES = (0, 1, 2, 3, 4, 5, 2, 3, 4, 5, 10, 11)
 FULL_CYCLE_SOURCES = (0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5)
@@ -556,7 +558,7 @@ class CandidateModelsTest(unittest.TestCase):
                     self.assertIsNone(restored.transformer.h[6].mlp)
                     calls = []
                     with patch("nanochat.gpt._rms", side_effect=AssertionError("unrequested metrics")), \
-                            restored.transformer.h[2].attn.c_q.register_forward_hook(lambda *_: calls.append(2)):
+                            restored.transformer.h[2].attn.c_q.register_forward_hook(lambda *_, calls=calls: calls.append(2)):
                         one = restored.diagnostic_loop_logits(IDS, passes=1)
                         self.assertEqual(calls, [2])
                         calls.clear()
@@ -570,7 +572,7 @@ class CandidateModelsTest(unittest.TestCase):
                     with ExitStack() as hooks, torch.no_grad():
                         for slot in (1, 2, 5, 9):
                             hooks.enter_context(restored.transformer.h[slot].register_forward_hook(
-                                lambda _m, _args, out, slot=slot: captures.__setitem__(slot, out.float())))
+                                lambda _m, _args, out, slot=slot, captures=captures: captures.__setitem__(slot, out.float())))
                         torch.testing.assert_close(restored(IDS), baseline, rtol=0, atol=0)
 
                     examples_path = root / "frozen.json"
@@ -1116,8 +1118,8 @@ class CandidateModelsTest(unittest.TestCase):
 
         for depth in (4, 5):
             with self.subTest(depth=depth), sdpa_kernel(SDPBackend.MATH):
-                spec = dict(depth=depth, aspect_ratio=12, head_dim=8, max_seq_len=8,
-                            mlp_type="swiglu", v0_residual=True, unet_skips=True)
+                spec = {"depth": depth, "aspect_ratio": 12, "head_dim": 8, "max_seq_len": 8,
+                            "mlp_type": "swiglu", "v0_residual": True, "unet_skips": True}
                 parser = argparse.ArgumentParser()
                 add_model_architecture_arguments(parser)
                 argv = model_architecture_argv(**spec)
@@ -1176,8 +1178,8 @@ class CandidateModelsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "shared_depth"):
             build_model_config(**TINY, mlp_type="swiglu", shared_depth=True, moe_experts=4)
 
-        spec = dict(depth=4, aspect_ratio=12, head_dim=8, max_seq_len=8, mlp_type="swiglu",
-                    moe_experts=4, moe_top_k=2, moe_shared_width=32, moe_expert_width=16, moe_dense_layer0=True)
+        spec = {"depth": 4, "aspect_ratio": 12, "head_dim": 8, "max_seq_len": 8, "mlp_type": "swiglu",
+                    "moe_experts": 4, "moe_top_k": 2, "moe_shared_width": 32, "moe_expert_width": 16, "moe_dense_layer0": True}
         parser = argparse.ArgumentParser()
         add_model_architecture_arguments(parser)
         argv = model_architecture_argv(**spec)
@@ -1385,12 +1387,12 @@ class CandidateModelsTest(unittest.TestCase):
         # MoE shared=0, dense0=False, top_k=1 and top_k=E; AttnRes boundary depth=1 N in {1, 2}
         tokenizer = make_tokenizer()
         edge_specs = (
-            dict(depth=2, aspect_ratio=12, head_dim=8, max_seq_len=8, mlp_type="swiglu",
-                 moe_experts=4, moe_top_k=1, moe_shared_width=0, moe_expert_width=16, moe_dense_layer0=False),
-            dict(depth=2, aspect_ratio=12, head_dim=8, max_seq_len=8, mlp_type="swiglu",
-                 moe_experts=4, moe_top_k=4, moe_shared_width=16, moe_expert_width=16, moe_dense_layer0=True),
-            dict(depth=1, aspect_ratio=24, head_dim=8, max_seq_len=8, mlp_type="swiglu", attn_res_blocks=1),
-            dict(depth=1, aspect_ratio=24, head_dim=8, max_seq_len=8, mlp_type="swiglu", attn_res_blocks=2),
+            {"depth": 2, "aspect_ratio": 12, "head_dim": 8, "max_seq_len": 8, "mlp_type": "swiglu",
+                 "moe_experts": 4, "moe_top_k": 1, "moe_shared_width": 0, "moe_expert_width": 16, "moe_dense_layer0": False},
+            {"depth": 2, "aspect_ratio": 12, "head_dim": 8, "max_seq_len": 8, "mlp_type": "swiglu",
+                 "moe_experts": 4, "moe_top_k": 4, "moe_shared_width": 16, "moe_expert_width": 16, "moe_dense_layer0": True},
+            {"depth": 1, "aspect_ratio": 24, "head_dim": 8, "max_seq_len": 8, "mlp_type": "swiglu", "attn_res_blocks": 1},
+            {"depth": 1, "aspect_ratio": 24, "head_dim": 8, "max_seq_len": 8, "mlp_type": "swiglu", "attn_res_blocks": 2},
         )
         for spec in edge_specs:
             with self.subTest(spec=spec), sdpa_kernel(SDPBackend.MATH):

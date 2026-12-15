@@ -1,5 +1,6 @@
-from fractions import Fraction as F
 import unittest
+from fractions import Fraction as F
+
 from scripts.data_audit.tinygsm_other_retrace import retrace_claim, retrace_evidence
 
 AVG='Leila drove 270 miles at 30 miles per hour but returned the same distance at 45 miles an hour. What is her average speed (in mph) over the entire trip?'

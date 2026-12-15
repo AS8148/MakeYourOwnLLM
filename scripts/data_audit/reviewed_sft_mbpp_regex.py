@@ -1,20 +1,21 @@
 """Ordered, fuel-metered matching over a closed subset of stdlib regex parse trees."""
-from dataclasses import dataclass
 import re
-from types import SimpleNamespace
 import warnings
+from dataclasses import dataclass
+from types import SimpleNamespace
 
 try:
-    from re import _constants as C, _parser as parser
+    from re import _constants as C
+    from re import _parser as parser
 except ImportError:
     import sre_constants as C
     import sre_parse as parser
 
-from .reviewed_sft_machine import Fault, Outside, SIZE
+from .reviewed_sft_machine import SIZE, Fault, Outside
 
 REGEX = ('compile', 'findall', 'finditer', 'fullmatch', 'match', 'search', 'split', 'sub', 'subn')
 REGEX_FLAGS = {x: int(getattr(re, x)) for x in ('A', 'ASCII', 'I', 'IGNORECASE', 'M', 'MULTILINE', 'S', 'DOTALL', 'U', 'UNICODE', 'X', 'VERBOSE')}
-ALLOWED_FLAGS = sum(int(x) for x in (re.A, re.I, re.M, re.S, re.U, re.X))
+ALLOWED_FLAGS = sum(int(x) for x in (re.ASCII, re.IGNORECASE, re.MULTILINE, re.DOTALL, re.UNICODE, re.VERBOSE))
 MAX_TEXT = 256
 
 
@@ -99,18 +100,18 @@ def pattern(m, text, flags=0):
 
 
 def word(ch, flags):
-    return bool(ch) and (not flags & re.A or ch.isascii()) and (ch.isalnum() or ch == '_')
+    return bool(ch) and (not flags & re.ASCII or ch.isascii()) and (ch.isalnum() or ch == '_')
 
 
 def char_match(op, item, ch, flags):
     if op is C.ANY:
-        return ch != '\n' or bool(flags & re.S)
+        return ch != '\n' or bool(flags & re.DOTALL)
     if op is C.CATEGORY:
         if item is C.CATEGORY_DIGIT or item is C.CATEGORY_NOT_DIGIT:
-            value = ch.isdecimal() and (not flags & re.A or ch.isascii())
+            value = ch.isdecimal() and (not flags & re.ASCII or ch.isascii())
             return value == (item is C.CATEGORY_DIGIT)
         if item is C.CATEGORY_SPACE or item is C.CATEGORY_NOT_SPACE:
-            value = ch in ' \t\r\n\f\v' if flags & re.A else ch.isspace()
+            value = ch in ' \t\r\n\f\v' if flags & re.ASCII else ch.isspace()
             return value == (item is C.CATEGORY_SPACE)
         if item is C.CATEGORY_WORD or item is C.CATEGORY_NOT_WORD:
             return word(ch, flags) == (item is C.CATEGORY_WORD)
@@ -118,9 +119,9 @@ def char_match(op, item, ch, flags):
     if op is C.IN:
         negate = item[0][0] is C.NEGATE
         return negate != any(char_match(k, v, ch, flags) for k, v in (item[1:] if negate else item))
-    if flags & re.I and (op is C.RANGE and item[1] > 127 or op in (C.LITERAL, C.NOT_LITERAL) and item > 127):
+    if flags & re.IGNORECASE and (op is C.RANGE and item[1] > 127 or op in (C.LITERAL, C.NOT_LITERAL) and item > 127):
         raise Outside('regex_unicode_casefold')
-    equivalents = (ord(ch.lower()), ord(ch.upper())) if flags & re.I else (ord(ch),)
+    equivalents = (ord(ch.lower()), ord(ch.upper())) if flags & re.IGNORECASE else (ord(ch),)
     if op is C.RANGE:
         return any(item[0] <= x <= item[1] for x in equivalents)
     return (item in equivalents) == (op is C.LITERAL)
@@ -130,11 +131,11 @@ def anchor(kind, text, pos, flags):
     if kind == C.AT_BEGINNING_STRING:
         return pos == 0
     if kind == C.AT_BEGINNING:
-        return pos == 0 or bool(flags & re.M) and text[pos-1] == '\n'
+        return pos == 0 or bool(flags & re.MULTILINE) and text[pos-1] == '\n'
     if kind == C.AT_END_STRING:
         return pos == len(text)
     if kind == C.AT_END:
-        return pos == len(text) or text[pos] == '\n' and (bool(flags & re.M) or pos == len(text)-1)
+        return pos == len(text) or text[pos] == '\n' and (bool(flags & re.MULTILINE) or pos == len(text)-1)
     if kind in (C.AT_BOUNDARY, C.AT_NON_BOUNDARY):
         a = word(text[pos-1] if pos else '', flags)
         b = word(text[pos] if pos < len(text) else '', flags)
@@ -160,8 +161,8 @@ def records(m, regex, text, mode):
         elif op is C.SUBPATTERN:
             g, add, clear, inner = item
             inner_flags = (flags & ~clear) | add
-            if add & (re.A | re.U):
-                inner_flags = (inner_flags & ~(re.A | re.U)) | (add & (re.A | re.U))
+            if add & (re.ASCII | re.UNICODE):
+                inner_flags = (inner_flags & ~(re.ASCII | re.UNICODE)) | (add & (re.ASCII | re.UNICODE))
             tails = ((q, caps2 if g is None else (*caps2[:g], (p, q), *caps2[g+1:]))
                      for q, caps2 in seq(inner, 0, p, caps, inner_flags))
         elif op is C.BRANCH:
@@ -185,7 +186,7 @@ def records(m, regex, text, mode):
         elif p == maxpos:
             return
         else:
-            if flags & re.I and not (regex.ascii_pattern and text.isascii()):
+            if flags & re.IGNORECASE and not (regex.ascii_pattern and text.isascii()):
                 raise Outside('regex_unicode_casefold')
             tails = ((p+1, caps),) if char_match(op, item, text[p], flags) else ()
         for q, c in tails:

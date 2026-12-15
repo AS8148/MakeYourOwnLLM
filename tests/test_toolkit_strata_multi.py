@@ -1,9 +1,9 @@
 import json
+import unittest
 from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 
 from scripts.diagnostics import decision, strata

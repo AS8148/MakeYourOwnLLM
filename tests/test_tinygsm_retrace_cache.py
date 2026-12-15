@@ -1,6 +1,6 @@
 """Exercise process snapshot boundaries without touching the actual raw cache."""
-from contextlib import nullcontext
 import os
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase

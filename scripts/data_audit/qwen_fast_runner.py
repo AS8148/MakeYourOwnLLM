@@ -648,7 +648,7 @@ class KeepAliveClient:
     def close(self) -> None:
         self.session.close()
 
-    def __enter__(self) -> KeepAliveClient:
+    def __enter__(self) -> KeepAliveClient:  # noqa: PYI034
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -1275,9 +1275,9 @@ class LocalTokenizerAdapter:
                     tokenize=True,
                     add_generation_prompt=True,
                 )
-            except Exception:
+            except Exception:  # noqa: BLE001
                 return None
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
 
         if hasattr(raw, "input_ids"):
@@ -1392,7 +1392,7 @@ def load_local_tokenizer(
             if trust_remote_code:
                 tok_kwargs["trust_remote_code"] = True
             tok = auto_tok.from_pretrained(target_path, **tok_kwargs)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             if require_local:
                 raise WorkerError(f"failed to load local tokenizer from {target_path}: {exc}") from None
             print(
@@ -1898,7 +1898,7 @@ def _offline_vllm_worker_process(
         tokenizer = llm.get_tokenizer()
         parser = parser_cls(tokenizer) if parser_cls is not None else None
         result_queue.put({"type": "ready", "rank": rank, "ok": True})
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         result_queue.put({"type": "ready", "rank": rank, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
         return
 
@@ -1945,7 +1945,7 @@ def _offline_vllm_worker_process(
                 )
                 converted.append((item["id"], resp))
             result_queue.put({"type": "batch", "chunk_id": chunk_id, "rank": rank, "ok": True, "results": converted})
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             result_queue.put({
                 "type": "batch",
                 "chunk_id": chunk_id,
@@ -2447,7 +2447,7 @@ def _execute_http_pipeline(
             active.discard(fut)
             try:
                 fut.result()
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001
                 if first_error is None:
                     first_error = exc
                     receipt.stopped.set()
@@ -3073,7 +3073,7 @@ def run(
     return summary
 
 
-def _parse_positive_active_params(raw: str | int | float) -> int:
+def _parse_positive_active_params(raw: str | float) -> int:
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:

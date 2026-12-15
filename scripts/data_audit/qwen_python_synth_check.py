@@ -211,14 +211,14 @@ def strip_top_level_asserts(code: str) -> str:
                     if "TestCase" in ast.unparse(base):
                         is_tc = True
                         break
-                except Exception:
+                except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
                     pass
             if is_tc:
                 continue
         if isinstance(node, ast.If):
             try:
                 is_main = "__main__" in ast.unparse(node.test)
-            except Exception:
+            except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
                 is_main = False
             if is_main and (
                 any(isinstance(x, ast.Assert) for x in ast.walk(node))
@@ -235,7 +235,7 @@ def strip_top_level_asserts(code: str) -> str:
             try:
                 if "unittest.main" in ast.unparse(fn):
                     continue
-            except Exception:
+            except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
                 pass
         kept.append(node)
     if not kept or len(kept) == len(tree.body):
@@ -243,7 +243,7 @@ def strip_top_level_asserts(code: str) -> str:
     tree.body = kept
     try:
         return ast.unparse(tree)
-    except Exception:
+    except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
         return code
 
 
@@ -325,7 +325,7 @@ def _mutate_off_by_one(def_code: str, test_harness: str) -> str | None:
                 break
         try:
             mut = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
             return mut
@@ -339,7 +339,7 @@ def _mutate_off_by_one(def_code: str, test_harness: str) -> str | None:
         c.args[stop_idx] = ast.BinOp(left=c.args[stop_idx], op=ast.Sub(), right=ast.Constant(value=1))
         try:
             mut = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
             return mut
@@ -359,7 +359,7 @@ def _mutate_operator_or_logic(def_code: str, test_harness: str) -> str | None:
         targets[idx].op = bin_swaps[type(targets[idx].op)]()
         try:
             mut = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
             return mut
@@ -371,7 +371,7 @@ def _mutate_operator_or_logic(def_code: str, test_harness: str) -> str | None:
         targets[idx].op = bool_swaps[type(targets[idx].op)]()
         try:
             mut = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
             return mut
@@ -387,7 +387,7 @@ def _mutate_operator_or_logic(def_code: str, test_harness: str) -> str | None:
                 break
         try:
             mut = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
             return mut
@@ -413,7 +413,7 @@ def _mutate_wrong_init_or_return(def_code: str, test_harness: str) -> str | None
             targets[idx].value = val + 1 if val >= 0 else val - 1
         try:
             mut = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
             return mut
@@ -451,7 +451,7 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
     def _try_candidate(cand_tree: ast.AST) -> str | None:
         try:
             mut = ast.unparse(cand_tree)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             return None
         if mut == def_code:
             return None

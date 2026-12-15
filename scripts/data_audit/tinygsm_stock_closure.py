@@ -1,14 +1,22 @@
 """Single stock changes and exact shares of a named stock."""
 
-from fractions import Fraction as F
 import re
+from fractions import Fraction as F
 
-from .tinygsm_fraction_residual import _ACTOR, _EDIBLE, _ITEM, _REF, _count_unit, _owner, _person
-from .tinygsm_ordered_events import EventClaim, _FRAC, _INT, _NUMBER, _int, _value
+from .tinygsm_fraction_residual import (
+    _ACTOR,
+    _EDIBLE,
+    _ITEM,
+    _REF,
+    _count_unit,
+    _owner,
+    _person,
+)
+from .tinygsm_ordered_events import _FRAC, _INT, _NUMBER, EventClaim, _int, _value
 
 
 def _rx(text):
-    return re.compile(text, re.I | re.ASCII)
+    return re.compile(text, re.IGNORECASE | re.ASCII)
 
 
 _FRACTION = rf'{_FRAC}|{_NUMBER}(?:\.[0-9]{{1,4}})?(?:%| percent)'
@@ -108,7 +116,7 @@ def _stocks(parts, ask, *, coordinated):
                 _owner(_PRONOUNS[move['pos'].lower()], actor, refs)
             introduced = recipient.lower() != 'charity'
             # Explicitly gendered kinship may exclude the owner's question pronoun.
-            if request['actor'] and move['kin'] and not request['actor'].lower() == 'they':
+            if request['actor'] and move['kin'] and request['actor'].lower() != 'they':
                 gender = {'sister': 'she', 'mother': 'she', 'brother': 'he', 'father': 'he'}.get(move['kin'].lower())
                 if gender and request['actor'].lower() in ('he', 'she') and request['actor'].lower() != gender:
                     introduced = False

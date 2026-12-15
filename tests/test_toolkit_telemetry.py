@@ -372,7 +372,12 @@ class ConsumedBoundaryTest(unittest.TestCase):
         from dataclasses import asdict
 
         from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
-        from scripts.diagnostics.exposure import ConsumedReceipt, Layout, batch_digest, verify_consumed
+        from scripts.diagnostics.exposure import (
+            ConsumedReceipt,
+            Layout,
+            batch_digest,
+            verify_consumed,
+        )
 
         class Tokenizer:
             def get_bos_token_id(self):

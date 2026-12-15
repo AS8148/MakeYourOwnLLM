@@ -1,11 +1,11 @@
 """Read the numeric return of a small, closed Python fragment without executing source."""
 
 import ast
-from dataclasses import dataclass
-from fractions import Fraction
 import math
 import operator
 import re
+from dataclasses import dataclass
+from fractions import Fraction
 
 
 @dataclass(frozen=True)

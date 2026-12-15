@@ -15,9 +15,9 @@ import random
 
 import numpy as np
 
+from nanochat.datapipe import fingerprints, source_root
 from tasks.common import Task, TaskMixture
 from tasks.customjson import CustomJSON
-from nanochat.datapipe import source_root, fingerprints
 
 DEFAULT_SFT_DATA_SEED = 42
 

@@ -39,9 +39,9 @@ from hashlib import sha256
 from typing import Any
 
 from scripts.data_audit._tinygsm_static import (
-    PY_CLOSE as PY_CLOSE,
-    PY_OPEN as PY_OPEN,
-    extract_dual_static_return as extract_dual_static_return,
+    PY_CLOSE,
+    PY_OPEN,
+    extract_dual_static_return,
 )
 from scripts.data_audit.qwen_sft_preflight import _unbound_pi_comparison
 from scripts.data_audit.qwen_sft_selection import _close, _number
@@ -63,16 +63,11 @@ from scripts.data_audit.reviewed_sft_tiny_rectangle import (
 from scripts.data_audit.reviewed_sft_tiny_rectangle import (
     reference_status as rect_reference_status,
 )
-from scripts.data_audit.reviewed_sft_tiny_returns import finite_concordant
 from scripts.data_audit.reviewed_sft_tiny_semantics import (
     narrow_parity,
     publisher_consecutive,
 )
 from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction
-from scripts.data_audit.tinygsm_static_other import (
-    NumericReturn,
-    extended_numeric_return,
-)
 from scripts.data_v1_filters import _tiny_entry, sft_partition
 from tasks.eval_suite import render_python_math_question
 from tasks.gsm8k import extract_answer as extract_gsm8k_answer
@@ -713,7 +708,7 @@ def _mutate_operator_flip(question: str, source: str, orig_return: Fraction) -> 
         targets[idx].op = swaps[type(targets[idx].op)]()
         try:
             mut_src = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         res = _validate_planted_code(question, mut_src, orig_return)
         if res is not None:
@@ -737,7 +732,7 @@ def _mutate_constant_perturbation(question: str, source: str, orig_return: Fract
         targets[idx].value = val + 3 if type(val) is int else val + 1.5
         try:
             mut_src = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         res = _validate_planted_code(question, mut_src, orig_return)
         if res is not None:
@@ -767,7 +762,7 @@ def _mutate_intermediate_return_hijack(question: str, source: str, orig_return: 
         cfn.body[-1] = ast.Return(value=ast.Name(id=var_name, ctx=ast.Load()))
         try:
             mut_src = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         res = _validate_planted_code(question, mut_src, orig_return)
         if res is not None:
@@ -800,7 +795,7 @@ def _mutate_dropped_step(question: str, source: str, orig_return: Fraction) -> t
         del cfn.body[idx]
         try:
             mut_src = ast.unparse(cand)
-        except Exception:
+        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
             continue
         res = _validate_planted_code(question, mut_src, orig_return)
         if res is not None:
@@ -817,7 +812,7 @@ def _mutate_dropped_step(question: str, source: str, orig_return: Fraction) -> t
             cfn.body[idx].value = getattr(binop, side)
             try:
                 mut_src = ast.unparse(cand)
-            except Exception:
+            except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
                 continue
             res = _validate_planted_code(question, mut_src, orig_return)
             if res is not None:
@@ -843,7 +838,7 @@ def _fraction_str(val: Fraction) -> str:
 
 def _extract_bare_question(doc: dict[str, Any]) -> str:
     prompt = doc["messages"][0]["content"]
-    return prompt[len(_TINY_PREFIX):] if prompt.startswith(_TINY_PREFIX) else prompt
+    return prompt.removeprefix(_TINY_PREFIX)
 
 
 def _is_natural_proved_correct(question: str, response: str) -> str | None:
