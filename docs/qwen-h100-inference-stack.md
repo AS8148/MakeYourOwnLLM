@@ -2,7 +2,7 @@
 
 > **Scope & Audit Guarantee:** This stack runs official **`Qwen/Qwen4-35B-A3B-FP8`** on **4× NVIDIA H200 SXM (141GB HBM3e, `sm_90`)** or **4× NVIDIA H100 (80GB SXM5 / PCIe, `sm_90`)** with **zero silent quality loss**, **100% `qwen-selection-v1` receipt schema compatibility** (passing `qwen_sft_selection.verified_scores` and all five v8.1 pre-packing receipt loaders, including multi-shard merged receipts for Lane 4 `FineMath COMPLEMENT` and Lane 5 `MetaMathQA` `mm:` IDs), **zero new external dependencies** in `pyproject.toml`, and **zero modifications** to §7 fixed course files or legacy `qwen_selection_worker.py`.
 >
-> **Status:** **APPROVED — GOAL ACHIEVED (Pass 11)** (`v8.1 — HYBRID_0FLOP_PLUS_5LANE`, receipt `cs433-v8p1-prepack-verification-receipt`). All numbers below are synchronized 100% with [prepack-verification-receipt.json](./prepack-verification-receipt.json).
+> **Status:** **Verified v8.1 specification** (`v8.1 — HYBRID_0FLOP_PLUS_5LANE`, receipt `cs433-v8p1-prepack-verification-receipt`). All numbers below are synchronized 100% with [prepack-verification-receipt.json](./prepack-verification-receipt.json).
 
 ---
 
@@ -88,7 +88,7 @@ python3 -m scripts.data_audit.qwen_prepack_cli emit-check \
   --lane finemath_complement --out-dir "$WORK_DIR/checks"
 python3 -m scripts.data_audit.qwen_prepack_cli emit-check \
   --lane metamath --out-dir "$WORK_DIR/checks"
-# (For tinygsm / python_synth, pass --benchmark <frozen_check.json> from verify_prepack_design.py)
+# (For tinygsm / python_synth, pass --benchmark <frozen_check.json> from qwen_prepack_cli.py emit-check)
 
 # 2b. Micro-benchmark & 100% verdict-parity sweep on finemath_audit (174 cases)
 python3 -m scripts.data_audit.qwen_h100_benchmark sweep \
@@ -292,11 +292,11 @@ Pins the HF snapshot to PVC, writes `snapshot_active_params.json`, emits frozen 
 runai submit qwen4-phase-a \
   -i <your-cpu-venv-image> \
   --cpu 16 --memory 64G \
-  --pvc <pvc-name>:/mnt/scratch \
-  -e WORK_DIR=/mnt/scratch/qwen4_v8p1 \
-  -e NANOCHAT_BASE_DIR=/mnt/scratch/nanochat_cache \
+  --pvc <pvc-name>:$WORK_DIR \
+  -e WORK_DIR=$WORK_DIR/qwen4_v8p1 \
+  -e NANOCHAT_BASE_DIR=$WORK_DIR/nanochat_cache \
   -e WORKERS=16 \
-  -- bash /mnt/scratch/CS433-project-build-your-own-llm/runs/rcp_qwen_pipeline.sh phase-a
+  -- bash $WORK_DIR/CS433-project-build-your-own-llm/runs/rcp_qwen_pipeline.sh phase-a
 ```
 
 ### Phase B — Resumable 4×H200 (141GB) / 4×H100 (80GB) Pod
@@ -310,14 +310,14 @@ Uses `vllm/vllm-openai:qwen4` directly (zero `torch`/`pyarrow` imports in `qwen_
 runai submit qwen4-phase-b \
   -i vllm/vllm-openai:qwen4 \
   -g 4 --cpu 24 --memory 96G --large-shm \
-  --pvc <pvc-name>:/mnt/scratch \
-  -e WORK_DIR=/mnt/scratch/qwen4_v8p1 \
+  --pvc <pvc-name>:$WORK_DIR \
+  -e WORK_DIR=$WORK_DIR/qwen4_v8p1 \
   -e ENGRAM_MODE=auto \
   -e CONCURRENCY=512 \
-  -e LOCAL_CACHE_ROOT=/tmp/qwen4_cache \
+  -e LOCAL_CACHE_ROOT=$WORK_DIR/cache/qwen4_cache \
   -e RUNNER_PYTHON=python3 \
-  -e CLI_PYTHON=/mnt/scratch/CS433-project-build-your-own-llm/.venv/bin/python \
-  -- bash /mnt/scratch/CS433-project-build-your-own-llm/runs/rcp_qwen_pipeline.sh phase-b
+  -e CLI_PYTHON=$WORK_DIR/CS433-project-build-your-own-llm/.venv/bin/python \
+  -- bash $WORK_DIR/CS433-project-build-your-own-llm/runs/rcp_qwen_pipeline.sh phase-b
 ```
 
 ### Phase C — CPU-Only Compile Pod (`0.00` GPUh)
@@ -327,14 +327,14 @@ Verifies all check-suite gates, pilot reports, and receipts, writes SHA-256-pinn
 runai submit qwen4-phase-c \
   -i <your-cpu-venv-image> \
   --cpu 8 --memory 32G \
-  --pvc <pvc-name>:/mnt/scratch \
-  -e WORK_DIR=/mnt/scratch/qwen4_v8p1 \
-  -- bash /mnt/scratch/CS433-project-build-your-own-llm/runs/rcp_qwen_pipeline.sh phase-c
+  --pvc <pvc-name>:$WORK_DIR \
+  -e WORK_DIR=$WORK_DIR/qwen4_v8p1 \
+  -- bash $WORK_DIR/CS433-project-build-your-own-llm/runs/rcp_qwen_pipeline.sh phase-c
 ```
 
 ### PVC vs. Local NVMe Caches & Live Stage B2/B4 Verification
-- **PVC (`/mnt/scratch/qwen4_v8p1`)** stores durable state ONLY: pinned HF snapshot, emitted queues, append-only `qwen-selection-v1` receipts (protected by `--lock-wait-seconds 95` across NFSv4 lease expiry on preemption), telemetry JSONs, and atomic `.done` sentinels.
-- **Local NVMe (`LOCAL_CACHE_ROOT=/tmp/qwen4_cache_$(id -u)`)** absorbs all high-IOPS compiler & kernel caches (`XDG_CACHE_HOME`, `VLLM_CACHE_ROOT`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `FLASHINFER_WORKSPACE_DIR`, `DG_JIT_CACHE_DIR`, `CUDA_CACHE_PATH`, `TORCH_EXTENSIONS_DIR`, plus writable non-root `$HOME` fallback, `HF_HUB_OFFLINE=1`, `VLLM_NO_USAGE_STATS=1`).
+- **PVC (`$WORK_DIR/qwen4_v8p1`)** stores durable state ONLY: pinned HF snapshot, emitted queues, append-only `qwen-selection-v1` receipts (protected by `--lock-wait-seconds 95` across NFSv4 lease expiry on preemption), telemetry JSONs, and atomic `.done` sentinels.
+- **Local NVMe (`LOCAL_CACHE_ROOT=$WORK_DIR/cache/qwen4_cache_$(id -u)`)** absorbs all high-IOPS compiler & kernel caches (`XDG_CACHE_HOME`, `VLLM_CACHE_ROOT`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`, `FLASHINFER_WORKSPACE_DIR`, `DG_JIT_CACHE_DIR`, `CUDA_CACHE_PATH`, `TORCH_EXTENSIONS_DIR`, plus writable non-root `$HOME` fallback, `HF_HUB_OFFLINE=1`, `VLLM_NO_USAGE_STATS=1`).
 - **Live Stage B2 / B4 Verification:** Before committing to Stage B4/B5, inspect `${WORK_DIR}/reports/hopper_finemath_sweep.json` and server logs to verify:
   1. `all_parity_passed == true` across `c512` vs `c1024` (and `cpu_offload: false` vs `true` if A/B-testing H200 HBM3e Engram residency vs CPU offload — adopt `c1024` via `CONCURRENCY=1024` only if decode/prefill tok/s rises without KV preemption or parity drift).
   2. Every completed Stage B1–B5 telemetry file under `${WORK_DIR}/telemetry/*.json` reports `remaining_unfinished_cases == 0` and `drained_early == false` alongside its matching `${WORK_DIR}/sentinels/*.done`.

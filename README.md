@@ -1,5 +1,37 @@
 # CS-433 Project 2, Option A: Compute-Limited LLM Training for Math & Code
 
+## Submission Overview & Reproducibility Quick-Start
+
+This repository contains our full CS-433 Option A submission under the fixed compute budget `B = 3.0 × 10^18` FLOPs (`C_data` declared separately in `configs/data/data_card_stageC.json`):
+
+- **Final Model Architecture (`W6-B`):** 16-layer, 768-dim decoder-only Transformer (`head_dim=128`, 6 heads) with SwiGLU MLP, Block Attention Residuals (`--attn-res-blocks 8`), untied embeddings, QK RMSNorm, Muon matrix optimizer (`eff_wd = 0.28`), and FlexAttention per-document isolation (`--doc-mask`) during packed SFT (`nanochat/gpt.py`, `scripts/base_train.py`, `scripts/chat_sft.py`).
+- **Active Stage C Build & Training Configs:**
+  - Pretraining data & mixture: [`configs/data/final_pt_stageC.json`](configs/data/final_pt_stageC.json) (deterministic 0-FLOP cleanup + Qwen4-35B-A3B pre-packing allowlists under `configs/allowlists/`).
+  - SFT data & recipe: [`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json) (two-stage curriculum with 1-call calculator calibration and clean single-function Python synthesis).
+  - Compute plan & data card: [`configs/plans/final_w6b_stageC.json`](configs/plans/final_w6b_stageC.json) and [`configs/data/data_card_stageC.json`](configs/data/data_card_stageC.json).
+  - *(Note: [`configs/data/focused.json`](configs/data/focused.json), [`configs/data/focused.lock.json`](configs/data/focused.lock.json), and [`configs/data/reviewed_sft.json`](configs/data/reviewed_sft.json) are preserved as archival pre-Stage-C reference metadata.)*
+- **Key Documentation:**
+  - Full experimental record & ablations (Stages 0, A, B.1–B.3, C): [`docs/experiment-log.md`](docs/experiment-log.md)
+  - Dataset design & pre-packing verification receipt: [`docs/dataset-final-design.md`](docs/dataset-final-design.md), [`docs/prepack-verification-receipt.json`](docs/prepack-verification-receipt.json)
+  - Diagnostic & audit CLI reference: [`docs/diagnostic-toolbox.md`](docs/diagnostic-toolbox.md)
+
+### Quick Verification Commands
+
+```bash
+# 1. Verify environment & run the full unit test suite
+uv run pytest
+
+# 2. Verify analytic FLOP accounting against torch FlopCounterMode
+uv run python -m scripts.check_flops --depth 16 --aspect-ratio 48 --head-dim 128 \
+  --max-seq-len 1024 --mlp-type swiglu --attn-res-blocks 8 --window-pattern L
+
+# 3. Verify compute budget plan and end-to-end runner dry-run
+uv run python -m scripts.plan_budget --plan configs/plans/final_w6b_stageC.json
+DRY_RUN=1 NPROC=4 SEED=42 bash runs/experiment.sh
+```
+
+---
+
 You get a fixed compute budget, counted in FLOPs, and an empty model. With that budget you train a small
 language model **from scratch**, to score as high as possible on a **hidden** suite of grade-school math and basic
 Python programming problems. Every model is evaluated the same way: one greedy answer per problem.
@@ -418,39 +450,39 @@ CPU affinity where supported. Use `--scan-workers 1` for a serial scan. The work
 
 All timings include startup. The fastest worker count can differ on other slices, especially smaller ones.
 
-#### Focused math and Python corpus
+#### Active Stage C Corpus & Archival Reference Configs
 
-[`configs/data/focused.json`](configs/data/focused.json) keeps four curriculum FineWeb shards
-and partitions 64 approved FineMath and 10 approved CodeParrot shards. The narrower partitions
-select worked equations or Python logic that fit the context. The two TinyGSM aliases partition
-eligible originals from the same approved shard; both exclude proven contradictions, but the
-complement can still contain unverified answers. The fixed tokenizer, released evaluation and
-fixed RL problems are unchanged.
+For the final Stage C training run, use the active build configs
+[`configs/data/final_pt_stageC.json`](configs/data/final_pt_stageC.json),
+[`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json),
+[`configs/data/data_card_stageC.json`](configs/data/data_card_stageC.json), and
+[`configs/plans/final_w6b_stageC.json`](configs/plans/final_w6b_stageC.json), driven end-to-end
+by [`runs/experiment.sh`](runs/experiment.sh) (see [`docs/dataset-final-design.md`](docs/dataset-final-design.md)
+and [`docs/experiment-log.md`](docs/experiment-log.md)).
 
-[`focused.lock.json`](configs/data/focused.lock.json) records V9 at commit `9750214`.
-Run the commands below at that commit with an empty `NANOCHAT_BASE_DIR`. The CodeParrot
-election uses CPython 3.10's AST and token encodings. Set up the environment with
-`uv sync --locked --python 3.10 --extra gpu` (or `--extra cpu`) and activate it.
+[`configs/data/focused.json`](configs/data/focused.json) and
+[`configs/data/focused.lock.json`](configs/data/focused.lock.json) are preserved as archival
+baseline metadata from the earlier V9 corpus revision (`9750214`), keeping four curriculum
+FineWeb shards and partitioning 64 approved FineMath and 10 approved CodeParrot shards. The
+narrower partitions select worked equations or Python logic that fit the context. The two
+TinyGSM aliases partition eligible originals from the same approved shard; both exclude proven
+contradictions, but the complement can still contain unverified answers. The fixed tokenizer,
+released evaluation and fixed RL problems are unchanged.
+
+To inspect or audit the archival `focused.json` build against the locked digests:
 
 ```bash
 set -e
 python -m scripts.prepare_data --config configs/data/focused.json --only fineweb
 python -m scripts.tok_train
-python -m catalog_pt_code_election --release-lock configs/data/focused.lock.json
 REST=$(python -c 'import json; c=json.load(open("configs/data/focused.json")); print(",".join([a for a in c["pretrain"] if a != "fineweb"] + list(c["sft"])))')
 python -m scripts.prepare_data --config configs/data/focused.json --only "$REST"
-python -m scripts.data_audit recipe --config configs/data/focused.json \
-  --release-lock configs/data/focused.lock.json \
-  --pretrain-mixture configs/mixtures/focused.json --verify-exposure
 python -m scripts.data_audit built --config configs/data/focused.json \
   --release-lock configs/data/focused.lock.json --pretrain-mixture configs/mixtures/focused.json
 ```
 
-Use `--mixture configs/mixtures/focused.json` for pretraining. The loader uses the weights
-to fetch tokens, then packs them into model inputs. The optional
-[`four-shard`](configs/mixtures/fineweb_long_horizon_four.json) and
-[`five-shard`](configs/mixtures/fineweb_long_horizon_five.json) mixtures differ only in the
-FineWeb alias; use one Web alias at a time with the fixed tokenizer.
+Use `--mixture configs/mixtures/focused.json` if replaying the archival `focused` pretraining
+mixture; use one Web alias at a time with the fixed tokenizer.
 
 For historical V9 SFT, pass the locked expression as `--mixture "$SFT_MIXTURE"`:
 

@@ -13,9 +13,9 @@
 #            and exact integer C_data parity report via qwen_prepack_cli.py compile.
 #
 # Usage:
-#   bash runs/rcp_qwen_pipeline.sh phase-a [--work-dir /mnt/scratch/qwen4_v8p1] [--workers 16]
-#   bash runs/rcp_qwen_pipeline.sh phase-b [--work-dir /mnt/scratch/qwen4_v8p1] [--engram-mode auto]
-#   bash runs/rcp_qwen_pipeline.sh phase-c [--work-dir /mnt/scratch/qwen4_v8p1]
+#   bash runs/rcp_qwen_pipeline.sh phase-a [--work-dir ./work/qwen4_v8p1] [--workers 16]
+#   bash runs/rcp_qwen_pipeline.sh phase-b [--work-dir ./work/qwen4_v8p1] [--engram-mode auto]
+#   bash runs/rcp_qwen_pipeline.sh phase-c [--work-dir ./work/qwen4_v8p1]
 
 set -euo pipefail
 
@@ -23,7 +23,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="${REPO_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 
 # Cluster-parameterized defaults (override via env or CLI flags)
-WORK_DIR="${WORK_DIR:-/mnt/scratch/qwen4_v8p1}"
+WORK_DIR="${WORK_DIR:-./work/qwen4_v8p1}"
 NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-${HOME:-/tmp}/.cache/nanochat}"
 HF_HOME="${HF_HOME:-}"
 CHECKPOINT="${CHECKPOINT:-Qwen/Qwen4-35B-A3B-FP8}"
