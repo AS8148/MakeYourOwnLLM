@@ -17,8 +17,8 @@ from tempfile import TemporaryDirectory
 from nanochat.datapipe import _doc_digest, sha256_file
 from tasks.eval_suite import render_python_math_question
 
-from scripts.diagnostics.curves import _load_model, _stable_file
 from scripts.diagnostics.decision import _decode_object, _hashed_object, _pinned_bytes, _pinned_receipt
+from scripts.diagnostics.runtime import _stable_file
 
 from .built import _conditioning_keys, _exact_key, _fingerprint
 from .catalog_contracts import (
@@ -351,6 +351,12 @@ class Screen:
                                 "reference_grade": candidates[i].reference_grade,
                                 "evidence_row": candidates[blockers[0]].locator if blockers else None}
         return sorted(selected), decisions
+
+
+def _load_model(path, config, device):
+    from scripts.diagnostics.curves import _load_model as _curves_load_model
+
+    return _curves_load_model(path, config, device)
 
 
 @contextmanager

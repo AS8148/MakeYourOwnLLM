@@ -27,9 +27,7 @@ def _renderer_pins():
 
 def _pinned_bytes(path, pin):
     require(digest(pin), f"{path}: expected SHA-256 pin")
-    payload = path.read_bytes()
-    require(hashlib.sha256(payload).hexdigest() == pin, f"strata artifact digest mismatch: {path}")
-    return payload
+    return official._pinned_bytes(path, pin, kind="strata artifact")
 
 
 def _pinned_object(path, pin):

@@ -6,14 +6,6 @@ import ast
 from typing import Any
 
 from nanochat.execution import execute_code
-from scripts.data_audit.qwen_tinygsm_check import _is_natural_proved_correct
-from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
-from scripts.data_audit.reviewed_sft_clean import (
-    detect_in_function_runtime_bug,
-    execute_tinygsm_solution,
-    sandbox_verify_python_snippet,
-)
-from scripts.data_v1_filters import sft_partition
 
 # Line-by-line audited spotless non-MBPP clean_positive benchmark controls (0/100 defects;
 # every row ALSO passes all general structural/behavioral checks: >=2-3 distinct prompt asserts/examples,
@@ -37,11 +29,15 @@ V5_AUDITED_MAGICODER_CLEAN_POS_INDICES: frozenset[int] = frozenset({
 
 
 def _exec_snippet_worker(item: tuple[str, str]) -> tuple[str, bool]:
+    from scripts.data_audit.reviewed_sft_clean import sandbox_verify_python_snippet
+
     key, code = item
     return key, sandbox_verify_python_snippet(code, timeout=3.0)
 
 
 def _detect_bug_worker(item: tuple[str, str]) -> tuple[str, dict[str, Any] | None]:
+    from scripts.data_audit.reviewed_sft_clean import detect_in_function_runtime_bug
+
     key, code = item
     return key, detect_in_function_runtime_bug(code, timeout=3.0)
 
@@ -131,6 +127,8 @@ def _is_clean_in_fn_bug(code: str, prompt: str, bug: dict[str, Any] | None) -> b
 
 
 def _exec_tinygsm_worker(item: tuple[str, str]) -> tuple[str, str | None]:
+    from scripts.data_audit.reviewed_sft_clean import execute_tinygsm_solution
+
     dk, resp = item
     val = execute_tinygsm_solution(resp, timeout=3.0)
     if val is None:
@@ -141,8 +139,13 @@ def _exec_tinygsm_worker(item: tuple[str, str]) -> tuple[str, str | None]:
 def _prescan_raw_tinygsm_chunk(chunk: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Parallel full-shard prescan keeping every semantic reject, domain reject, proved-correct, and pi control."""
     from scripts.data_audit.qwen_sft_preflight import _unbound_pi_comparison
-    from scripts.data_audit.qwen_tinygsm_check import SEMANTIC_REJECT_REASONS
+    from scripts.data_audit.qwen_tinygsm_check import (
+        SEMANTIC_REJECT_REASONS,
+        _is_natural_proved_correct,
+    )
+    from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
     from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction
+    from scripts.data_v1_filters import sft_partition
 
     kept: list[dict[str, Any]] = []
     for doc in chunk:
@@ -150,7 +153,7 @@ def _prescan_raw_tinygsm_chunk(chunk: list[dict[str, Any]]) -> list[dict[str, An
             continue
         prompt = doc["messages"][0]["content"]
         resp = doc["messages"][1]["content"]
-        question = (prompt[len(_TINY_PREFIX) :] if prompt.startswith(_TINY_PREFIX) else prompt).strip()
+        question = (prompt.removeprefix(_TINY_PREFIX)).strip()
         if not question or "def solution(" in question or "```python" in question:
             continue
         reason = tinygsm_reason(doc, include_parity=True)

@@ -38,6 +38,11 @@ from fractions import Fraction
 from hashlib import sha256
 from typing import Any
 
+from scripts.data_audit._tinygsm_static import (
+    PY_CLOSE as PY_CLOSE,
+    PY_OPEN as PY_OPEN,
+    extract_dual_static_return as extract_dual_static_return,
+)
 from scripts.data_audit.qwen_sft_preflight import _unbound_pi_comparison
 from scripts.data_audit.qwen_sft_selection import _close, _number
 from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
@@ -85,9 +90,6 @@ BLIND_RUBRIC = (
     "never Unicode superscripts. Abstain if the question is ambiguous, "
     "underdetermined, or missing a required convention.\n"
 )
-
-PY_OPEN = "```python\n"
-PY_CLOSE = "\n```"
 
 # Compound rate units (e.g. "dollars per week", "miles/hour", "pages a day") are
 # NEVER excused as unit_scale_mismatch: missing a rate multiplier is a real arithmetic bug.
@@ -411,37 +413,6 @@ def make_blind_question_prompt(question: str) -> str:
     if "def solution(" in question or "```python" in question:
         raise ValueError("blind question prompt must never contain Python solution code")
     return BLIND_RUBRIC + _json_canonical({"question": question.strip()})
-
-
-def extract_dual_static_return(response: str) -> Fraction | None:
-    """Return exact static Fraction iff both bounded static evaluators concur."""
-    if (
-        not isinstance(response, str)
-        or len(response) > 4096
-        or not response.startswith(PY_OPEN)
-        or not response.endswith(PY_CLOSE)
-    ):
-        return None
-    source = response[len(PY_OPEN):-len(PY_CLOSE)]
-    entry = _tiny_entry(response)
-    if entry is None or entry[0] != source + "\n":
-        return None
-    _, standalone, fn = entry
-    runtime = finite_concordant(source, fn, standalone)
-    if type(runtime) not in (int, float) or not math.isfinite(runtime):
-        return None
-    exact = extended_numeric_return(response)
-    if not (
-        isinstance(exact, NumericReturn)
-        and type(exact.actual) is type(runtime)
-        and exact.actual == runtime
-        and math.isclose(runtime, float(exact.ideal), rel_tol=1e-10, abs_tol=1e-8)
-    ):
-        return None
-    val = exact.ideal
-    if _number(f"{val.numerator}/{val.denominator}" if val.denominator != 1 else str(val.numerator)) is None:
-        return None
-    return val
 
 
 def parse_qwen_answer(reply: dict[str, Any] | None) -> tuple[str, Fraction | None]:
