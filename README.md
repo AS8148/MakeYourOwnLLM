@@ -7,11 +7,11 @@ This repository contains our full CS-433 Option A submission under the fixed com
 - **Final Model Architecture (`W6-B`):** 16-layer, 768-dim decoder-only Transformer (`head_dim=128`, 6 heads) with SwiGLU MLP, Block Attention Residuals (`--attn-res-blocks 8`), untied embeddings, QK RMSNorm, Muon matrix optimizer (`eff_wd = 0.28`), and FlexAttention per-document isolation (`--doc-mask`) during packed SFT (`nanochat/gpt.py`, `scripts/base_train.py`, `scripts/chat_sft.py`).
 - **Active Stage C Build & Training Configs:**
   - Pretraining data & mixture: [`configs/data/final_pt_stageC.json`](configs/data/final_pt_stageC.json) (deterministic 0-FLOP cleanup + Qwen4-35B-A3B pre-packing allowlists under `configs/allowlists/`).
-  - SFT data & recipe: [`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json) (two-stage curriculum with 1-call calculator calibration and clean single-function Python synthesis).
+  - SFT data & recipe: [`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json) (1-stage `S4_1stg_Gsm485_Bal1280` curriculum across 5 active sources with MBPP-shaped single-function SmolTalk Python and balanced `RL_J2`).
   - Compute plan & data card: [`configs/plans/final_w6b_stageC.json`](configs/plans/final_w6b_stageC.json) and [`configs/data/data_card_stageC.json`](configs/data/data_card_stageC.json).
   - *(Note: [`configs/data/focused.json`](configs/data/focused.json), [`configs/data/focused.lock.json`](configs/data/focused.lock.json), and [`configs/data/reviewed_sft.json`](configs/data/reviewed_sft.json) are preserved as archival pre-Stage-C reference metadata.)*
 - **Key Documentation:**
-  - Full experimental record & ablations (Stages 0, A, B.1–B.3, C): [`docs/experiment-log.md`](docs/experiment-log.md)
+  - Full experimental record & ablations (Stages 0, A, B.1–B.4, C): [`docs/experiment-log.md`](docs/experiment-log.md)
   - Dataset design & pre-packing verification receipt: [`docs/dataset-final-design.md`](docs/dataset-final-design.md), [`docs/prepack-verification-receipt.json`](docs/prepack-verification-receipt.json)
   - Diagnostic & audit CLI reference: [`docs/diagnostic-toolbox.md`](docs/diagnostic-toolbox.md)
 

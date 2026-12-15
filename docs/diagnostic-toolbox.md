@@ -365,7 +365,7 @@ The ladder uses charged schedules and fresh all-rank PT/SFT consumed hashes over
 
 With a weak interval, consider only an unused registered seed at that rung. With a missing adjacent rung, use only its registered seed-42 pair. An index gap between observed rungs, a seed-42 tie or reversal, or missing integrity receipts cannot be repaired by another anchor seed. Stop spending on that confirmation when two calibrated adjacent upper bounds fall below −1 point. The freeze still ranks eligible completed checkpoints independently.
 
-#### Receipt-backed spending quotes *(retired / archival)*
+#### Receipt-backed spending quotes
 
 > **Retirement note:** The automated `next_spend` / `spending` receipt-backed quote engine was retired from `scripts/diagnostics/decision.py` (which now emits `next_experiment` only). The schema below is retained solely as historical documentation for archival manifests.
 
@@ -508,7 +508,7 @@ Use the accounting run ID and digest. Read valid and nonzero-credit targets and 
 
 Follow the [sealed build order](../README.md#active-stage-c-corpus--archival-reference-configs) and [final execution plan](experiment-plan.md#5-final-spend-execution-and-evidence). After development freeze, commit `runs/experiment.sh` for the frozen lineage. Keep `source_revision` as the archived development commit and pin the runner-bearing `release_revision` separately. D07 verifies that it descends from development and changes only `runs/experiment.sh`, the named release docs (README, experiment plan, toolbox), and `.json`, `.jsonl`, or `.log` evidence under `runs/release-evidence/`. Do not change training or evaluator code, model, configs, data pins or dependencies.
 
-Reserve separate jobs for original full-panel scoring, fresh full-panel scoring on that same layout and packaged A100 acceptance. If doing a paired audit, book both jobs before viewing audit scores. See the [spending quote](#receipt-backed-spending-quotes).
+Reserve separate jobs for original full-panel scoring, fresh full-panel scoring on that same layout and packaged A100 acceptance. If doing a paired audit, book both jobs before viewing audit scores. See the archival [spending quote](#receipt-backed-spending-quotes) schema *(retired from `scripts/diagnostics/decision.py`)*.
 
 Before packaging, run D05 `official-eval --panel full --suite data/val --freeze "$FREEZE" --freeze-sha256 "$FREEZE_SHA256"` on the frozen checkpoint. If that capture uses the verified release commit, record it in `selected_evaluation.source_revision`. Package the same checkpoint:
 
