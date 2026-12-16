@@ -9,6 +9,8 @@ from nanochat.loss_eval import evaluate_bpb
 
 
 class PositionLoss:
+    """A stand-in model whose per-position loss is its input."""
+
     def get_device(self):
         return torch.device("cpu")
 
@@ -28,10 +30,11 @@ class BitsPerByteTests(unittest.TestCase):
         for masked, ids, nats, size in cases:
             with self.subTest(masked=masked):
                 batch = losses, torch.tensor([ids])
-                self.assertEqual(evaluate_bpb(PositionLoss(), [batch], 1, lengths, masked_targets=masked),
-                                 nats / (math.log(2) * size))
+                bpb = evaluate_bpb(PositionLoss(), [batch], 1, lengths, masked_targets=masked)
+                self.assertEqual(bpb, nats / (math.log(2) * size))
 
     def test_empty_byte_denominator(self):
         lengths = torch.tensor([0, 2])
         batch = torch.tensor([[5.0, 9.0]]), torch.tensor([[-1, 0]])
-        self.assertEqual(evaluate_bpb(PositionLoss(), [batch], 1, lengths, masked_targets=True), math.inf)
+        bpb = evaluate_bpb(PositionLoss(), [batch], 1, lengths, masked_targets=True)
+        self.assertEqual(bpb, math.inf)

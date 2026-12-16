@@ -40,7 +40,8 @@ args = parser.parse_args()
 # This checker runs on CPU even on a host whose CUDA installation selects FA3.
 flash_attention.USE_FA3 = False
 
-config = build_model_config(vocab_size=args.vocab_size, **{key: getattr(args, key) for key in MODEL_ARCHITECTURE_DEFAULTS})
+architecture = {key: getattr(args, key) for key in MODEL_ARCHITECTURE_DEFAULTS}
+config = build_model_config(vocab_size=args.vocab_size, **architecture)
 with torch.device("meta"):
     model = GPT(config)
 model.to_empty(device="cpu")
@@ -70,19 +71,30 @@ estimated_prefill = model.estimate_prefill_flops(T)
 
 # 3) decode one token at context length T//2 + 1
 context = T // 2
-kv = KVCache(batch_size=1, num_heads=config.n_kv_head, seq_len=T, head_dim=config.n_embd // config.n_head,
-             num_layers=config.n_layer, device="cpu", dtype=COMPUTE_DTYPE)
+kv = KVCache(batch_size=1, num_heads=config.n_kv_head, seq_len=T,
+             head_dim=config.n_embd // config.n_head, num_layers=config.n_layer, device="cpu",
+             dtype=COMPUTE_DTYPE)
 with torch.no_grad(), sdpa_kernel(SDPBackend.MATH):
     model(idx[:, :context], kv_cache=kv)
     measured_decode = measure(lambda: model(idx[:, context:context + 1], kv_cache=kv))
 estimated_decode = model.estimate_decode_flops(context + 1)
 
 ok = True
-print(f"Matrix weights: {model.num_stored_matmul_params():,} stored, {model.num_matmul_params():,} executed uses/position")
+print(f"Matrix weights: {model.num_stored_matmul_params():,} stored, "
+      f"{model.num_matmul_params():,} executed uses/position")
 print(f"{'':10s} {'measured':>12s} {'estimated':>12s} {'rel. error':>10s}")
-for name, m, e in [("train", measured_train, estimated_train), ("prefill", measured_prefill, estimated_prefill), ("decode", measured_decode, estimated_decode)]:
+rows = [
+    ("train", measured_train, estimated_train),
+    ("prefill", measured_prefill, estimated_prefill),
+    ("decode", measured_decode, estimated_decode),
+]
+for name, m, e in rows:
     err = (e - m) / m
     ok &= abs(err) <= args.tolerance
     print(f"{name:10s} {m:12.4e} {e:12.4e} {100 * err:9.2f}%")
-print("OK: estimates match the measured FLOPs" if ok else f"MISMATCH: fix the estimate_* methods in nanochat/gpt.py (tolerance {100 * args.tolerance:.0f}%)")
+if ok:
+    print("OK: estimates match the measured FLOPs")
+else:
+    print(f"MISMATCH: fix the estimate_* methods in nanochat/gpt.py "
+          f"(tolerance {100 * args.tolerance:.0f}%)")
 raise SystemExit(0 if ok else 1)

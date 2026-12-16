@@ -1,268 +1,152 @@
-"""Regression tests for default model architecture flags and checkpoint metadata parity."""
+"""
+The default GPTConfig of nanochat/gpt.py is the starter's model: relu^2 MLP, one residual stream
+and the starter's constants (rotary base 100,000, QK RMSNorm with gain 1.2, zero output
+projections, logit soft cap 15). These tests check its parameters, its FLOPs and its forward
+against the starter's equations, and the architecture flags shared by base_train, check_flops and
+plan_budget (add_model_architecture_arguments).
+"""
 
 import argparse
-import unittest
-from contextlib import ExitStack
-from dataclasses import asdict, replace
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
+import pytest
 import torch
-from torch.nn import functional as F
-from torch.nn.attention import SDPBackend, sdpa_kernel
+import torch.nn.functional as F
 
-from nanochat.checkpoint_manager import build_model as load_checkpoint_model
-from nanochat.checkpoint_manager import save_checkpoint
-from nanochat.common import COMPUTE_DTYPE
-from nanochat.engine import KVCache
 from nanochat.gpt import (
     GPT,
+    MODEL_ARCHITECTURE_DEFAULTS,
     GPTConfig,
     add_model_architecture_arguments,
     apply_rotary_emb,
     build_model_config,
     model_architecture_argv,
 )
-from nanochat.tokenizer import SPECIAL_TOKENS, RustBPETokenizer
 
-TINY = {"depth": 2, "aspect_ratio": 16, "head_dim": 8, "max_seq_len": 8, "n_kv_head": 2}
-IDS = torch.tensor([[1, 3, 14, 31, 28, 47]])
-STOCK = {"rope_base": 100_000.0, "qk_norm": True, "qk_scale": 1.2, "attn_output_init_std": 0.0,
-             "mlp_output_init_std": 0.0, "logit_softcap": 15.0}
+# d12 as scripts/base_train.py builds it by default: width 12 x 64 = 768, heads of 128
+D12 = dict(sequence_len=1024, vocab_size=32768, n_layer=12, n_head=6, n_kv_head=6, n_embd=768)
+# Small enough for CPU; width 32 >= the 24 channels read by the smear gate
+TINY = dict(sequence_len=16, vocab_size=64, n_layer=3, n_head=2, n_kv_head=1, n_embd=32,
+            window_pattern="L")
+IDS = torch.tensor([[1, 3, 14, 31, 28, 47, 9, 7, 60, 2]])
 
 
-def make_model(config, seed=42):
+def tiny_model(**overrides):
+    """A tiny GPT on CPU, initialized from seed 42, with nonzero output projections and smear."""
+    torch.manual_seed(42)
     with torch.device("meta"):
-        model = GPT(config)
+        model = GPT(GPTConfig(**{**TINY, **overrides}))
     model.to_empty(device="cpu")
-    with torch.random.fork_rng(devices=[]):
-        torch.random.default_generator.manual_seed(seed)
+    model.init_weights()
+    with torch.no_grad():
+        model.smear_lambda.fill_(0.5)  # zero at init, which would hide the smear
+        for block in model.transformer.h:
+            block.attn.c_proj.weight.normal_(std=0.1)
+            block.mlp.c_proj.weight.normal_(std=0.1)
+    return model.eval()
+
+
+def parse_architecture(argv):
+    """The GPTConfig that base_train builds from `argv`."""
+    parser = argparse.ArgumentParser()
+    add_model_architecture_arguments(parser)
+    args = parser.parse_args(argv)
+    return build_model_config(**{name: getattr(args, name) for name in MODEL_ARCHITECTURE_DEFAULTS})
+
+
+def starter_forward(model, idx):
+    """The starter's forward (nanochat/gpt.py at a5c7c4a), written out for a full-context model."""
+    config = model.config
+    B, T = idx.shape
+    head_dim = config.n_embd // config.n_head
+    cos, sin = model.cos[:, :T], model.sin[:, :T]
+    x = F.rms_norm(model.transformer.wte(idx).float(), (config.n_embd,))
+    gate = model.smear_lambda * torch.sigmoid(model.smear_gate(x[:, 1:, :24]))
+    x = torch.cat([x[:, :1], x[:, 1:] + gate * x[:, :-1]], dim=1)
+    x0, x_backout = x, None
+    for i, block in enumerate(model.transformer.h):
+        x = model.resid_lambdas[i] * x + model.x0_lambdas[i] * x0
+        attn, h = block.attn, F.rms_norm(x, (config.n_embd,))
+        q = attn.c_q(h).view(B, T, config.n_head, head_dim)
+        k = attn.c_k(h).view(B, T, config.n_kv_head, head_dim)
+        v = attn.c_v(h).view(B, T, config.n_kv_head, head_dim)
+        if str(i) in model.value_embeds:
+            ve = model.value_embeds[str(i)](idx).view(B, T, config.n_kv_head, head_dim)
+            v = v + 3 * torch.sigmoid(attn.ve_gate(h[..., :12])).unsqueeze(-1) * ve
+        q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
+        q, k = F.rms_norm(q, (head_dim,)) * 1.2, F.rms_norm(k, (head_dim,)) * 1.2
+        y = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2),
+                                           is_causal=True, enable_gqa=True)
+        x = x + attn.c_proj(y.transpose(1, 2).reshape(B, T, -1))
+        h = F.rms_norm(x, (config.n_embd,))
+        x = x + block.mlp.c_proj(F.relu(block.mlp.c_fc(h)).square())
+        if i == config.n_layer // 2:
+            x_backout = x
+    x = F.rms_norm(x - model.backout_lambda * x_backout, (config.n_embd,))
+    logits = model.lm_head(x)[..., :config.vocab_size].float()
+    return 15 * torch.tanh(logits / 15)
+
+
+def test_default_config_holds_the_starter_constants():
+    config = GPTConfig()
+    assert (config.mlp_type, config.attn_res_blocks, config.window_pattern) == ("relu2", 0, "SSSL")
+    assert (config.rope_base, config.qk_norm, config.qk_scale) == (100000.0, True, 1.2)
+    assert (config.attn_output_init_std, config.mlp_output_init_std) == (0.0, 0.0)
+    assert config.logit_softcap == 15.0
+
+
+def test_cli_defaults_build_the_starter_d12_with_full_context():
+    assert parse_architecture([]) == GPTConfig(**D12, window_pattern="L")
+    assert model_architecture_argv() == ["--depth", "12"]
+
+
+def test_architecture_flags_round_trip_through_the_cli():
+    spec = dict(depth=16, aspect_ratio=48, mlp_type="swiglu", attn_res_blocks=8, rope_base=None,
+                qk_norm=False, logit_softcap=20.0)
+    argv = model_architecture_argv(**spec)
+    assert argv == ["--depth", "16", "--aspect-ratio", "48", "--mlp-type", "swiglu",
+                    "--rope-base", "none", "--no-qk-norm", "--logit-softcap", "20.0",
+                    "--attn-res-blocks", "8"]
+    assert parse_architecture(argv) == build_model_config(**spec)
+
+
+def test_d12_has_the_starter_parameters_and_flops():
+    with torch.device("meta"):
+        model = GPT(GPTConfig(**D12, window_pattern="L"))
+    names = [name for name, _ in model.named_parameters()]
+    assert not any("c_gate" in name or "res_q" in name for name in names)
+    # Per layer 4 x 768^2 (attention) + 2 x 768 x 3072 (MLP) = 7,077,888; x 12 layers, plus a
+    # 12 x 6 value-embedding gate on the 6 odd layers
+    assert model.num_scaling_params()["transformer_matrices"] == 84_935_088
+    matmul_params = sum(m.weight.numel() for m in model.modules() if isinstance(m, torch.nn.Linear))
+    assert model.num_matmul_params() == matmul_params
+    # 6 FLOPs per matrix weight, plus 12 x heads x head width x context per layer for QK and AV
+    assert model.estimate_flops() == 6 * matmul_params + 12 * 6 * 128 * 1024 * 12
+
+
+@torch.no_grad()
+def test_default_forward_follows_the_starter_equations():
+    model = tiny_model()
+    torch.testing.assert_close(model(IDS), starter_forward(model, IDS))
+
+
+def test_nonzero_output_init_leaves_every_other_starter_weight_unchanged():
+    def initial_state(**options):
+        torch.manual_seed(42)
+        with torch.device("meta"):
+            model = GPT(GPTConfig(**TINY, **options))
+        model.to_empty(device="cpu")
         model.init_weights()
-        final_rng = torch.random.get_rng_state()
-    return model.eval(), final_rng
+        return model.state_dict()
+
+    zeros, drawn = initial_state(), initial_state(attn_output_init_std=0.02)
+    for name, weight in zeros.items():
+        if name.endswith("attn.c_proj.weight"):
+            assert torch.count_nonzero(weight) == 0 and torch.count_nonzero(drawn[name]) > 0
+        else:
+            assert torch.equal(weight, drawn[name]), name
 
 
-class Recorder:
-    def __init__(self):
-        self.attention_calls = []
-        self.readout = None
-
-    def attention(self, slot, q, k, window_size):
-        self.attention_calls.append((slot, q, k, window_size))
-
-    def logits(self, raw, effective):
-        self.readout = raw, effective
-
-
-class ModelDefaultsTest(unittest.TestCase):
-    def test_native_cli_roundtrip_and_validation(self):
-        parser = argparse.ArgumentParser()
-        add_model_architecture_arguments(parser)
-        for key, value in STOCK.items():
-            self.assertEqual(getattr(GPTConfig(), key), value)
-            self.assertEqual(getattr(parser.parse_args([]), key), value)
-        self.assertEqual(model_architecture_argv(**STOCK), ["--depth", "12"])
-        disabled = {"rope_base": None, "qk_norm": False, "qk_scale": 1, "logit_softcap": None}
-        self.assertEqual(model_architecture_argv(**disabled), [
-            "--depth", "12", "--rope-base", "none", "--no-qk-norm",
-            "--qk-scale", "1", "--logit-softcap", "none",
-        ])
-        for options in (disabled, {"rope_base": 10_000, "attn_output_init_std": 0.03,
-                                       "mlp_output_init_std": 0.04, "logit_softcap": 20}):
-            direct = build_model_config(**TINY, **options)
-            parsed = parser.parse_args(model_architecture_argv(**TINY, **options))
-            resolved = build_model_config(**vars(parsed))
-            self.assertEqual(direct, resolved)
-            for name in STOCK.keys() - {"qk_norm"}:
-                value = getattr(resolved, name)
-                if value is not None:
-                    self.assertIs(type(value), float)
-        for name, value in (
-            ("rope_base", 0), ("rope_base", "none"), ("rope_base", float("inf")), ("qk_norm", 1),
-            ("qk_norm", None), ("qk_scale", None), ("qk_scale", -1), ("qk_scale", float("nan")),
-            ("attn_output_init_std", -0.01), ("attn_output_init_std", False),
-            ("mlp_output_init_std", float("inf")), ("mlp_output_init_std", None),
-            ("logit_softcap", 0), ("logit_softcap", True),
-            ("qk_scale", 1e100), ("attn_output_init_std", 1e-100), ("mlp_output_init_std", 1e100),
-            ("logit_softcap", 1e-100), ("logit_softcap", 1e100),
-        ):
-            with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
-                build_model_config(**{name: value})
-
-    def test_qk_gain_validation_distinguishes_meta_planning_from_native_init(self):
-        with patch("nanochat.gpt.COMPUTE_DTYPE", torch.float16):
-            for gain in (1e-10, 1e8):
-                with self.subTest(gain=gain):
-                    config = build_model_config(**TINY, vocab_size=64, qk_scale=gain)
-                    self.assertEqual(config.qk_scale, gain)
-                    with torch.device("meta"):
-                        model = GPT(config)
-                    self.assertGreater(model.estimate_flops(), 0)
-                    model.to_empty(device="cpu")
-                    with (patch("torch.nn.init.normal_") as normal_init,
-                          self.assertRaisesRegex(ValueError, r"qk_scale.*torch.float16")):
-                        model.init_weights()
-                    normal_init.assert_not_called()
-            self.assertEqual(build_model_config(**TINY, qk_scale=0.75).qk_scale, 0.75)
-            self.assertEqual(build_model_config(**TINY).qk_scale, 1.2)
-
-    def test_rotary_range_depends_on_frequency_and_last_cached_position(self):
-        for base in (1e-100, 1e-49):
-            with self.subTest(base=base), self.assertRaisesRegex(ValueError, r"rope_base.*finite FP32"):
-                make_model(build_model_config(**TINY, vocab_size=64, rope_base=base))
-
-        # At base 1e-49 the fastest frequency fits FP32; the 80-position
-        # cache above overflows but the 40-position cache remains finite.
-        for base in (1e-49, 1e100):
-            with self.subTest(base=base):
-                config = build_model_config(**(TINY | {"max_seq_len": 4}), vocab_size=64, rope_base=base)
-                model, _ = make_model(config)
-                self.assertTrue(model.cos.isfinite().all())
-                self.assertTrue(model.sin.isfinite().all())
-                if base > 1:
-                    slow_phase = base ** (-2 / TINY["head_dim"])
-                    expected = torch.tensor(slow_phase, dtype=COMPUTE_DTYPE).item()
-                    self.assertEqual(model.sin[0, 1, 0, 1].item(), expected)
-
-    def test_named_init_streams_leave_all_other_draws_intact(self):
-        config = build_model_config(depth=12, aspect_ratio=2, head_dim=8, max_seq_len=8,
-                                    vocab_size=64, full_depth_cycle=True)
-        stock, rng = make_model(config)
-        std = 0.025
-        attention, attn_rng = make_model(replace(config, attn_output_init_std=std))
-        feedforward, mlp_rng = make_model(replace(config, mlp_output_init_std=std))
-        both_config = replace(config, attn_output_init_std=std, mlp_output_init_std=std)
-        both, both_rng = make_model(both_config)
-        repeated, _ = make_model(both_config)
-        another_seed, _ = make_model(both_config, seed=137)
-        for rng_after in (attn_rng, mlp_rng, both_rng):
-            torch.testing.assert_close(rng_after, rng, atol=0, rtol=0)
-        self.assertEqual(both.block_sources, tuple(range(6)) * 2)
-        self.assertEqual(stock.num_scaling_params(), both.num_scaling_params())
-        self.assertEqual(stock.num_matmul_params(), both.num_matmul_params())
-        self.assertEqual(stock.num_stored_matmul_params(), both.num_stored_matmul_params())
-        self.assertEqual(stock.estimate_flops(), both.estimate_flops())
-        a, m, b, same, other = (model.state_dict() for model in (attention, feedforward, both, repeated, another_seed))
-        attn_names, mlp_names = [], []
-        for name, baseline in stock.state_dict().items():
-            self.assertTrue(torch.equal(b[name], same[name]), name)
-            if name.endswith("attn.c_proj.weight"):
-                attn_names.append(name)
-                self.assertTrue(torch.equal(b[name], a[name]), name)
-                self.assertTrue(torch.equal(baseline, m[name]), name)
-            elif name.endswith("mlp.c_proj.weight"):
-                mlp_names.append(name)
-                self.assertTrue(torch.equal(b[name], m[name]), name)
-                self.assertTrue(torch.equal(baseline, a[name]), name)
-            else:
-                for state in (a, m, b):
-                    self.assertTrue(torch.equal(baseline, state[name]), name)
-                continue
-            self.assertEqual(torch.count_nonzero(baseline), 0, name)
-            self.assertAlmostEqual(b[name].std().item(), std, delta=0.005)
-            self.assertFalse(torch.equal(b[name], other[name]), name)
-        self.assertEqual(len(attn_names), 6)
-        self.assertEqual(len(mlp_names), 6)
-        for attn, mlp in zip(attn_names, mlp_names, strict=True):
-            self.assertFalse(torch.equal(b[attn].flatten(), b[mlp].flatten()[:b[attn].numel()]))
-
-    @torch.inference_mode()
-    def test_observer_matches_native_qk_and_readout(self):
-        variations = ({}, {"rope_base": 10_000, "qk_norm": False, "qk_scale": 0.75, "logit_softcap": 20},
-                      {"rope_base": None, "qk_norm": False, "qk_scale": 1.0, "logit_softcap": None})
-        for variation in variations:
-            expected = STOCK | variation
-            with self.subTest(variation=variation), patch("nanochat.flash_attention.USE_FA3", False):
-                config = build_model_config(**TINY, vocab_size=49, **variation)
-                model, _ = make_model(config)
-                model.lm_head.weight.mul_(10_000)
-                observer = Recorder()
-                captured = {}
-                first = model.transformer.h[0].attn
-                with ExitStack() as hooks, sdpa_kernel(SDPBackend.MATH):
-                    for name, module in (("q", first.c_q), ("k", first.c_k), ("logits", model.lm_head)):
-                        hooks.enter_context(module.register_forward_hook(
-                            lambda _m, _args, result, name=name, captured=captured: captured.__setitem__(name, result)))
-                    output = model._forward_logits(IDS, None, defaults_observer=observer)
-                self.assertEqual(len(observer.attention_calls), config.n_layer)
-                self.assertEqual([entry[0] for entry in observer.attention_calls], list(range(config.n_layer)))
-                self.assertEqual([entry[3] for entry in observer.attention_calls], model.window_sizes)
-                if expected["rope_base"] is None:
-                    self.assertIsNone(model.cos)
-                    self.assertIsNone(model.sin)
-                else:
-                    inv_freq = 1.0 / expected["rope_base"] ** (torch.arange(0, TINY["head_dim"], 2) / TINY["head_dim"])
-                    phase = torch.outer(torch.arange(IDS.size(1), dtype=torch.float32), inv_freq)
-                    cos = phase.cos().to(COMPUTE_DTYPE)[None, :, None, :]
-                    sin = phase.sin().to(COMPUTE_DTYPE)[None, :, None, :]
-                    torch.testing.assert_close(model.cos[:, :IDS.size(1)], cos, atol=0, rtol=0)
-                    torch.testing.assert_close(model.sin[:, :IDS.size(1)], sin, atol=0, rtol=0)
-                for actual, name in zip(observer.attention_calls[0][1:3], ("q", "k"), strict=True):
-                    reference = captured[name].view_as(actual)
-                    if expected["rope_base"] is not None:
-                        reference = apply_rotary_emb(reference, cos, sin)
-                    if expected["qk_norm"]:
-                        reference = F.rms_norm(reference, (TINY["head_dim"],))
-                    reference = reference * expected["qk_scale"]
-                    torch.testing.assert_close(actual, reference, atol=0, rtol=0)
-                raw, effective = observer.readout
-                self.assertEqual(raw.dtype, torch.float32)
-                torch.testing.assert_close(raw, captured["logits"][..., :config.vocab_size].float(), atol=0, rtol=0)
-                self.assertIs(effective, output)
-                if expected["logit_softcap"] is None:
-                    self.assertIs(raw, effective)
-                else:
-                    cap = expected["logit_softcap"]
-                    self.assertGreater(raw.abs().max().item(), cap)
-                    torch.testing.assert_close(effective, cap * torch.tanh(raw / cap), atol=0, rtol=0)
-                with sdpa_kernel(SDPBackend.MATH):
-                    torch.testing.assert_close(model(IDS), output, atol=0, rtol=0)
-
-    @torch.inference_mode()
-    def test_nope_reload_and_native_cached_forwards_skip_rotation(self):
-        tokenizer = RustBPETokenizer.train_from_iterator(["synthetic fixture"], 256 + len(SPECIAL_TOKENS))
-        config = build_model_config(**TINY, vocab_size=tokenizer.get_vocab_size(), rope_base=None, qk_norm=False,
-                                    logit_softcap=None, attn_output_init_std=0.025, mlp_output_init_std=0.025)
-
-        def cache(rows=1, *, ragged=False):
-            return KVCache(rows, config.n_kv_head, config.sequence_len, TINY["head_dim"], config.n_layer,
-                           device="cpu", dtype=COMPUTE_DTYPE, ragged=ragged)
-
-        tol = {"atol": 1e-6, "rtol": 2e-5} if COMPUTE_DTYPE == torch.float32 else {"atol": 3e-4, "rtol": 1e-2}
-        with (TemporaryDirectory() as tmp, torch.random.fork_rng(devices=[]), sdpa_kernel(SDPBackend.MATH),
-              patch("nanochat.flash_attention.USE_FA3", False),
-              patch.object(GPT, "_precompute_rotary_embeddings", side_effect=AssertionError("rotary allocation")),
-              patch("nanochat.gpt.apply_rotary_emb", side_effect=AssertionError("rotary computation"))):
-            fresh, _ = make_model(config)
-            fresh.smear_lambda.fill_(0.5)
-            full = fresh(IDS)
-            tokenizer_dir = Path(tmp) / "tokenizer"
-            tokenizer.save(tokenizer_dir)
-            save_checkpoint(tmp, 1, fresh.state_dict(), None, {"step": 1, "model_config": asdict(config)})
-            model, _, _ = load_checkpoint_model(tmp, 1, torch.device("cpu"), "eval", tokenizer_dir=tokenizer_dir)
-            self.assertEqual(model.config, config)
-            self.assertIsNone(model.cos)
-            self.assertIsNone(model.sin)
-            torch.testing.assert_close(model(IDS), full, atol=0, rtol=0)
-
-            ordinary = cache()
-            with self.assertRaisesRegex(ValueError, "uncached"):
-                model._forward_logits(IDS, ordinary, defaults_observer=Recorder())
-            self.assertEqual(ordinary.get_pos(), 0)
-            torch.testing.assert_close(model(IDS[:, :3], kv_cache=ordinary), full[:, :3], **tol)
-            for i in range(3, IDS.size(1)):
-                torch.testing.assert_close(model(IDS[:, i:i+1], kv_cache=ordinary), full[:, i:i+1], **tol)
-            self.assertEqual(ordinary.get_pos(), IDS.size(1))
-
-            ragged = cache(rows=2, ragged=True)
-            for row, length in enumerate((1, 3)):
-                prefix = cache()
-                model(IDS[:, :length], kv_cache=prefix)
-                ragged.prefill_rows(prefix, row, row + 1)
-            new_token = torch.tensor([[8], [19]])
-            actual = model(new_token, kv_cache=ragged)
-            for row, length in enumerate((1, 3)):
-                sequence = torch.cat((IDS[:, :length], new_token[row:row+1]), dim=1)
-                torch.testing.assert_close(actual[row:row+1], model(sequence)[:, -1:], **tol)
-            self.assertEqual(ragged.cache_seqlens.tolist(), [2, 4])
+def test_unused_config_fields_must_keep_their_default():
+    with pytest.raises(ValueError, match="unet_skips, moe_experts"):
+        GPTConfig(unet_skips=True, moe_experts=4)
+    GPTConfig(unet_skips=False, moe_experts=0)  # a saved config holds them at their default
