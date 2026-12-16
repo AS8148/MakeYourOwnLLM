@@ -227,10 +227,10 @@ def make_fig_decision_procedure() -> None:
             "flops": r"93.31% $B$ · 1× A100-80GB",
             "hdr_col": SAGE,
             "acc_title": "46.25% Val (638)",
-            "acc_body": "46.02% sealed (158)\nΔ −0.29 pp · 5.2× base\n3-seed dev: 41.94%",
-            "gate": "Gate: freeze weights;\n0 peeks at 158 audit",
-            "rej_head": "Verified Release",
-            "rej_body": "Audit PASS · 78.5 s eval\n0/638 over cap · 0 leaks\nruns/experiment.sh",
+            "acc_body": "46.02% audit (158)\nΔ −0.29 pp · 5.2× base\n3-seed dev: 41.94%",
+            "gate": "Gate: lock recipe,\nevaluate 158 audit once",
+            "rej_head": "Final Release",
+            "rej_body": "78.5 s offline eval\n153 s proj. (1,243 items)\nruns/experiment.sh",
             "is_final": True,
         },
     ]
@@ -676,7 +676,7 @@ def make_fig2_rl_and_progression() -> None:
     # Sealed 158-item audit marker on the delivered Leman-365M bar (46.02%)
     ax2.scatter(
         [x[6]], [46.02], s=30, marker="D", facecolor="#FFFBEB", edgecolor=AMBER,
-        linewidths=1.25, zorder=6, label="Sealed 158",
+        linewidths=1.25, zorder=6, label="Audit 158",
     )
 
     for i, m in enumerate(means):
@@ -727,7 +727,7 @@ def make_fig2_rl_and_progression() -> None:
 
     # Callout 2: Sealed 158-item audit score cleanly centered inside shaded delivered zone
     ax2.text(
-        8.03, 63.0, "Sealed (158): 46.02%\n(\u0394 \u22120.29 pp)",
+        8.03, 63.0, "Audit (158): 46.02%\n(\u0394 \u22120.29 pp)",
         fontsize=5.35, color="#143D33", fontweight="bold", ha="center", va="center",
         bbox=dict(boxstyle="round,pad=0.17", fc="#F0FAF7", ec=SAGE, lw=0.65),
         zorder=7,
