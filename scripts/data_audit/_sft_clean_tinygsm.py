@@ -1,6 +1,6 @@
 """The TinyGSM SFT filter: train side, clean answer, known return value, Qwen allowlist.
 
-`keep_tinygsm_qwen_selected` (named in `configs/data/final_sft_stageC.json`, re-exported by
+`keep_tinygsm_qwen_selected` (named in `configs/data/sft.json`, re-exported by
 `reviewed_sft_clean`) keeps a TinyGSM conversation when its doc_key is in the allowlist named by
 `CS433_TINYGSM_ALLOWLIST` and `keep_tinygsm_clean_pool` accepts it: train side of
 `sft_partition`, no static defect found by `reviewed_sft.tinygsm_reason`, no paid-amount
@@ -32,7 +32,7 @@ from scripts.data_audit._tinygsm_static import (
 )
 from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
 from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction
-from scripts.data_v1_filters import _tiny_entry, sft_partition
+from scripts.sft_partition import _tiny_entry, sft_partition
 
 # A solution with none of these nodes computes nothing: it returns a hard-coded answer.
 _TINYGSM_COMPUTE_NODES = (ast.BinOp, ast.AugAssign, ast.Call, ast.UnaryOp, ast.Compare)

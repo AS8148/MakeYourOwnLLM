@@ -20,7 +20,7 @@ training split.
 It also prints the data FLOPs (C_data) of each source: `2 * active parameters * tokens`, summed
 over every reply log, including the two control runs (thinking on and off) that measured Qwen on
 the check suite. The two Python sources share their cost in proportion to their queued rows.
-These are the `data_flops` declared in `configs/data/final_sft_stageC.json`.
+These are the `data_flops` declared in `configs/data/sft.json`.
 
 The repository stores the allowlists compressed with `gzip -9 -n` (no name, no time stamp): the
 result is byte-identical to `configs/allowlists/*_qwen_full_allowlist.json.gz`, whose SHA-256 are
@@ -59,7 +59,7 @@ from scripts.data_audit.reviewed_sft_clean import write_pinned_allowlist
 # Active (per-token) parameters of Qwen4-35B-A3B, computed from the config.json of the served
 # snapshot by `_qwen_snapshot_config.load_active_params_from_snapshot_config`.
 ACTIVE_PARAMS = 2_862_366_720
-# The `val_fraction` of the three sources in configs/data/final_sft_stageC.json.
+# The `val_fraction` of the three sources in configs/data/sft.json.
 VAL_FRACTION = 0.003
 
 

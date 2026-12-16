@@ -1,9 +1,9 @@
 """
 Behaviour of the delivered architecture of nanochat/gpt.py: SwiGLU MLP and Block Attention
 Residuals (--mlp-type swiglu --attn-res-blocks 8 at d16, width 768, window L), as
-scripts/base_train.py builds it and nanochat/checkpoint_manager.py loads it. The tests check its FLOPs, the optimizer
-groups (ours and the fixed RL one), a strict checkpoint reload, decoding with the fixed engine's KV
-cache and per-document masking of packed rows.
+scripts/base_train.py builds it and nanochat/checkpoint_manager.py loads it. The tests check its
+FLOPs, the optimizer groups (ours and the fixed RL one), a strict checkpoint reload, decoding with
+the fixed engine's KV cache and per-document masking of packed rows.
 """
 
 from dataclasses import asdict

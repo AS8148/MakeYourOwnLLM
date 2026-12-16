@@ -22,7 +22,7 @@ from scripts.data_audit.tinygsm_static_other import (
     NumericReturn,
     extended_numeric_return,
 )
-from scripts.data_v1_filters import _tiny_entry
+from scripts.sft_partition import _tiny_entry
 
 # Exact fence of a catalog TinyGSM answer.
 PY_OPEN = "```python\n"

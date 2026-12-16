@@ -1,4 +1,4 @@
-"""FineMath and CodeParrot pretraining filters, used by `configs/data/final_pt_stageC.json`.
+"""FineMath and CodeParrot pretraining filters, used by `configs/data/pretrain.json`.
 
 `scripts/prepare_data.py` calls a filter as `filter(document, record)` on one raw row (the `text`
 column for FineMath, `content` for CodeParrot) and keeps the row when it returns True. The filters

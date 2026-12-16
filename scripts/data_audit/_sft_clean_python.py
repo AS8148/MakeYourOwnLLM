@@ -31,7 +31,7 @@ from scripts.data_audit._sft_clean_io import (
     _get_tok,
     rendered_sft_token_length,
 )
-from scripts.data_v1_filters import sft_partition
+from scripts.sft_partition import sft_partition
 from tasks.eval_suite import extract_program
 
 # Names that are always defined, so they never count as undefined globals.

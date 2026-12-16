@@ -73,7 +73,7 @@ from scripts.data_audit.reviewed_sft_tiny_semantics import (
     publisher_consecutive,
 )
 from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction
-from scripts.data_v1_filters import _tiny_entry, sft_partition
+from scripts.sft_partition import _tiny_entry, sft_partition
 from tasks.eval_suite import render_python_math_question
 from tasks.gsm8k import extract_answer as extract_gsm8k_answer
 

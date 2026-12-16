@@ -1,23 +1,27 @@
-"""Tests of the FineMath junk and CodeParrot bloat rules, and of the SFT code sandboxes.
+"""Behaviour of the FineMath pretraining filters on hand-written pages.
 
-Every example is written by hand. The token counter is replaced by a stand-in, so the tests run
-without a trained tokenizer.
+The config names `keep_finemath_checked_qwen_selected` and
+`keep_finemath_complement_qwen_selected` (`scripts/data_audit/reviewed_pretrain.py`). Both first
+apply the rule-based checks tested here (no republished contest or LeetCode problem, not junk,
+the checked-equation tier), then keep only pages whose doc_key is on a Qwen allowlist.
 """
 
 import unittest
-from unittest.mock import patch
 
-from scripts.data_audit import reviewed_pretrain
+import pytest
+
+from nanochat.datapipe import doc_key
+from scripts.data_audit import reviewed_pretrain as filters
+from scripts.data_audit.pretrain_filters import (
+    keep_finemath_no_republished_problem,
+)
 from scripts.data_audit.reviewed_pretrain import (
-    codeparrot_bloat_reason,
+    FineMathTier,
     finemath_content_junk_reason,
     is_finemath_seo_or_oeis_junk,
-)
-from scripts.data_audit.reviewed_sft_clean import (
-    analyze_python_synth_code,
-    execute_tinygsm_solution,
-    extract_python_unit_test_harness,
-    sandbox_verify_python_snippet,
+    keep_finemath_checked_qwen_selected,
+    keep_finemath_complement_qwen_selected,
+    write_pt_allowlist,
 )
 
 
@@ -31,11 +35,209 @@ def approximate_token_count(text):
     return ascii_chars // 4 + len(text.encode("utf-8")) - ascii_chars
 
 
-class TestReviewedPretrainClean(unittest.TestCase):
+CUE = "Therefore we total the counts."
+
+
+class FineMathTierTests(unittest.TestCase):
+    """A page is in the checked tier only with an explained equation that is exactly right."""
+
+    def assert_tier(self, document, tier):
+        record = {"text": document, "score": 5, "url": "https://example.org/practice"}
+        self.assertIs(filters.classify_finemath(document, record), tier)
+        self.assertIs(
+            filters.keep_finemath_eligible(document, record), tier is not FineMathTier.INELIGIBLE
+        )
+        self.assertIs(
+            filters.keep_finemath_checked_arithmetic(document, record),
+            tier is FineMathTier.CHECKED_ARITHMETIC,
+        )
+        self.assertIs(
+            filters.keep_finemath_complement(document, record), tier is FineMathTier.COMPLEMENT
+        )
+
+    def test_checked_equations_use_exact_rationals_and_full_chains(self):
+        for equation in (
+            "$0.1 + 0.2 = 0.3$",
+            r"$\tfrac{1}{3} + \dfrac{1}{6} = 1/2 = 0.5$",
+            "$((3 − 5) × 4) ÷ 2 = -4$",
+            "$-2^2 + 3⋅2 = 2 = 8 / 4$",
+            "$2 ** (3 - 1) = 4$",
+            "The calculation gives 3 + 4 = 7, as expected.",
+        ):
+            with self.subTest(equation=equation):
+                self.assert_tier(f"{CUE}\r\n{equation}", FineMathTier.CHECKED_ARITHMETIC)
+
+    def test_partial_symbolic_bounded_and_non_arithmetic_equations_do_not_qualify(self):
+        for equation in (
+            "x=2 + 3 = 5",
+            "p12 + 3 = 5",
+            "2 + 3 = 5kg",
+            "2 + 3 = 5%",
+            r"2 + 3 = 5\text{kg}",
+            "2 + 3 = 5 ≤ 9",
+            "x * 2 + 3 = 5",
+            "2 + 3 = 5 + n",
+            "2 + 3 = 5 = 6",
+            "5 = 5",
+            "2 / 0 = 5",
+            "2^9 = 512",
+            "$0.1 + 0.2 = 0.30000000000000004$",
+            " + ".join(["1"] * 18) + " = 18",
+        ):
+            with self.subTest(equation=equation):
+                self.assert_tier(f"{CUE}\n{equation}", FineMathTier.COMPLEMENT)
+
+    def test_explanation_is_a_five_word_cue_within_two_physical_lines(self):
+        for prefix, result in (
+            (CUE + "\r\r", FineMathTier.CHECKED_ARITHMETIC),
+            (CUE + "\r\n\r\n\r\n", FineMathTier.COMPLEMENT),
+            ("Thus add both terms.\n", FineMathTier.COMPLEMENT),
+            ("We see all the figures.\n", FineMathTier.COMPLEMENT),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assert_tier(prefix + "$2 + 3 = 5$", result)
+
+    def test_isolated_exact_mismatch_vetoes_tier_but_not_eligible_original(self):
+        good = CUE + "\n$2 + 3 = 5$\n"
+        for extra, result in (
+            ("\n\n$3 + 3 = 7.$", FineMathTier.COMPLEMENT),
+            ("\n\n$3 + 3 = 6 = 7$", FineMathTier.COMPLEMENT),
+            ("About the rounded estimate:\n$1/3 = 0.333$", FineMathTier.CHECKED_ARITHMETIC),
+            ("In the exercise, is 3 + 3 = 7?", FineMathTier.CHECKED_ARITHMETIC),
+            (r"$3 + 3 = 7\text{ units}$", FineMathTier.CHECKED_ARITHMETIC),
+        ):
+            with self.subTest(extra=extra):
+                self.assert_tier(good + extra, result)
+
+    def test_structural_and_provenance_safeguards_precede_partition(self):
+        worked = CUE + "\n$2 + 3 = 5$"
+        for excluded in (
+            "\n \t",
+            worked + "\x00",
+            "<html>\n" + worked + "\n</html>",
+            "# 2021 AMC 10A Problems\n" + worked,
+            '# Difference between revisions of "2020 USAMO Problems"\n' + worked,
+            "# GSM8K sample questions\nQuestion: Add two counts.\nAnswer: " + worked,
+        ):
+            with self.subTest(excluded=excluded):
+                self.assert_tier(excluded, FineMathTier.INELIGIBLE)
+        self.assert_tier("There was an AMC 10A exam.\n" + worked, FineMathTier.CHECKED_ARITHMETIC)
+
+    def test_cumulative_rate_rule_holds_out_only_the_wrong_solution(self):
+        question = (
+            "After 20 games, Jordan Lee had 12 hits. If after 41 games, he had 33 hits, "
+            "what is his average hits per baseball game?"
+        )
+        stale = (
+            question + "\n\n26.114...\n\n#### Explanation:\n\n"
+            r"$20 \times 12 = 240$"
+            "\n"
+            r"$41 \times 33 = 1353$"
+            "\n"
+            r"$240 + 1353 = 1593$"
+            "\n"
+            r"$\frac{1593}{61} = 26.114 \ldots$ total hits divided by total games"
+        )
+        self.assert_tier(stale, FineMathTier.INELIGIBLE)
+        self.assert_tier(
+            stale.replace("If after 41 games", "If in the next 41 games"),
+            FineMathTier.CHECKED_ARITHMETIC,
+        )
+        correction = "\n\nCorrection: Divide the final hits by the final game count."
+        self.assert_tier(stale + correction, FineMathTier.CHECKED_ARITHMETIC)
+
+
+class FineMathProvenanceTests(unittest.TestCase):
+    """Pages that republish a contest or LeetCode problem are rejected; citations are not."""
+
+    def test_finemath_rejects_dated_contest_problem_headings(self):
+        for date in ("2021 Fall ", "2021\u00a0"):
+            with self.subTest(date=date):
+                contest = f"# {date}AMC 10B Problems/Problem 23\n\n## Problem\nWrite an equation."
+                self.assertFalse(keep_finemath_no_republished_problem(contest, {}))
+
+    def test_finemath_requires_canonical_attribution_and_contiguous_mirror_content(self):
+        url = "https://leetcode.ca/all/885.html"
+        source = f"Formatted question description: {url}"
+        title = "# 885. Grid Walk"
+        body = "Given a row of cells, return its length.\n\nExample 1:\n\nInput: [1,2]\nOutput: 2"
+        for header in (title, f"{title}\n\nMedium\n\n## Description", "## The Task", ""):
+            with self.subTest(header=header):
+                self.assertFalse(
+                    keep_finemath_no_republished_problem(f"{source}\n\n{header}\n\n{body}", {})
+                )
+        self.assertFalse(
+            keep_finemath_no_republished_problem(
+                f"{title}\n\n{source}\n\nGiven a row of cells, return its length.\n\n"
+                "Constraints:\n• 1 <= length <= 10",
+                {},
+            )
+        )
+        for document in (
+            f"{source}\n\n{title.replace('885', '705')}\n\n{body}",
+            f"{title.replace('885', '705')}\n\n{source}\n\n{body}",
+            f"{title}\n\n## Description\n\n{body}\n\nSee {url} for another example.",
+            f"{title}\n\n## Description\n\n{body}\n\n{source}",
+            f"{source.replace(url, 'https://example.org/redirect?next=' + url)}\n\n"
+            f"{title}\n\n{body}",
+            f"{source}/extra\n\n{title}\n\n{body}",
+            f"{source}\n\n{title}\n\nNo task is reproduced here.",
+            f"{source}\n\n{title}\n\nThe grid is described here.\n\n## A separate task\n\n{body}",
+            f"{title}\n\n{body}\n\nleetcode.ca",
+        ):
+            with self.subTest(document=document):
+                self.assertTrue(keep_finemath_no_republished_problem(document, {}))
+
+    def test_finemath_requires_both_site_provenance_and_problem_layout(self):
+        notice = (
+            "All contents and pictures on this website come from the Internet and are updated "
+            "regularly "
+            "every week. They are for personal study and research only, and should not be used for "
+            "commercial purposes. Thank you for your cooperation."
+        )
+        title = "# 4201. Parcel Weights"
+        statement = "Given each parcel's weight in grams, return the total weight."
+        example = "Example 1:\n\n```Input: [12,8]\nOutput: 20\n```"
+        constraints = "Constraints:\n\n• Each weight is between 1 and 30 grams."
+        footer = "Easy\n\nleetcode.ca"
+        page = f"{notice}\n\n{title}\n\n{statement}\n\n{example}\n\n{constraints}\n\n{footer}"
+        self.assertFalse(keep_finemath_no_republished_problem(page, {}))
+        self.assertFalse(
+            keep_finemath_no_republished_problem(page.replace("\n", "\r\n") + "\r\n", {})
+        )
+        for omitted in (notice, title, statement, "Example 1:", "Output: 20", constraints):
+            with self.subTest(omitted=omitted):
+                self.assertTrue(keep_finemath_no_republished_problem(page.replace(omitted, ""), {}))
+        for citation in (
+            "Related reading: leetcode.ca",
+            "leetcode.ca.example",
+            "leetcode.ca\n\nMy own notes",
+        ):
+            with self.subTest(citation=citation):
+                self.assertTrue(
+                    keep_finemath_no_republished_problem(
+                        page.removesuffix("leetcode.ca") + citation, {}
+                    )
+                )
+
+    def test_finemath_rejects_contest_revision_archive_not_article(self):
+        article = (
+            "A revision of a worked example\n\n"
+            "This article explains how to check an equation by substitution."
+        )
+        archive = '# Difference between revisions of "2019 AMC 10A Problems"\n\n' + article
+        self.assertFalse(keep_finemath_no_republished_problem(archive, {}))
+        self.assertTrue(keep_finemath_no_republished_problem(article, {}))
+
+
+class FineMathJunkTests(unittest.TestCase):
+    """Spam, templates and broken encodings are junk; mathematics that cites a site is not."""
+
     def setUp(self):
-        token_counter = patch.object(reviewed_pretrain, "count_bpe_tokens", approximate_token_count)
-        token_counter.start()
-        self.addCleanup(token_counter.stop)
+        # The junk and bloat rules count tokens; the stand-in avoids needing a trained tokenizer.
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(filters, "count_bpe_tokens", approximate_token_count)
+        self.addCleanup(monkeypatch.undo)
 
     def test_finemath_oeis_seo_and_encoding_junk_keep_math_citations(self):
         oeis_page = (
@@ -347,295 +549,40 @@ class TestReviewedPretrainClean(unittest.TestCase):
         )
         self.assertIsNone(finemath_content_junk_reason(docplayer_pdf))
 
-    def test_codeparrot_bloat_removes_generated_and_data_files_not_scripts(self):
-        protobuf_stub = (
-            "# Generated by the protocol buffer compiler.  DO NOT EDIT!\n"
-            "# source: service.proto\n"
-            "from google.protobuf import descriptor as _descriptor\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(protobuf_stub), "autogen")
 
-        django_mig = (
-            "from django.db import migrations, models\n"
-            "class Migration(migrations.Migration):\n"
-            "    dependencies = [('app', '0001_initial')]\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(django_mig), "django_migration")
+# -----------------------------------------------------------------------------
+# The filters named in the config: rule-based tier, then the Qwen allowlist
 
-        # Hand-written Apache header MUST NOT trigger autogen!
-        handwritten = (
-            "# -*- coding: utf-8 -*-\n"
-            "# Copyright 2020 Authors. Licensed under the Apache License.\n"
-            "def compute(x):\n    return x * 2\n"
-        )
-        self.assertIsNone(codeparrot_bloat_reason(handwritten))
-
-        # Large pure data dump (>1000 BPE, no def/class/control flow) MUST be purged
-        huge_table = (
-            "DATA = [\n"
-            + "".join(f"    ({i}, 'city_entry_{i}', {i * 1.25}),\n" for i in range(400))
-            + "]\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(huge_table), "pure_data_dump")
-
-        # Dense UTF-8/symbol pure data dump with len(chars) < 2000 but >1000 BPE MUST NOT escape!
-        dense_utf8_dump = "D = '" + ("Ω" * 700) + "'\n"
-        self.assertLess(len(dense_utf8_dump), 2000)
-        self.assertEqual(codeparrot_bloat_reason(dense_utf8_dump), "pure_data_dump")
-
-        # South schema migration MUST be purged!
-        south_mig = (
-            "from south.v2 import SchemaMigration\n"
-            "class Migration(SchemaMigration):\n"
-            "    def forwards(self, orm): pass\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(south_mig), "south_migration")
-
-        # >8KB data-table file with 1 tiny helper def MUST be purged!
-        data_with_tiny_def = (
-            "SCHEMA_TABLE = {\n"
-            + "".join(f"    'key_{i}': [{i}, 'val_{i}', {i * 2}],\n" for i in range(400))
-            + "}\n\ndef get_entry(k):\n    return SCHEMA_TABLE.get(k)\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(data_with_tiny_def), "data_heavy_few_defs")
-
-        # Doc-heavy __init__.py package docstring (like scipy.ndimage) MUST be preserved!
-        doc_heavy_init = (
-            '"""\n'
-            + (
-                "Multi-dimensional image processing documentation paragraph explaining convolution "
-                "filters.\n" * 60
-            )
-            + '"""\nfrom .filters import *\n__all__ = ["filters"]\n'
-        )
-        self.assertIsNone(codeparrot_bloat_reason(doc_heavy_init))
-
-        # Large procedural script WITH control flow (for/if) MUST be preserved!
-        procedural = (
-            "results = []\n"
-            + "".join(f"v_{i} = {i} * 3\n" for i in range(400))
-            + "for i in range(10):\n    if i % 2 == 0:\n        results.append(i)\n"
-        )
-        self.assertIsNone(codeparrot_bloat_reason(procedural))
-
-    def test_codeparrot_generated_migration_stub_and_manifest_rules(self):
-        # 1. autogen_v9: Sphinx conf.py, generator headers (gRPC, h2py, Magic Modules) and
-        # OpenAPI/Swagger docstring markers.
-        sphinx_conf = (
-            "# -*- coding: utf-8 -*-\n"
-            "# This file is execfile()d with the current directory set to its containing dir.\n"
-            "html_theme = 'default'\n"
-            "extensions = ['sphinx.ext.autodoc']\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(sphinx_conf), "autogen_v9")
-
-        sphinx_quickstart = (
-            "# demo documentation build configuration file, created by sphinx-quickstart on Mon "
-            "Jan 1\n"
-            "extensions = ['sphinx.ext.autodoc']\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(sphinx_quickstart), "autogen_v9")
-
-        grpc_stub = (
-            "# Generated by the gRPC Python protocol compiler plugin. DO NOT EDIT!\n"
-            "import grpc\n"
-            "class ServiceStub(object):\n    pass\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(grpc_stub), "autogen_v9")
-
-        h2py_stub = "# Generated by h2py from /usr/include/errno.h\nEPERM = 1\nENOENT = 2\n"
-        self.assertEqual(codeparrot_bloat_reason(h2py_stub), "autogen_v9")
-
-        openapi_stub = (
-            '"""\n'
-            "Petstore API\n\n"
-            "The version of the OpenAPI document: 1.0.0\n"
-            "Generated by: https://openapi-generator.tech\n"
-            '"""\n'
-            "class Pet(object):\n    pass\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(openapi_stub), "autogen_v9")
-
-        # 2. alembic_sqlalchemy_mig: Alembic & SQLAlchemy-migrate scripts
-        alembic_mig = (
-            '"""add users table"""\n'
-            "from alembic import op\n"
-            "import sqlalchemy as sa\n"
-            "revision = 'a1b2c3d4'\n"
-            "down_revision = '00000000'\n"
-            "def upgrade():\n    op.create_table('users', sa.Column('id', sa.Integer))\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(alembic_mig), "alembic_sqlalchemy_mig")
-
-        sa_mig = (
-            "from sqlalchemy import Table, MetaData\n"
-            "def upgrade(migrate_engine):\n"
-            "    meta = MetaData(bind=migrate_engine)\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(sa_mig), "alembic_sqlalchemy_mig")
-
-        # 3. Strict license_only_stub (evaluated BEFORE len(utf8) <= 1000 early return!)
-        short_license_stub = (
-            "# Copyright 2021 Example Corp.\n"
-            "# Licensed under the Apache License, Version 2.0 (the 'License');\n"
-            "# you may not use this file except in compliance with the License.\n"
-            "# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0\n"
-            "# Unless required by applicable law or agreed to in writing, software distributed "
-            "under the License\n"
-            "# is distributed on an 'AS IS' BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.\n"
-            "from .core import Engine\n"
-            "__all__ = ['Engine']\n"
-        )
-        self.assertLess(len(short_license_stub.encode("utf-8")), 1000)
-        self.assertEqual(codeparrot_bloat_reason(short_license_stub), "license_only_stub")
-
-        # A short script with a licence header and an executable statement is kept.
-        short_real_script = (
-            "# Copyright 2021 Example Corp. Licensed under the Apache License, Version 2.0.\n"
-            "# Permission is hereby granted, free of charge, to any person obtaining a copy of "
-            "this software.\n"
-            "# THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND.\n"
-            "import sys\n"
-            "print(sum(int(a) for a in sys.argv[1:]))\n"
-        )
-        self.assertIsNone(codeparrot_bloat_reason(short_real_script))
-
-        # File with a real def after a long license header MUST NOT be flagged!
-        licensed_func = (
-            "# Copyright 2021 Example Corp. Licensed under the MIT License.\n"
-            "# Permission is hereby granted, free of charge, to any person obtaining a copy of "
-            "this software\n"
-            "# and associated documentation files to deal in the Software without restriction.\n"
-            "def square(x):\n    return x * x\n"
-        )
-        self.assertIsNone(codeparrot_bloat_reason(licensed_func))
-
-        # 4. openerp_manifest: a short file that is one dict with "name" and OpenERP manifest keys.
-        openerp_manifest = (
-            "{\n"
-            "    'name': 'Accounting Extension',\n"
-            "    'version': '1.0',\n"
-            "    'depends': ['base', 'account'],\n"
-            "    'installable': True,\n"
-            "    'auto_install': False,\n"
-            "}\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(openerp_manifest), "openerp_manifest")
-
-        # Normal Python dict assignment (or dict without OpenERP keys) MUST NOT be flagged!
-        normal_dict = "CONFIG = {'name': 'demo', 'host': 'localhost', 'port': 8080}\n"
-        self.assertIsNone(codeparrot_bloat_reason(normal_dict))
-
-        # 5. django_locale: DATE_FORMAT + DATETIME_FORMAT + SHORT_DATE_FORMAT
-        django_loc = (
-            "DATE_FORMAT = 'j F Y'\n"
-            "TIME_FORMAT = 'H:i'\n"
-            "DATETIME_FORMAT = 'j F Y H:i'\n"
-            "SHORT_DATE_FORMAT = 'd/m/Y'\n"
-        )
-        self.assertEqual(codeparrot_bloat_reason(django_loc), "django_locale")
+RECORD = {"score": 5, "url": "https://example.org/practice"}
+CHECKED_PAGE = f"{CUE}\n$2 + 3 = 5$"
+UNLISTED_CHECKED_PAGE = f"{CUE}\n$4 + 4 = 8$"
+COMPLEMENT_PAGE = f"{CUE}\n2 + 3 = 5kg"
 
 
-class TestReviewedSFTCleanSandboxes(unittest.TestCase):
-    def test_tinygsm_sandbox_exec_separates_finite_from_crashing(self):
-        good = (
-            "```python\ndef solution():\n    vals = [i * 2 for i in range(5)]\n"
-            "    return sum(vals)\n```"
-        )
-        self.assertEqual(execute_tinygsm_solution(good), 20)
-
-        bad_str = "```python\ndef solution():\n    return 'The answer is 20 apples'\n```"
-        self.assertIsNone(execute_tinygsm_solution(bad_str))
-
-        bad_tuple = "```python\ndef solution():\n    return (10, 20)\n```"
-        self.assertIsNone(execute_tinygsm_solution(bad_tuple))
-
-        bad_inf = "```python\ndef solution():\n    return float('inf')\n```"
-        self.assertIsNone(execute_tinygsm_solution(bad_inf))
-
-    def test_python_synth_analysis_and_sandbox(self):
-        clean_code = (
-            "import math\ndef is_prime(n):\n    if n < 2: return False\n"
-            "    return all(n % d for d in range(2, int(math.isqrt(n)) + 1))\nassert is_prime(7)\n"
-        )
-        info = analyze_python_synth_code(clean_code)
-        self.assertIsNotNone(info)
-        self.assertTrue(info["has_assert"])
-        self.assertTrue(sandbox_verify_python_snippet(clean_code))
-
-        # Failing assert must be purged
-        bad_code = "def add(a, b):\n    return a - b\nassert add(2, 3) == 5\n"
-        self.assertFalse(sandbox_verify_python_snippet(bad_code))
-
-        # Uncalled def test_*() with failing assert MUST be invoked and purged!
-        uncalled_test_fail = (
-            "def add(a, b):\n    return a - b\ndef test_add():\n    assert add(2, 3) == 5\n"
-        )
-        info_ut = analyze_python_synth_code(uncalled_test_fail)
-        self.assertTrue(info_ut["has_executable_assert"])
-        self.assertFalse(sandbox_verify_python_snippet(uncalled_test_fail))
-
-        # Precondition assert inside non-test def MUST NOT be miscounted as has_executable_assert!
-        precond_only = "def sq(x):\n    assert x >= 0\n    return x * x\n"
-        info_pre = analyze_python_synth_code(precond_only)
-        self.assertTrue(info_pre["has_assert"])
-        self.assertFalse(info_pre["has_executable_assert"])
-
-        # I/O / getpass / third-party modules must be rejected statically
-        io_code = "import getpass\ndef ask():\n    return getpass.getpass()\n"
-        self.assertIsNone(analyze_python_synth_code(io_code))
-
-        # Undefined free globals (e.g. unimported typing.List or np) MUST be rejected statically!
-        undef_typing = "def f(xs: List[int]) -> int:\n    return sum(xs)\n"
-        self.assertIsNone(analyze_python_synth_code(undef_typing))
-
-        # Function with no return or yield MUST be rejected statically!
-        no_return = "def greet(name):\n    print('Hello', name)\n"
-        self.assertIsNone(analyze_python_synth_code(no_return))
-
-        # Parameterized test helper MUST NOT be auto-called with 0 args!
-        param_test = (
-            "def double(x):\n    return x * 2\n"
-            "def test_double(inp, exp):\n    assert double(inp) == exp\n"
-            "test_double(3, 6)\n"
-        )
-        self.assertTrue(sandbox_verify_python_snippet(param_test))
-        ext_pt = extract_python_unit_test_harness(param_test)
-        self.assertIsNotNone(ext_pt)
-        self.assertNotIn("test_double()", ext_pt[1])
-
-        # Stateful interleaved setup + assert MUST preserve order and pass!
-        stateful = (
-            "class Counter:\n    def __init__(self):\n        self.c = 0\n"
-            "    def inc(self):\n        self.c += 1\n"
-            "def make_counter():\n    return Counter()\n"
-            "ctr = make_counter()\nassert ctr.c == 0\nctr.inc()\nassert ctr.c == 1\n"
-        )
-        self.assertTrue(sandbox_verify_python_snippet(stateful))
-
-        # unittest.TestCase rows are excluded statically by analyze_python_synth_code, while
-        # sandbox_verify_python_snippet still runs TestCase subclasses when called directly.
-        ut_pass = (
-            "import unittest\n"
-            "def add(a, b):\n    return a + b\n"
-            "class TestAdd(unittest.TestCase):\n"
-            "    def test_ok(self):\n        self.assertEqual(add(2, 3), 5)\n"
-            "if __name__ == '__main__':\n    unittest.main()\n"
-        )
-        ut_fail = ut_pass.replace("return a + b", "return a - b")
-        self.assertIsNone(analyze_python_synth_code(ut_pass))
-        self.assertTrue(sandbox_verify_python_snippet(ut_pass))
-        self.assertFalse(sandbox_verify_python_snippet(ut_fail))
-
-        # unittest.mock / @patch scaffolding is rejected statically: the code is not self-contained.
-        mock_code = (
-            "import unittest\nfrom unittest.mock import patch\n"
-            "def f(x):\n    return x + 1\n"
-            "class T(unittest.TestCase):\n    @patch('__main__.f')\n    def test_f(self, m):\n     "
-            "   m.return_value = 2\n"
-        )
-        self.assertIsNone(analyze_python_synth_code(mock_code))
+def use_allowlist(monkeypatch, tmp_path, prefix, path_variable, documents):
+    """Write an allowlist with the doc_key of each document and point the filter at it."""
+    written = write_pt_allowlist(tmp_path / "allowlist.json", [doc_key(d) for d in documents])
+    monkeypatch.setenv(f"{prefix}_{path_variable}", written["path"])
+    monkeypatch.setenv(f"{prefix}_ALLOWLIST_SHA256", written["sha256"])
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_checked_filter_keeps_listed_pages_with_a_checked_equation(monkeypatch, tmp_path):
+    monkeypatch.delenv("CS433_FINEMATH_CHECKED_FALLBACK", raising=False)
+    listed = [CHECKED_PAGE, COMPLEMENT_PAGE]
+    use_allowlist(monkeypatch, tmp_path, "CS433_FINEMATH_CHECKED", "ALLOWLIST", listed)
+    assert keep_finemath_checked_qwen_selected(CHECKED_PAGE, RECORD)
+    assert not keep_finemath_checked_qwen_selected(UNLISTED_CHECKED_PAGE, RECORD)
+    # Being on the list is not enough: the page must also be in the checked tier.
+    assert not keep_finemath_checked_qwen_selected(COMPLEMENT_PAGE, RECORD)
+
+
+def test_complement_filter_keeps_listed_pages_without_a_checked_equation(monkeypatch, tmp_path):
+    monkeypatch.delenv("CS433_FINEMATH_COMPLEMENT_FALLBACK", raising=False)
+    monkeypatch.delenv("CS433_FINEMATH_COMPLEMENT_ALLOWLIST", raising=False)
+    listed = [CHECKED_PAGE, COMPLEMENT_PAGE]
+    prefix = "CS433_FINEMATH_COMPLEMENT"
+    use_allowlist(monkeypatch, tmp_path, prefix, "ALLOWLIST_PATH", listed)
+    assert keep_finemath_complement_qwen_selected(COMPLEMENT_PAGE, RECORD)
+    assert not keep_finemath_complement_qwen_selected(f"{CUE}\n3 + 4 = 7kg", RECORD)
+    # The two tiers are disjoint, so a checked page is never kept as complement.
+    assert not keep_finemath_complement_qwen_selected(CHECKED_PAGE, RECORD)

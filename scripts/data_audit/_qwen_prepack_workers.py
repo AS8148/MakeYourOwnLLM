@@ -287,7 +287,7 @@ def _prescan_raw_tinygsm_chunk(chunk: list[dict[str, Any]]) -> list[dict[str, An
     )
     from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
     from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction
-    from scripts.data_v1_filters import sft_partition
+    from scripts.sft_partition import sft_partition
 
     kept: list[dict[str, Any]] = []
     for doc in chunk:

@@ -9,7 +9,7 @@ the cache and is not part of the build; it informs which filters are worth compa
 
 Usage (through the audit command line, `scripts/data_audit/__main__.py`):
 
-    python -m scripts.data_audit pretrain --config configs/data/final_pt_stageC.json \
+    python -m scripts.data_audit pretrain --config configs/data/pretrain.json \
         --sources fineweb_pt15 --output results/audit-pretrain.json
 """
 

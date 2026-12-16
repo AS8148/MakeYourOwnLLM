@@ -24,7 +24,7 @@ from scripts.data_audit.tinygsm_static_other import (
     extended_numeric_return,
 )
 from scripts.data_audit.tinygsm_verified import _closed_role_expected, _oracle
-from scripts.data_v1_filters import _tiny_entry
+from scripts.sft_partition import _tiny_entry
 from tasks.eval_suite import extract_program
 
 from .reviewed_sft_machine import Fault, Outside

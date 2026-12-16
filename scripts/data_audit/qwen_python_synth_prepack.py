@@ -42,7 +42,7 @@ from scripts.data_audit.reviewed_sft_clean import (
     is_trivial_constant_return_stub,
     is_unit_test_writing_prompt,
 )
-from scripts.data_v1_filters import problem_family, sft_partition
+from scripts.sft_partition import problem_family, sft_partition
 from tasks.eval_suite import extract_program
 
 PYTHON_SYNTH_PREPACK_SCHEMA = "qwen-python-synth-prepack-selection-v1"

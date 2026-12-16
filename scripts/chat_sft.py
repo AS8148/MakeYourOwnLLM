@@ -45,7 +45,7 @@ from nanochat.datapipe import fingerprints
 from nanochat.gpt import build_sft_doc_mask_kwargs
 from nanochat.inference import MeteredLM, load_solver_class
 from nanochat.sft_packing import SFTPackingState, sft_data_generator_bos_bestfit
-from scripts.data_v1_sft import ExactSFTStream, load_sft_optimizer_state
+from scripts.sft_batches import ExactSFTStream, load_sft_optimizer_state
 from scripts.evaluate import run_suite, summarize
 from scripts.sft_validation import match_validation
 from tasks.eval_suite import load_suite, format_summary
@@ -367,7 +367,7 @@ ema_beta = 0.9 # EMA decay factor
 total_training_time = 0 # total wall-clock time of training
 step = 0
 if exact_steps:
-    # Each step reads its whole accumulation window up front (see scripts/data_v1_sft.py)
+    # Each step reads its whole accumulation window up front (see scripts/sft_batches.py)
     train_loader = ExactSFTStream(
         train_dataset, tokenizer, seq_len=args.max_seq_len, microbatch=args.device_batch_size,
         rank=ddp_rank, world_size=ddp_world_size, accumulation=grad_accum_steps,

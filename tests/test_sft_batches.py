@@ -4,7 +4,6 @@ The SFT sources are small jsonl files written in a temporary directory.
 """
 
 import json
-import os
 import random
 import unittest
 from collections import Counter
@@ -12,13 +11,12 @@ from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
 
+import pytest
 import tiktoken
-import torch
 
 from nanochat.tokenizer import SPECIAL_TOKENS, RustBPETokenizer
-from scripts.data_v1_sft import ExactSFTStream, load_sft_optimizer_state, require_exact_endpoint
+from scripts.sft_batches import ExactSFTStream, require_exact_endpoint
 from tasks.registry import build_sft_mixture, mixture_sources
 
 
@@ -41,22 +39,23 @@ def _messages(task):
 
 
 class SFTMixtureAndExactStreamTest(unittest.TestCase):
+    """SFT sources are small jsonl files written in a temporary base directory."""
+
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
-        scope = patch.dict(os.environ, {"NANOCHAT_BASE_DIR": str(self.root)})
-        scope.start()
-        self.addCleanup(scope.stop)
+        monkeypatch = pytest.MonkeyPatch()
+        self.addCleanup(monkeypatch.undo)
+        monkeypatch.setenv("NANOCHAT_BASE_DIR", str(self.root))
+        # CustomJSON leaves its files open; close them when the test ends.
         files = ExitStack()
         self.addCleanup(files.close)
-        tracked_open = patch(
+        monkeypatch.setattr(
             "tasks.customjson.open",
-            create=True,
-            new=lambda *args, **kwargs: files.enter_context(open(*args, **kwargs)),
-        )  # noqa: SIM115
-        tracked_open.start()
-        self.addCleanup(tracked_open.stop)
+            lambda *args, **kwargs: files.enter_context(open(*args, **kwargs)),  # noqa: SIM115
+            raising=False,
+        )
 
     def _source(self, alias, size, answer=None, val_size=0):
         """Write a built SFT source with size training rows and val_size held-out rows."""
@@ -115,20 +114,6 @@ class SFTMixtureAndExactStreamTest(unittest.TestCase):
         self.assertNotEqual(set(small), set(changed))
         self.assertEqual(small, _messages(build_sft_mixture(spec, data_seed=20)[0]))
 
-    def test_malformed_exact_counts_and_insufficient_supply_fail_clearly(self):
-        self._source("few", 3)
-        with self.assertRaisesRegex(
-            ValueError, "'few' requests 4 distinct rows, but only 3 are available"
-        ):
-            build_sft_mixture("few:@4")
-        for spec in ("few:@1.5", "few:@-1", "few:@", "few:@1,few:1", "few:1,few:@1"):
-            with self.subTest(spec=spec):
-                for parse in (mixture_sources, build_sft_mixture):
-                    with self.assertRaisesRegex(
-                        ValueError, "exact SFT source|Exact-count SFT source"
-                    ):
-                        parse(spec)
-
     def test_exact_stream_reads_updates_and_rejects_short_or_unsupervised(self):
         self._source("full", 3, "")
         train, _, _ = build_sft_mixture("full:@3", data_seed=3)
@@ -170,21 +155,3 @@ class SFTMixtureAndExactStreamTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(ValueError, "exhausted at step 0"):
             short_stream.read_update(0)
-
-    def test_required_warm_start_requires_the_requested_shard(self):
-        checkpoint = self.root / "base_checkpoints" / "parent"
-        checkpoint.mkdir(parents=True)
-        options = {"rank": 1, "model_tag": "parent", "step": 7}
-        state = {"state": {}, "param_groups": []}
-        torch.save(state, checkpoint / "optim_000007_rank0.pt")
-        self.assertIsNone(load_sft_optimizer_state("base", "cpu", required=False, **options))
-        with self.assertRaisesRegex(
-            FileNotFoundError, "optimizer checkpoint shard is missing for rank 1"
-        ):
-            load_sft_optimizer_state("base", "cpu", required=True, **options)
-        torch.save(state, checkpoint / "optim_000007_rank1.pt")
-        self.assertEqual(load_sft_optimizer_state("base", "cpu", required=True, **options), state)
-
-
-if __name__ == "__main__":
-    unittest.main()

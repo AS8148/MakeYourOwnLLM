@@ -33,7 +33,7 @@ class BitsPerByteTests(unittest.TestCase):
                 bpb = evaluate_bpb(PositionLoss(), [batch], 1, lengths, masked_targets=masked)
                 self.assertEqual(bpb, nats / (math.log(2) * size))
 
-    def test_empty_byte_denominator(self):
+    def test_bpb_is_infinite_when_no_target_has_bytes(self):
         lengths = torch.tensor([0, 2])
         batch = torch.tensor([[5.0, 9.0]]), torch.tensor([[-1, 0]])
         bpb = evaluate_bpb(PositionLoss(), [batch], 1, lengths, masked_targets=True)

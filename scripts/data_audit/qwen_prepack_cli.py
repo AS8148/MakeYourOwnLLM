@@ -172,9 +172,8 @@ def collect_canonical_finemath_benchmark_sources(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Collect the deterministic source documents of the two FineMath check suites.
 
-    Samples all 64 FineMath parquets and GSM8K train-minus-1 deterministically so
-    `qwen_prepack_cli.py emit-check` reproduces the exact `benchmark_sha256`
-    recorded in `docs/prepack-verification-receipt.json`.
+    Samples all 64 FineMath parquets and GSM8K train-minus-1 deterministically, so
+    `qwen_prepack_cli.py emit-check` gives the same suite (same `benchmark_sha256`) on every run.
     """
     import pyarrow.parquet as pq
 
@@ -428,7 +427,7 @@ def emit_tinygsm_candidates_jsonl(
     from scripts.data_audit.qwen_tinygsm_prepack import extract_tinygsm_candidate
     from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
     from scripts.data_audit.reviewed_sft_clean import MAX_SFT_BPE_TOKENS
-    from scripts.data_v1_filters import sft_partition
+    from scripts.sft_partition import sft_partition
     from tasks.tinygsm import TinyGSM
 
     base_str = str(Path(base_dir))
@@ -574,7 +573,7 @@ def build_canonical_python_synth_benchmark_and_candidates(
         is_trivial_constant_return_stub,
         is_unit_test_writing_prompt,
     )
-    from scripts.data_v1_filters import sft_partition
+    from scripts.sft_partition import sft_partition
     from scripts.decontaminate import build_index, doc_hits
     from tasks.common import load_hub_dataset
     from tasks.eval_suite import extract_program, load_suite

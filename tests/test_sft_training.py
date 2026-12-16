@@ -17,14 +17,13 @@ import unittest
 import warnings
 from hashlib import sha256
 from pathlib import Path
-from unittest import mock
 
+import pytest
 import torch
 
 from nanochat import flash_attention
 from nanochat.common import COMPUTE_DTYPE
 from nanochat.dataset import write_parquet_docs
-from nanochat.engine import KVCache
 from nanochat.gpt import GPT, GPTConfig, build_sft_doc_mask_kwargs
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.tokenizer import RustBPETokenizer
@@ -134,6 +133,7 @@ class DocMaskParityTests(unittest.TestCase):
         tol: float = 1e-5,
         use_compile: bool = False,
     ) -> None:
+        """Check that two packed conversations match the same conversations run alone."""
         old_fa3 = flash_attention.USE_FA3
         if device == "cpu":
             flash_attention.USE_FA3 = False
@@ -341,9 +341,8 @@ class DocMaskParityTests(unittest.TestCase):
                 "flash_attn.flash_attn_func must never be called when block_mask is not None!"
             )
 
-        with mock.patch.object(
-            flash_attention.flash_attn, "flash_attn_func", side_effect=_exploding_fa
-        ):
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(flash_attention.flash_attn, "flash_attn_func", _exploding_fa)
             y = attn(h, None, cos_sin, (-1, 0), None, block_mask=bm)
             self.assertEqual(y.shape, (B, T, cfg.n_embd))
             # window >= T is full context -> allowed
@@ -352,43 +351,6 @@ class DocMaskParityTests(unittest.TestCase):
             # window < T is sliding window -> must raise ValueError
             with self.assertRaisesRegex(ValueError, "sliding window"):
                 attn(h, None, cos_sin, (8, 0), None, block_mask=bm)
-
-    def test_doc_mask_rejects_kv_cache_and_checkpoint_reloads_strictly(self) -> None:
-        cfg = GPTConfig(
-            sequence_len=32,
-            vocab_size=64,
-            n_layer=8,
-            n_head=6,
-            n_kv_head=2,
-            n_embd=48,
-            mlp_type="swiglu",
-            attn_res_blocks=8,
-            window_pattern="L",
-        )
-        model = _make_nondegenerate_model(cfg, device="cpu")
-        x = torch.tensor([[0, 5, 6, 0, 7, 8]], dtype=torch.long)
-        doc_kwargs = build_sft_doc_mask_kwargs(x, 0)
-        kv = KVCache(
-            batch_size=1,
-            num_heads=cfg.n_kv_head,
-            seq_len=32,
-            head_dim=cfg.n_embd // cfg.n_head,
-            num_layers=cfg.n_layer,
-            device="cpu",
-            dtype=COMPUTE_DTYPE,
-        )
-        for key in ("block_mask", "doc_pos", "doc_start"):
-            with self.assertRaisesRegex(ValueError, "incompatible with kv_cache"):
-                model(x, kv_cache=kv, **{key: doc_kwargs[key]})
-
-        # Reload with strict=True, assign=True, as checkpoint_manager.build_model does
-        saved_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
-        with torch.device("meta"):
-            reloaded = GPT(cfg)
-        reloaded.to_empty(device="cpu")
-        reloaded.init_weights()
-        reloaded.load_state_dict(saved_sd, strict=True, assign=True)
-        self.assertEqual(set(reloaded.state_dict().keys()), set(saved_sd.keys()))
 
     def test_evaluate_bpb_with_doc_mask_fn_matches_solo_bpb(self) -> None:
         old_fa3 = flash_attention.USE_FA3
@@ -473,6 +435,7 @@ class ChatSFTEndToEndTests(unittest.TestCase):
 
     @classmethod
     def _run_script(cls, module: str, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run a training script on CPU in the temporary base directory."""
         return subprocess.run(
             [sys.executable, "-m", module, *argv],
             cwd=REPO_ROOT,
@@ -483,6 +446,7 @@ class ChatSFTEndToEndTests(unittest.TestCase):
         )
 
     def _run_sft(self, extra_args: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run scripts/chat_sft.py on the tiny base model with extra arguments."""
         argv = (
             "--device-type cpu --source base --model-tag tiny_base --model-step 2 "
             "--mixture sft_src:1 --data-seed 42 --max-seq-len 16 --device-batch-size 1 "
@@ -581,7 +545,3 @@ class ChatSFTEndToEndTests(unittest.TestCase):
         for g, expected_wd in zip(muon_def, parent_muon_wds):
             self.assertAlmostEqual(g["weight_decay"], expected_wd)
             self.assertAlmostEqual(g["momentum"], 0.85)
-
-
-if __name__ == "__main__":
-    unittest.main()

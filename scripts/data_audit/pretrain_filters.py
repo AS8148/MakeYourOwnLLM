@@ -1,7 +1,7 @@
 """Rules that hold out republished problems from FineMath and broken files from CodeParrot.
 
 `reviewed_pretrain.py` applies these checks inside the filters named in
-`configs/data/final_pt_stageC.json`; they read only the document text and cost 0 FLOPs.
+`configs/data/pretrain.json`; they read only the document text and cost 0 FLOPs.
 
 - `keep_finemath_no_republished_problem` (FineMath) holds out pages that republish contest,
   benchmark or judge problems together with their answers: AMC/AIME/USAMO archives, GSM8K or MBPP

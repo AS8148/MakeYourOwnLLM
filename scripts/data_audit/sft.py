@@ -7,7 +7,7 @@ sources. Nothing is downloaded and no code from the data is run. The JSON report
 counts plus a few sampled excerpts per flag, for a person to review.
 
 Usage:
-    python -m scripts.data_audit sft --config configs/data/final_sft_stageC.json \\
+    python -m scripts.data_audit sft --config configs/data/sft.json \\
         --sources final_gsm8k,final_mbpp
 """
 

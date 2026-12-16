@@ -1,6 +1,6 @@
 """Public entry point of the SFT quality filters for TinyGSM, SmolTalk and Magicoder.
 
-`configs/data/final_sft_stageC.json` names three filters of this module, which
+`configs/data/sft.json` names three filters of this module, which
 `scripts/prepare_data.py` calls on every catalog conversation (`keep_*(document, record)`):
 
 - `keep_tinygsm_qwen_selected` (defined in `_sft_clean_tinygsm`),

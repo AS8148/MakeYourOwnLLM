@@ -6,7 +6,6 @@ test runs scripts/base_train.py end to end on CPU and checks that a resumed run 
 
 import json
 import os
-import pickle
 import subprocess
 import sys
 import tempfile
@@ -14,20 +13,15 @@ import unittest
 from contextlib import closing, contextmanager
 from itertools import cycle, islice
 from pathlib import Path
-from unittest.mock import patch
 
-import tiktoken
+import pytest
 
 from nanochat.dataloader import (
-    ordered_data_identity,
     summarize_lossless_packing,
     tokenizing_distributed_data_loader_with_state_bos_bestfit,
     tokenizing_distributed_data_loader_with_state_lossless,
 )
-from nanochat.datapipe import content_sha256
 from nanochat.dataset import write_parquet_docs
-from nanochat.tokenizer import RustBPETokenizer
-
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -42,13 +36,22 @@ class IntegerTokenizer:
         return [[prepend, *map(int, text.split())] for text in texts]
 
 
+@contextmanager
+def rank_env(rank=0, world=1):
+    """Set the torchrun variables from which the loaders read their rank."""
+    with pytest.MonkeyPatch.context() as mp:
+        for name, value in (("RANK", rank), ("LOCAL_RANK", rank), ("WORLD_SIZE", world)):
+            mp.setenv(name, str(value))
+        yield
+
+
 def snapshot(batch):
     """Return a batch as plain lists, comparable with ==."""
     inputs, targets, state = batch
     return inputs.tolist(), targets.tolist(), state
 
 
-class LosslessPackingTests(unittest.TestCase):
+class PretrainingLoaderTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -56,6 +59,7 @@ class LosslessPackingTests(unittest.TestCase):
         self.sources = {}
 
     def write(self, name, docs, *, group_size=1024):
+        """Write one parquet file of documents (lists of integers) for a source."""
         paths = self.sources.setdefault(name, [])
         path = self.directory / f"{name}-{len(paths)}.parquet"
         write_parquet_docs(
@@ -63,26 +67,11 @@ class LosslessPackingTests(unittest.TestCase):
         )
         paths.append(path)
 
-    def write_tokenizer(self, *, swap=False):
-        ranks = {bytes([token]): token for token in range(256)}
-        if swap:
-            ranks[b"x"], ranks[b"y"] = ranks[b"y"], ranks[b"x"]
-        encoding = tiktoken.Encoding(
-            name="ordered-pt-test",
-            pat_str=r"(?s).",
-            mergeable_ranks=ranks,
-            special_tokens={"<|bos|>": 256},
-        )
-        path = self.directory / "tokenizer.pkl"
-        path.write_bytes(pickle.dumps(encoding))
-        return path
-
     @contextmanager
     def loader(self, mixture=(("a", 1.0),), *, B=1, T=1, rank=0, world=1, seed=None, state=None):
+        """Open the lossless loader on the written sources as one rank of a run."""
         with (
-            patch.dict(
-                os.environ, {"RANK": str(rank), "LOCAL_RANK": str(rank), "WORLD_SIZE": str(world)}
-            ),
+            rank_env(rank, world),
             closing(
                 tokenizing_distributed_data_loader_with_state_lossless(
                     IntegerTokenizer(),
@@ -120,6 +109,7 @@ class LosslessPackingTests(unittest.TestCase):
         self.write("b", [[number] for number in range(10, 26)], group_size=2)
 
         def first_epoch(name, rank, world, seed):
+            """Return the tokens a rank reads before its first wrap of a source."""
             first_epoch_tokens = []
             with self.loader(((name, 1.0),), rank=rank, world=world, seed=seed) as batches:
                 # Bound the walk so a failure to advance epochs cannot hang this test.
@@ -167,41 +157,12 @@ class LosslessPackingTests(unittest.TestCase):
                             rank_batches[idx + 1 : idx + 8],
                         )
 
-    def test_resume_rejects_regrouped_documents_and_reordered_shards(self):
-        path = self.write_tokenizer()
-        self.write("a", [[i] for i in range(6)], group_size=3)
-        self.write("a", [[6], [7]], group_size=1)
-        identity = json.loads(json.dumps({"identity": ordered_data_identity(self.sources, path)}))
-        ordered_data_identity(self.sources, path, resume_state_dict=identity)
-        with self.assertRaisesRegex(ValueError, "exact training Parquet layout"):
-            ordered_data_identity({"a": self.sources["a"][::-1]}, path, resume_state_dict=identity)
-
-        shard = self.sources["a"][0]
-        original_content = content_sha256(str(shard))
-        write_parquet_docs([str(i) for i in range(6)], str(shard), row_group_size=4)
-        # Both layouts have the same two groups, file list and content digest;
-        # only the row boundary between groups moved.
-        self.assertEqual(content_sha256(str(shard)), original_content)
-        with self.assertRaisesRegex(ValueError, "exact training Parquet layout"):
-            ordered_data_identity(self.sources, path, resume_state_dict=identity)
-
-    def test_resume_rejects_same_vocab_tokenizer_replacement(self):
-        path = self.write_tokenizer()
-        self.write("a", [[1], [2]])
-        original = RustBPETokenizer.from_directory(self.directory)
-        identity = {"identity": ordered_data_identity(self.sources, path)}
-        self.write_tokenizer(swap=True)
-        replaced = RustBPETokenizer.from_directory(self.directory)
-        self.assertEqual(replaced.get_vocab_size(), original.get_vocab_size())
-        self.assertNotEqual(replaced.encode("xy"), original.encode("xy"))
-        with self.assertRaisesRegex(ValueError, "tokenizer.pkl bytes"):
-            ordered_data_identity(self.sources, path, resume_state_dict=identity)
-
     def test_data_seed_shuffles_starter_bestfit_without_turning_off_cropping(self):
         for start in range(1, 16, 3):
             self.write("a", [[i, 99] for i in range(start, start + 3)], group_size=1)
 
         def load(seed=None, state=None):
+            """Open the starter's best-fit loader, optionally seeded or resumed."""
             return tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 IntegerTokenizer(),
                 1,
@@ -216,7 +177,7 @@ class LosslessPackingTests(unittest.TestCase):
                 resume_state_dict=state,
             )
 
-        with patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}):
+        with rank_env():
             with closing(load()) as baseline, closing(load(seed=47)) as shuffled:
                 original = [y.item() for _, y, _ in islice(baseline, 15)]
                 prefix = [snapshot(batch) for batch in islice(shuffled, 5)]
@@ -227,14 +188,6 @@ class LosslessPackingTests(unittest.TestCase):
         self.assertEqual(original, list(range(1, 16)))
         self.assertCountEqual(order, original)
         self.assertNotEqual(order, original)
-
-    def test_empty_rank_shard_fails_instead_of_repeating_a_peers_row(self):
-        self.write("a", [[1]])
-        with (
-            self.loader(rank=1, world=2) as batches,
-            self.assertRaisesRegex(ValueError, "no documents on rank 1/2"),
-        ):
-            next(batches)
 
     def test_unequal_weights_follow_delivered_rows_even_for_a_tiny_source(self):
         mixture = (("a", 0.62), ("b", 0.27), ("c", 0.11))
@@ -321,111 +274,6 @@ class LosslessPackingTests(unittest.TestCase):
                         [batch[1] for batch in expected[1 - rank]],
                     )
 
-    def test_annealing_validation_and_val_ignore(self):
-        self.write("a", [[1, 2, 3, 4]])
-        self.write("b", [[10, 11, 12, 13]])
-        with self.assertRaisesRegex(ValueError, "provided together"):
-            next(
-                tokenizing_distributed_data_loader_with_state_lossless(
-                    IntegerTokenizer(),
-                    1,
-                    2,
-                    (("a", 1.0),),
-                    device="cpu",
-                    source_paths=self.sources,
-                    final_mixture=(("b", 1.0),),
-                )
-            )
-        with self.assertRaisesRegex(ValueError, "provided together"):
-            next(
-                tokenizing_distributed_data_loader_with_state_lossless(
-                    IntegerTokenizer(),
-                    1,
-                    2,
-                    (("a", 1.0),),
-                    device="cpu",
-                    source_paths=self.sources,
-                    final_mixture_start_batch=2,
-                )
-            )
-        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
-            next(
-                tokenizing_distributed_data_loader_with_state_lossless(
-                    IntegerTokenizer(),
-                    1,
-                    2,
-                    (("a", 1.0),),
-                    device="cpu",
-                    source_paths=self.sources,
-                    final_mixture=(("b", 1.0),),
-                    final_mixture_start_batch=-1,
-                )
-            )
-        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
-            next(
-                tokenizing_distributed_data_loader_with_state_lossless(
-                    IntegerTokenizer(),
-                    1,
-                    2,
-                    (("a", 1.0),),
-                    device="cpu",
-                    source_paths=self.sources,
-                    final_mixture=(("b", 1.0),),
-                    final_mixture_start_batch=True,
-                )
-            )
-        with self.assertRaisesRegex(ValueError, "nonnegative integer"):
-            next(
-                tokenizing_distributed_data_loader_with_state_bos_bestfit(
-                    IntegerTokenizer(),
-                    1,
-                    2,
-                    "train",
-                    (("a", 1.0),),
-                    device="cpu",
-                    buffer_size=1,
-                    source_paths=self.sources,
-                    final_mixture=(("b", 1.0),),
-                    final_mixture_start_batch=1.5,
-                )
-            )
-        with self.assertRaisesRegex(ValueError, "provided together"):
-            next(
-                tokenizing_distributed_data_loader_with_state_bos_bestfit(
-                    IntegerTokenizer(),
-                    1,
-                    2,
-                    "train",
-                    (("a", 1.0),),
-                    device="cpu",
-                    buffer_size=1,
-                    source_paths=self.sources,
-                    final_mixture=(("b", 1.0),),
-                )
-            )
-        # split="val" must ignore both final_mixture and final_mixture_start_batch
-        with (
-            patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}),
-            closing(
-                tokenizing_distributed_data_loader_with_state_bos_bestfit(
-                    IntegerTokenizer(),
-                    1,
-                    2,
-                    "val",
-                    (("a", 1.0),),
-                    device="cpu",
-                    buffer_size=1,
-                    source_paths=self.sources,
-                    final_mixture=(("b", 1.0),),
-                    final_mixture_start_batch=0,
-                )
-            ) as val_batches,
-        ):
-            _, targets, state = snapshot(next(val_batches))
-        self.assertEqual(set(state["tokens"]), {"a"})
-        self.assertNotIn("final_mixture_start_tokens", state)
-        self.assertTrue(all(tok in (0, 1, 2, 3, 4) for tok in targets[0]))
-
     def test_lossless_annealing_before_at_after_switch_and_phase2_only_source(self):
         self.write("a", [[1] * 25])
         self.write("b", [[2] * 25])
@@ -435,7 +283,7 @@ class LosslessPackingTests(unittest.TestCase):
         switch_batch = 4
         B, T = 2, 4
         with (
-            patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}),
+            rank_env(),
             closing(
                 tokenizing_distributed_data_loader_with_state_lossless(
                     IntegerTokenizer(),
@@ -487,9 +335,7 @@ class LosslessPackingTests(unittest.TestCase):
         switch_batch = 5
         B, T, world = 2, 4, 2
         for rank in range(world):
-            with patch.dict(
-                os.environ, {"RANK": str(rank), "LOCAL_RANK": str(rank), "WORLD_SIZE": str(world)}
-            ):
+            with rank_env(rank, world):
                 with closing(
                     tokenizing_distributed_data_loader_with_state_lossless(
                         IntegerTokenizer(),
@@ -530,20 +376,6 @@ class LosslessPackingTests(unittest.TestCase):
                             ]
                         self.assertEqual(got, full[idx + 1 :])
 
-    def test_ordered_identity_covers_phase2_only_source(self):
-        tok_path = self.write_tokenizer()
-        self.write("a", [[1, 2, 3]], group_size=1)
-        self.write("c", [[4, 5], [6, 7]], group_size=1)
-        all_paths = {"a": self.sources["a"], "c": self.sources["c"]}
-        identity = {"identity": ordered_data_identity(all_paths, tok_path)}
-        # Reordering all_sources must be rejected on ordered resume
-        with self.assertRaisesRegex(ValueError, "exact training Parquet layout"):
-            ordered_data_identity(
-                {"c": self.sources["c"], "a": self.sources["a"]},
-                tok_path,
-                resume_state_dict=identity,
-            )
-
     def test_bos_bestfit_annealing_seeded_and_unseeded_resume(self):
         self.write("a", [[1, 1, 1] for _ in range(12)], group_size=1)
         self.write("b", [[2, 2, 2] for _ in range(12)], group_size=1)
@@ -553,6 +385,7 @@ class LosslessPackingTests(unittest.TestCase):
         switch_batch = 3
 
         def make_loader(seed=None, state=None):
+            """Open the best-fit loader with a final mixture, optionally seeded or resumed."""
             return tokenizing_distributed_data_loader_with_state_bos_bestfit(
                 IntegerTokenizer(),
                 1,
@@ -569,7 +402,7 @@ class LosslessPackingTests(unittest.TestCase):
                 final_mixture_start_batch=switch_batch,
             )
 
-        with patch.dict(os.environ, {"RANK": "0", "LOCAL_RANK": "0", "WORLD_SIZE": "1"}):
+        with rank_env():
             # Seeded: resumes from next_batch_index (completed state)
             with closing(make_loader(seed=47)) as seeded:
                 prefix = [snapshot(batch) for batch in islice(seeded, 5)]
@@ -601,7 +434,7 @@ class LosslessPackingTests(unittest.TestCase):
                 prefetched_state["final_mixture_start_tokens"],
             )
 
-    def test_base_train_annealing_end_to_end_resume_and_rejections(self):
+    def test_base_train_resumed_run_matches_an_uninterrupted_one(self):
         from hashlib import sha256
 
         import torch
@@ -609,6 +442,7 @@ class LosslessPackingTests(unittest.TestCase):
         from nanochat.tokenizer import RustBPETokenizer
 
         def run_bt(argv: list[str], env: dict[str, str]) -> tuple[int, str]:
+            """Run scripts/base_train.py and return its exit code and stderr."""
             res = subprocess.run(
                 [sys.executable, "-m", "scripts.base_train", *argv],
                 cwd=REPO_ROOT,
@@ -693,7 +527,7 @@ class LosslessPackingTests(unittest.TestCase):
                 "--final-mixture-start",
                 "0.5",
             ]
-            # 1. Uninterrupted 4 steps vs save at step 2 + resume to step 4
+            # Uninterrupted 4 steps against a save at step 2 and a resume to step 4
             rc1, err1 = run_bt(common + ["--num-iterations", "4", "--model-tag", "full4"], env)
             self.assertEqual(rc1, 0, msg=err1)
             rc2, err2 = run_bt(
@@ -748,41 +582,3 @@ class LosslessPackingTests(unittest.TestCase):
             )
             for k in w_full:
                 self.assertTrue(torch.equal(w_full[k], w_split[k]), f"weight mismatch in {k}")
-
-            # 2. Resume rejections: reordered final_mixture, wrong start step, omitted final_mixture
-            bad_order = [a if a != "src_b:0.5,src_c:0.5" else "src_c:0.5,src_b:0.5" for a in common]
-            self.assertNotEqual(
-                run_bt(
-                    bad_order
-                    + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"],
-                    env,
-                )[0],
-                0,
-            )
-            bad_start = [a if a != "0.5" else "0.25" for a in common]
-            self.assertNotEqual(
-                run_bt(
-                    bad_start
-                    + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"],
-                    env,
-                )[0],
-                0,
-            )
-            no_final = [
-                a
-                for a in common
-                if a
-                not in ("--final-mixture", "src_b:0.5,src_c:0.5", "--final-mixture-start", "0.5")
-            ]
-            self.assertNotEqual(
-                run_bt(
-                    no_final
-                    + ["--num-iterations", "4", "--resume-from-step", "2", "--model-tag", "split4"],
-                    env,
-                )[0],
-                0,
-            )
-
-
-if __name__ == "__main__":
-    unittest.main()

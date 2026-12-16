@@ -10,11 +10,11 @@ and data fingerprint), reads every built record once and measures:
   shows how many fetched tokens reach the model and how many are cropped.
 
 It only reads: nothing is rebuilt or edited. The replay covers the best-fit loader; the delivered
-recipe trains with the lossless loader (`PT_PACKING=lossless` in `runs/experiment.sh`), which this
+recipe trains with the lossless loader (`--lossless-packing` in `runs/experiment.sh`), which this
 audit does not replay. The report is a JSON object (stdout or `--output`).
 
 Called by `scripts/data_audit/__main__.py`:
-    python -m scripts.data_audit built --config configs/data/final_sft_stageC.json \
+    python -m scripts.data_audit built --config configs/data/sft.json \
         --sources final_gsm8k,final_mbpp --output results/audit-built.json
 """
 

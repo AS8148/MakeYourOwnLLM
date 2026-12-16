@@ -1,6 +1,6 @@
 """Split SFT conversations into train, holdout and staff-excluded parts, and parse TinyGSM entries.
 
-Every SFT filter named in `configs/data/final_sft_stageC.json` first calls `sft_partition`, and
+Every SFT filter named in `configs/data/sft.json` first calls `sft_partition`, and
 keeps a conversation only when it returns `"train"`:
 
 - `"staff_excluded"`: its catalog `doc_key` is in `nanochat/rl_exclude.json` (overlaps evaluation).

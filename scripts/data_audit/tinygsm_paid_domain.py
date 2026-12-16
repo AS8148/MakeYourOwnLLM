@@ -12,7 +12,7 @@ import math
 import re
 from fractions import Fraction
 
-from scripts.data_v1_filters import _tiny_entry
+from scripts.sft_partition import _tiny_entry
 
 from .reviewed_sft_tiny_fusion import STOCK_TOLERANCE
 from .reviewed_sft_tiny_returns import finite_concordant

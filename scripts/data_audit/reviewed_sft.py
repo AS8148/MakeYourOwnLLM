@@ -1,6 +1,6 @@
 """The GSM8K and MBPP SFT filters, and the static TinyGSM checks they share.
 
-`configs/data/final_sft_stageC.json` names `keep_gsm8k` and `keep_mbpp`. Each keeps a catalog
+`configs/data/sft.json` names `keep_gsm8k` and `keep_mbpp`. Each keeps a catalog
 conversation unchanged when it is on the train side of `sft_partition` and its `*_reason`
 function finds no defect:
 
@@ -23,7 +23,7 @@ from pathlib import Path
 
 from nanochat.common import get_base_dir
 from nanochat.datapipe import sha256_file
-from scripts.data_v1_filters import _tiny_entry, sft_partition
+from scripts.sft_partition import _tiny_entry, sft_partition
 from tasks.eval_suite import (
     extract_program,
     render_mbpp_question,

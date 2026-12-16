@@ -5,9 +5,9 @@ the outputs of `scripts.prepare_data` (see `scripts/data_audit/built.py`). Each 
 report.
 
 Usage:
-    python -m scripts.data_audit pretrain --config configs/data/final_pt_stageC.json \
+    python -m scripts.data_audit pretrain --config configs/data/pretrain.json \
         --sources fineweb_pt15
-    python -m scripts.data_audit built --config configs/data/final_sft_stageC.json \
+    python -m scripts.data_audit built --config configs/data/sft.json \
         --sources final_gsm8k,final_mbpp --output results/audit-built.json
 """
 

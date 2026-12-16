@@ -37,7 +37,7 @@ from scripts.data_audit.reviewed_sft_clean import (
     tinygsm_hygiene_defect_reason,
 )
 from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction
-from scripts.data_v1_filters import _tiny_entry, problem_family, sft_partition
+from scripts.sft_partition import _tiny_entry, problem_family, sft_partition
 
 PREPACK_SCHEMA = "qwen-tinygsm-prepack-selection-v4"
 DEFAULT_TARGET_DOSE = 23_000

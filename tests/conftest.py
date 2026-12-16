@@ -23,7 +23,8 @@ _TORCH_DYNAMO_AUTOGRAD_FILTER = (
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Ignore the PyTorch-internal warning in the CUDA FlexAttention test only."""
     marker = pytest.mark.filterwarnings(_TORCH_DYNAMO_AUTOGRAD_FILTER)
     for item in items:
-        if "test_w6b_cuda_flex_attention_eager_and_compiled_parity" in item.nodeid:
+        if "test_cuda_flex_attention_doc_mask_parity" in item.nodeid:
             item.add_marker(marker)
