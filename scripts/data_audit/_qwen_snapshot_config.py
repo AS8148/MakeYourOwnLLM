@@ -1,9 +1,11 @@
-"""Pure-stdlib HF snapshot config.json active-parameter derivation for exact C_data.
+"""Count the active parameters of the Qwen model from its Hugging Face `config.json`.
 
-Zero heavy imports (`torch`, `pyarrow`, `datasets`, `nanochat`) so lightweight
-HTTP runners (`qwen_fast_runner.py --backend http`) and container entrypoints
-can pin `active_params` directly from a local snapshot's `config.json` without
-triggering CUDA initialization or loading ML libraries.
+The data selection cost is declared as C_data = 2 * active_params * tokens scored (course
+handout), so the active parameter count must come from the model actually served. Used by
+`_qwen_common.py`, `qwen_fast_runner.py` and `reviewed_sft_clean.py`.
+
+The module imports only the standard library (no torch, pyarrow, datasets or nanochat), so the
+light HTTP runner (`qwen_fast_runner.py --backend http`) can use it without loading CUDA.
 """
 
 from __future__ import annotations
@@ -13,19 +15,18 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
-# Pre-run reference estimate only for Qwen4-35B-A3B before local snapshot config.json is inspected.
-# Live C_data metering loads active_params via `load_active_params_from_snapshot_config`.
+# Estimate for Qwen4-35B-A3B, used only to plan a run before its `config.json` is read; the
+# declared C_data always uses `load_active_params_from_snapshot_config`.
 REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B = 3_800_000_000
 
 
 def load_active_params_from_snapshot_config(config_path: str | Path) -> dict[str, Any]:
-    """Compute exact active non-embedding / transformer MoE parameters from HF config.json.
+    """Return the active parameters per token of a Qwen MoE model, read from its `config.json`.
 
-    Supports both flat Qwen-MoE configs and multimodal/nested `text_config` HF configs, as well as
-    hybrid dense/MoE layers (`decoder_sparse_step`, `mlp_only_layers`, `shared_expert_intermediate_size`).
-    Returns a dictionary containing `active_params`, `config_sha256`, and breakdown fields so
-    C_data declarations are bound by SHA-256 to the served snapshot config rather than an
-    unverified hardcoded constant.
+    Handles flat and nested (`text_config`) configs, hybrid dense/MoE layers
+    (`decoder_sparse_step`, `mlp_only_layers`, a shared expert) and linear-attention layers. The
+    result also holds the SHA-256 of the config file, so the declared C_data names the exact
+    model configuration it was computed from.
     """
     path = Path(config_path)
     raw = path.read_bytes()
@@ -33,7 +34,10 @@ def load_active_params_from_snapshot_config(config_path: str | Path) -> dict[str
     root_cfg = json.loads(raw.decode("utf-8"))
 
     # If the operator/snapshot explicitly publishes verified active_params, validate integer.
-    if isinstance(root_cfg.get("num_active_parameters"), int) and root_cfg["num_active_parameters"] > 0:
+    if (
+        isinstance(root_cfg.get("num_active_parameters"), int)
+        and root_cfg["num_active_parameters"] > 0
+    ):
         return {
             "active_params": int(root_cfg["num_active_parameters"]),
             "source": "config_explicit",
@@ -71,10 +75,14 @@ def load_active_params_from_snapshot_config(config_path: str | Path) -> dict[str
         raise ValueError("invalid or incomplete model config.json architecture fields")
 
     # Per-layer standard attention: Q, K, V, O projections
-    full_attn_per_layer = hidden * (n_heads * head_dim) + 2 * hidden * (n_kv * head_dim) + (n_heads * head_dim) * hidden
+    full_attn_per_layer = (
+        hidden * (n_heads * head_dim)
+        + 2 * hidden * (n_kv * head_dim)
+        + (n_heads * head_dim) * hidden
+    )
 
-    # Inspect hybrid `layer_types` (e.g. Qwen3.5/Qwen4 GatedDeltaNet linear_attention + full_attention)
-    # rather than treating linear_attention layers as standard GQA, which would undercount active params.
+    # Hybrid models (Qwen3.5/Qwen4: GatedDeltaNet linear attention mixed with full attention) list
+    # `layer_types`; counting linear-attention layers as standard attention would undercount.
     layer_types = cfg.get("layer_types")
     n_full_attn_layers = n_layers
     n_linear_attn_layers = 0
@@ -82,7 +90,8 @@ def load_active_params_from_snapshot_config(config_path: str | Path) -> dict[str
     if layer_types is not None:
         if not isinstance(layer_types, list) or len(layer_types) != n_layers:
             raise ValueError(
-                f"layer_types length ({len(layer_types) if isinstance(layer_types, list) else type(layer_types)}) "
+                "layer_types length "
+                f"({len(layer_types) if isinstance(layer_types, list) else type(layer_types)}) "
                 f"must equal num_hidden_layers ({n_layers})"
             )
         n_full_attn_layers = 0
@@ -122,7 +131,8 @@ def load_active_params_from_snapshot_config(config_path: str | Path) -> dict[str
                 + val_dim * hidden
             )
 
-    # Per-layer dense vs MoE MLP (SwiGLU: gate, up, down = 3 matrices) + router + optional shared expert
+    # Per-layer MLP, dense or MoE (SwiGLU: gate, up and down, 3 matrices), plus the router and the
+    # optional shared expert.
     router_per_moe = hidden * n_experts if n_experts > 1 else 0
     shared_per_moe = (3 * hidden * shared_inter + hidden) if shared_inter > 0 else 0
     active_moe_mlp = router_per_moe + top_k * (3 * hidden * moe_inter) + shared_per_moe
@@ -131,18 +141,27 @@ def load_active_params_from_snapshot_config(config_path: str | Path) -> dict[str
     n_moe_layers = 0
     n_dense_layers = 0
     for layer_idx in range(n_layers):
-        is_moe = (n_experts > 1) and (layer_idx not in mlp_only_layers) and ((layer_idx + 1) % sparse_step == 0)
+        is_moe = (
+            (n_experts > 1)
+            and (layer_idx not in mlp_only_layers)
+            and ((layer_idx + 1) % sparse_step == 0)
+        )
         if is_moe:
             n_moe_layers += 1
         else:
             n_dense_layers += 1
 
-    # Embeddings / lm_head (active per token: lm_head matmul always runs; include conservative full lm_head)
+    # The lm_head matmul runs for every token, so it counts in full; the input embedding is a
+    # lookup, not a matmul, and is reported separately.
     lm_head = hidden * vocab
     emb = 0 if tie_emb else hidden * vocab
-    # Course C_data formula: 2 * active_params * tokens_scored (standard active matmul params incl. lm_head)
-    total_attn = n_full_attn_layers * full_attn_per_layer + n_linear_attn_layers * linear_attn_per_layer
-    active_matmul = total_attn + n_moe_layers * active_moe_mlp + n_dense_layers * dense_mlp + lm_head
+    # Active matmul parameters, lm_head included, for C_data = 2 * active_params * tokens scored.
+    total_attn = (
+        n_full_attn_layers * full_attn_per_layer + n_linear_attn_layers * linear_attn_per_layer
+    )
+    active_matmul = (
+        total_attn + n_moe_layers * active_moe_mlp + n_dense_layers * dense_mlp + lm_head
+    )
     return {
         "active_params": int(active_matmul),
         "active_params_incl_emb": int(active_matmul + emb),

@@ -1,7 +1,13 @@
-"""Tests for v2 deterministic PT cleanup filters and TinyGSM/Python sandbox verifiers."""
+"""Tests of the FineMath junk and CodeParrot bloat rules, and of the SFT code sandboxes.
+
+Every example is written by hand. The token counter is replaced by a stand-in, so the tests run
+without a trained tokenizer.
+"""
 
 import unittest
+from unittest.mock import patch
 
+from scripts.data_audit import reviewed_pretrain
 from scripts.data_audit.reviewed_pretrain import (
     codeparrot_bloat_reason,
     finemath_content_junk_reason,
@@ -15,8 +21,23 @@ from scripts.data_audit.reviewed_sft_clean import (
 )
 
 
+def approximate_token_count(text):
+    """Stand in for the course tokenizer: 4 ASCII characters per token, 1 token per other byte.
+
+    Close enough to the real counts for these examples: ASCII prose and code merge into tokens of
+    about 4 characters, while byte-level BPE rarely merges non-ASCII symbols such as "Ω".
+    """
+    ascii_chars = sum(char.isascii() for char in text)
+    return ascii_chars // 4 + len(text.encode("utf-8")) - ascii_chars
+
+
 class TestReviewedPretrainClean(unittest.TestCase):
-    def test_finemath_oeis_and_seo_junk_detection_with_zero_false_positives_on_math_citations(self):
+    def setUp(self):
+        token_counter = patch.object(reviewed_pretrain, "count_bpe_tokens", approximate_token_count)
+        token_counter.start()
+        self.addCleanup(token_counter.stop)
+
+    def test_finemath_oeis_seo_and_encoding_junk_keep_math_citations(self):
         oeis_page = (
             "This site is supported by donations to The OEIS Foundation.\n"
             "Please make a donation to keep the OEIS running.\n"
@@ -33,7 +54,8 @@ class TestReviewedPretrainClean(unittest.TestCase):
         # Real math StackExchange article that merely cites OEIS A008683 MUST NOT be flagged!
         stackexchange_math = (
             "# The Möbius Function\n"
-            "The Möbius function μ(n) (OEIS A008683) is an important multiplicative function in number theory.\n"
+            "The Möbius function μ(n) (OEIS A008683) is an important multiplicative function in "
+            "number theory.\n"
             "Because μ(6) = (-1)^2 = 1, we evaluate the sum over divisors."
         )
         self.assertFalse(is_finemath_seo_or_oeis_junk(stackexchange_math))
@@ -41,7 +63,7 @@ class TestReviewedPretrainClean(unittest.TestCase):
         # Real educational tutorials (Study.com & OpenStax Physics) MUST NOT be flagged as SEO spam!
         study_com_tutorial = (
             "# Converting 1 kg to g: How-to & Tutorial\n"
-            "Instructor: Julie Zundel\n"
+            "Instructor: Sam Taylor\n"
             "To convert 1 kg to grams, multiply by the conversion factor of 1000."
         )
         self.assertFalse(is_finemath_seo_or_oeis_junk(study_com_tutorial))
@@ -52,37 +74,99 @@ class TestReviewedPretrainClean(unittest.TestCase):
         )
         self.assertFalse(is_finemath_seo_or_oeis_junk(openstax_physics))
 
-        # Targeted content junk filter: catches severe binary corruption, CJK spam & lowercase broken-word OCR,
-        # while preserving mild math-glyph mojibake (°, ∫), uppercase variable tables (A B C D E F), and 25K textbooks!
-        trig_mojibake = "cosec (90\ufffd + A) + x cos A cot (90\ufffd + A) = sin (90\ufffd + A). " * 2 + "Solve for x. " * 25
+        # Severe encoding damage, CJK spam and spaced-letter OCR are junk; a few broken math glyphs
+        # (°, ∫), uppercase letter tables (A B C D E F) and long textbooks are not.
+        trig_mojibake = (
+            "cosec (90\ufffd + A) + x cos A cot (90\ufffd + A) = sin (90\ufffd + A). " * 2
+            + "Solve for x. " * 25
+        )
         self.assertIsNone(finemath_content_junk_reason(trig_mojibake))
-        calc_30kb_glyphs = ("Integrate f(x) over [a, b] using the fundamental theorem of calculus. " * 400) + ("\ufffd" * 45)
+        calc_30kb_glyphs = (
+            "Integrate f(x) over [a, b] using the fundamental theorem of calculus. " * 400
+        ) + ("\ufffd" * 45)
         self.assertIsNone(finemath_content_junk_reason(calc_30kb_glyphs))
-        self.assertEqual(finemath_content_junk_reason("corrupt binary blob " + "\ufffd" * 25), "binary_corrupt")
-        self.assertEqual(finemath_content_junk_reason("Complex Geometry " + "数学代写考试辅导" * 30), "cjk_spam")
-        crypto_alphabet = ("In classical cryptography, map A B C D E F G H I J K L M N O P Q R S T U V W X Y Z to shifts. " * 30)
+        self.assertEqual(
+            finemath_content_junk_reason("corrupt binary blob " + "\ufffd" * 25), "binary_corrupt"
+        )
+        self.assertEqual(
+            finemath_content_junk_reason("Complex Geometry " + "数学代写考试辅导" * 30), "cjk_spam"
+        )
+        crypto_alphabet = (
+            "In classical cryptography, map A B C D E F G H I J K L M N O P Q R S T U V W X Y Z to "
+            "shifts. " * 30
+        )
         self.assertIsNone(finemath_content_junk_reason(crypto_alphabet))
-        lower_ocr = ("t h i s i s g a r b l e d o c r t e x t w i t h s p a c e d l e t t e r s " * 35)
+        lower_ocr = (
+            "t h i s i s g a r b l e d o c r t e x t w i t h s p a c e d l e t t e r s " * 35
+        )
         self.assertEqual(finemath_content_junk_reason(lower_ocr), "garbled_ocr")
-        textbook_25k = ("# Chapter 13 Partial Derivatives\nThe partial derivative measures the rate of change. " * 1400)
+        textbook_25k = (
+            "# Chapter 13 Partial Derivatives\nThe partial derivative measures the rate of change. "
+            * 1400
+        )
         self.assertIsNone(finemath_content_junk_reason(textbook_25k))
 
-        # Deterministic 0-FLOP spam rules (applied to both CHECKED_ARITHMETIC and COMPLEMENT)
-        self.assertEqual(finemath_content_junk_reason("You are watching: How many combinations? 3 * 2 = 6."), "spun_seo_scrape")
-        self.assertEqual(finemath_content_junk_reason("What is 20% of 500? Use the calculator below to calculate percentages."), "seo_calculator_spam")
-        self.assertEqual(finemath_content_junk_reason("Information about the 07500085084 number. | 8822.in"), "caller_id_or_number_farm")
-        self.assertEqual(finemath_content_junk_reason("Search a number\n6125 = 5372\nBaseRepresentation bin1011111"), "caller_id_or_number_farm")
-        self.assertEqual(finemath_content_junk_reason("Teachers Pay Teachers is an online marketplace where teachers buy and sell."), "tutor_or_marketplace_ad")
-        self.assertEqual(finemath_content_junk_reason("This preview shows pages 1–3. Sign up to view the full content."), "tutor_or_marketplace_ad")
-        self.assertEqual(finemath_content_junk_reason("PHP Warning: Division by zero in /var/www/calc.php on line 42"), "php_server_dump")
-        self.assertEqual(finemath_content_junk_reason("This item has been discontinued. SKU: TB-4021."), "ecommerce_product_listing")
-        self.assertEqual(finemath_content_junk_reason("3 Team Parlay Calculator: Calculate your 3 Team Parlay Bets."), "gambling_or_essay_mill")
-        self.assertEqual(finemath_content_junk_reason("Order a custom essay or buy an essay from our writers today."), "gambling_or_essay_mill")
-        # Real math textbooks and genuine WyzAnt worked lessons/answers must not trigger any spam rule.
+        # Spam rules (applied to both FineMath tiers).
+        self.assertEqual(
+            finemath_content_junk_reason("You are watching: How many combinations? 3 * 2 = 6."),
+            "spun_seo_scrape",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "What is 20% of 500? Use the calculator below to calculate percentages."
+            ),
+            "seo_calculator_spam",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason("Information about the 0123456789 number. | 8822.in"),
+            "caller_id_or_number_farm",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "Search a number\n6125 = 5372\nBaseRepresentation bin1011111"
+            ),
+            "caller_id_or_number_farm",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "Teachers Pay Teachers is an online marketplace where teachers buy and sell."
+            ),
+            "tutor_or_marketplace_ad",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "This preview shows pages 1–3. Sign up to view the full content."
+            ),
+            "tutor_or_marketplace_ad",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "PHP Warning: Division by zero in /var/www/calc.php on line 42"
+            ),
+            "php_server_dump",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason("This item has been discontinued. SKU: TB-4021."),
+            "ecommerce_product_listing",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "3 Team Parlay Calculator: Calculate your 3 Team Parlay Bets."
+            ),
+            "gambling_or_essay_mill",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "Order a custom essay or buy an essay from our writers today."
+            ),
+            "gambling_or_essay_mill",
+        )
+        # Real textbooks and worked answers on a tutoring site trigger no spam rule.
         real_number_theory = (
             "# Number Theory Lecture Notes\n"
             "Theorem: Every integer n > 1 has a unique prime factorization.\n"
-            "A positive integer is called a deficient number if sigma(n) < 2n. Because 1 + 2 + 4 = 7 < 8, 8 is deficient."
+            "A positive integer is called a deficient number if sigma(n) < 2n. Because 1 + 2 + 4 = "
+            "7 < 8, 8 is deficient."
         )
         self.assertIsNone(finemath_content_junk_reason(real_number_theory))
         wyzant_worked_answer = (
@@ -92,22 +176,27 @@ class TestReviewedPretrainClean(unittest.TestCase):
         )
         self.assertIsNone(finemath_content_junk_reason(wyzant_worked_answer))
         wyzant_tutor_profile_ad = (
-            "Search 75,663 tutors WyzAnt Tutoring Tutor Tutor United States\n"
-            "# Gwen R. Hourly fee $68.00 Background check passed as of 6/2018."
+            "Search 1,000 tutors WyzAnt Tutoring Tutor Tutor United States\n"
+            "# Alex B. Hourly fee $50.00 Background check passed as of 1/2020."
         )
-        self.assertEqual(finemath_content_junk_reason(wyzant_tutor_profile_ad), "tutor_or_marketplace_ad")
+        self.assertEqual(
+            finemath_content_junk_reason(wyzant_tutor_profile_ad), "tutor_or_marketplace_ad"
+        )
 
-    def test_v8_finemath_0flop_junk_rules_and_zero_false_positives(self):
+    def test_finemath_junk_rules_catch_spam_and_keep_math_pages(self):
         # 1. metanumbers_farm
         self.assertEqual(
-            finemath_content_junk_reason("42019 is an odd five-digits composite number following 42018 and preceding 42020."),
+            finemath_content_junk_reason(
+                "42019 is an odd five-digits composite number following 42018 and preceding 42020."
+            ),
             "metanumbers_farm",
         )
         self.assertEqual(
             finemath_content_junk_reason("Source: metanumbers.com — properties of 42019."),
             "metanumbers_farm",
         )
-        # 2. jiskha_similar_dump: purges ONLY when body before heading < 45% of doc; preserves long genuine answers!
+        # 2. jiskha_similar_dump: only when the link list starts before 45% of the page; a long
+        # answer followed by a few links is kept.
         jiskha_dump = (
             "Short question: what is 2+2?\n\n## Similar Questions\n"
             + ("1. Another unrelated math homework stub from Jiskha.\n" * 15)
@@ -115,95 +204,150 @@ class TestReviewedPretrainClean(unittest.TestCase):
         )
         self.assertEqual(finemath_content_junk_reason(jiskha_dump), "jiskha_similar_dump")
         jiskha_long_body = (
-            ("# Detailed Calculus Solution\nBy the chain rule, d/dx f(g(x)) = f'(g(x)) g'(x). " * 25)
-            + "\n\n## Similar Questions\n1. One brief related question.\nMore Similar Questions"
-        )
+            "# Detailed Calculus Solution\nBy the chain rule, d/dx f(g(x)) = f'(g(x)) g'(x). " * 25
+        ) + "\n\n## Similar Questions\n1. One brief related question.\nMore Similar Questions"
         self.assertIsNone(finemath_content_junk_reason(jiskha_long_body))
 
         # 3. Extended essay_mill
         self.assertEqual(
-            finemath_content_junk_reason("Order now for customized and original essay help with calculus!"),
+            finemath_content_junk_reason(
+                "Order now for customized and original essay help with calculus!"
+            ),
             "gambling_or_essay_mill",
         )
         self.assertEqual(
-            finemath_content_junk_reason("Get your custom essay on linear algebra from expert writers."),
+            finemath_content_junk_reason(
+                "Get your custom essay on linear algebra from expert writers."
+            ),
             "gambling_or_essay_mill",
         )
         self.assertEqual(
-            finemath_content_junk_reason("Zero-plagiarism guarantee and free-revision policy on all orders."),
+            finemath_content_junk_reason(
+                "Zero-plagiarism guarantee and free-revision policy on all orders."
+            ),
             "gambling_or_essay_mill",
         )
 
         # 4. fake_author_seo
         fake_author = (
-            "Author information\nName: Jane Doe\nBirthday: 1991-04-12\nHobby: collecting math puzzles.\n"
+            "Author information\nName: Jane Doe\nBirthday: 1991-04-12\n"
+            "Hobby: collecting math puzzles.\n"
         )
         self.assertEqual(finemath_content_junk_reason(fake_author), "fake_author_seo")
 
-        # 5. non_english_cyrillic (purges Cyrillic docs >=150 chars, preserves English math PDFs on ru.scribd.com!)
+        # 5. non_english_cyrillic: Cyrillic pages are junk; an English page hosted on ru.scribd.com
+        # with one Russian citation is kept.
         cyrillic_doc = (
-            "Теорема Пифагора утверждает, что в прямоугольном треугольнике сумма квадратов катетов равна квадрату гипотенузы. "
+            "Теорема Пифагора утверждает, что в прямоугольном треугольнике сумма квадратов катетов "
+            "равна квадрату гипотенузы. "
             "Для любого треугольника со сторонами a, b и c выполняется соотношение a^2 + b^2 = c^2."
         )
         self.assertEqual(finemath_content_junk_reason(cyrillic_doc), "non_english_cyrillic")
         ru_scribd_english = (
             "Hosted mirror ru.scribd.com — MIT 18.06 Linear Algebra Lecture Notes.\n"
-            "Theorem: Every symmetric real matrix A is orthogonally diagonalizable: A = Q Lambda Q^T. " * 6
-            + " (Cite: Колмогоров)"
+            "Theorem: Every symmetric real matrix A is orthogonally diagonalizable: A = Q Lambda "
+            "Q^T. " * 6 + " (Cite: Колмогоров)"
         )
         self.assertIsNone(finemath_content_junk_reason(ru_scribd_english))
 
-        # 6. non_english_latin (purges Spanish/French/German, preserves LaTeX math, proper-noun citations, & "gram per cubic meter"!)
+        # 6. non_english_latin: Spanish, French or German pages are junk; LaTeX, proper names and
+        # words such as "per" in English text are not.
         spanish_doc = (
-            "En este problema debemos calcular la derivada de una funcion continua para cada punto del intervalo. "
-            "Cuando aplicamos las propiedades de los limites sobre esta expresion podemos demostrar que el resultado "
-            "es una constante positiva para todos los valores reales que cumplen las condiciones dadas por el teorema "
-            "porque tanto el numerador como el denominador son funciones diferenciables sobre todo el dominio elegido "
-            "y ademas verifican todas las hipotesis fundamentales del calculo diferencial moderno. " * 2
+            "En este problema debemos calcular la derivada de una funcion continua para cada punto "
+            "del intervalo. "
+            "Cuando aplicamos las propiedades de los limites sobre esta expresion podemos "
+            "demostrar que el resultado "
+            "es una constante positiva para todos los valores reales que cumplen las condiciones "
+            "dadas por el teorema "
+            "porque tanto el numerador como el denominador son funciones diferenciables sobre todo "
+            "el dominio elegido "
+            "y ademas verifican todas las hipotesis fundamentales del calculo diferencial moderno. "
+            * 2
         )
         self.assertEqual(finemath_content_junk_reason(spanish_doc), "non_english_latin")
         latex_and_citations = (
-            "Theorem (Poincare, Bourbaki, Grothendieck, Cauchy-Schwarz): Let $f \\in C^\\infty(\\mathbb{R}^n)$ "
-            "satisfy $\\int_\\Omega |\\nabla f|^2 dx < \\infty$. We compute density in gram per cubic meter and "
-            "apply integration by parts with sin(x) and cos(x) over the compact manifold following de Rham and von Neumann. " * 4
+            "Theorem (Poincare, Bourbaki, Grothendieck, Cauchy-Schwarz): Let $f \\in "
+            "C^\\infty(\\mathbb{R}^n)$ "
+            "satisfy $\\int_\\Omega |\\nabla f"
+            "|^2 dx < \\infty$. We compute density in gram per cubic meter and "
+            "apply integration by parts with sin(x) and cos(x) over the compact manifold following "
+            "de Rham and von Neumann. " * 4
         )
         self.assertIsNone(finemath_content_junk_reason(latex_and_citations))
 
         # 7. Low-volume precision guards + zero-FP checks
-        self.assertEqual(finemath_content_junk_reason("Checking if the site connection is secure. Cloudflare Ray ID: 8a12bc34ef567890."), "cloudflare_captcha")
-        self.assertEqual(finemath_content_junk_reason("This preview shows page 1 - 3 out of 12 pages. Sign up to view the full document."), "paywall_preview")
-        self.assertEqual(finemath_content_junk_reason("As an AI language model, I cannot solve this image directly."), "chatgpt_prompt_leak")
-        self.assertEqual(finemath_content_junk_reason("Lorem ipsum dolor sit amet, consectetur adipiscing elit."), "lorem_ipsum")
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "Checking if the site connection is secure. Cloudflare Ray ID: 8a12bc34ef567890."
+            ),
+            "cloudflare_captcha",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "This preview shows page 1 - 3 out of 12 pages. Sign up to view the full document."
+            ),
+            "paywall_preview",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "As an AI language model, I cannot solve this image directly."
+            ),
+            "chatgpt_prompt_leak",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "Lorem ipsum dolor sit amet, consectetur adipiscing elit."
+            ),
+            "lorem_ipsum",
+        )
         # Single lorem ipsum sidebar snippet in a long real textbook (>3000 chars) MUST NOT trigger!
-        long_with_footer_lorem = ("# Real Analysis Chapter 4\nEvery Cauchy sequence in R converges. " * 80) + "\nLorem ipsum dolor sit amet"
+        long_with_footer_lorem = (
+            "# Real Analysis Chapter 4\nEvery Cauchy sequence in R converges. " * 80
+        ) + "\nLorem ipsum dolor sit amet"
         self.assertGreater(len(long_with_footer_lorem), 3000)
         self.assertIsNone(finemath_content_junk_reason(long_with_footer_lorem))
 
         serp_spam = "Web result 1\nWeb answer 2\nWeb math 3\nWeb guide 4\nWeb solver 5\n"
         self.assertEqual(finemath_content_junk_reason(serp_spam), "serp_web_prefix_spam")
         # Legitimate bibliography with "Web site:" MUST NOT trigger serp_web_prefix_spam!
-        wiki_bib = "Web site: NIST\nWeb page: MathWorld\nWeb server: Apache\nWeb link: OEIS\nWeb search: ArXiv\n"
+        wiki_bib = (
+            "Web site: NIST\nWeb page: MathWorld\nWeb server: Apache\nWeb link: OEIS\n"
+            "Web search: ArXiv\n"
+        )
         self.assertIsNone(finemath_content_junk_reason(wiki_bib))
 
-        self.assertEqual(finemath_content_junk_reason('412 questions match "linear algebra". Refine your search'), "search_filter_dir")
         self.assertEqual(
-            finemath_content_junk_reason("1..10, 11..20, 21..30, 31..40, 41..50, 51..60, 61..70, 71..80, 81..90"),
+            finemath_content_junk_reason(
+                '412 questions match "linear algebra". Refine your search'
+            ),
+            "search_filter_dir",
+        )
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "1..10, 11..20, 21..30, 31..40, 41..50, 51..60, 61..70, 71..80, 81..90"
+            ),
             "algebra_pagination_dump",
         )
         self.assertEqual(
             finemath_content_junk_reason("Tags: 101, 202, 303, 404, 505, 606, 707, 808"),
             "scraper_numeric_tags",
         )
-        self.assertEqual(finemath_content_junk_reason("Bioprofe exercise: solve the equation below without figures."), "bioprofe_stripped_eq")
+        self.assertEqual(
+            finemath_content_junk_reason(
+                "Bioprofe exercise: solve the equation below without figures."
+            ),
+            "bioprofe_stripped_eq",
+        )
 
         # docplayer.net & ru.scribd.com real English university math PDFs must not be banned.
         docplayer_pdf = (
             "Downloaded from docplayer.net — Stanford Math 51 Multivariable Calculus.\n"
-            "The gradient vector grad f(x, y) points in the direction of steepest ascent of a differentiable function f."
+            "The gradient vector grad f(x, y) points in the direction of steepest ascent of a "
+            "differentiable function f."
         )
         self.assertIsNone(finemath_content_junk_reason(docplayer_pdf))
 
-    def test_codeparrot_bloat_strict_vs_procedural_scripts(self):
+    def test_codeparrot_bloat_removes_generated_and_data_files_not_scripts(self):
         protobuf_stub = (
             "# Generated by the protocol buffer compiler.  DO NOT EDIT!\n"
             "# source: service.proto\n"
@@ -227,7 +371,11 @@ class TestReviewedPretrainClean(unittest.TestCase):
         self.assertIsNone(codeparrot_bloat_reason(handwritten))
 
         # Large pure data dump (>1000 BPE, no def/class/control flow) MUST be purged
-        huge_table = "DATA = [\n" + "".join(f"    ({i}, 'city_entry_{i}', {i * 1.25}),\n" for i in range(400)) + "]\n"
+        huge_table = (
+            "DATA = [\n"
+            + "".join(f"    ({i}, 'city_entry_{i}', {i * 1.25}),\n" for i in range(400))
+            + "]\n"
+        )
         self.assertEqual(codeparrot_bloat_reason(huge_table), "pure_data_dump")
 
         # Dense UTF-8/symbol pure data dump with len(chars) < 2000 but >1000 BPE MUST NOT escape!
@@ -254,7 +402,10 @@ class TestReviewedPretrainClean(unittest.TestCase):
         # Doc-heavy __init__.py package docstring (like scipy.ndimage) MUST be preserved!
         doc_heavy_init = (
             '"""\n'
-            + ("Multi-dimensional image processing documentation paragraph explaining convolution filters.\n" * 60)
+            + (
+                "Multi-dimensional image processing documentation paragraph explaining convolution "
+                "filters.\n" * 60
+            )
             + '"""\nfrom .filters import *\n__all__ = ["filters"]\n'
         )
         self.assertIsNone(codeparrot_bloat_reason(doc_heavy_init))
@@ -267,9 +418,9 @@ class TestReviewedPretrainClean(unittest.TestCase):
         )
         self.assertIsNone(codeparrot_bloat_reason(procedural))
 
-    def test_v8p1_codeparrot_surgical_rules_and_zero_false_positives(self):
-        # 1. autogen_v9: Sphinx conf.py, leading `#` autogen headers (gRPC/h2py/Magic Modules/automatically generated),
-        # and OpenAPI/Swagger docstring markers.
+    def test_codeparrot_generated_migration_stub_and_manifest_rules(self):
+        # 1. autogen_v9: Sphinx conf.py, generator headers (gRPC, h2py, Magic Modules) and
+        # OpenAPI/Swagger docstring markers.
         sphinx_conf = (
             "# -*- coding: utf-8 -*-\n"
             "# This file is execfile()d with the current directory set to its containing dir.\n"
@@ -279,7 +430,8 @@ class TestReviewedPretrainClean(unittest.TestCase):
         self.assertEqual(codeparrot_bloat_reason(sphinx_conf), "autogen_v9")
 
         sphinx_quickstart = (
-            "# demo documentation build configuration file, created by sphinx-quickstart on Mon Jan 1\n"
+            "# demo documentation build configuration file, created by sphinx-quickstart on Mon "
+            "Jan 1\n"
             "extensions = ['sphinx.ext.autodoc']\n"
         )
         self.assertEqual(codeparrot_bloat_reason(sphinx_quickstart), "autogen_v9")
@@ -291,11 +443,7 @@ class TestReviewedPretrainClean(unittest.TestCase):
         )
         self.assertEqual(codeparrot_bloat_reason(grpc_stub), "autogen_v9")
 
-        h2py_stub = (
-            "# Generated by h2py from /usr/include/errno.h\n"
-            "EPERM = 1\n"
-            "ENOENT = 2\n"
-        )
+        h2py_stub = "# Generated by h2py from /usr/include/errno.h\nEPERM = 1\nENOENT = 2\n"
         self.assertEqual(codeparrot_bloat_reason(h2py_stub), "autogen_v9")
 
         openapi_stub = (
@@ -332,7 +480,8 @@ class TestReviewedPretrainClean(unittest.TestCase):
             "# Licensed under the Apache License, Version 2.0 (the 'License');\n"
             "# you may not use this file except in compliance with the License.\n"
             "# You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0\n"
-            "# Unless required by applicable law or agreed to in writing, software distributed under the License\n"
+            "# Unless required by applicable law or agreed to in writing, software distributed "
+            "under the License\n"
             "# is distributed on an 'AS IS' BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND.\n"
             "from .core import Engine\n"
             "__all__ = ['Engine']\n"
@@ -340,10 +489,11 @@ class TestReviewedPretrainClean(unittest.TestCase):
         self.assertLess(len(short_license_stub.encode("utf-8")), 1000)
         self.assertEqual(codeparrot_bloat_reason(short_license_stub), "license_only_stub")
 
-        # Real short script with a license header AND an executable call/assignment MUST NOT be flagged!
+        # A short script with a licence header and an executable statement is kept.
         short_real_script = (
             "# Copyright 2021 Example Corp. Licensed under the Apache License, Version 2.0.\n"
-            "# Permission is hereby granted, free of charge, to any person obtaining a copy of this software.\n"
+            "# Permission is hereby granted, free of charge, to any person obtaining a copy of "
+            "this software.\n"
             "# THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND.\n"
             "import sys\n"
             "print(sum(int(a) for a in sys.argv[1:]))\n"
@@ -353,13 +503,14 @@ class TestReviewedPretrainClean(unittest.TestCase):
         # File with a real def after a long license header MUST NOT be flagged!
         licensed_func = (
             "# Copyright 2021 Example Corp. Licensed under the MIT License.\n"
-            "# Permission is hereby granted, free of charge, to any person obtaining a copy of this software\n"
+            "# Permission is hereby granted, free of charge, to any person obtaining a copy of "
+            "this software\n"
             "# and associated documentation files to deal in the Software without restriction.\n"
             "def square(x):\n    return x * x\n"
         )
         self.assertIsNone(codeparrot_bloat_reason(licensed_func))
 
-        # 4. openerp_manifest: <1000 BPE top-level pure dict literal with 'name' + OpenERP manifest keys
+        # 4. openerp_manifest: a short file that is one dict with "name" and OpenERP manifest keys.
         openerp_manifest = (
             "{\n"
             "    'name': 'Accounting Extension',\n"
@@ -387,7 +538,10 @@ class TestReviewedPretrainClean(unittest.TestCase):
 
 class TestReviewedSFTCleanSandboxes(unittest.TestCase):
     def test_tinygsm_sandbox_exec_separates_finite_from_crashing(self):
-        good = "```python\ndef solution():\n    vals = [i * 2 for i in range(5)]\n    return sum(vals)\n```"
+        good = (
+            "```python\ndef solution():\n    vals = [i * 2 for i in range(5)]\n"
+            "    return sum(vals)\n```"
+        )
         self.assertEqual(execute_tinygsm_solution(good), 20)
 
         bad_str = "```python\ndef solution():\n    return 'The answer is 20 apples'\n```"
@@ -400,7 +554,10 @@ class TestReviewedSFTCleanSandboxes(unittest.TestCase):
         self.assertIsNone(execute_tinygsm_solution(bad_inf))
 
     def test_python_synth_analysis_and_sandbox(self):
-        clean_code = "import math\ndef is_prime(n):\n    if n < 2: return False\n    return all(n % d for d in range(2, int(math.isqrt(n)) + 1))\nassert is_prime(7)\n"
+        clean_code = (
+            "import math\ndef is_prime(n):\n    if n < 2: return False\n"
+            "    return all(n % d for d in range(2, int(math.isqrt(n)) + 1))\nassert is_prime(7)\n"
+        )
         info = analyze_python_synth_code(clean_code)
         self.assertIsNotNone(info)
         self.assertTrue(info["has_assert"])
@@ -411,7 +568,9 @@ class TestReviewedSFTCleanSandboxes(unittest.TestCase):
         self.assertFalse(sandbox_verify_python_snippet(bad_code))
 
         # Uncalled def test_*() with failing assert MUST be invoked and purged!
-        uncalled_test_fail = "def add(a, b):\n    return a - b\ndef test_add():\n    assert add(2, 3) == 5\n"
+        uncalled_test_fail = (
+            "def add(a, b):\n    return a - b\ndef test_add():\n    assert add(2, 3) == 5\n"
+        )
         info_ut = analyze_python_synth_code(uncalled_test_fail)
         self.assertTrue(info_ut["has_executable_assert"])
         self.assertFalse(sandbox_verify_python_snippet(uncalled_test_fail))
@@ -454,8 +613,8 @@ class TestReviewedSFTCleanSandboxes(unittest.TestCase):
         )
         self.assertTrue(sandbox_verify_python_snippet(stateful))
 
-        # unittest / unittest.TestCase rows are excluded statically by analyze_python_synth_code,
-        # while sandbox_verify_python_snippet still executes TestCase subclasses cleanly if invoked directly.
+        # unittest.TestCase rows are excluded statically by analyze_python_synth_code, while
+        # sandbox_verify_python_snippet still runs TestCase subclasses when called directly.
         ut_pass = (
             "import unittest\n"
             "def add(a, b):\n    return a + b\n"
@@ -468,11 +627,12 @@ class TestReviewedSFTCleanSandboxes(unittest.TestCase):
         self.assertTrue(sandbox_verify_python_snippet(ut_pass))
         self.assertFalse(sandbox_verify_python_snippet(ut_fail))
 
-        # unittest.mock / @patch scaffolding MUST be rejected statically (not self-contained MBPP synthesis!)
+        # unittest.mock / @patch scaffolding is rejected statically: the code is not self-contained.
         mock_code = (
             "import unittest\nfrom unittest.mock import patch\n"
             "def f(x):\n    return x + 1\n"
-            "class T(unittest.TestCase):\n    @patch('__main__.f')\n    def test_f(self, m):\n        m.return_value = 2\n"
+            "class T(unittest.TestCase):\n    @patch('__main__.f')\n    def test_f(self, m):\n     "
+            "   m.return_value = 2\n"
         )
         self.assertIsNone(analyze_python_synth_code(mock_code))
 
