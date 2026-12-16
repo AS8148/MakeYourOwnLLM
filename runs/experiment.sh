@@ -12,9 +12,9 @@
 #   ->  evaluation on the validation suite  ->  submission
 # About 93.3% of the budget B = 3e18 FLOPs in all (configs/plans/final.json).
 #
-# Hardware: one node with 4 GPUs of 80 GB (A100 or H100). Pretraining runs on the 4 GPUs; SFT, RL
-# and evaluation run on the first GPU. Run it from the root of the repository:
-#   bash runs/experiment.sh                # the submitted model (seed 42)
+# Hardware: one node with 4 GPUs of 80 GB (A100 or H100). Pretraining runs on NPROC GPUs (default
+# 4, as in the submitted run); SFT, RL and evaluation run on the first GPU. From the repo root:
+#   bash runs/experiment.sh                # the submitted model (seed 42, NPROC=4)
 #   SEED=1 bash runs/experiment.sh         # another replicate of the same recipe
 #   DRY_RUN=1 bash runs/experiment.sh      # print the commands without running them
 # =============================================================================
@@ -24,6 +24,7 @@ export OMP_NUM_THREADS=1
 # Data, tokenizer and checkpoints
 export NANOCHAT_BASE_DIR="${NANOCHAT_BASE_DIR:-$HOME/.cache/nanochat}"
 SEED="${SEED:-42}"           # initial weights and data order of pretraining, data order of SFT
+NPROC="${NPROC:-4}"          # GPUs of the pretraining; 4 rebuilds the submitted model (see below)
 TAG="final_s${SEED}"         # tag of the base, SFT and RL checkpoints
 DRY_RUN="${DRY_RUN:-}"       # 1 = print the commands only
 mkdir -p "$NANOCHAT_BASE_DIR"
@@ -65,10 +66,19 @@ run python -m scripts.prepare_data --config configs/data/pretrain.json
 run python -m scripts.prepare_data --config configs/data/sft.json --rl
 
 # -----------------------------------------------------------------------------
-# The number of GPUs is part of the recipe: pretraining runs on 4 ranks, SFT and RL on 1. Each rank
-# reads its own share of the rows (_ordered_text_batches in nanochat/dataloader.py,
-# sft_data_generator_bos_bestfit in nanochat/sft_packing.py), so another number of GPUs reads the
-# data in another order and trains a different model.
+# The number of GPUs is part of the recipe: the submitted model was pretrained on 4 ranks (NPROC=4)
+# and fine-tuned and RL-trained on 1, which the runner keeps. Each rank reads its own share of the
+# rows (_ordered_text_batches in nanochat/dataloader.py, sft_data_generator_bos_bestfit in
+# nanochat/sft_packing.py), so another NPROC reads the pretraining data in another order and trains
+# another draw of the recipe. NPROC must divide 16: 512 sequences per step, 32 per GPU.
+if (( 512 % (32 * NPROC) != 0 )); then
+    echo "NPROC=$NPROC must divide 16 (1, 2, 4, 8 or 16)" >&2
+    exit 1
+fi
+if [ "$NPROC" != "4" ]; then
+    echo "NPROC=$NPROC: the submitted model was pretrained on 4 GPUs; with $NPROC the data order" \
+        "differs, so this run is another draw of the recipe, not the submitted model" >&2
+fi
 #
 # Pretraining. Model: d16 with aspect ratio 48 (width 768, 6 heads of 128), SwiGLU MLP, attention
 # residuals over 8 blocks, full context window: the best architecture of our equal-compute
@@ -90,7 +100,7 @@ PRETRAIN_MIXTURE="fineweb_pt15:0.32,final_finemath_complement:0.285,"\
 "final_finemath_checked:0.075,final_codeparrot_clean:0.32"
 FINAL_MIXTURE="fineweb_pt15:0.1,final_finemath_complement:0.38,"\
 "final_finemath_checked:0.2,final_codeparrot_clean:0.32"
-run torchrun --standalone --nproc_per_node=4 -m scripts.base_train -- \
+run torchrun --standalone --nproc_per_node=$NPROC -m scripts.base_train -- \
     --depth=16 --aspect-ratio=48 --head-dim=128 --max-seq-len=1024 --window-pattern=L \
     --mlp-type=swiglu --attn-res-blocks=8 \
     --mixture=$PRETRAIN_MIXTURE --final-mixture=$FINAL_MIXTURE \

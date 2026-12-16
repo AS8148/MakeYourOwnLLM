@@ -19,10 +19,11 @@ bash runs/experiment.sh              # data, tokenizer, pretraining, SFT, RL, ev
 DRY_RUN=1 bash runs/experiment.sh    # print the commands without running them
 ```
 
-Pretraining runs on the 4 GPUs; SFT, RL and evaluation run on the first one. The number of GPUs
-is part of the recipe: each GPU reads its own share of the data, so another number of GPUs reads
-the data in another order and trains a different model. [Our runner](#our-runner-runsexperimentsh)
-(§9) gives each stage, its run time and the reasons for its settings.
+Pretraining runs on `NPROC` GPUs, default 4 as in the submitted run; SFT, RL and evaluation run
+on the first one. The number of GPUs is part of the recipe: each GPU reads its own share of the
+data, so another `NPROC` reads the data in another order and trains another draw of the recipe.
+[Our runner](#our-runner-runsexperimentsh) (§9) gives each stage, its run time and the reasons for
+its settings.
 
 Checks that need no GPU, from the repository root:
 
@@ -1063,6 +1064,7 @@ DRY_RUN=1 bash runs/experiment.sh    # print the commands without running them
 |---|---|---|
 | `NANOCHAT_BASE_DIR` | `~/.cache/nanochat` | where data, tokenizer and checkpoints go |
 | `SEED` | `42` | initial weights and data order of pretraining, data order of SFT |
+| `NPROC` | `4` | GPUs of the pretraining (SFT, RL, evaluation: one); 4 = the submitted run |
 | `DRY_RUN` | empty | `1` prints the commands without running them |
 
 The checkpoints are tagged `final_s<SEED>`. The evaluation goes to `results/final_s<SEED>/` and the
@@ -1085,11 +1087,12 @@ hardware and run time of the delivered run (bf16, PyTorch SDPA, torch 2.9.1+cu12
   and deterministic). The SFT sources and RL problems take about 20 minutes on 16 CPUs, the
   pretraining sources longer. Clusters often stop a job whose GPU stays idle, so build the data
   in a CPU job first, with the commands of §5.1 and §5.2 on the same `NANOCHAT_BASE_DIR`.
-- **No `NPROC`.** Unlike the course's example above, the runner fixes the number of GPUs:
-  pretraining runs on 4 ranks, SFT and RL on 1. Each rank reads its own share of the rows
-  (`_ordered_text_batches` in `nanochat/dataloader.py`, `sft_data_generator_bos_bestfit` in
-  `nanochat/sft_packing.py`), so another number of GPUs reads the data in another order and
-  trains a different model.
+- **`NPROC`.** The runner takes the number of GPUs of the pretraining from `NPROC`, default 4: the
+  submitted model was pretrained on 4 ranks, and fine-tuned and RL-trained on 1, which the runner
+  keeps. Each rank reads its own share of the rows (`_ordered_text_batches` in
+  `nanochat/dataloader.py`, `sft_data_generator_bos_bestfit` in `nanochat/sft_packing.py`), so
+  another `NPROC` reads the pretraining data in another order and trains another draw of the
+  recipe; the runner prints a warning when `NPROC` is not 4.
 - **Seeds.** The delivered model is seed 42. Another `SEED` is another replicate of the same
   recipe: other initial weights and another data order. GPU kernels are not guaranteed to be
   deterministic, so even a rerun with seed 42 should match the delivered model closely, not bit

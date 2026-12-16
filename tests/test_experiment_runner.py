@@ -1,7 +1,8 @@
 """
 The experiment runner runs/experiment.sh, run with DRY_RUN=1 (it prints its commands without
-running them): the stages come in order, pretraining runs on 4 ranks and SFT and RL on 1 (the data
-order depends on the number of ranks), the commands carry the recipe, and SEED reaches every stage.
+running them): the stages come in order, pretraining runs on NPROC ranks (default 4) and SFT and RL
+on 1 (the data order depends on the number of ranks), the commands carry the recipe, and SEED
+reaches every stage.
 """
 
 import os
@@ -16,15 +17,21 @@ REPOSITORY_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNNER = os.path.join(REPOSITORY_ROOT, "runs", "experiment.sh")
 
 
-def dry_run(base_dir, seed=None):
-    """Run the runner with DRY_RUN=1 and return its commands as {module: [command lines]}."""
+def run_dry(base_dir, **variables):
+    """Run the runner with DRY_RUN=1 and the given environment variables; return the process."""
     env = dict(os.environ, NANOCHAT_BASE_DIR=str(base_dir), DRY_RUN="1", OMP_NUM_THREADS="1")
+    env.pop("NPROC", None)
     # The interpreter running the tests stands for the runner's Python environment (no uv sync)
     env["VIRTUAL_ENV"] = sys.prefix
     env["PATH"] = os.path.dirname(sys.executable) + os.pathsep + env.get("PATH", "")
-    if seed is not None:
-        env["SEED"] = str(seed)
-    result = subprocess.run(["bash", RUNNER], env=env, capture_output=True, text=True, check=True)
+    env.update({name: str(value) for name, value in variables.items()})
+    return subprocess.run(["bash", RUNNER], env=env, capture_output=True, text=True)
+
+
+def dry_run(base_dir, seed=None):
+    """Run the runner with DRY_RUN=1 and return its commands as {module: [command lines]}."""
+    result = run_dry(base_dir) if seed is None else run_dry(base_dir, SEED=seed)
+    assert result.returncode == 0, result.stderr
     commands = {}
     for line in result.stdout.splitlines():
         if line.startswith("+ "):
@@ -107,3 +114,19 @@ def test_seed_sets_weights_data_order_and_checkpoint_tag(tmp_path):
     assert "--model-tag=final_s7" in pretraining
     assert "--data-seed=7" in commands["scripts.chat_sft"][0].split()
     assert "--model rl:final_s7" in commands["scripts.evaluate"][0]
+
+
+def test_nproc_sets_the_pretraining_ranks_and_warns_when_not_four(tmp_path):
+    result = run_dry(tmp_path, NPROC=2)
+    assert result.returncode == 0, result.stderr
+    lines = [line[2:] for line in result.stdout.splitlines() if line.startswith("+ ")]
+    pretraining = next(line for line in lines if "scripts.base_train" in line)
+    assert pretraining.startswith("torchrun --standalone --nproc_per_node=2 -m scripts.base_train")
+    assert next(line for line in lines if "scripts.chat_sft" in line).startswith("python -m")
+    assert "another draw of the recipe" in result.stderr
+
+
+def test_nproc_must_divide_the_batch(tmp_path):
+    result = run_dry(tmp_path, NPROC=3)
+    assert result.returncode != 0
+    assert "must divide 16" in result.stderr
