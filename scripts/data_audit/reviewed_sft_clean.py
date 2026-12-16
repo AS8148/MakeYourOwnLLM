@@ -1,9 +1,15 @@
-"""Modular facade for deterministic SFT quality filters, sandbox verifiers, and C_data config emitters.
+"""Public entry point of the SFT quality filters for TinyGSM, SmolTalk and Magicoder.
 
-All predicates operate purely on approved catalog originals (zero generated text,
-zero fixed course files modified). Designed for direct use in `scripts/prepare_data.py`
-configs (`"filter": "scripts.data_audit.reviewed_sft_clean:<fn>"`) and for exact
-`data_flops` (`C_data`) manifest reporting through `scripts/make_submission.py`.
+`configs/data/final_sft_stageC.json` names three filters of this module, which
+`scripts/prepare_data.py` calls on every catalog conversation (`keep_*(document, record)`):
+
+- `keep_tinygsm_qwen_selected` (defined in `_sft_clean_tinygsm`),
+- `keep_smoltalk_py_qwen_1def_mbpp` and `keep_magicoder_py_qwen_purebare` (`_sft_clean_python`).
+
+The filters only select rows; they never edit a conversation. The code lives in the private
+`_sft_clean_*` modules; this module re-exports it under one stable path, because the config's
+`module:function` strings are part of the data fingerprints. The Qwen selection scripts
+(`qwen_*`) import their helpers from here too.
 """
 
 from __future__ import annotations

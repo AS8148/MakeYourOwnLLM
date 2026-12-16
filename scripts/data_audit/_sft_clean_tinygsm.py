@@ -1,4 +1,12 @@
-"""TinyGSM deterministic execution, hygiene, and pure-selection SFT filters."""
+"""The TinyGSM SFT filter: train side, clean answer, known return value, Qwen allowlist.
+
+`keep_tinygsm_qwen_selected` (named in `configs/data/final_sft_stageC.json`, re-exported by
+`reviewed_sft_clean`) keeps a TinyGSM conversation when its doc_key is in the allowlist named by
+`CS433_TINYGSM_ALLOWLIST` and `keep_tinygsm_clean_pool` accepts it: train side of
+`sft_partition`, no static defect found by `reviewed_sft.tinygsm_reason`, no paid-amount
+contradiction, no template leak, at most `MAX_SFT_BPE_TOKENS` tokens, and a finite return value
+of `solution()` (read statically, from the execution cache, or by running it in the sandbox).
+"""
 
 from __future__ import annotations
 
@@ -26,17 +34,23 @@ from scripts.data_audit.reviewed_sft import _TINY_PREFIX, tinygsm_reason
 from scripts.data_audit.tinygsm_paid_domain import paid_domain_contradiction
 from scripts.data_v1_filters import _tiny_entry, sft_partition
 
+# A solution with none of these nodes computes nothing: it returns a hard-coded answer.
 _TINYGSM_COMPUTE_NODES = (ast.BinOp, ast.AugAssign, ast.Call, ast.UnaryOp, ast.Compare)
+# Template text left in the code by the generator instead of a real computation.
 _TINYGSM_PLACEHOLDER_LEAK_RE = re.compile(
     r"(?i)(?:#\s*replace\s+\w+|actual\s+program\s+result|replace\s+0\s+with\s+actual)"
 )
+# A question that starts with 'Student: <number>' carries a leaked dialogue prefix.
 _TINYGSM_STUDENT_PREFIX_RE = re.compile(r"(?i)^\s*student\s*:\s*\d")
+# Short result names that are normal even in well-named code.
 _TINYGSM_BOILERPLATE_RETURN_VARS = frozenset({"result", "answer", "ans"})
 
 
 def execute_tinygsm_solution(response: str, *, timeout: float = 3.0) -> Fraction | None:
     """Execute `float(solution())` in nanochat's sandbox; return exact finite Fraction or None."""
-    if not isinstance(response, str) or not (response.startswith(PY_OPEN) and response.endswith(PY_CLOSE)):
+    if not isinstance(response, str) or not (
+        response.startswith(PY_OPEN) and response.endswith(PY_CLOSE)
+    ):
         return None
     src = response[len(PY_OPEN) : -len(PY_CLOSE)]
     harness = (
@@ -75,7 +89,7 @@ def extract_tinygsm_return(
     allow_live_exec: bool = False,
     timeout: float = 3.0,
 ) -> tuple[Fraction | None, str]:
-    """Return `(Fraction, source)` via dual static AST or sandbox execution, or `(None, 'exec_fail')`."""
+    """Return (value, how it was found) for the answer's `solution()`, or (None, 'exec_fail')."""
     r_static = _facade("extract_dual_static_return", extract_dual_static_return)(response)
     if r_static is not None:
         return r_static, "static"
@@ -106,7 +120,7 @@ def tinygsm_hygiene_defect_reason(question: str, response: str) -> str | None:
 
 
 def tinygsm_has_cryptic_single_letter_vars(response: str) -> bool:
-    """True iff `solution()` assigns >=1 non-boilerplate local variable and ALL are single-letter names."""
+    """True when every variable `solution()` assigns (result names aside) has one letter."""
     entry = _tiny_entry(response) if isinstance(response, str) else None
     if entry is None:
         return False
@@ -124,7 +138,7 @@ def _keep_tinygsm_clean_pool_with_return(
     document: dict[str, Any],
     record: dict[str, Any] | None = None,
 ) -> tuple[bool, Fraction | None, bool]:
-    """Single-pass deterministic TinyGSM pool filter returning `(ok, return_val, is_static)`."""
+    """Apply the TinyGSM quality checks; return (kept, return value, value read statically)."""
     if sft_partition(document) != "train":
         return False, None, False
     if tinygsm_reason(document, record, include_parity=True) is not None:
@@ -138,7 +152,10 @@ def _keep_tinygsm_clean_pool_with_return(
         return False, None, False
     if tinygsm_hygiene_defect_reason(question, resp) is not None:
         return False, None, False
-    if _facade("rendered_sft_token_length", rendered_sft_token_length)(document) > MAX_SFT_BPE_TOKENS:
+    if (
+        _facade("rendered_sft_token_length", rendered_sft_token_length)(document)
+        > MAX_SFT_BPE_TOKENS
+    ):
         return False, None, False
     r_static = _facade("extract_dual_static_return", extract_dual_static_return)(resp)
     if r_static is not None:
@@ -152,14 +169,15 @@ def _keep_tinygsm_clean_pool_with_return(
 
 
 def keep_tinygsm_clean_pool(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
-    """Deterministic TinyGSM pool filter (0 FLOPs) enforcing hygiene, length, and finite execution."""
+    """Keep a train-side TinyGSM row that passes every quality check and returns a finite value."""
     ok, _, _ = _keep_tinygsm_clean_pool_with_return(document, record)
     return ok
 
 
-def keep_tinygsm_qwen_selected(document: dict[str, Any], record: dict[str, Any] | None = None) -> bool:
-    """prepare_data filter admitting ONLY deterministic-clean + Qwen-selected TinyGSM doc_keys."""
-    return (
-        _check_env_allowlist(document, "CS433_TINYGSM_ALLOWLIST", "CS433_TINYGSM_ALLOWLIST_SHA256")
-        and keep_tinygsm_clean_pool(document, record)
-    )
+def keep_tinygsm_qwen_selected(
+    document: dict[str, Any], record: dict[str, Any] | None = None
+) -> bool:
+    """Keep a TinyGSM row that is in the Qwen allowlist and in the clean pool."""
+    return _check_env_allowlist(
+        document, "CS433_TINYGSM_ALLOWLIST", "CS433_TINYGSM_ALLOWLIST_SHA256"
+    ) and keep_tinygsm_clean_pool(document, record)

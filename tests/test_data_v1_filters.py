@@ -1,4 +1,4 @@
-"""Unit tests for `scripts.data_v1_filters` deterministic SFT/PT filtering rules."""
+"""Behaviour of the SFT holdout partition and of the TinyGSM entry parser."""
 
 import unittest
 from unittest.mock import patch
@@ -9,7 +9,12 @@ from tasks.eval_suite import render_mbpp_question, render_python_math_question
 
 
 def conversation(question, answer):
-    return {"messages": [{"role": "user", "content": question}, {"role": "assistant", "content": answer}]}
+    return {
+        "messages": [
+            {"role": "user", "content": question},
+            {"role": "assistant", "content": answer},
+        ]
+    }
 
 
 def sample_question(partition, template):
@@ -26,15 +31,28 @@ def fence(code):
 
 class DataV1FiltersTests(unittest.TestCase):
     def test_shared_holdout_groups_wrappers_quantity_slots_and_actor_references(self):
-        q = sample_question("holdout", "Ava has 4 crates. Ava bought 2 more. How many crates? {suffix}")
-        variant = q.replace("Ava", "Suki").replace("4 crates", "812 crates").replace("2 more", "9 more")
+        q = sample_question(
+            "holdout", "Ava has 4 crates. Ava bought 2 more. How many crates? {suffix}"
+        )
+        variant = (
+            q.replace("Ava", "Suki").replace("4 crates", "812 crates").replace("2 more", "9 more")
+        )
         self.assertEqual(filters.problem_family(q), filters.problem_family(variant))
         self.assertEqual(filters.problem_identity(q), filters.problem_identity(q.lower()))
-        self.assertEqual(filters.problem_identity(q), filters.problem_identity(render_python_math_question(q)))
-        for prompt in (q, q.lower(), render_python_math_question(variant), render_mbpp_question(q, ["assert f() == 6"])):
+        self.assertEqual(
+            filters.problem_identity(q), filters.problem_identity(render_python_math_question(q))
+        )
+        for prompt in (
+            q,
+            q.lower(),
+            render_python_math_question(variant),
+            render_mbpp_question(q, ["assert f() == 6"]),
+        ):
             doc = conversation(prompt, fence("def solution():\n    return 6"))
             self.assertEqual(filters.sft_partition(doc), "holdout")
-        self.assertNotEqual(filters.problem_family(q), filters.problem_family(q.replace("Ava bought", "Liz bought")))
+        self.assertNotEqual(
+            filters.problem_family(q), filters.problem_family(q.replace("Ava bought", "Liz bought"))
+        )
 
     def test_staff_exclusion_precedes_reservation(self):
         q = sample_question("holdout", "Count the items. {suffix}")
