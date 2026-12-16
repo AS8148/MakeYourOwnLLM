@@ -7,6 +7,9 @@ where every <source> is declared in the "sft" section of your data config (a dat
 scripts/prepare_data.py) and built into $NANOCHAT_BASE_DIR/data/sft/<source>/{train,val}.jsonl (+ manifest.json).
 Epochs can be fractional: 0.1 means the first 10% of the (shuffled) source. Integer parts repeat the source.
 Use "<source>:@<count>" to select an exact number of distinct source rows without replacement.
+The training conversations are visited in a seeded random order (--data-seed of
+scripts/chat_sft.py); the seed changes that order and the rows of "@<count>", never the rows that
+a fractional epoch selects.
 """
 
 import math
@@ -19,6 +22,8 @@ from nanochat.datapipe import fingerprints, source_root
 from tasks.common import Task, TaskMixture
 from tasks.customjson import CustomJSON
 
+# TaskMixture (tasks/common.py, the starter's file) visits its conversations in random.Random(42)
+# order; the fixed task files import that file, so other seeds reorder the mixture here instead
 DEFAULT_SFT_DATA_SEED = 42
 
 
@@ -39,9 +44,6 @@ class TaskView(Task):
     def get_example(self, index):
         return self.task[index]
 
-    def source_index(self, index):
-        return self.start + index * self.step
-
 
 class _IndexedTaskView(TaskView):
     """A subset selected by canonical row ordinal."""
@@ -53,18 +55,17 @@ class _IndexedTaskView(TaskView):
     def get_example(self, index):
         return self.task[int(self.indices[index])]
 
-    def source_index(self, index):
-        return int(self.indices[super().source_index(index)])
-
 
 def _choose_rows(task, count, *, seed, name):
+    """Return count distinct rows of task, drawn without replacement with a per-source seed."""
     size = len(task)
     if count > size:
-        raise ValueError(f"SFT lane {name!r} requests {count:,} distinct rows, but only {size:,} are available")
+        raise ValueError(f"SFT source {name!r} requests {count:,} distinct rows, "
+                         f"but only {size:,} are available")
     if count == size:
         return task
     # Partial Fisher-Yates: every requested count is a prefix of the same
-    # lane-specific permutation, without allocating for the unselected tail.
+    # source-specific permutation, without allocating for the unselected tail.
     rng = random.Random(f"{seed}:{name}")
     swaps = {}
     indices = np.empty(count, dtype=np.int64)
@@ -96,7 +97,8 @@ def parse_sft_mixture(spec):
         if suffix.startswith("@") and ":" in part:
             count = suffix[1:]
             if not name or not (count.isascii() and count.isdecimal()):
-                raise ValueError(f"Invalid exact SFT lane {part!r}: expected alias:@COUNT (nonnegative integer)")
+                raise ValueError(f"Invalid exact SFT source {part!r}: "
+                                 "expected alias:@COUNT (nonnegative integer)")
             weight = int(count)
             exact.add(name)
         else:
@@ -106,9 +108,10 @@ def parse_sft_mixture(spec):
                 name, weight = part, 1.0
             name = name or part
             if not math.isfinite(weight) or weight < 0:
-                raise ValueError(f"SFT lane {name!r} epochs must be finite and nonnegative")
+                raise ValueError(f"SFT source {name!r} epochs must be finite and nonnegative")
         if name in seen and name in exact:
-            raise ValueError(f"Exact-count SFT lane {name!r} must appear only once in the mixture")
+            raise ValueError(f"Exact-count SFT source {name!r} must appear only once "
+                             "in the mixture")
         seen.add(name)
         parts.append((name, weight))
     return parts
@@ -119,15 +122,18 @@ def mixture_sources(spec):
     return [name for name, _ in parse_sft_mixture(spec)]
 
 
-def build_sft_mixture(spec, *, data_seed=None):
-    """Return (train TaskMixture, val TaskMixture, description) for the requested roster."""
-    seed = DEFAULT_SFT_DATA_SEED if data_seed is None else data_seed
+def build_sft_mixture(spec, *, data_seed=DEFAULT_SFT_DATA_SEED):
+    """
+    Parse an SFT mixture spec. Returns (train TaskMixture, val TaskMixture, description).
+    The training conversations are visited in random.Random(data_seed) order; the validation
+    mixture does not depend on the seed.
+    """
     train_tasks, val_tasks, desc = [], [], []
     for name, weight in parse_sft_mixture(spec):
         train, val = build_task(name)
         if isinstance(weight, int):
             if weight:
-                train_tasks.append(_choose_rows(train, weight, seed=seed, name=name))
+                train_tasks.append(_choose_rows(train, weight, seed=data_seed, name=name))
             desc.append(f"{name} @{weight:,} ({len(train):,} available)")
         else:
             full = int(weight)
@@ -138,7 +144,12 @@ def build_sft_mixture(spec, *, data_seed=None):
             desc.append(f"{name} x{weight:g} ({len(train):,} rows)")
         if val is not None:
             val_tasks.append(val)
-    train_mixture = TaskMixture(train_tasks, seed=seed)
+    train_mixture = TaskMixture(train_tasks)
+    if data_seed != DEFAULT_SFT_DATA_SEED:
+        # Same shuffle as TaskMixture.__init__, with another seed
+        order = list(range(train_mixture.num_conversations))
+        random.Random(data_seed).shuffle(order)
+        train_mixture.order = np.array(order, dtype=np.int64)
     if not len(train_mixture):
         raise ValueError("SFT mixture has no training rows")
     if val_tasks:

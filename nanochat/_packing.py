@@ -1,4 +1,9 @@
-"""FIFO selection among entries of the same original packing length."""
+"""
+Length buckets for best-fit packing: FIFO selection among entries of the same packing length.
+
+Used by the best-fit pretraining loader (nanochat/dataloader.py) and the SFT packer
+(nanochat/sft_packing.py): popping the largest entry that fits is a bisect, not a scan.
+"""
 
 from bisect import bisect_right, insort
 from collections import deque
@@ -18,6 +23,7 @@ class LengthBuckets:
         return self._size
 
     def append(self, length, entry):
+        """Add entry under its packing length, after the older entries of that length."""
         bucket = self._buckets.get(length)
         if bucket is None:
             insort(self._lengths, length)
@@ -38,6 +44,7 @@ class LengthBuckets:
         return self._pop(0)
 
     def _pop(self, idx):
+        """Remove and return the oldest entry of the idx-th smallest length."""
         length = self._lengths[idx]
         bucket = self._buckets[length]
         entry = bucket.popleft()

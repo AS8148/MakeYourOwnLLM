@@ -7,13 +7,12 @@ Used by tasks/registry.py for SFT mixtures (and the RL problems).
 Conversations are read from disk when they are used: only the position of every line is kept in memory.
 """
 
-import json
 import os
+import json
 
 import numpy as np
 
 from tasks.common import Task
-
 
 class CustomJSON(Task):
 
@@ -34,7 +33,7 @@ class CustomJSON(Task):
 
     def get_example(self, index):
         if self._pid != os.getpid(): # one file handle per process
-            self._file, self._pid = open(self.filepath, "rb"), os.getpid()  # noqa: SIM115
+            self._file, self._pid = open(self.filepath, "rb"), os.getpid()
         self._file.seek(int(self.offsets[index]))
         row = json.loads(self._file.readline())
         if "messages" not in row:
