@@ -96,7 +96,7 @@ fi
 # --matrix-lr, --embedding-lr, --unembedding-lr, --scalar-lr, --warmup-steps,
 #   --muon-momentum-warmup-steps, --warmdown-ratio, --final-lr-frac: the starter's defaults,
 #   written out so the command is complete.
-# --save-every=1500: intermediate checkpoints, as in the submitted run (they do not change it).
+# --save-every=1500: intermediate checkpoints (they do not change the trained weights).
 PRETRAIN_MIXTURE="fineweb_pt15:0.32,final_finemath_complement:0.285,"\
 "final_finemath_checked:0.075,final_codeparrot_clean:0.32"
 FINAL_MIXTURE="fineweb_pt15:0.1,final_finemath_complement:0.38,"\

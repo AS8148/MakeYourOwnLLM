@@ -13,7 +13,7 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
-from nanochat import rl
+from nanochat import flash_attention, gpt, rl
 from nanochat.checkpoint_manager import build_model as load_checkpoint_model
 from nanochat.checkpoint_manager import save_checkpoint
 from nanochat.engine import KVCache
@@ -33,6 +33,13 @@ TINY = dict(depth=4, aspect_ratio=8, head_dim=16, max_seq_len=16, window_pattern
             mlp_type="swiglu", attn_res_blocks=3)
 IDS = torch.tensor([[5, 3, 14, 31, 28, 47, 9, 7, 60, 2, 33, 18, 41, 6, 25, 50]])
 BOS = 1
+
+
+@pytest.fixture(autouse=True)
+def _cpu_fp32_compute(monkeypatch):
+    """Run these CPU unit tests in FP32 with SDPA regardless of the host GPU."""
+    monkeypatch.setattr(gpt, "COMPUTE_DTYPE", torch.float32)
+    monkeypatch.setattr(flash_attention, "USE_FA3", False)
 
 
 def tiny_model(vocab_size=64, **overrides):

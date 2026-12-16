@@ -58,7 +58,7 @@ from nanochat.common import get_base_dir, autodetect_device_type, get_peak_flops
 from nanochat.common import COMPUTE_DTYPE, COMPUTE_DTYPE_REASON, is_ddp_initialized
 from nanochat.tokenizer import get_tokenizer, get_token_bytes
 from nanochat.checkpoint_manager import save_checkpoint, load_checkpoint, find_last_step
-from nanochat.checkpoint_manager import patch_missing_config_keys, patch_missing_keys
+from nanochat.checkpoint_manager import _patch_missing_config_keys, _patch_missing_keys
 from nanochat.loss_eval import evaluate_bpb
 from nanochat.engine import Engine
 from nanochat.flash_attention import HAS_FA3, USE_FA3
@@ -346,7 +346,7 @@ if source_meta is None:
     model_config = build_model_config(vocab_size=vocab_size, **architecture)
 else:
     checkpoint_config = dict(source_meta["model_config"])
-    patch_missing_config_keys(checkpoint_config)
+    _patch_missing_config_keys(checkpoint_config)
     model_config = GPTConfig(**checkpoint_config)
     assert model_config.vocab_size == vocab_size, \
         f"Checkpoint vocab size {model_config.vocab_size} != tokenizer vocab size {vocab_size}"
@@ -451,7 +451,7 @@ model.init_weights() # 3) All tensors get initialized
 if model_data is not None:
     model_data = {k.removeprefix("_orig_mod."): v for k, v in model_data.items()}
     with torch.device(device):
-        patch_missing_keys(model_data, model_config)
+        _patch_missing_keys(model_data, model_config)
     model.load_state_dict(model_data, strict=True, assign=True)
     del model_data
 

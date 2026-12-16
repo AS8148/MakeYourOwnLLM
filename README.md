@@ -43,7 +43,8 @@ python -m pytest tests/
   while the estimate counts only the causal pairs; the gap grows with the context.
 - `plan_budget` prints C_pretrain 87.55%, C_SFT 5.49%, C_RL 0.27%, C_total 93.31% of B,
   `OK, within budget`, and the five C_data entries.
-- `pytest` runs the behaviour tests of `tests/` on CPU (one test needs CUDA and is skipped).
+- `pytest` runs all behaviour tests of `tests/` on a GPU host (including the CUDA FlexAttention
+  document-mask test); on a CPU-only host it skips that one CUDA test.
 
 **Where the delivered weights come from.** The delivered model was trained by these commands, seed
 42, at commit `af070f8` of our code: pretraining on 4 NVIDIA H200, SFT and RL on one H200 (§9).

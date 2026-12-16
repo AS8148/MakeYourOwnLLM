@@ -12,6 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from nanochat import flash_attention, gpt
 from nanochat.gpt import (
     GPT,
     MODEL_ARCHITECTURE_DEFAULTS,
@@ -28,6 +29,13 @@ D12 = dict(sequence_len=1024, vocab_size=32768, n_layer=12, n_head=6, n_kv_head=
 TINY = dict(sequence_len=16, vocab_size=64, n_layer=3, n_head=2, n_kv_head=1, n_embd=32,
             window_pattern="L")
 IDS = torch.tensor([[1, 3, 14, 31, 28, 47, 9, 7, 60, 2]])
+
+
+@pytest.fixture(autouse=True)
+def _cpu_fp32_compute(monkeypatch):
+    """Run these CPU unit tests in FP32 with SDPA regardless of the host GPU."""
+    monkeypatch.setattr(gpt, "COMPUTE_DTYPE", torch.float32)
+    monkeypatch.setattr(flash_attention, "USE_FA3", False)
 
 
 def tiny_model(**overrides):
