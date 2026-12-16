@@ -1,34 +1,60 @@
 # CS-433 Project 2, Option A: Compute-Limited LLM Training for Math & Code
 
-## Submission Overview & Reproducibility Quick-Start
+## Our submission
 
-This repository contains our full CS-433 Option A submission under the fixed compute budget `B = 3.0 × 10^18` FLOPs (`C_data` declared separately in `configs/data/data_card_stageC.json`):
+This repository delivers one model, rebuilt from scratch by
+[`runs/experiment.sh`](runs/experiment.sh): a d16 Transformer of width 768 with a SwiGLU MLP and
+attention residuals over 8 blocks, pretrained for 5,100 steps on FineWeb, FineMath and CodeParrot,
+fine-tuned for 1,280 steps on GSM8K, MBPP, TinyGSM, SmolTalk Python and Magicoder Python, then
+trained by the fixed RL stage on 3,000,000 math and 3,000,000 code tokens. Its training compute is
+C_total = 2.799e18 FLOPs, **93.31% of B**. Five sources were selected with the help of an
+open-weight model run locally (Qwen4-35B-A3B); that cost, C_data = 15,234,422,109,509,222,400 FLOPs
+(about 1.52e19), is declared per source in the data configs and in the data card, and is not part of
+B ([our data](#our-data), §5.1).
 
-- **Final Model Architecture (`W6-B`):** 16-layer, 768-dim decoder-only Transformer (`head_dim=128`, 6 heads) with SwiGLU MLP, Block Attention Residuals (`--attn-res-blocks 8`), untied embeddings, QK RMSNorm, Muon matrix optimizer (`eff_wd = 0.28`), and FlexAttention per-document isolation (`--doc-mask`) during packed SFT (`nanochat/gpt.py`, `scripts/base_train.py`, `scripts/chat_sft.py`).
-- **Active Stage C Build & Training Configs:**
-  - Pretraining data & mixture: [`configs/data/final_pt_stageC.json`](configs/data/final_pt_stageC.json) (deterministic 0-FLOP cleanup + Qwen4-35B-A3B pre-packing allowlists under `configs/allowlists/`).
-  - SFT data & recipe: [`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json) (1-stage `S4_1stg_Gsm485_Bal1280` curriculum across 5 active sources with MBPP-shaped single-function SmolTalk Python and balanced `RL_J2`).
-  - Compute plan & data card: [`configs/plans/final_w6b_stageC.json`](configs/plans/final_w6b_stageC.json) and [`configs/data/data_card_stageC.json`](configs/data/data_card_stageC.json).
-  - *(Note: [`configs/data/focused.lock.json`](configs/data/focused.lock.json) is preserved untouched as archival pre-Stage-C reference metadata.)*
-- **Key Documentation:**
-  - Full experimental record & ablations (Stages 0, A, B.1–B.4, C): [`docs/experiment-log.md`](docs/experiment-log.md)
-  - Dataset design & pre-packing verification receipt: [`docs/dataset-final-design.md`](docs/dataset-final-design.md), [`docs/prepack-verification-receipt.json`](docs/prepack-verification-receipt.json)
-  - Diagnostic & audit CLI reference: [`docs/diagnostic-toolbox.md`](docs/diagnostic-toolbox.md)
-
-### Quick Verification Commands
+Rebuild it from the repository root, on one node with 4 GPUs of 80 GB (A100 or H100):
 
 ```bash
-# 1. Verify environment & run the full unit test suite
-uv run pytest
-
-# 2. Verify analytic FLOP accounting against torch FlopCounterMode (default T=256 under CPU math SDPA)
-uv run python -m scripts.check_flops --depth 16 --aspect-ratio 48 --head-dim 128 \
-  --max-seq-len 256 --mlp-type swiglu --attn-res-blocks 8 --window-pattern L
-
-# 3. Verify compute budget plan and end-to-end runner dry-run
-uv run python -m scripts.plan_budget --plan configs/plans/final_w6b_stageC.json
-DRY_RUN=1 NPROC=4 SEED=42 bash runs/experiment.sh
+bash runs/experiment.sh              # data, tokenizer, pretraining, SFT, RL, evaluation, submission
+DRY_RUN=1 bash runs/experiment.sh    # print the commands without running them
 ```
+
+Pretraining runs on the 4 GPUs; SFT, RL and evaluation run on the first one. The number of GPUs
+is part of the recipe: each GPU reads its own share of the data, so another number of GPUs reads
+the data in another order and trains a different model. [Our runner](#our-runner-runsexperimentsh)
+(§9) gives each stage, its run time and the reasons for its settings.
+
+Checks that need no GPU, from the repository root:
+
+```bash
+uv sync --extra gpu --group dev      # the environment, with pytest (dev group)
+python -m scripts.check_flops --depth 16 --aspect-ratio 48 --head-dim 128 --max-seq-len 256 \
+    --mlp-type swiglu --attn-res-blocks 8 --window-pattern L
+python -m scripts.plan_budget --plan configs/plans/final.json
+python -m pytest tests/
+```
+
+- `check_flops` on the final architecture prints `OK`: 0.00% error on training and decoding,
+  -2.16% on prefill. At `--max-seq-len 1024`, the context we train with, only the prefill line
+  differs, by -7.68%, and the check prints `MISMATCH`; the starter's own model does the same
+  (`python -m scripts.check_flops --max-seq-len 1024` also gives -7.68%). The reason: the check
+  runs the plain (math) SDPA kernel, which computes the masked triangle of causal attention,
+  while the estimate counts only the causal pairs; the gap grows with the context.
+- `plan_budget` prints C_pretrain 87.55%, C_SFT 5.49%, C_RL 0.27%, C_total 93.31% of B,
+  `OK, within budget`, and the five C_data entries.
+- `pytest` runs the behaviour tests of `tests/` on CPU (one test needs CUDA and is skipped).
+
+**Where the delivered weights come from.** The delivered checkpoints were trained with these same
+commands by an earlier commit of our code (`28efbc3`), before a rewrite for readability. The
+rewrite keeps the behaviour: the runner's commands are the same, option by option; toy pretraining
+and SFT runs on CPU are bit-identical; the delivered checkpoint gives bit-identical logits; the SFT
+and RL data rebuilt from scratch have identical fingerprints; and the five Qwen allowlists rebuilt
+from the original replies are byte-identical. The RL stage of the delivered run was launched with
+the runner's exact arguments through an accounting wrapper that only observed the fixed
+`scripts/chat_rl.py`; that wrapper is not in the repository.
+
+The rest of this README is the course's text, with our additions in §2 (setup), §5.1 (data and
+the Qwen selection), §5.3 and §5.4 (training options), §9 (runner and reasons) and §10 (layout).
 
 ---
 
@@ -68,6 +94,10 @@ The code is a stripped-down, adapted fork of [nanochat](https://github.com/karpa
 10. [Repository layout](#10-repository-layout)
 11. [Hardware notes and troubleshooting](#11-hardware-notes-and-troubleshooting)
 12. [Ideas to get you started](#12-ideas-to-get-you-started)
+
+Ours: [our submission](#our-submission), [our data](#our-data) and the
+[selection with Qwen](#model-based-selection-with-qwen) (§5.1),
+[our runner and its reasons](#our-runner-runsexperimentsh) (§9).
 
 ---
 
@@ -145,6 +175,19 @@ export NANOCHAT_BASE_DIR=/scratch/$USER/nanochat
 
 Optional: log runs to [Weights & Biases](https://wandb.ai) with `wandb login`, then pass `--run=<name>` to the
 training scripts. With the default `--run=dummy`, nothing is logged.
+
+**Our setup.** Our tests need `pytest`, which is in the `dev` dependency group. Install it with the
+environment, then run the tests from the repository root:
+
+```bash
+uv sync --extra gpu --group dev
+python -m pytest tests/
+```
+
+`runs/experiment.sh` runs `uv sync --extra gpu` itself unless a virtual environment is already
+active (`$VIRTUAL_ENV`), for example a shared one on a cluster. Serving the Qwen model of §5.1
+needs vLLM (`vllm serve`), which is not a dependency of this project and is not needed to rebuild
+the model.
 
 ---
 
@@ -409,78 +452,215 @@ can see when you start repeating a small, high-quality source.
 
 You cannot use other data or create new data (§8).
 
-#### Audit cached data
+#### Our data
 
-`scripts.data_audit` scans the raw and built files already in your cache.
-Build the pilot sources and train the fixed tokenizer (§5.2) before running these examples:
-
-```bash
-python -m scripts.data_audit pretrain --config configs/data/final_pt_stageC.json --sources fineweb_pt15
-python -m scripts.data_audit sft --config configs/data/final_sft_stageC.json --sources final_gsm8k,final_mbpp
-mkdir -p results
-python -m scripts.data_audit built --config configs/data/final_sft_stageC.json --sources final_gsm8k,final_mbpp --output results/audit-built.json
-```
-
-Use `--base-dir` to override `$NANOCHAT_BASE_DIR` (default: `~/.cache/nanochat`) and
-`--scratch-dir` for disk-backed indexes. The scan still covers the same rows if you lower
-`--sample-size`; it just shows fewer examples. Reports go to stdout unless you set `--output`.
-A hard failure exits with status 1. Read the coverage fields even when the command succeeds.
-
-- `pretrain` scans cached raw shards before filtering, caps and decontamination. It estimates
-  token counts from a sample.
-- `sft` scans approved cached rows and tries to trace built conversations back to their
-  sources by exact formatter match. It does this without executing reference code.
-- `built` checks manifests and output hashes and looks for exact overlap between built train
-  and validation records. It separately runs the official n-gram contamination check against
-  released questions on both splits; hidden items and paraphrases are outside that check.
-  For a short loader replay, give `--pretrain-mixture` inline or as a JSON file. The replay
-  defaults to equal weights and uses the cached official tokenizer for token metrics when available.
-
-`--scan-workers` defaults to at most four usable CPUs for `pretrain` and `sft`, and eight for `built`, honoring
-CPU affinity where supported. Use `--scan-workers 1` for a serial scan. The worker paths differ by stage:
-
-- `pretrain` caps its pool at the number of distinct selected physical shards. Four workers were 2.08× faster
-  than serial (11.15 s vs. 23.24 s) on a 178,914-row, eight-shard raw slice.
-- `sft` parallelizes raw conversation checks and tokenization, not the built scan. Four workers were 2.09×
-  faster than serial (10.585 s vs. 22.141 s) on 60,000 raw SmolTalk/TinyGSM rows plus 21,000 built rows.
-- `built` parallelizes only the released-suite contamination check. Workers load the index from one
-  temporary file; serial mode creates no index file. On a 65,536-row built FineWeb slice, the CLI ran
-  in 8.752 s with eight workers and 8.711 s with sixteen. Both reports matched the
-  earlier serial report byte for byte.
-
-All timings include startup. The fastest worker count can differ on other slices, especially smaller ones.
-
-#### Active Stage C Corpus & Archival Reference Configs
-
-For the final Stage C training run, use the active build configs
-[`configs/data/final_pt_stageC.json`](configs/data/final_pt_stageC.json),
-[`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json),
-[`configs/data/data_card_stageC.json`](configs/data/data_card_stageC.json), and
-[`configs/plans/final_w6b_stageC.json`](configs/plans/final_w6b_stageC.json), driven end-to-end
-by [`runs/experiment.sh`](runs/experiment.sh) (see [`docs/dataset-final-design.md`](docs/dataset-final-design.md)
-and [`docs/experiment-log.md`](docs/experiment-log.md)).
-
-[`configs/data/focused.lock.json`](configs/data/focused.lock.json) is preserved untouched as
-archival baseline metadata from the earlier V9 corpus revision (`9750214`). Active Stage C data
-builds use [`configs/data/final_pt_stageC.json`](configs/data/final_pt_stageC.json) and
-[`configs/data/final_sft_stageC.json`](configs/data/final_sft_stageC.json), paired with the
-SHA-256-pinned allowlists under `configs/allowlists/` and the Stage C data card
-[`configs/data/data_card_stageC.json`](configs/data/data_card_stageC.json). The fixed tokenizer,
-released evaluation, and fixed RL problems remain unchanged.
-
-To audit the active Stage C build outputs:
+Our sources are declared in [`configs/data/pretrain.json`](configs/data/pretrain.json) and
+[`configs/data/sft.json`](configs/data/sft.json); RL uses the course's fixed problems. Every filter
+is a function in `scripts/data_audit/` that keeps or drops whole catalog rows and never edits them.
+Five filters also read an allowlist chosen by an open-weight model (next subsection): their paths
+and SHA-256 hashes are in [`configs/allowlists/allowlists.env`](configs/allowlists/allowlists.env),
+which must be sourced before building (the runner does it). From the repository root:
 
 ```bash
-set -e
-python -m scripts.data_audit built --config configs/data/final_pt_stageC.json --output results/stageC-pt-built.json
-python -m scripts.data_audit built --config configs/data/final_sft_stageC.json --output results/stageC-sft-built.json
+source configs/allowlists/allowlists.env
+python -m scripts.prepare_data --config configs/data/pretrain.json
+python -m scripts.prepare_data --config configs/data/sft.json --rl
 ```
 
-The Stage C data card declares `C_data = 15,234,422,109,509,222,400` FLOPs (`1.523e19`) for
-Qwen4-35B-A3B pre-packing selection across Lanes 1–4 (`configs/data/data_card_stageC.json`),
-counted separately from the `B = 3.0 × 10^18` training compute cap (`93.31%` used in
-`configs/plans/final_w6b_stageC.json`). Replaying the archival V9 corpus requires checking out
-revision `9750214`.
+The SFT sources and the RL problems take about 20 minutes on 16 CPUs. The pretraining sources take
+longer: they read 15 FineWeb, 64 FineMath (once per FineMath source) and 10 CodeParrot shards.
+
+| Source | Stage | Catalog dataset | C_data (FLOPs) |
+|---|---|---|---:|
+| `fineweb_pt15` | pretraining | `fineweb`, 15 shards | 0 |
+| `final_finemath_complement` | pretraining | `finemath`, 64 shards | 11,031,558,344,844,410,880 |
+| `final_finemath_checked` | pretraining | `finemath`, 64 shards | 2,703,070,699,479,367,680 |
+| `final_codeparrot_clean` | pretraining | `codeparrot`, 10 shards | 0 |
+| `final_gsm8k` | SFT | `gsm8k` | 0 |
+| `final_mbpp` | SFT | `mbpp` | 0 |
+| `final_tinygsm_qwen_full` | SFT | `tinygsm` | 1,317,370,964,931,379,200 |
+| `final_smoltalk_py_qwen_1def_mbpp` | SFT | `smoltalk` | 138,640,796,193,089,125 |
+| `final_magicoder_py_qwen_purebare` | SFT | `magicoder` | 43,781,304,060,975,515 |
+| `gsm8k`, `mbpp`, `tinygsm` | RL | the fixed RL problems (§5.5) | 0 |
+| total | | | 15,234,422,109,509,222,400 |
+
+The filter of each source (`module:function` in `scripts.data_audit`), and what it keeps:
+
+- `fineweb_pt15`: no filter, every document of the 15 shards. The tokenizer is still trained on
+  the separate 4-shard `fineweb` source of `configs/data/baseline.json` (§5.2).
+- `final_finemath_checked`: `reviewed_pretrain:keep_finemath_checked_qwen_selected`. Pages that
+  pass the rule-based checks, contain an explained arithmetic equation that is exactly right, and
+  are on the first FineMath allowlist.
+- `final_finemath_complement`: `reviewed_pretrain:keep_finemath_complement_qwen_selected`. The
+  other rule-clean pages (no checked equation) that are on the second FineMath allowlist.
+- `final_codeparrot_clean`: `reviewed_pretrain:keep_codeparrot_clean_python`. Files that compile
+  on Python 3.10 (or are too large to compile) and are not generated code, migrations, licence
+  stubs or data dumps.
+- `final_gsm8k`: `reviewed_sft:keep_gsm8k`. Problems without a calculator call that contradicts
+  the formula written next to it.
+- `final_mbpp`: `reviewed_sft:keep_mbpp`. Problems whose reference solution no rule of
+  `reviewed_sft_mbpp_rules.py` shows to be wrong. The rules read the full MBPP rows (every test
+  and its setup code) from `$NANOCHAT_BASE_DIR/task_data`, and the filter fails without them.
+- `final_tinygsm_qwen_full`: `reviewed_sft_clean:keep_tinygsm_qwen_selected`. Problems on the
+  TinyGSM allowlist whose `solution()` passes the static checks and returns a known, finite value.
+- `final_smoltalk_py_qwen_1def_mbpp`: `reviewed_sft_clean:keep_smoltalk_py_qwen_1def_mbpp`.
+  Allowlisted Python conversations shaped like MBPP: a short task and answer, one top-level
+  function, no class, and no defect found by the checks of `_sft_clean_python.py`.
+- `final_magicoder_py_qwen_purebare`: `reviewed_sft_clean:keep_magicoder_py_qwen_purebare`.
+  Allowlisted conversations whose answer starts directly with the Python code block, with the
+  same checks.
+
+`final_gsm8k` and `final_mbpp` are small, so they ask for no validation rows (`val_fraction` 0.0;
+the pipeline still sets one row aside); the three large SFT sources keep 0.3% for validation. The
+`notes` field of a source entry is part of its data fingerprint, so it stays as it was when the
+delivered data was built.
+
+**Held-out problem families.** Every SFT filter keeps a conversation only when
+[`scripts/sft_partition.py`](scripts/sft_partition.py) puts it on the train side. That drops the
+problems of the course's exclusion list (`nanochat/rl_exclude.json`: they overlap the evaluation
+pools, and the pipeline applies the list only to the RL problems), and holds out a salted 5% of
+problem *families*: numbers and named people are replaced by slots before hashing, so the
+rewordings of one problem fall on the same side. The held-out families are development problems
+that training never saw, not even reworded. The salt is fixed: changing one byte changes the
+training rows.
+
+**TinyGSM execution cache.** Some TinyGSM solutions have no return value that the static checks can
+read. The cache
+[`configs/allowlists/tinygsm_exec_cache.json.gz`](configs/allowlists/tinygsm_exec_cache.json.gz)
+maps the `doc_key` of each such row (22,691 entries) to the value that its solution returned when
+run in the sandbox. The TinyGSM filter reads it when `CS433_TINYGSM_EXEC_CACHE` is set (it is, in
+`allowlists.env`), so that `prepare_data` does not run these programs again; without the variable
+the filter runs them. It costs 0 FLOPs. It was written once, from the sandbox runs of the TinyGSM
+queues, by a job script outside the repository.
+
+#### Model-based selection with Qwen
+
+Five sources keep only the rows whose `doc_key` is on an allowlist that an open-weight model chose
+before training: the two FineMath sources and three SFT sources (TinyGSM, SmolTalk Python,
+Magicoder Python). The runner does not run the model; it only reads the five allowlists in
+[`configs/allowlists/`](configs/allowlists/). The model never writes training text: it answers
+questions about unchanged catalog rows, and its answers only decide which rows are kept (§8).
+
+- **Model**: `Qwen/Qwen4-35B-A3B-FP8`, open weights, revision
+  `aeea6b313e3ce2b4df043194bcb0aa3a5a25ec9c`, run locally. It is a mixture of experts with
+  2,862,366,720 active parameters per token (without the embeddings), counted from the
+  snapshot's `config.json` by `scripts/data_audit/_qwen_snapshot_config.py`.
+- **Server**: vLLM, started by [`runs/qwen_h100_serve.sh`](runs/qwen_h100_serve.sh): one
+  OpenAI-compatible server on 4 GPUs (data parallel), FP8 weights, prefix caching and
+  multi-token prediction with 3 draft tokens. The FineMath runs used 4 H200 GPUs of 141 GB, the
+  SFT runs 4 H100 GPUs of 80 GB, on the EPFL RCP cluster.
+- **Client**: `scripts/data_audit/qwen_fast_runner.py` sends a queue of questions to the server
+  and writes one JSONL log of the replies per run; `qwen_selection_worker.py` is a simpler client
+  with the same log format.
+- **Check suites**: before the model selects anything, it is scored on a check suite of each kind
+  of data (planted defects and controls with known answers, `qwen_*_check.py`), once with thinking
+  on and once with thinking off. The FineMath allowlists are compiled only if every check of their
+  suite passes; for the SFT sources the two check runs measure the model.
+
+What each allowlist keeps:
+
+- `finemath_checked_allowlist.json.gz`, 139,283 keys: FineMath pages whose arithmetic the rules
+  could check. Kept when the model says that the page answers the question it asks (or that this
+  does not apply), that its reasoning is valid, and that its educational substance is high or
+  medium. The model reads a 3,500-character excerpt of each page (head, middle and tail).
+- `finemath_complement_allowlist.json.gz`, 834,890 keys: a stratified draw of the other FineMath
+  pages. Same three questions, with a rubric that also accepts proofs and derivations without
+  numbers. For both FineMath lists, the selectors (`qwen_finemath_prepack.py`) take admitted pages
+  high before medium, spread over lengths and web hosts, up to a token target (286,811,750 tokens
+  for the checked pages, 1,049,037,373 for the complement), with 1.35x headroom for the rows that
+  `prepare_data` drops.
+- `tinygsm_qwen_full_allowlist.json.gz`, 412,295 of 610,051 problems asked: kept when the answer
+  the model gives to the question, without seeing the code, equals the value of the Python
+  solution.
+- `smoltalk_py_qwen_full_allowlist.json.gz`, 21,862 of 28,500 conversations asked: kept when the
+  model says that the code matches the task, that its logic is correct, and that the task is like
+  MBPP (relevance high or medium).
+- `magicoder_py_qwen_full_allowlist.json.gz`, 6,630 of 9,000 conversations asked: the same
+  questions as SmolTalk.
+
+The three SFT allowlists keep every admitted row; their last 0.3% of keys (500, 65 and 19) is a
+buffer for the rows that `prepare_data` puts in the validation split.
+
+**C_data.** `build_usage_summary` in `scripts/data_audit/_qwen_common.py` computes
+
+```
+C_data = 2 × N_active × (prompt tokens + completion tokens),   N_active = 2,862,366,720
+```
+
+over every reply log of a source: the production runs, the two check runs (thinking on and off)
+and, for the FineMath complement, a pilot run. Completion tokens include the thinking tokens. The
+model read and wrote 1,926,999,477 tokens for the FineMath complement, 472,174,072 for the checked
+FineMath pages and 230,119,180 for TinyGSM; SmolTalk and Magicoder shared one run of 31,865,606
+tokens, whose cost is split in proportion to their queued rows. The values per source are the
+`data_flops` of the table above.
+
+**How to check an allowlist.** The filters refuse an allowlist whose SHA-256 differs from the one
+in `allowlists.env`. By hand:
+
+```bash
+source configs/allowlists/allowlists.env
+echo "$CS433_TINYGSM_ALLOWLIST_SHA256  $CS433_TINYGSM_ALLOWLIST" | sha256sum -c
+```
+
+**How the allowlists were made.** `WORK` is a work folder and `SNAP` the model snapshot; `N`, `P`,
+`S`, `HEX`, `QUEUE` and `NAME` are values of each run. Steps 1 to 3 were driven by job scripts of
+our cluster, outside this repository; steps 4 and 5 were re-run with this code on the original reply
+logs and gave the five allowlists of `configs/allowlists/` byte for byte, and the `data_flops` of
+the data configs. The reply logs (a few GB of the model's answers about dataset rows) stay on the
+cluster, not in the repository.
+
+```bash
+# 1. Serve the model on 4 GPUs
+bash runs/qwen_h100_serve.sh --engine vllm --engram-mode auto --snapshot-dir SNAP \
+    --checkpoint Qwen/Qwen4-35B-A3B-FP8 --dp-size 4
+# 2. Write the check suites and the production queues (CPU), one kind of data at a time
+python -m scripts.data_audit.qwen_prepack_cli emit-check --lane finemath_checked \
+    --base-dir "$NANOCHAT_BASE_DIR" --out-dir WORK/checks
+python -m scripts.data_audit.qwen_prepack_cli emit-queues --lane finemath_complement \
+    --base-dir "$NANOCHAT_BASE_DIR" --out-dir WORK/queues/finemath_complement \
+    --n-draw N --pilot-n N --enable-thinking false --workers 16
+# 3. Score each queue: check with thinking on, check with thinking off, pilot, production
+#    (flags of the FineMath complement production run; its queues were first rewritten by
+#    `qwen_prepack_cli rearm-queue --enable-thinking true --max-completion-tokens 256`)
+python -m scripts.data_audit.qwen_fast_runner --queue QUEUE.jsonl --queue-sha256 HEX \
+    --receipt WORK/replies/NAME.jsonl --schema qwen-selection-v1 \
+    --checkpoint Qwen/Qwen4-35B-A3B-FP8 --revision aeea6b313e3ce2b4df043194bcb0aa3a5a25ec9c \
+    --endpoint http://127.0.0.1:8000 --concurrency 256 --local-tokenizer \
+    --snapshot-config SNAP/config.json --max-prompt-tokens P --max-completion-tokens 256 \
+    --thinking-budget 128 --wall-seconds S --request-timeout-seconds 240 \
+    --allow-cross-node-resume --require-complete --fsync-batch-size 256
+# 4a. FineMath: check gates, selectors, allowlists and C_data
+R=WORK/replies; Q=WORK/queues; C=WORK/checks; F=$Q/finemath_checked/finemath_checked
+M=$Q/finemath_complement/finemath_complement/finemath_complement_shard_metadata.jsonl
+python -m scripts.data_audit.qwen_prepack_cli compile --out-dir WORK/compiled \
+    --snapshot-config SNAP/config.json \
+    --finemath-checked-benchmark $C/finemath_checked_check.json \
+    --finemath-checked-check-receipt $R/finemath_checked_check_think_true.jsonl \
+    --finemath-checked-ab-check-receipt $R/finemath_checked_check.jsonl \
+    --finemath-checked-prod-receipt $R/finemath_checked_prod.jsonl \
+    --finemath-checked-metadata $F/finemath_checked_metadata.jsonl \
+    --finemath-checked-target-tokens 286811750 \
+    --finemath-complement-benchmark $C/finemath_complement_check.json \
+    --finemath-complement-check-receipt $R/finemath_complement_check_think_true.jsonl \
+    --finemath-complement-ab-check-receipt $R/finemath_complement_check.jsonl \
+    --finemath-complement-pilot-receipt $R/finemath_complement_pilot_1k.jsonl \
+    $(for i in 0 1 2 3 4 5 6; do
+        echo --finemath-complement-prod-receipt $R/finemath_complement_shard_0$i.jsonl; done) \
+    --finemath-complement-metadata $M \
+    --finemath-complement-target-tokens 1049037373
+# 4b. SFT: the three allowlists of the full admitted pools
+python -m scripts.data_audit.qwen_sft_allowlists --out-dir WORK/sft_allowlists \
+    --python-queue WORK/queues/python_synth_metadata.jsonl \
+    --python-replies $R/python_synth_prod.jsonl \
+    --python-controls $R/python_synth_check_think_true.jsonl \
+        $R/python_synth_check_think_false.jsonl \
+    --tinygsm-queue WORK/queues/tinygsm_all_metadata.jsonl \
+    --tinygsm-replies $R/tinygsm_prod.jsonl $R/tinygsm_rem_c{0,1,2,3,4,5}.jsonl \
+    --tinygsm-controls $R/tinygsm_check_think_true.jsonl $R/tinygsm_check_think_false.jsonl
+# 5. Store them as in the repository
+gzip -9 -n WORK/compiled/allowlists/finemath_*_allowlist.json \
+    WORK/sft_allowlists/*_qwen_full_allowlist.json
+```
 
 ### 5.2 Tokenizer (fixed)
 
@@ -542,6 +722,32 @@ torchrun --standalone --nproc_per_node=8 -m scripts.base_train -- --depth 12 ...
   [`nanochat/dataset.py`](nanochat/dataset.py).
 - **Your own training script**: allowed, if it records its FLOPs in the ledger (§7).
 
+**Our options** (`runs/experiment.sh` uses them; their defaults keep the starter's model and
+loader):
+- **MLP**: `--mlp-type swiglu` replaces the ReLU² MLP (`relu2`, the default) by a SwiGLU MLP
+  ([Shazeer 2020](https://arxiv.org/abs/2002.05202)) of inner width 8d/3, rounded up to a multiple
+  of 64. Its three matrices hold the parameters of the two `relu2` matrices, so the FLOPs per token
+  are the same, exactly at d = 768 (3 × 768 × 2,048 = 2 × 768 × 3,072). See `class MLP` in
+  [`nanochat/gpt.py`](nanochat/gpt.py).
+- **Attention residuals**: `--attn-res-blocks 8` replaces the single residual stream by Block
+  Attention Residuals ([Kimi Team](https://github.com/MoonshotAI/Attention-Residuals)). The
+  2 × depth sublayers (attention, MLP, attention, ...) are cut into 8 blocks; each sublayer reads a
+  learned softmax mix of the embedding, the summed outputs of each finished block and the partial
+  sum of the current block, through one query vector (trained with AdamW). The default `0` keeps
+  the starter's residual stream. See `GPT._attn_res_trunk`.
+- **Lossless packing**: `--lossless-packing` trains on every fetched token: one source per row, and
+  a document cut at the end of a row continues in the next row of its source; the sources are
+  balanced on the tokens actually delivered. The default is the starter's best-fit packing, which
+  crops the part of a document that does not fit in the row.
+- **Final mixture**: `--final-mixture <mixture> --final-mixture-start 0.8` switches to a second
+  mixture of built sources for the last 20% of the steps. With `--anneal-final-lr-frac 0.0` the
+  learning rate then falls linearly to 0 from the switch, instead of the usual warmdown.
+- **Seeds**: `--seed` sets the initial weights (default: the starter's 42); `--data-seed` shuffles
+  the files and row groups of every source before they are split across GPUs (default: in order,
+  as in the starter).
+- `python -m scripts.base_train --help` lists the other flags (for example
+  `--muon-momentum-warmup-steps`); their defaults are the starter's values.
+
 ### 5.4 Supervised fine-tuning: `scripts/chat_sft.py`
 
 ```bash
@@ -567,6 +773,20 @@ python -m scripts.chat_sft --model-tag d12 --mixture "gsm8k:4,mbpp:8,tinygsm:1,s
 - **Optimizer**: the one of pretraining (the same `setup_optimizer`, §5.3). It continues from the pretraining
   optimizer's state; `--load-optimizer 0` starts it fresh.
 - **Checkpoints to choose from**: `--save-every 25`; then select the best one with `scripts/evaluate.py` (§4.3).
+
+**Our options** (`runs/experiment.sh` uses them; off by default):
+- **Exact length**: `--num-iterations 1280 --require-exact-steps` trains exactly 1,280 optimizer
+  steps and stops with an error if the mixture runs out earlier: each step reads its whole
+  gradient-accumulation window before training on it
+  ([`scripts/sft_batches.py`](scripts/sft_batches.py)). The learning-rate schedule then reads
+  the middle of each step.
+- **Document mask**: `--doc-mask` makes each packed conversation attend only to itself
+  (block-diagonal attention mask, positions restarting at every conversation).
+- **Weight decay**: `--weight-decay 0.1` sets a Muon weight decay for SFT (default: 0.0 with a
+  fresh optimizer, the parent's decay with `--load-optimizer 1`).
+- **Seed**: `--data-seed` changes the order of the training conversations (default: the starter's
+  order). `--require-optimizer-state` stops instead of starting a fresh optimizer when the parent's
+  optimizer state is missing.
 
 ### 5.5 Reinforcement learning (optional, fixed): `scripts/chat_rl.py`
 
@@ -827,56 +1047,258 @@ Checklist:
 - [ ] `make_submission` printed no data warnings (all sources found, fingerprints match), and the data card notes are filled in
 - [ ] the experiment runner rebuilds the submitted model from scratch (try it at small scale, e.g. with a smaller `--depth`)
 
+#### Our runner: `runs/experiment.sh`
+
+[`runs/experiment.sh`](runs/experiment.sh) rebuilds our model from scratch, with the exact
+arguments of the run that produced the delivered checkpoints. Run it from the repository root, on
+one node with 4 GPUs of 80 GB (A100 or H100):
+
+```bash
+bash runs/experiment.sh              # the submitted model (seed 42)
+SEED=1 bash runs/experiment.sh       # another replicate of the same recipe
+DRY_RUN=1 bash runs/experiment.sh    # print the commands without running them
+```
+
+| Variable | Default | What it sets |
+|---|---|---|
+| `NANOCHAT_BASE_DIR` | `~/.cache/nanochat` | where data, tokenizer and checkpoints go |
+| `SEED` | `42` | initial weights and data order of pretraining, data order of SFT |
+| `DRY_RUN` | empty | `1` prints the commands without running them |
+
+The checkpoints are tagged `final_s<SEED>`. The evaluation goes to `results/final_s<SEED>/` and the
+submission to `submission/final_s<SEED>/`, with our data card
+[`configs/data/data_card.json`](configs/data/data_card.json). The stages, in order, with the
+hardware and run time of the delivered run (bf16, PyTorch SDPA, torch 2.9.1+cu128, Python 3.10):
+
+| Stage | What it builds | Hardware | Run time | Share of B |
+|---|---|---|---|---:|
+| budget | `plan_budget --plan configs/plans/final.json`; stops if over B | CPU | | |
+| data | the sources of §5.1 and the fixed RL problems | CPU | see below | 0 |
+| tokenizer | the fixed tokenizer (§5.2), if not built yet | CPU | | 0 |
+| pretraining | d16, 5,100 steps of 512 × 1,024 tokens | 4 × A100-SXM4-80GB | 1 h 46 min | 87.55% |
+| SFT | 1,280 steps of 128 × 1,024 tokens | 1 × A100-SXM4-80GB | 33 min | 5.49% |
+| RL | 3,000,000 math + 3,000,000 code tokens | 1 × A100-SXM4-80GB | 24 min | 0.27% |
+| evaluation | the validation suite, with every answer saved | first GPU | | free |
+| submission | `make_submission` with our data card | CPU | | |
+
+- **Data first, on CPU.** A built source is skipped, and so is an existing tokenizer (it is fixed
+  and deterministic). The SFT sources and RL problems take about 20 minutes on 16 CPUs, the
+  pretraining sources longer. Clusters often stop a job whose GPU stays idle, so build the data
+  in a CPU job first, with the commands of §5.1 and §5.2 on the same `NANOCHAT_BASE_DIR`.
+- **No `NPROC`.** Unlike the course's example above, the runner fixes the number of GPUs:
+  pretraining runs on 4 ranks, SFT and RL on 1. Each rank reads its own share of the rows
+  (`_ordered_text_batches` in `nanochat/dataloader.py`, `sft_data_generator_bos_bestfit` in
+  `nanochat/sft_packing.py`), so another number of GPUs reads the data in another order and
+  trains a different model.
+- **Seeds.** The delivered model is seed 42. Another `SEED` is another replicate of the same
+  recipe: other initial weights and another data order. GPU kernels are not guaranteed to be
+  deterministic, so even a rerun with seed 42 should match the delivered model closely, not bit
+  for bit.
+- **Python environment.** The runner installs it with `uv sync --extra gpu`, as the baseline does,
+  unless a virtual environment is already active (`$VIRTUAL_ENV`).
+
+**Why: data and selection.** Half of the score is math answered in text (`arithmetic`,
+`gsm8k_easy`) and half is Python (`python_math`, a `solution()` for a word problem, and
+`mbpp_easy`, a short function). Pretraining therefore mixes general English (FineWeb) with math
+pages (FineMath) and Python files (CodeParrot), and SFT uses the catalog datasets in the scored
+formats: GSM8K with calculator calls, TinyGSM `solution()` programs, and Python functions from
+MBPP, SmolTalk and Magicoder. The rule-based filters drop rows that would teach a wrong answer in a
+scored format (a calculator call that contradicts its formula, an MBPP reference that a rule shows
+to be wrong, a TinyGSM program that returns no number or contradicts its question) and CodeParrot
+files that the Python 3.10 of the evaluation cannot compile. Whether a math page reasons correctly,
+or a program answers its task, is no rule that code can state, so an open-weight model judged it,
+at a cost declared as C_data; for TinyGSM it solved each problem without seeing the program, and a
+row is kept only when the two agree. SmolTalk is limited to tasks shaped like MBPP, and Magicoder to
+answers that start with the code, the shape that the code subsets ask for. FineWeb and CodeParrot
+are filtered by rules only: the model's time went to the math and SFT data.
+
+**Why: architecture.** In our comparison of architectures at equal pretraining compute
+(report), a d16 of width 768 (aspect ratio 48, 6 heads of 128) with a SwiGLU MLP and attention
+residuals over 8 blocks came first, on the validation loss and on our development problems. Next
+to the starter's d12 of the same width, it spends the budget on more layers and fewer tokens.
+SwiGLU costs the same FLOPs per token as ReLU² at this width (§5.3). Attention residuals let every
+sublayer read the earlier blocks directly instead of one running sum, for one query vector per
+sublayer. The window is `L` (full context): sliding windows save compute only with Flash
+Attention 3 on Hopper GPUs, and we trained on A100s with PyTorch SDPA. `--weight-decay=0.484807`:
+`base_train` scales the decay by the matrix size of a d12 over the model's
+(79,954,280 / 138,437,184), so the run starts at 0.28, the starter's d12 value.
+
+**Why: pretraining.** 5,100 steps of 524,288 tokens are 2.67B tokens (19 per parameter) and 87.55%
+of B; the rest pays SFT and RL. A longer pretraining lowered the validation loss but also the
+score after SFT and RL (report), so 2.008e17 FLOPs of the budget stay unused. 512 sequences of 1,024
+tokens per step is the starter's reference batch, so the learning rates are not rescaled, and 32
+sequences per GPU fit in 80 GB. Lossless packing: the starter's packing crops the tails of
+documents longer than a row, mostly code files and long math pages, so those sources reach the
+model with fewer tokens than their weight; lossless packing trains on every fetched token. The
+mixture is FineWeb 0.32, FineMath complement 0.285, checked FineMath 0.075 and CodeParrot 0.32.
+At 80% of the steps (step 4,080) it moves to more math and less web text (0.1, 0.38, 0.2, 0.32),
+and the learning rate falls linearly to zero over that last 20%: this late math phase beat keeping
+the first mixture with the usual decay, on every seed we ran. The other learning-rate settings
+are the starter's defaults, written out so that the command is complete.
+
+**Why: SFT.** One stage of 1,280 steps of 128 sequences, from the last pretraining step. The
+mixture gives the passes (epochs) over each source: TinyGSM 1.9368, Magicoder 2.0757, SmolTalk
+3.6482, MBPP 6.7303, GSM8K 6.1013, tuned on our development problems to balance math and code;
+GSM8K and MBPP are small, so they are repeated about 6 times. `--require-exact-steps` makes the
+compute exactly the planned one, or stops the run. A fresh optimizer with a short warmup
+(`--load-optimizer=0 --warmup-ratio=0.05`) scored higher than the pretraining optimizer state, and
+the learning rates start at 0.1 of pretraining's (`--init-lr-frac=0.1`, default 0.8). `--doc-mask`
+keeps the conversations packed in one row from reading each other, as at test time, where every
+problem is alone. `--weight-decay=0.1` is a small Muon weight decay, tuned with these settings.
+
+**Why: RL.** The RL stage is fixed (§5.5); only the dose is ours: 3,000,000 math and 3,000,000
+code tokens (about 126 steps, 0.27% of B), from the last SFT step. Longer RL runs collapsed: the
+reward fell to almost zero partway through, as the model began to open a calculator call
+everywhere. The fixed stage decays its learning rate linearly to zero over the run, so a short run
+keeps the total update small and stays clear of that collapse. An equal split of math and code
+tokens did better than moving tokens from code to math (report).
+
+#### Our tools that the runner does not call
+
+```bash
+python -m scripts.data_audit pretrain --config configs/data/pretrain.json --sources fineweb_pt15
+python -m scripts.data_audit sft --config configs/data/sft.json --sources final_gsm8k,final_mbpp
+python -m scripts.data_audit built --config configs/data/sft.json --output results/audit-built.json
+python -m scripts.save_answer_texts --model rl:final_s42 --output results/final_s42/texts.jsonl
+python -m scripts.count_error_types results/ --suite data/val
+python -m scripts.chat_cli --source rl --model-tag final_s42
+```
+
+- `scripts.data_audit` (`pretrain`, `sft`, `built`): read-only audits of the cached raw sources
+  and of the built data: counts, manifests and hashes, exact overlap between the train and
+  validation records, and the official n-gram contamination check. A JSON report goes to stdout
+  or to `--output`; `--help` lists the options.
+- The Qwen selection tools of §5.1: `runs/qwen_h100_serve.sh` and the `scripts.data_audit`
+  modules `qwen_prepack_cli`, `qwen_fast_runner`, `qwen_selection_worker` and
+  `qwen_sft_allowlists`, each with `--help`.
+- `scripts/save_answer_texts.py` and `scripts/count_error_types.py`: the error analysis of the
+  report. The first saves the model's text of every answer (the evaluation keeps only the
+  extracted answer); the second puts every answer in one failure category, per subset.
+- `scripts/chat_cli.py` (the starter's): chat with a model in the terminal.
+
 ---
 
 ## 10. Repository layout
 
 ```
 ├── README.md
+├── LICENSE, pyproject.toml, uv.lock     # the project (dev group: pytest)
+├── .python-version, .gitignore          # Python 3.10, ignored files
+├── .gitattributes                       # LF line endings, so the data checks see the same bytes
+├── project_description_BuildYourOwnLLM.pdf   # the course's handout
 ├── configs/
-│   ├── allowlists/                      # SHA-256-pinned Stage C Qwen doc_key allowlists & allowlists.env
-│   ├── data/*.json                      # data configs (baseline, example_math_code, smoke, final_{pt,sft}_stageC)
-│   ├── plans/*.json                     # experiment designs for scripts/plan_budget.py (example, final_w6b_stageC)
-│   └── mixtures/*.json                  # pretraining data mixtures (baseline, example_math_code)
-├── data/val/                            # the validation suite (math_val.jsonl, code_val.jsonl)  [do not modify]
+│   ├── data/baseline.json, example_math_code.json, smoke.json   # the course's data configs
+│   ├── data/pretrain.json               # our pretraining sources and their filters (§5.1)
+│   ├── data/sft.json                    # our SFT sources and their filters (§5.1)
+│   ├── data/data_card.json              # our data card: how each source is used, C_data (§9)
+│   ├── mixtures/baseline.json, example_math_code.json   # the course's pretraining mixtures
+│   ├── plans/example.json               # the course's example design for plan_budget
+│   ├── plans/final.json                 # the compute plan of our model: 93.31% of B (§9)
+│   └── allowlists/                      # the Qwen selection (§5.1)
+│       ├── allowlists.env               # paths and SHA-256 of the files below; sourced first
+│       ├── finemath_checked_allowlist.json.gz, finemath_complement_allowlist.json.gz,
+│       │   tinygsm_qwen_full_allowlist.json.gz, smoltalk_py_qwen_full_allowlist.json.gz,
+│       │   magicoder_py_qwen_full_allowlist.json.gz   # the doc_keys kept, one file per source
+│       └── tinygsm_exec_cache.json.gz   # values returned by TinyGSM solutions run in the sandbox
+├── data/val/                            # the validation suite (math_val.jsonl, code_val.jsonl)
+│                                        #   [fixed]
 ├── nanochat/
-│   ├── compute.py                       # budget + FLOP accounting + ledger                   [do not modify]
-│   ├── inference.py                     # MeteredLM, metered model access of the solver       [do not modify]
-│   ├── execution.py                     # sandboxed Python execution                          [do not modify]
-│   ├── datapipe.py                      # the standard data pipeline + manifests              [do not modify]
-│   ├── gpt.py                           # the Transformer (+ FLOP estimates)
-│   ├── optim.py                         # Muon + AdamW, the optimizers you may use            [do not modify]
-│   ├── dataset.py, dataloader.py        # data sources, mixtures, lossless/bestfit packing
-│   ├── tokenizer.py                     # BPE tokenizer + chat template (fixed)               [do not modify]
-│   ├── engine.py                        # KV-cache inference with calculator tool            [do not modify]
-│   ├── rl.py, rl_exclude.json           # the fixed RL stage: problems, rewards, algorithm    [do not modify]
-│   └── checkpoint_manager.py, common.py, loss_eval.py, flash_attention.py, fp8.py, sft_packing.py, _packing.py
+│   ├── compute.py                       # budget, FLOP accounting, ledger               [fixed]
+│   ├── inference.py                     # metered model access of the solver            [fixed]
+│   ├── execution.py                     # sandboxed Python execution                    [fixed]
+│   ├── datapipe.py                      # the standard data pipeline and manifests      [fixed]
+│   ├── optim.py                         # Muon and AdamW                                [fixed]
+│   ├── tokenizer.py                     # BPE tokenizer and chat template               [fixed]
+│   ├── engine.py                        # KV-cache inference with the calculator tool   [fixed]
+│   ├── rl.py, rl_exclude.json           # the fixed RL stage, problems that overlap evaluation
+│   │                                    #   [fixed]
+│   ├── gpt.py                           # the Transformer: the starter's model, SwiGLU MLP,
+│   │                                    #   attention residuals, document mask, FLOP estimates
+│   ├── dataloader.py                    # pretraining loaders: best-fit or lossless packing,
+│   │                                    #   data seed, final mixture (§5.3)
+│   ├── sft_packing.py                   # best-fit packing of SFT conversations, masked targets
+│   ├── _packing.py                      # length buckets shared by the two best-fit packers
+│   ├── loss_eval.py                     # bits per byte, with masked targets and document mask
+│   ├── checkpoint_manager.py            # save and load checkpoints (two helpers made public)
+│   └── __init__.py, common.py, dataset.py, flash_attention.py, fp8.py   # the starter's
 ├── runs/
-│   ├── experiment.sh                    # end-to-end Stage C experiment runner (PT -> SFT -> RL -> eval -> submission)
-│   ├── qwen_h100_serve.sh               # 4xH200/H100 Qwen4-35B-A3B-FP8 offline selection server launcher
-│   ├── baseline.sh                      # the baseline (GPU), an example of an experiment runner
-│   └── smoke_cpu.sh                     # end-to-end smoke test (laptop or GPU, ~10 min)
+│   ├── experiment.sh                    # our experiment runner: rebuilds our model (§9)
+│   ├── qwen_h100_serve.sh               # serves Qwen4-35B-A3B-FP8 with vLLM on 4 GPUs (§5.1)
+│   ├── baseline.sh                      # the course's baseline runner
+│   └── smoke_cpu.sh                     # the course's end-to-end smoke test
 ├── scripts/
-│   ├── prepare_data.py                  # the dataset catalog; builds data with the pipeline     [do not modify]
-│   ├── tok_train.py                     # trains the fixed tokenizer (no options)              [do not modify]
-│   ├── base_train.py                    # (continued) pretraining
-│   ├── chat_sft.py                      # supervised fine-tuning
-│   ├── chat_rl.py                       # the fixed RL stage (--math-tokens, --code-tokens)    [do not modify]
-│   ├── evaluate.py                      # official evaluation + budget report                [do not modify]
-│   ├── make_submission.py               # package a submission
-│   ├── check_flops.py                   # verify FLOP estimates of your architecture
-│   ├── plan_budget.py                   # plan C_total of an experiment design before running it
+│   ├── prepare_data.py                  # the dataset catalog; builds data              [fixed]
+│   ├── tok_train.py                     # trains the fixed tokenizer                    [fixed]
+│   ├── chat_rl.py                       # the fixed RL stage                            [fixed]
+│   ├── evaluate.py                      # official evaluation and budget report         [fixed]
+│   ├── base_train.py                    # pretraining, with our options (§5.3)
+│   ├── chat_sft.py                      # SFT, with our options (§5.4)
+│   ├── sft_batches.py                   # the exact-step SFT stream, parent optimizer state
+│   ├── sft_validation.py                # held-out SFT rows for the validation bpb of chat_sft
+│   ├── sft_partition.py                 # train, held-out and excluded SFT problems (§5.1)
+│   ├── check_flops.py                   # checks the FLOP estimates, with our architecture flags
+│   ├── plan_budget.py                   # plans C_total of a design, with our architecture flags
+│   ├── make_submission.py               # packages a submission
 │   ├── decontaminate.py                 # n-gram overlap check against the evaluation suite
-│   ├── runner_utils.py, pt_schedule.py, sft_validation.py, chat_cli.py
-│   ├── diagnostics/                     # offline diagnostic CLI (exposure, telemetry, curves, release audits)
-│   └── data_audit/                      # read-only PT/SFT filters, Qwen pre-packing CLI & runners
-├── solvers/default.py                   # the official solver (one greedy answer)            [do not modify]
+│   ├── save_answer_texts.py             # the model's text of every answer (§9)
+│   ├── count_error_types.py             # how the answers fail, per subset (§9)
+│   ├── chat_cli.py                      # chat with a model in the terminal
+│   └── data_audit/                      # our filters, the Qwen selection, the audits (§5.1)
+│       ├── __init__.py                  # what the package holds
+│       ├── __main__.py, pretrain.py, sft.py, built.py   # read-only audits (§9)
+│       ├── reviewed_pretrain.py         # the pretraining filters named in pretrain.json
+│       ├── pretrain_filters.py, finemath_cumulative_rate.py   # FineMath and CodeParrot rules
+│       ├── reviewed_sft.py              # keep_gsm8k, keep_mbpp, static TinyGSM checks
+│       ├── reviewed_sft_clean.py        # the TinyGSM, SmolTalk and Magicoder filters of sft.json
+│       ├── _sft_clean_tinygsm.py, _sft_clean_python.py, _sft_clean_io.py,
+│       │   _allowlist_io.py             # their code: TinyGSM, Python checks, allowlist loading
+│       ├── reviewed_sft_gsm.py          # GSM8K calculator calls that contradict their formula
+│       ├── reviewed_sft_mbpp_rules.py, _mbpp_ast_helpers.py   # rules: wrong MBPP references
+│       ├── reviewed_sft_machine.py, reviewed_sft_mbpp_machine.py,
+│       │   reviewed_sft_mbpp_regex.py   # a small Python interpreter that runs those rules
+│       ├── reviewed_sft_tiny_returns.py, reviewed_sft_tiny_numeric.py, _tinygsm_static.py,
+│       │   tinygsm_static_numeric.py, tinygsm_static_other.py
+│       │                                # TinyGSM readers: what a solution() returns, unrun
+│       ├── reviewed_sft_tiny_semantics.py, reviewed_sft_tiny_age.py,
+│       │   reviewed_sft_tiny_fusion.py, reviewed_sft_tiny_named.py,
+│       │   reviewed_sft_tiny_rectangle.py, tinygsm_fraction_residual.py,
+│       │   tinygsm_ordered_events.py, tinygsm_other_age.py, tinygsm_other_geometry.py,
+│       │   tinygsm_paid_domain.py, tinygsm_quantity_proofs.py, tinygsm_recipe_closure.py,
+│       │   tinygsm_verified.py
+│       │                                # TinyGSM readers: the answer from the question alone,
+│       │                                #   to reject solutions that contradict it
+│       ├── qwen_prepack_cli.py          # Qwen selection: write queues, compile allowlists
+│       ├── qwen_fast_runner.py, qwen_selection_worker.py   # clients of the vLLM server
+│       ├── qwen_sft_allowlists.py       # the three SFT allowlists and their C_data
+│       ├── qwen_finemath_prepack.py, qwen_tinygsm_prepack.py, qwen_python_synth_prepack.py
+│       │                                # candidates, selectors and cost estimates
+│       ├── qwen_finemath_check.py, qwen_finemath_complement_check.py,
+│       │   qwen_tinygsm_check.py, qwen_python_synth_check.py   # check suites of the model
+│       ├── _qwen_common.py, _qwen_emit_worker.py, _qwen_prepack_workers.py,
+│       │   _qwen_snapshot_config.py     # helpers: C_data, queue workers, active parameters
+│       └── vllm_thinking_budget_lp.py   # optional vLLM cap on the model's thinking tokens
+├── solvers/default.py                   # the official solver (one greedy answer)       [fixed]
 ├── tasks/
-│   ├── eval_suite.py                    # prompts, answer extraction, scoring                [do not modify]
-│   ├── registry.py                      # SFT mixtures
-│   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py   # catalog SFT data  [do not modify]
-│   └── customjson.py, common.py
-└── tests/                               # unit & regression test suite (`uv run pytest`)
+│   ├── eval_suite.py                    # prompts, answer extraction, scoring           [fixed]
+│   ├── gsm8k.py, mbpp.py, tinygsm.py, metamath.py, magicoder.py, smoltalk.py
+│   │                                    # catalog SFT data                              [fixed]
+│   ├── registry.py                      # SFT mixtures: passes per source, data seed
+│   └── customjson.py, common.py         # a built SFT source as a task, the Task class
+└── tests/                               # behaviour tests: python -m pytest tests/
+    ├── conftest.py                      # makes the repository root importable
+    ├── test_model_architectures.py, test_model_defaults.py
+    │                                    # SwiGLU, attention residuals; the starter's default
+    ├── test_pretraining_loader.py       # lossless packing, data seed, final mixture, resume
+    ├── test_sft_batches.py, test_sft_training.py, test_sft_validation_mix.py
+    │                                    # SFT mixture, exact steps, document mask, validation
+    ├── test_loss_eval.py                # bits per byte with masked targets
+    ├── test_codeparrot_filters.py, test_finemath_filters.py, test_sft_filters.py,
+    │   test_sft_partition.py            # the filters on hand-written examples
+    ├── test_tinygsm_age_geometry_domain_readers.py, test_tinygsm_event_readers.py,
+    │   test_tinygsm_quantity_readers.py # the TinyGSM readers on hand-written problems
+    ├── test_qwen_selection.py           # the Qwen selection on toy shards, without a model
+    ├── test_experiment_runner.py        # the runner's commands, with DRY_RUN=1
+    └── test_error_types.py              # count_error_types and save_answer_texts
 ```
 
 ---
@@ -907,9 +1329,6 @@ Checklist:
 ---
 
 ## 12. Ideas to get you started
-
-For planning, see the [architecture candidates](docs/architecture-candidates.md),
-[diagnostic toolbox](docs/diagnostic-toolbox.md), and [experiment plan](docs/experiment-plan.md).
 
 * **Where is the compute-optimal model for *this* objective?** Chinchilla-style iso-FLOP curves on validation
   *accuracy* rather than loss. Downstream accuracy may favor over-training a smaller model.
