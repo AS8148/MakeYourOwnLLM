@@ -12,8 +12,9 @@
 #   ->  evaluation on the validation suite  ->  submission
 # About 93.3% of the budget B = 3e18 FLOPs in all (configs/plans/final.json).
 #
-# Hardware: one node with 4 GPUs of 80 GB (A100 or H100). Pretraining runs on NPROC GPUs (default
-# 4, as in the submitted run); SFT, RL and evaluation run on the first GPU. From the repo root:
+# Hardware: one node with 4 GPUs of at least 80 GB (A100, H100, H200). Pretraining runs on NPROC
+# GPUs (default 4, as in the submitted run); SFT, RL and evaluation run on the first GPU.
+# From the repository root:
 #   bash runs/experiment.sh                # the submitted model (seed 42, NPROC=4)
 #   SEED=1 bash runs/experiment.sh         # another replicate of the same recipe
 #   DRY_RUN=1 bash runs/experiment.sh      # print the commands without running them

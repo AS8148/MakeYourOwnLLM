@@ -12,7 +12,7 @@ open-weight model run locally (Qwen4-35B-A3B); that cost, C_data = 15,234,422,10
 (about 1.52e19), is declared per source in the data configs and in the data card, and is not part of
 B ([our data](#our-data), §5.1).
 
-Rebuild it from the repository root, on one node with 4 GPUs of 80 GB (A100 or H100):
+Rebuild it from the repository root, on one node with 4 GPUs of at least 80 GB (A100, H100, H200):
 
 ```bash
 bash runs/experiment.sh              # data, tokenizer, pretraining, SFT, RL, evaluation, submission
@@ -45,14 +45,21 @@ python -m pytest tests/
   `OK, within budget`, and the five C_data entries.
 - `pytest` runs the behaviour tests of `tests/` on CPU (one test needs CUDA and is skipped).
 
-**Where the delivered weights come from.** The delivered checkpoints were trained with these same
-commands by an earlier commit of our code (`28efbc3`), before a rewrite for readability. The
-rewrite keeps the behaviour: the runner's commands are the same, option by option; toy pretraining
-and SFT runs on CPU are bit-identical; the delivered checkpoint gives bit-identical logits; the SFT
-and RL data rebuilt from scratch have identical fingerprints; and the five Qwen allowlists rebuilt
-from the original replies are byte-identical. The RL stage of the delivered run was launched with
-the runner's exact arguments through an accounting wrapper that only observed the fixed
-`scripts/chat_rl.py`; that wrapper is not in the repository.
+**Where the delivered weights come from.** The delivered model was trained by these commands, seed
+42, at commit `af070f8` of our code: pretraining on 4 NVIDIA H200, SFT and RL on one H200 (§9).
+This branch rewrites that code for readability and keeps its behaviour: the runner's commands are
+the same, option by option; toy pretraining and SFT runs on CPU are bit-identical; the delivered
+checkpoint gives bit-identical logits; all 12 data sources rebuilt from scratch match the
+fingerprints recorded in the delivered checkpoint; and the five Qwen allowlists rebuilt from Qwen's
+original replies are byte-identical.
+
+**Score, and how much it varies.** On the validation suite, scored once on one A100-80GB, the
+delivered model gets **46.25** (math 53.81, code 38.70). As a reproducibility check we reran this
+runner from scratch on 4 A100-80GB, seed 42: **41.75** (math 43.77, code 39.74). Almost all of the
+gap is in `arithmetic` (77% against 61%); `gsm8k_easy`, `python_math` and `mbpp_easy` differ by at
+most 4.1 points. Different GPUs, and even two runs on the same GPUs, do not compute bit for bit
+the same, so each run is another draw of the recipe, and `arithmetic` is the subset that varies
+most.
 
 The rest of this README is the course's text, with our additions in §2 (setup), §5.1 (data and
 the Qwen selection), §5.3 and §5.4 (training options), §9 (runner and reasons) and §10 (layout).
@@ -1052,7 +1059,7 @@ Checklist:
 
 [`runs/experiment.sh`](runs/experiment.sh) rebuilds our model from scratch, with the exact
 arguments of the run that produced the delivered checkpoints. Run it from the repository root, on
-one node with 4 GPUs of 80 GB (A100 or H100):
+one node with 4 GPUs of at least 80 GB (A100, H100, H200):
 
 ```bash
 bash runs/experiment.sh              # the submitted model (seed 42)
@@ -1069,24 +1076,26 @@ DRY_RUN=1 bash runs/experiment.sh    # print the commands without running them
 
 The checkpoints are tagged `final_s<SEED>`. The evaluation goes to `results/final_s<SEED>/` and the
 submission to `submission/final_s<SEED>/`, with our data card
-[`configs/data/data_card.json`](configs/data/data_card.json). The stages, in order, with the
-hardware and run time of the delivered run (bf16, PyTorch SDPA, torch 2.9.1+cu128, Python 3.10):
+[`configs/data/data_card.json`](configs/data/data_card.json). The stages, in order, with the run
+time of the delivered run (H200) and of our rerun (A100-SXM4-80GB); both in bf16 with PyTorch SDPA,
+torch 2.9.1+cu128, Python 3.10:
 
-| Stage | What it builds | Hardware | Run time | Share of B |
-|---|---|---|---|---:|
-| budget | `plan_budget --plan configs/plans/final.json`; stops if over B | CPU | | |
-| data | the sources of §5.1 and the fixed RL problems | CPU | see below | 0 |
-| tokenizer | the fixed tokenizer (§5.2), if not built yet | CPU | | 0 |
-| pretraining | d16, 5,100 steps of 512 × 1,024 tokens | 4 × A100-SXM4-80GB | 1 h 46 min | 87.55% |
-| SFT | 1,280 steps of 128 × 1,024 tokens | 1 × A100-SXM4-80GB | 33 min | 5.49% |
-| RL | 3,000,000 math + 3,000,000 code tokens | 1 × A100-SXM4-80GB | 24 min | 0.27% |
-| evaluation | the validation suite, with every answer saved | first GPU | | free |
-| submission | `make_submission` with our data card | CPU | | |
+| Stage | What it builds | GPUs | H200 | A100 | Share of B |
+|---|---|---|---|---|---:|
+| budget | `plan_budget --plan configs/plans/final.json`; stops if over B | 0 | | | |
+| data | the sources of §5.1 and the fixed RL problems | 0 | | | 0 |
+| tokenizer | the fixed tokenizer (§5.2), if not built yet | 0 | | | 0 |
+| pretraining | d16, 5,100 steps of 512 × 1,024 tokens | 4 | 50 min | 1 h 45 min | 87.55% |
+| SFT | 1,280 steps of 128 × 1,024 tokens | 1 | 16 min | 32 min | 5.49% |
+| RL | 3,000,000 math + 3,000,000 code tokens | 1 | 17 min | 21 min | 0.27% |
+| evaluation | the validation suite, with every answer saved | 1 | | 1 min | free |
+| submission | `make_submission` with our data card | 0 | | | |
 
 - **Data first, on CPU.** A built source is skipped, and so is an existing tokenizer (it is fixed
-  and deterministic). The SFT sources and RL problems take about 20 minutes on 16 CPUs, the
-  pretraining sources longer. Clusters often stop a job whose GPU stays idle, so build the data
-  in a CPU job first, with the commands of §5.1 and §5.2 on the same `NANOCHAT_BASE_DIR`.
+  and deterministic). Data and tokenizer from scratch take about 4 h 45 min on 16 CPUs (the SFT
+  sources and RL problems about 20 minutes). Clusters often stop a job whose GPU stays idle, so
+  build the data in a CPU job first, with the commands of §5.1 and §5.2 on the same
+  `NANOCHAT_BASE_DIR`.
 - **`NPROC`.** The runner takes the number of GPUs of the pretraining from `NPROC`, default 4: the
   submitted model was pretrained on 4 ranks, and fine-tuned and RL-trained on 1, which the runner
   keeps. Each rank reads its own share of the rows (`_ordered_text_batches` in
@@ -1094,9 +1103,9 @@ hardware and run time of the delivered run (bf16, PyTorch SDPA, torch 2.9.1+cu12
   another `NPROC` reads the pretraining data in another order and trains another draw of the
   recipe; the runner prints a warning when `NPROC` is not 4.
 - **Seeds.** The delivered model is seed 42. Another `SEED` is another replicate of the same
-  recipe: other initial weights and another data order. GPU kernels are not guaranteed to be
-  deterministic, so even a rerun with seed 42 should match the delivered model closely, not bit
-  for bit.
+  recipe: other initial weights and another data order. GPU kernels are not deterministic, so even
+  a rerun with seed 42 is another draw: on 4 A100-80GB it scored 41.75 against the delivered 46.25
+  (see the top of this README).
 - **Python environment.** The runner installs it with `uv sync --extra gpu`, as the baseline does,
   unless a virtual environment is already active (`$VIRTUAL_ENV`).
 
@@ -1122,7 +1131,7 @@ to the starter's d12 of the same width, it spends the budget on more layers and 
 SwiGLU costs the same FLOPs per token as ReLU² at this width (§5.3). Attention residuals let every
 sublayer read the earlier blocks directly instead of one running sum, for one query vector per
 sublayer. The window is `L` (full context): sliding windows save compute only with Flash
-Attention 3 on Hopper GPUs, and we trained on A100s with PyTorch SDPA. `--weight-decay=0.484807`:
+Attention 3 on Hopper GPUs, and our runs use PyTorch SDPA. `--weight-decay=0.484807`:
 `base_train` scales the decay by the matrix size of a d12 over the model's
 (79,954,280 / 138,437,184), so the run starts at 0.28, the starter's d12 value.
 
