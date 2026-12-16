@@ -180,7 +180,7 @@ def make_fig_decision_procedure() -> None:
             "hdr_col": NAVY,
             "acc_title": "Leman-365M",
             "acc_body": "16×768 SwiGLU +\n8-blk AttnRes\n138M matrix params",
-            "gate": "Gate: 3-seed BPB & dev win;\n<5% FLOP counter err",
+            "gate": "Gate: 3-seed BPB & dev win,\n<5% FLOP counter err",
             "rej_head": "× Pruned (11 → 1)",
             "rej_body": "ReLU² (−4.3 pp), tied\nloops (−2.5 pp),\nLaplacian, 16×640",
             "is_final": False,
@@ -190,10 +190,10 @@ def make_fig_decision_procedure() -> None:
             "title": "Pretraining",
             "flops": r"87.55% $B$ ($2.63\times 10^{18}$)",
             "hdr_col": "#215D7B",
-            "acc_title": "5,100 st + Anneal",
+            "acc_title": "5,100 Steps + Anneal",
             "acc_body": "20-probe RegMix →\n20% math-heavy decay\n(+2.2 pp, 3/3 wins)",
-            "gate": "Gate: 3/3 paired wins;\n0 step-0 chat BPB drift",
-            "rej_head": "× Pruned (+250 st)",
+            "gate": "Gate: 3/3 paired wins,\nno step-0 chat BPB drift",
+            "rej_head": "× Pruned (+250 steps)",
             "rej_body": "5,350 steps (−3.9 pp, 0/3):\nchat-turn drift & seed 271\nprompt-echo loops",
             "is_final": False,
         },
@@ -203,8 +203,8 @@ def make_fig_decision_procedure() -> None:
             "flops": r"5.49% $B$ ($1.65\times 10^{17}$)",
             "hdr_col": "#27768A",
             "acc_title": "1-Stage SFT (1,280)",
-            "acc_body": "Qwen4 clean pools +\ndoc-mask; code bleed 77→1\n(+3.65 pp vs 2-stage)",
-            "gate": "Gate: dev win; code bleed ≤3;\nprobe entropy ≤ 0.085",
+            "acc_body": "Qwen4 clean pools +\ndoc-mask, code bleed 77→1\n(+3.65 pp vs 2-stage)",
+            "gate": "Gate: dev win, code bleed ≤3,\nprobe entropy ≤ 0.085",
             "rej_head": "× Pruned SFT & Filters",
             "rej_body": "2-stage (bleed), 1,408 steps\n(over-sharp), MetaMath\n(−16 pp calc), // pruning",
             "is_final": False,
@@ -215,8 +215,8 @@ def make_fig_decision_procedure() -> None:
             "flops": r"0.27% $B$ ($8.0\times 10^{15}$)",
             "hdr_col": TEAL_DARK,
             "acc_title": "3M Math / 3M Code RL",
-            "acc_body": "125–126 cooled steps;\ntop-1 logit 9.03–9.36\n(0 repeat python tags)",
-            "gate": "Gate: top-1 ≥ 8.5;\nentropy ≤ 0.13; 0 rep. tags",
+            "acc_body": "125–126 cooled steps,\ntop-1 logit 9.03–9.36\n(0 repeat python tags)",
+            "gate": "Gate: top-1 ≥ 8.5,\nentropy ≤ 0.13, 0 rep. tags",
             "rej_head": "× Pruned RL Budgets",
             "rej_body": "30–70M (trunk collapse),\n7.5M (top-1 8.28 < 8.5\n& repeat python tag)",
             "is_final": False,
@@ -635,7 +635,7 @@ def make_fig2_rl_and_progression() -> None:
     # Panel B: End-to-End 3-Seed Progression (dev_panel_480) -> Leman-365M delivered (638 val)
     stages = [
         "Baseline\n(638*)",
-        "d16 SwiGLU\n+AttnRes",
+        "16L SwiGLU\n+AttnRes",
         "Early 2-Stg\n(no mask)",
         "2-Stage\nSFT",
         "2-Stage\nSFT+RL",
@@ -875,22 +875,22 @@ def make_figA1_arch_search() -> None:
 
     # Panel A: 1.022e18 FLOPs, 7 arms x 3 seeds
     arms = [
-        ("C4: SwiGLU", 1.1420, 25.66, 1.68, NAVY, 1.0),
-        ("C11: Laplacian-3", 1.14020, 23.92, 0.74, TEAL, 1.0),
-        ("C1: d16×640", 1.1390, 22.78, 1.98, SAGE, 1.0),
-        ("C8: d10×640\n(small)", 1.1438, 22.42, 1.39, PURPLE, 1.0),
-        ("C0: d12 ReLU²", 1.14045, 21.35, 2.37, SLATE, 0.95),
-        ("Alt-hd64 (hd=64)", 1.13980, 20.63, 3.54, AMBER, 0.80),
-        ("C5: Shared-depth", 1.1507, 18.88, 1.61, CORAL, 1.0),
+        ("12×768 SwiGLU", 1.1420, 25.66, 1.68, NAVY, 1.0),
+        ("Laplacian-3", 1.14020, 23.92, 0.74, TEAL, 1.0),
+        ("16×640 ReLU²", 1.1390, 22.78, 1.98, SAGE, 1.0),
+        ("10×640 ReLU²\n(small)", 1.1438, 22.42, 1.39, PURPLE, 1.0),
+        ("12×768 ReLU²\n(base)", 1.14045, 21.35, 2.37, SLATE, 0.95),
+        ("12×768\n(64-dim heads)", 1.13980, 20.63, 3.54, AMBER, 0.80),
+        ("Shared-depth\n(8 blk)", 1.1507, 18.88, 1.61, CORAL, 1.0),
     ]
     label_specs = {
-        "C4: SwiGLU": ((1.1452, 27.1), "right", True),
-        "C11: Laplacian-3": ((1.1322, 27.2), "right", True),
-        "C1: d16×640": ((1.1318, 22.8), "right", True),
-        "C8: d10×640\n(small)": ((1.1466, 23.4), "right", True),
-        "C0: d12 ReLU²": ((1.1445, 19.0), "right", True),
-        "Alt-hd64 (hd=64)": ((1.1318, 17.8), "right", True),
-        "C5: Shared-depth": ((1.1502, 16.5), "left", False),
+        "12×768 SwiGLU": ((1.1452, 27.1), "right", True),
+        "Laplacian-3": ((1.1322, 27.2), "right", True),
+        "16×640 ReLU²": ((1.1318, 22.8), "right", True),
+        "10×640 ReLU²\n(small)": ((1.1466, 23.4), "right", True),
+        "12×768 ReLU²\n(base)": ((1.1445, 19.0), "right", True),
+        "12×768\n(64-dim heads)": ((1.1318, 17.8), "right", True),
+        "Shared-depth\n(8 blk)": ((1.1502, 16.5), "left", False),
     }
 
     for name, bpb, acc, sd, col, alpha in arms:
@@ -926,7 +926,7 @@ def make_figA1_arch_search() -> None:
     add_panel_title(ax1, "A", r"Mid-Scale ($1.022\times 10^{18}$ FLOPs, 3 seeds)", y_offset=1.05, x_badge=0.0, x_text=0.088, fontsize=8.0)
 
     # Panel B: Finalists (1.80e18 FLOPs, 3 seeds)
-    finalists = ["Leman-365M\nd16×768\nSwiGLU+AttnRes8", "d14×768\nSwiGLU\n(plain)", "d16×768\nSwiGLU\n(plain)"]
+    finalists = ["Leman-365M\n16×768\nSwiGLU+AttnRes8", "14×768\nSwiGLU\n(plain)", "16×768\nSwiGLU\n(plain)"]
     dev480_m = [27.2113, 26.8551, 25.9390]
     dev_suite_m = [21.2324, 20.9988, 19.1232]
     gsm_long_m = [6.6372, 4.4248, 5.6047]
@@ -982,12 +982,12 @@ def make_figA2_sft_bpb_curves() -> None:
     lstyles = {42: "-", 137: "--", 271: ":"}
 
     for s in (42, 137, 271):
-        ax1.plot(steps, pt5100[s], color=NAVY, linestyle=lstyles[s], linewidth=1.4, label=f"5,100-st PT s{s}")
+        ax1.plot(steps, pt5100[s], color=NAVY, linestyle=lstyles[s], linewidth=1.4, label=f"5,100-step s{s}")
     for s in (42, 137, 271):
-        ax1.plot(steps, pt5350[s], color=CORAL, linestyle=lstyles[s], linewidth=1.4, label=f"5,350-st PT s{s}")
+        ax1.plot(steps, pt5350[s], color=CORAL, linestyle=lstyles[s], linewidth=1.4, label=f"5,350-step s{s}")
 
     ax1.annotate(
-        "5,350-st PT s137 climbs\nafter step 600",
+        "5,350-step s137 climbs\nafter step 600",
         xy=(1280, 0.0693),
         xytext=(740, 0.0750),
         fontsize=6.0,
@@ -1001,17 +1001,17 @@ def make_figA2_sft_bpb_curves() -> None:
     ax1.set_xlim(180, 1325)
     ax1.set_ylim(0.0620, 0.0830)
     style_ax(ax1, grid_axis="both")
-    add_panel_title(ax1, "A", "SFT Val BPB: 5,100-st vs. 5,350-st PT", y_offset=1.05, x_badge=0.0, x_text=0.088, fontsize=8.0)
+    add_panel_title(ax1, "A", "SFT Val BPB: 5,100 vs. 5,350 PT Steps", y_offset=1.05, x_badge=0.0, x_text=0.088, fontsize=8.0)
     ax1.legend(loc="upper right", ncol=2, frameon=True, facecolor="white", edgecolor=LIGHT_GRAY, fontsize=5.6, columnspacing=0.55)
 
-    # Panel B: Ext1408 over-sharpening (mean_entropy vs arith_synth)
+    # Panel B: Extended SFT (1,408 steps) over-sharpening
     pts = [
-        ("S4 1280 s42", 0.0703, 53.5, NAVY, "o"),
-        ("S4 1280 s271", 0.0700, 56.5, NAVY, "^"),
-        ("Ext1408 live s42", 0.0524, 41.5, CORAL, "o"),
-        ("Ext1408 live s271", 0.0563, 39.0, CORAL, "^"),
-        ("Ext1408 SWA s42", 0.0619, 41.0, AMBER_LIGHT, "o"),
-        ("Ext1408 SWA s271", 0.0642, 42.5, AMBER_LIGHT, "^"),
+        ("1,280 s42", 0.0703, 53.5, NAVY, "o"),
+        ("1,280 s271", 0.0700, 56.5, NAVY, "^"),
+        ("1,408 s42", 0.0524, 41.5, CORAL, "o"),
+        ("1,408 s271", 0.0563, 39.0, CORAL, "^"),
+        ("1,408 SWA s42", 0.0619, 41.0, AMBER_LIGHT, "o"),
+        ("1,408 SWA s271", 0.0642, 42.5, AMBER_LIGHT, "^"),
     ]
     for lbl, ent, acc, col, mk in pts:
         ax2.scatter([ent], [acc], s=46, color=col, marker=mk, edgecolor="white", linewidths=0.7, zorder=4)
@@ -1019,12 +1019,12 @@ def make_figA2_sft_bpb_curves() -> None:
     ax2.annotate("", xy=(0.0528, 41.9), xytext=(0.0698, 53.2), arrowprops=dict(arrowstyle="->", color=SLATE, lw=0.8, ls="--"))
     ax2.annotate("", xy=(0.0567, 39.5), xytext=(0.0696, 56.0), arrowprops=dict(arrowstyle="->", color=SLATE, lw=0.8, ls="--"))
 
-    ax2.text(0.0690, 57.6, "1,280 st s271 (cb=2)", fontsize=6.0, color=NAVY_DARK, ha="right", fontweight="bold")
-    ax2.text(0.0717, 52.3, "1,280 st\ns42 (cb=0)", fontsize=6.0, color=NAVY_DARK, ha="left", va="center", fontweight="bold")
-    ax2.text(0.0504, 45.1, "Ext1408 live\ns42", fontsize=5.9, color=CORAL_DARK, ha="center")
-    ax2.text(0.0563, 35.5, "Ext1408 live s271\n(bare cb=16)", fontsize=5.9, color=CORAL_DARK, ha="center", fontweight="bold")
-    ax2.text(0.0655, 43.0, "Ext1408 SWA\ns271 (cb=13)", fontsize=5.9, color=AMBER, ha="left", va="center")
-    ax2.text(0.0628, 38.4, "SWA s42", fontsize=5.9, color=AMBER, ha="left", va="center")
+    ax2.text(0.0690, 57.6, "1,280 steps, s271 (2 bleed)", fontsize=5.8, color=NAVY_DARK, ha="right", fontweight="bold")
+    ax2.text(0.0717, 52.3, "1,280 steps\ns42 (0 bleed)", fontsize=5.8, color=NAVY_DARK, ha="left", va="center", fontweight="bold")
+    ax2.text(0.0504, 45.1, "1,408 steps\ns42", fontsize=5.8, color=CORAL_DARK, ha="center")
+    ax2.text(0.0563, 35.5, "1,408 steps, s271\n(16 bare bleed)", fontsize=5.8, color=CORAL_DARK, ha="center", fontweight="bold")
+    ax2.text(0.0655, 43.0, "1,408 SWA\ns271 (13 bleed)", fontsize=5.8, color=AMBER, ha="left", va="center")
+    ax2.text(0.0628, 38.4, "1,408 SWA s42", fontsize=5.8, color=AMBER, ha="left", va="center")
 
     ax2.set_xlabel("Mean Next-Token Entropy (64-prompt probe)")
     ax2.set_ylabel("Held-Out Arith. Probe Accuracy (%)")
@@ -1032,7 +1032,7 @@ def make_figA2_sft_bpb_curves() -> None:
     ax2.set_xticks([0.045, 0.055, 0.065, 0.075])
     ax2.set_ylim(33.2, 60.8)
     style_ax(ax2, grid_axis="both")
-    add_panel_title(ax2, "B", "Extended SFT (1,408 st) Over-Sharpens", y_offset=1.05, x_badge=0.0, x_text=0.095)
+    add_panel_title(ax2, "B", "Extended SFT (1,408 Steps) Over-Sharpens", y_offset=1.05, x_badge=0.0, x_text=0.095)
 
     fig.savefig(OUT_DIR / "figA2_sft_bpb_curves.pdf")
     plt.close(fig)
@@ -1188,7 +1188,7 @@ def make_figA3_explore_flops() -> None:
         ("Late-PT anneal & SFT sweep", 15.740),
         ("Two-stage SFT ablation", 5.249),
         ("RL collapse & 6M discovery", 0.144),
-        ("1-Stage SFT, ablations & 5,350-st PT*", 16.306),
+        ("1-Stage SFT, ablations & 5,350-step PT*", 16.306),
     ]
     names = [s[0] for s in stages]
     vals = [s[1] for s in stages]
@@ -1209,7 +1209,7 @@ def make_figA3_explore_flops() -> None:
     ax.set_yticklabels(names, fontsize=6.7)
     ax.invert_yaxis()
     ax.set_xlim(0, 36.2)
-    ax.set_xlabel(r"Deduplicated Physical Compute ($\times 10^{18}$ FLOPs; Total: $176.88\times 10^{18}$ FLOPs = $58.96\times B$)")
+    ax.set_xlabel(r"Deduplicated Physical Compute ($\times 10^{18}$ FLOPs, total $176.88\times 10^{18}$ FLOPs = $58.96\times B$)")
     style_ax(ax, grid_axis="x")
     ax.set_title("Deduplicated Exploration Compute Across 14 Phases (674 Runs, 622 Retained)", loc="left", pad=29, fontsize=8.4, color=INK)
 
