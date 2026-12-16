@@ -13,7 +13,7 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.utils.flop_counter import FlopCounterMode
 
-from nanochat import flash_attention, gpt, rl
+from nanochat import common, flash_attention, gpt, rl
 from nanochat.checkpoint_manager import build_model as load_checkpoint_model
 from nanochat.checkpoint_manager import save_checkpoint
 from nanochat.engine import KVCache
@@ -38,6 +38,7 @@ BOS = 1
 @pytest.fixture(autouse=True)
 def _cpu_fp32_compute(monkeypatch):
     """Run these CPU unit tests in FP32 with SDPA regardless of the host GPU."""
+    monkeypatch.setattr(common, "COMPUTE_DTYPE", torch.float32)
     monkeypatch.setattr(gpt, "COMPUTE_DTYPE", torch.float32)
     monkeypatch.setattr(flash_attention, "USE_FA3", False)
 

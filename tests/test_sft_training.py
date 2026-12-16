@@ -207,8 +207,8 @@ class DocMaskParityTests(unittest.TestCase):
             attn_res_blocks=8,
             window_pattern="L",
         )
-        # On CPU under COMPUTE_DTYPE==bfloat16, tolerance is bf16; under float32 it's ~1e-5.
-        tol = 2e-2 if COMPUTE_DTYPE == torch.bfloat16 else 1e-5
+        # On CPU under 16-bit COMPUTE_DTYPE (bf16/fp16), tolerance is low-precision; under float32 it's ~1e-5.
+        tol = 2e-2 if COMPUTE_DTYPE != torch.float32 else 1e-5
         self._assert_packed_vs_solo_parity(cfg, device="cpu", tol=tol)
 
     def test_packed_conversations_match_solo_with_standard_blocks(self) -> None:
@@ -222,7 +222,7 @@ class DocMaskParityTests(unittest.TestCase):
             attn_res_blocks=0,
             window_pattern="L",
         )
-        tol = 2e-2 if COMPUTE_DTYPE == torch.bfloat16 else 1e-5
+        tol = 2e-2 if COMPUTE_DTYPE != torch.float32 else 1e-5
         self._assert_packed_vs_solo_parity(cfg, device="cpu", tol=tol)
 
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
@@ -238,9 +238,9 @@ class DocMaskParityTests(unittest.TestCase):
             attn_res_blocks=8,
             window_pattern="L",
         )
-        # bf16 FlexAttention vs FA3 across 8 layers differs by ~1-2 bf16 ULP (~0.06), while the
-        # unmasked bleed is >> 0.5
-        tol = 8e-2 if COMPUTE_DTYPE == torch.bfloat16 else 1e-4
+        # 16-bit FlexAttention vs FA3/SDPA across 8 layers differs by ~1-2 ULP (~0.06 in bf16),
+        # while the unmasked bleed is >> 0.5
+        tol = 8e-2 if COMPUTE_DTYPE != torch.float32 else 1e-4
         with warnings.catch_warnings():
             warnings.filterwarnings(
                 "ignore",
@@ -305,7 +305,7 @@ class DocMaskParityTests(unittest.TestCase):
             )
         ) / n_valid
         loss_solo.backward()
-        grad_tol = 5e-2 if COMPUTE_DTYPE == torch.bfloat16 else 1e-4
+        grad_tol = 5e-2 if COMPUTE_DTYPE != torch.float32 else 1e-4
         self.assertLessEqual(abs(loss_pack.item() - loss_solo.item()), tol)
         for (n1, p1), (_, p2) in zip(m_pack.named_parameters(), m_solo.named_parameters()):
             if p1.grad is None and p2.grad is None:
@@ -404,7 +404,7 @@ class DocMaskParityTests(unittest.TestCase):
             bpb_solo = evaluate_bpb(
                 model, solo_batches, steps=2, token_bytes=token_bytes, masked_targets=True
             )
-            tol = 5e-3 if COMPUTE_DTYPE == torch.bfloat16 else 1e-5
+            tol = 5e-3 if COMPUTE_DTYPE != torch.float32 else 1e-5
             self.assertAlmostEqual(bpb_packed_masked, bpb_solo, delta=tol)
             self.assertGreater(abs(bpb_packed_unmasked - bpb_solo), 1e-3)
         finally:

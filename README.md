@@ -47,7 +47,7 @@ python -m pytest tests/
   document-mask test); on a CPU-only host it skips that one CUDA test.
 
 **Where the delivered weights come from.** The delivered model was trained by these commands, seed
-42, at commit `af070f8` of our code: pretraining on 4 NVIDIA H200, SFT and RL on one H200 (§9).
+42, at commit `e1859d2` of our code: pretraining on 4 NVIDIA H200, SFT and RL on one H200 (§9).
 This branch rewrites that code for readability and keeps its behaviour: the runner's commands are
 the same, option by option; toy pretraining and SFT runs on CPU are bit-identical; the delivered
 checkpoint gives bit-identical logits; all 12 data sources rebuilt from scratch match the
@@ -1232,7 +1232,7 @@ python -m scripts.chat_cli --source rl --model-tag final_s42
 │   ├── sft_packing.py                   # best-fit packing of SFT conversations, masked targets
 │   ├── _packing.py                      # length buckets shared by the two best-fit packers
 │   ├── loss_eval.py                     # bits per byte, with masked targets and document mask
-│   ├── checkpoint_manager.py            # save and load checkpoints (two helpers made public)
+│   ├── checkpoint_manager.py            # save and load checkpoints (the starter's)
 │   └── __init__.py, common.py, dataset.py, flash_attention.py, fp8.py   # the starter's
 ├── runs/
 │   ├── experiment.sh                    # our experiment runner: rebuilds our model (§9)

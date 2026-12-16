@@ -12,7 +12,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from nanochat import flash_attention, gpt
+from nanochat import common, flash_attention, gpt
 from nanochat.gpt import (
     GPT,
     MODEL_ARCHITECTURE_DEFAULTS,
@@ -34,6 +34,7 @@ IDS = torch.tensor([[1, 3, 14, 31, 28, 47, 9, 7, 60, 2]])
 @pytest.fixture(autouse=True)
 def _cpu_fp32_compute(monkeypatch):
     """Run these CPU unit tests in FP32 with SDPA regardless of the host GPU."""
+    monkeypatch.setattr(common, "COMPUTE_DTYPE", torch.float32)
     monkeypatch.setattr(gpt, "COMPUTE_DTYPE", torch.float32)
     monkeypatch.setattr(flash_attention, "USE_FA3", False)
 
