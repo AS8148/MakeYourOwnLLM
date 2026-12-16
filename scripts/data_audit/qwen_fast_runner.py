@@ -1,29 +1,36 @@
-"""High-throughput 4xH200/H100 Qwen4-35B-A3B scoring runner with full qwen-selection-v1 audit parity.
+"""Ask Qwen about every case of a queue through a local vLLM server, fast, and log each reply.
 
-Eliminates the six throughput bottlenecks of `qwen_selection_worker.py` while keeping
-100% receipt schema compatibility (`qwen-selection-v1`), crash/resume idempotency,
-strict `completion_cap` / reasoning-usage / JSON validation, and zero new external
-dependencies beyond `pyproject.toml` (`requests` + stdlib; optional lazy `transformers`
-and `vllm` on GPU nodes):
+This runner scored the production queues of the Qwen data selection. It does the same job as
+`qwen_selection_worker` and writes the same reply log (`--receipt`, JSONL, format
+`qwen-selection-v1`, read by the `load_*_replies_from_receipt` functions of the check modules),
+reusing that module's checks of each reply, but is built for throughput on 4 GPUs:
 
-1. Unified DP=4 single-endpoint (`--endpoint http://127.0.0.1:8000`) AND dynamic
-   least-in-flight multi-replica (`--endpoints url1,url2,...`) routing — no static
-   `index % 4` head-of-line blocking.
-2. Persistent HTTP keep-alive connection pooling (`requests.Session` + `HTTPAdapter`,
-   supporting total concurrency `1..2048`, default `512` = `128/GPU`) with bounded
-   total-request deadlines and transient retry/backoff (429/502/503/504/reset) — no
-   `Connection: close` socket storms or per-request `threading.Timer` leaks.
-3. Optional local pinned tokenizer pre-pass (`--local-tokenizer` verified against
-   `/v1/models` `root` and asserted token-equal to vLLM's echoed `prompt_token_ids`),
-   eliminating 469K `/tokenize` RPCs with clean fallback to concurrent `/tokenize`.
-4. Priority-staged length-sorted micro-batching keeping check/control cases first and
-   never interleaving different `(type, mode, enable_thinking)` lanes so vLLM's
-   `--enable-prefix-caching` maximizes shared-rubric prefix hits.
-5. Crash-safe group-commit `os.fsync()` receipt ledger (`submit`-before-dispatch
-   flushed + `fsync`ed per wave, completions group-committed every `fsync_batch_size`
-   + final `fsync`) — ~200x fewer `fsync` syscalls than per-request syncing.
-6. Optional `--structured-json` strictly gated to `enable_thinking=False` cases,
-   plus an optional modular `--backend offline-vllm` adapter and live telemetry.
+- requests go to one data-parallel server (`--endpoint`) or to several replicas (`--endpoints`),
+  always to the replica with the fewest requests in flight;
+- HTTP connections are kept alive and transient errors (429, 502-504, resets) are retried with
+  backoff within each request's deadline;
+- prompts can be tokenized locally with the snapshot's tokenizer (`--local-tokenizer`), checked
+  against the token ids the server echoes, instead of one `/tokenize` call per case;
+- cases are sent in length-sorted batches of the same type and thinking mode, controls first, so
+  the server's prefix cache is reused;
+- the log is fsynced in groups: each batch of `submit` lines before it is sent, completions every
+  `--fsync-batch-size` lines;
+- optional: JSON-constrained decoding for cases without thinking (`--structured-json`), a cap on
+  thinking tokens (`--thinking-budget`), and an in-process vLLM backend (`--backend offline-vllm`).
+
+A run resumes from its log after a crash or preemption: a lock file prevents two runners on one
+log, SIGTERM drains in-flight requests before exiting with code 143, and `--require-complete`
+exits with code 2 while cases remain. The token counts of the log give the data FLOPs
+`2 * active parameters * tokens`, with the active parameters read from the snapshot's config.json
+(`--snapshot-config`). Usage (server started with `runs/qwen_h100_serve.sh`):
+
+    python -m scripts.data_audit.qwen_fast_runner --queue queue.jsonl --queue-sha256 HEX \\
+        --receipt replies.jsonl --schema qwen-selection-v1 \\
+        --checkpoint Qwen/Qwen4-35B-A3B-FP8 --revision REVISION \\
+        --endpoint http://127.0.0.1:8000 --concurrency 256 --local-tokenizer \\
+        --snapshot-config SNAPSHOT/config.json --max-prompt-tokens 4096 \\
+        --max-completion-tokens 256 --wall-seconds 86400 --request-timeout-seconds 240 \\
+        --allow-cross-node-resume --require-complete --fsync-batch-size 256
 """
 
 from __future__ import annotations
@@ -98,7 +105,9 @@ _THINKING_BUDGET_PROBE_BUDGET = 16
 _THINKING_BUDGET_PROBE_MAX_COMPLETION = 160
 _THINKING_BUDGET_PROBE_TOLERANCE = 12
 _MAX_HTTP_ERROR_BODY_BYTES = 512
-_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 _HAS_DETACHED_STRAGGLERS = False
 
 _PRIORITY_ID_RE = re.compile(
@@ -245,10 +254,12 @@ def build_structured_response_format(case: Case) -> dict[str, Any]:
 # Graceful Drain Coordination (SIGTERM / SIGINT)
 # ---------------------------------------------------------------------------
 
+
 class DrainState:
     """Thread-safe preemption drain coordinator with bounded shutdown deadline."""
 
     def __init__(self, drain_seconds: float = DEFAULT_GRACEFUL_DRAIN_SECONDS):
+        """Start without a drain request; `drain_seconds` is the grace period after SIGTERM."""
         if not math.isfinite(drain_seconds) or drain_seconds < 0.0:
             raise WorkerError("graceful_drain_seconds must be a finite non-negative number")
         self.event = Event()
@@ -258,6 +269,7 @@ class DrainState:
         self._signal_num: int | None = None
 
     def trigger(self, signum: int | None = None) -> None:
+        """Start draining: stop new requests and set the drain deadline once."""
         with self._lock:
             if self._deadline_mono is None:
                 self._deadline_mono = time.monotonic() + self.drain_seconds
@@ -268,6 +280,7 @@ class DrainState:
         return self.event.is_set()
 
     def remaining(self) -> float | None:
+        """Seconds left before the drain deadline, or None when not draining."""
         with self._lock:
             if self._deadline_mono is None:
                 return None
@@ -275,21 +288,26 @@ class DrainState:
 
 
 # ---------------------------------------------------------------------------
-# Group-Commit Crash-Safe Receipt Ledger (100% qwen-selection-v1 Compatible)
+# Reply log with group commits (same format as qwen_selection_worker)
 # ---------------------------------------------------------------------------
 
-class GroupCommitReceipt:
-    """Append-only qwen-selection-v1 JSONL ledger with deadlock-free two-lock group-commit os.fsync().
 
-    Preserves the exact durability and replay contract of `qwen_selection_worker.Receipt`:
-    - Exclusive non-blocking flock (with optional bounded `--lock-wait-seconds` retry for NFSv4 lease
-      expiration), same-boot or optional `--allow-cross-node-resume` verification, and torn-trailing-line
+class GroupCommitReplyLog:
+    """Append-only qwen-selection-v1 JSONL ledger with deadlock-free two-lock group-commit
+    os.fsync().
+
+    Preserves the exact durability and replay rules of `qwen_selection_worker.ReplyLog`:
+    - Exclusive non-blocking flock (with optional bounded `--lock-wait-seconds` retry for NFSv4
+    lease
+      expiration), same-boot or optional `--allow-cross-node-resume` verification, and
+      torn-trailing-line
       truncation on resume.
     - Strict two-lock ordering (`self._io_lock` -> `self.lock`; NEVER acquire `_io_lock` inside
-      `with self.lock:`) so worker threads staging completions under `self.lock` never stall on `os.fsync()`
+      `with self.lock:`) so worker threads staging completions under `self.lock` never stall on
+      `os.fsync()`
       while preserving strict FIFO `at_unix_ns` monotonicity in the written stream.
     - `append_and_flush()` writes + flushes + `os.fsync()`s immediately (used for the
-      `run` header, interrupted closures on resume, and every `submit` wave BEFORE its
+      `run` header, interrupted closures on resume, and every `submit` batch BEFORE its
       HTTP requests are dispatched).
     - `append_complete()` buffers completions and triggers a group-commit `os.fsync()`
       every `fsync_batch_size` completions, every `fsync_interval_seconds`, or immediately
@@ -310,6 +328,7 @@ class GroupCommitReceipt:
         lock_wait_seconds: float = DEFAULT_LOCK_WAIT_SECONDS,
         drain_state: DrainState | None = None,
     ):
+        """Lock the reply log, replay its lines and remember what is already done."""
         if not worker._integer(fsync_batch_size, 1):
             raise WorkerError("fsync_batch_size must be a positive integer")
         if not math.isfinite(fsync_interval_seconds) or fsync_interval_seconds <= 0.0:
@@ -344,11 +363,14 @@ class GroupCommitReceipt:
                 flock(stream.fileno(), LOCK_EX | LOCK_NB)
                 break
             except BlockingIOError:
-                if (drain_state is not None and drain_state.is_draining()) or time.monotonic() >= lock_deadline:
+                if (
+                    drain_state is not None and drain_state.is_draining()
+                ) or time.monotonic() >= lock_deadline:
                     raise
                 if not warned_lock:
                     print(
-                        f"qwen_fast_runner: receipt file locked; waiting up to {lock_wait_seconds:.1f}s for lock release...",
+                        f"qwen_fast_runner: receipt file locked; waiting up to "
+                        f"{lock_wait_seconds:.1f}s for lock release...",
                         file=sys.stderr,
                     )
                     warned_lock = True
@@ -363,12 +385,16 @@ class GroupCommitReceipt:
         if first is None:
             self.started_ns = time.time_ns()
             self.started_boot_ns = worker._boottime_ns()
-            self.append_and_flush([{
-                **header,
-                "started_at_unix_ns": self.started_ns,
-                "started_at_boottime_ns": self.started_boot_ns,
-                "boot_id": boot_id,
-            }])
+            self.append_and_flush(
+                [
+                    {
+                        **header,
+                        "started_at_unix_ns": self.started_ns,
+                        "started_at_boottime_ns": self.started_boot_ns,
+                        "boot_id": boot_id,
+                    }
+                ]
+            )
         else:
             self.started_ns = first.pop("started_at_unix_ns", None)
             self.last_ns = first.pop("at_unix_ns", None)
@@ -382,14 +408,20 @@ class GroupCommitReceipt:
                     or not _UUID_RE.fullmatch(header_boot_id)
                     or not worker._integer(self.started_boot_ns, 1)
                 ):
-                    raise WorkerError("receipt boot_id or started_at_boottime_ns invalid for cross-node resume")
+                    raise WorkerError(
+                        "receipt boot_id or started_at_boottime_ns invalid for cross-node resume"
+                    )
                 self.cross_node_resumed = True
             else:
                 if not worker._integer(self.started_boot_ns, 1):
                     raise WorkerError("receipt cannot resume on another boot")
                 if worker._boottime_ns() < self.started_boot_ns:
                     raise WorkerError("kernel clock moved backward since receipt start")
-            if first != header or not worker._integer(self.started_ns, 1) or self.last_ns != self.started_ns:
+            if (
+                first != header
+                or not worker._integer(self.started_ns, 1)
+                or self.last_ns != self.started_ns
+            ):
                 raise WorkerError("receipt manifest does not match this run")
             while (record := self._read_line()) is not None:
                 self._replay(record)
@@ -399,6 +431,7 @@ class GroupCommitReceipt:
             raise WorkerError("receipt contains a replica budget violation; cannot resume")
 
     def _read_line(self) -> dict[str, Any] | None:
+        """Read one complete line, cutting off a torn last line left by a crash."""
         start = self.stream.tell()
         line = self.stream.readline()
         if not line:
@@ -418,6 +451,7 @@ class GroupCommitReceipt:
         return result
 
     def identity(self, case: Case) -> dict[str, str]:
+        """Fields that tie a log line to its case and to this run."""
         return {
             "id": case.id,
             "type": case.type,
@@ -428,6 +462,7 @@ class GroupCommitReceipt:
         }
 
     def _replay(self, record: dict[str, Any]) -> None:
+        """Apply one logged event to the in-memory state, refusing inconsistent lines."""
         case_id = record.get("id")
         case = self.cases.get(case_id) if isinstance(case_id, str) else None
         now = record.get("at_unix_ns")
@@ -459,6 +494,7 @@ class GroupCommitReceipt:
             raise WorkerError("invalid or duplicate receipt event")
 
     def _stage_locked(self, record: dict[str, Any]) -> None:
+        """Time-stamp a record and add it to the write buffer (lock held)."""
         now = record.get("started_at_unix_ns", time.time_ns())
         if now < self.last_ns:
             self.stopped.set()
@@ -516,7 +552,10 @@ class GroupCommitReceipt:
             with self.lock:
                 if self._closed or self._io_failed:
                     return False
-                if any(rec.get("event") in ("submit", "skip") for rec in records) and self.stopped.is_set():
+                if (
+                    any(rec.get("event") in ("submit", "skip") for rec in records)
+                    and self.stopped.is_set()
+                ):
                     return False
                 for rec in records:
                     self._stage_locked(rec)
@@ -540,7 +579,8 @@ class GroupCommitReceipt:
             return True
 
     def append_complete(self, record: dict[str, Any]) -> None:
-        """Buffer a completion record and group-commit every `fsync_batch_size` or `fsync_interval_seconds`."""
+        """Buffer a completion record and group-commit every `fsync_batch_size` or
+        `fsync_interval_seconds`."""
         is_budget_violation = record.get("reason") == "budget_violation"
         should_flush = False
         with self.lock:
@@ -561,7 +601,8 @@ class GroupCommitReceipt:
         self._drain_and_fsync(blocking=True)
 
     def seal(self) -> None:
-        """Drain and fsync any buffered records, then atomically close the ledger to late detached threads."""
+        """Drain and fsync any buffered records, then atomically close the ledger to late detached
+        threads."""
         with self._io_lock:
             while True:
                 with self.lock:
@@ -592,6 +633,7 @@ class GroupCommitReceipt:
 # High-Concurrency Persistent HTTP Keep-Alive Client
 # ---------------------------------------------------------------------------
 
+
 class KeepAliveClient:
     """Thread-safe persistent HTTP keep-alive client built on requests.Session + urllib3.
 
@@ -610,6 +652,7 @@ class KeepAliveClient:
         backoff_max_seconds: float = 2.0,
         drain_state: DrainState | None = None,
     ):
+        """Open a pooled HTTP session with retry settings and an optional drain state."""
         self.max_retries = max(0, int(max_retries))
         self.backoff_base_seconds = float(backoff_base_seconds)
         self.backoff_max_seconds = float(backoff_max_seconds)
@@ -622,14 +665,17 @@ class KeepAliveClient:
             max_retries=0,
         )
         self.session.mount("http://", adapter)
-        self.session.headers.update({
-            "Connection": "keep-alive",
-            "Accept-Encoding": "identity",
-        })
+        self.session.headers.update(
+            {
+                "Connection": "keep-alive",
+                "Accept-Encoding": "identity",
+            }
+        )
         self._retry_count = 0
         self._retry_lock = Lock()
 
     def _effective_rem(self, deadline: Deadline, expires: float) -> float:
+        """Seconds left for a request: request timeout, run deadline and drain deadline."""
         rem = min(expires - time.monotonic(), deadline.remaining())
         if self.drain_state is not None:
             d_rem = self.drain_state.remaining()
@@ -652,9 +698,10 @@ class KeepAliveClient:
         self.close()
 
     def _sleep_backoff(self, attempt: int, deadline: Deadline, expires: float) -> bool:
+        """Wait an exponential backoff with jitter; False if no time is left to retry."""
         if self.drain_state is not None and self.drain_state.is_draining():
             return False
-        delay = min(self.backoff_max_seconds, self.backoff_base_seconds * (2 ** attempt))
+        delay = min(self.backoff_max_seconds, self.backoff_base_seconds * (2**attempt))
         jitter = delay * (0.5 + 0.5 * random.random())
         rem = self._effective_rem(deadline, expires)
         if rem <= 0.01:
@@ -674,6 +721,7 @@ class KeepAliveClient:
         *,
         retry_transient: bool = True,
     ) -> dict[str, Any]:
+        """Send one HTTP request with retries and deadlines and return the decoded JSON."""
         initial_rem = min(deadline.remaining(), float(timeout))
         if self.drain_state is not None:
             d_rem = self.drain_state.remaining()
@@ -707,13 +755,17 @@ class KeepAliveClient:
                     status = response.status_code
                     if status in RETRYABLE_STATUS_CODES:
                         last_error = f"transient HTTP status {status}"
-                        if attempt + 1 < max_attempts and self._sleep_backoff(attempt, deadline, expires):
+                        if attempt + 1 < max_attempts and self._sleep_backoff(
+                            attempt, deadline, expires
+                        ):
                             with self._retry_lock:
                                 self._retry_count += 1
                             continue
                         err_snippet = ""
                         with suppress(Exception):
-                            raw_err = response.raw.read(_MAX_HTTP_ERROR_BODY_BYTES, decode_content=True)
+                            raw_err = response.raw.read(
+                                _MAX_HTTP_ERROR_BODY_BYTES, decode_content=True
+                            )
                             if raw_err:
                                 err_snippet = raw_err.decode("utf-8", errors="replace").strip()
                         detail = f": {err_snippet}" if err_snippet else ""
@@ -721,7 +773,9 @@ class KeepAliveClient:
                     if status != 200:
                         err_snippet = ""
                         with suppress(Exception):
-                            raw_err = response.raw.read(_MAX_HTTP_ERROR_BODY_BYTES, decode_content=True)
+                            raw_err = response.raw.read(
+                                _MAX_HTTP_ERROR_BODY_BYTES, decode_content=True
+                            )
                             if raw_err:
                                 err_snippet = raw_err.decode("utf-8", errors="replace").strip()
                         detail = f": {err_snippet}" if err_snippet else ""
@@ -738,11 +792,14 @@ class KeepAliveClient:
                             raise TransportError("oversized HTTP response")
 
                     def _tighten_sock_timeout(seconds: float) -> None:
+                        """Lower the socket timeout so a slow body cannot outlive the deadline."""
                         raw = response.raw
                         sock = getattr(getattr(raw, "_connection", None), "sock", None)
                         if sock is None:
                             sock = getattr(
-                                getattr(getattr(getattr(raw, "_fp", None), "fp", None), "raw", None),
+                                getattr(
+                                    getattr(getattr(raw, "_fp", None), "fp", None), "raw", None
+                                ),
                                 "_sock",
                                 None,
                             )
@@ -819,10 +876,12 @@ class KeepAliveClient:
 # Dynamic Least-In-Flight Endpoint Pool
 # ---------------------------------------------------------------------------
 
+
 class EndpointPool:
     """Routes requests across 1 (DP=4 unified) or N (multi-replica) endpoints by least in-flight."""
 
     def __init__(self, endpoints: list[str]):
+        """Track the requests in flight on each endpoint."""
         if not endpoints:
             raise WorkerError("at least one loopback endpoint is required")
         self.endpoints = list(endpoints)
@@ -832,6 +891,7 @@ class EndpointPool:
         self._rr_cursor = 0
 
     def acquire(self) -> tuple[int, str]:
+        """Take the endpoint with the fewest requests in flight (round robin on ties)."""
         with self._lock:
             n = len(self.endpoints)
             best_idx = self._rr_cursor % n
@@ -864,6 +924,7 @@ class EndpointPool:
 # Model Pinning + Optional Local Pinned Tokenizer Pre-Pass
 # ---------------------------------------------------------------------------
 
+
 @dataclass(frozen=True)
 class ModelPinInfo:
     """Verified `/v1/models` identity, snapshot root, and context limit returned by a replica."""
@@ -887,7 +948,10 @@ def _resolve_thinking_kwarg_mode(
     if snapshot_root is not None:
         root_path = Path(snapshot_root)
         if root_path.is_dir():
-            candidates = [root_path / "tokenizer_config.json", *sorted(root_path.glob("encoding_*.py"))]
+            candidates = [
+                root_path / "tokenizer_config.json",
+                *sorted(root_path.glob("encoding_*.py")),
+            ]
             chunks: list[str] = []
             for path in candidates:
                 if path.is_file():
@@ -896,8 +960,7 @@ def _resolve_thinking_kwarg_mode(
             if chunks:
                 combined = "\n".join(chunks)
                 if "reasoning_effort" in combined and (
-                    "enable_thinking" not in combined
-                    or "SUPPORTED_REASONING_EFFORTS" in combined
+                    "enable_thinking" not in combined or "SUPPORTED_REASONING_EFFORTS" in combined
                 ):
                     return "reasoning_effort"
     return "enable_thinking"
@@ -927,6 +990,7 @@ def _validate_model_dir_root(
     allow_model_dir_root: bool,
     expected_model_root: str | Path | None = None,
 ) -> None:
+    """Check the model root reported by `/v1/models` against the pinned revision."""
     path = PurePosixPath(root)
     if not path.is_absolute():
         raise WorkerError(f"model root must be an absolute path (got {root!r})")
@@ -948,7 +1012,8 @@ def _validate_model_dir_root(
                 same = False
             if not same:
                 raise WorkerError(
-                    f"server model root {root!r} does not match expected model directory {str(expected_model_root)!r}"
+                    f"server model root {root!r} does not match expected model directory "
+                    f"{str(expected_model_root)!r}"
                 )
 
 
@@ -963,10 +1028,13 @@ def _check_models(
     allow_model_dir_root: bool = False,
     expected_model_root: str | Path | None = None,
 ) -> ModelPinInfo:
+    """Check that every endpoint serves exactly the pinned checkpoint and revision."""
     roots: set[str] = set()
     max_lens: list[int] = []
     for endpoint in endpoints:
-        response = client.request_json(endpoint, "/v1/models", deadline, timeout, retry_transient=False)
+        response = client.request_json(
+            endpoint, "/v1/models", deadline, timeout, retry_transient=False
+        )
         cards = response.get("data")
         if not (isinstance(cards, list) and len(cards) == 1 and isinstance(cards[0], dict)):
             raise WorkerError(f"replica {endpoint} does not advertise the pinned local snapshot")
@@ -983,7 +1051,9 @@ def _check_models(
             )
         except WorkerError as exc:
             if not allow_model_dir_root:
-                raise WorkerError(f"replica {endpoint} does not advertise the pinned local snapshot") from None
+                raise WorkerError(
+                    f"replica {endpoint} does not advertise the pinned local snapshot"
+                ) from None
             raise WorkerError(f"replica {endpoint}: {exc}") from None
         roots.add(root)
         ml = card.get("max_model_len")
@@ -1006,6 +1076,7 @@ def _chat_payload_base(
     reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
     reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
 ) -> dict[str, Any]:
+    """The chat request of a case, with its thinking switch in the server's format."""
     return {
         "model": model,
         "messages": [{"role": "user", "content": case.prompt}],
@@ -1026,6 +1097,7 @@ def _apply_thinking_budget_payload(
     thinking_budget: int | None,
     thinking_budget_mode: str,
 ) -> None:
+    """Add the thinking-token budget to a request in the server's format."""
     if thinking_budget is None:
         return
     if thinking_budget_mode == "native":
@@ -1050,7 +1122,8 @@ def _probe_thinking_budget(
     reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
     reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
 ) -> int:
-    """Send 1 diagnostic request to prove the live server honors thinking budgets and audit telemetry."""
+    """Send 1 diagnostic request to prove the live server honors thinking budgets and audit
+    telemetry."""
     probe_budget = _THINKING_BUDGET_PROBE_BUDGET
     guidance = (
         "Ensure vLLM was launched with --reasoning-config "
@@ -1109,7 +1182,8 @@ def _probe_thinking_budget(
     completion_tokens = usage.get("completion_tokens")
     if type(completion_tokens) is not int or completion_tokens <= 0:
         raise WorkerError(
-            f"thinking-budget pre-flight probe on {endpoint} invalid completion_tokens={completion_tokens!r}. {guidance}"
+            f"thinking-budget pre-flight probe on {endpoint} invalid "
+            f"completion_tokens={completion_tokens!r}. {guidance}"
         )
     details = usage.get("completion_tokens_details")
     reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
@@ -1117,32 +1191,44 @@ def _probe_thinking_budget(
     if type(reasoning_tokens) is not int or not (1 <= reasoning_tokens <= max_probe_reasoning):
         raise WorkerError(
             f"thinking-budget pre-flight probe on {endpoint} (mode={thinking_budget_mode}) "
-            f"reported reasoning_tokens={reasoning_tokens!r}, expected 1 <= reasoning_tokens <= {max_probe_reasoning}. "
+            f"reported reasoning_tokens={reasoning_tokens!r}, expected 1 <= reasoning_tokens <= "
+            f"{max_probe_reasoning}. "
             f"{guidance}"
         )
     if completion_tokens <= reasoning_tokens:
         raise WorkerError(
-            f"thinking-budget pre-flight probe on {endpoint} reported completion_tokens={completion_tokens} "
+            f"thinking-budget pre-flight probe on {endpoint} reported "
+            f"completion_tokens={completion_tokens} "
             f"<= reasoning_tokens={reasoning_tokens} (no post-thinking answer emitted). {guidance}"
         )
 
     token_ids = choice.get("token_ids")
-    if not isinstance(token_ids, list) or len(token_ids) != completion_tokens or not all(type(t) is int for t in token_ids):
+    if (
+        not isinstance(token_ids, list)
+        or len(token_ids) != completion_tokens
+        or not all(type(t) is int for t in token_ids)
+    ):
         raise WorkerError(
             f"thinking-budget pre-flight probe on {endpoint} token_ids length/type mismatch "
             f"(got {len(token_ids) if isinstance(token_ids, list) else type(token_ids).__name__}, "
             f"expected {completion_tokens} ints). {guidance}"
         )
     prompt_token_ids = response.get("prompt_token_ids")
-    if not isinstance(prompt_token_ids, list) or not prompt_token_ids or not all(type(t) is int for t in prompt_token_ids):
+    if (
+        not isinstance(prompt_token_ids, list)
+        or not prompt_token_ids
+        or not all(type(t) is int for t in prompt_token_ids)
+    ):
         raise WorkerError(
-            f"thinking-budget pre-flight probe on {endpoint} returned empty or non-int prompt_token_ids. {guidance}"
+            f"thinking-budget pre-flight probe on {endpoint} returned empty or non-int "
+            f"prompt_token_ids. {guidance}"
         )
     message = choice.get("message")
     content = message.get("content") if isinstance(message, dict) else None
     if not isinstance(content, str) or not content.strip():
         raise WorkerError(
-            f"thinking-budget pre-flight probe on {endpoint} returned empty assistant content. {guidance}"
+            f"thinking-budget pre-flight probe on {endpoint} returned empty assistant content. "
+            f"{guidance}"
         )
     return reasoning_tokens
 
@@ -1159,6 +1245,7 @@ def _remote_tokenize(
     reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
     reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
 ) -> tuple[dict[str, Any], list[int], int]:
+    """Tokenize the chat prompt of a case with the server's `/tokenize`."""
     chat = _chat_payload_base(
         case,
         model,
@@ -1193,6 +1280,7 @@ class LocalTokenizerAdapter:
         reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
         reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
     ):
+        """Wrap the snapshot's tokenizer with the server's chat template settings."""
         self.tokenizer = tokenizer
         self.snapshot_root = snapshot_root
         self.max_model_len = int(max_model_len)
@@ -1202,6 +1290,7 @@ class LocalTokenizerAdapter:
         self._batch_enabled = True
 
     def tokenize_case(self, case: Case) -> list[int]:
+        """Token ids of the chat prompt of one case, as the server would compute them."""
         messages = [{"role": "user", "content": case.prompt}]
         think_kwargs = _build_thinking_kwargs(
             case.enable_thinking,
@@ -1244,7 +1333,10 @@ class LocalTokenizerAdapter:
             raise WorkerError(f"local tokenizer returned invalid token IDs for case {case.id}")
         return tokens
 
-    def _tokenize_batch_raw(self, batch: list[Case], enable_thinking: bool) -> list[list[int]] | None:
+    def _tokenize_batch_raw(
+        self, batch: list[Case], enable_thinking: bool
+    ) -> list[list[int]] | None:
+        """Token ids of a batch with one thinking setting, or None if batching fails."""
         if not batch:
             return []
         conversations = [[{"role": "user", "content": c.prompt}] for c in batch]
@@ -1343,7 +1435,8 @@ def load_local_tokenizer(
     reasoning_effort_true: str = DEFAULT_REASONING_EFFORT_TRUE,
     reasoning_effort_false: str = DEFAULT_REASONING_EFFORT_FALSE,
 ) -> LocalTokenizerAdapter | None:
-    """Load and pin a local HF tokenizer matching `/v1/models` `root`, or return None to fall back."""
+    """Load and pin a local HF tokenizer matching `/v1/models` `root`, or return None to fall
+    back."""
     target_path = str(tokenizer_path) if tokenizer_path is not None else pin.snapshot_root
     posix_target = PurePosixPath(target_path)
     if tokenizer_obj is None:
@@ -1359,25 +1452,28 @@ def load_local_tokenizer(
             and Path(target_path).is_dir()
             and not (Path(target_path) / "config.json").is_file()
         ):
-            raise WorkerError(
-                f"local tokenizer path {target_path!r} does not contain config.json"
-            )
+            raise WorkerError(f"local tokenizer path {target_path!r} does not contain config.json")
         if tokenizer_path is not None and posix_target != PurePosixPath(pin.snapshot_root):
             # Allow symlink-equivalent paths only if both exist and resolve identically.
             try:
-                same = Path(target_path).resolve(strict=True) == Path(pin.snapshot_root).resolve(strict=True)
+                same = Path(target_path).resolve(strict=True) == Path(pin.snapshot_root).resolve(
+                    strict=True
+                )
             except OSError:
                 same = False
             if not same:
                 raise WorkerError(
-                    f"--tokenizer-path {target_path!r} does not match /v1/models root {pin.snapshot_root!r}"
+                    f"--tokenizer-path {target_path!r} does not match /v1/models root "
+                    f"{pin.snapshot_root!r}"
                 )
 
     tok = tokenizer_obj
     if tok is None:
         if not Path(target_path).is_dir():
             if require_local:
-                raise WorkerError(f"local tokenizer snapshot directory not accessible: {target_path}")
+                raise WorkerError(
+                    f"local tokenizer snapshot directory not accessible: {target_path}"
+                )
             print(
                 f"qwen_fast_runner: local tokenizer dir {target_path!r} not accessible; "
                 "falling back to concurrent /tokenize RPCs",
@@ -1393,7 +1489,9 @@ def load_local_tokenizer(
             tok = auto_tok.from_pretrained(target_path, **tok_kwargs)
         except Exception as exc:  # noqa: BLE001
             if require_local:
-                raise WorkerError(f"failed to load local tokenizer from {target_path}: {exc}") from None
+                raise WorkerError(
+                    f"failed to load local tokenizer from {target_path}: {exc}"
+                ) from None
             print(
                 f"qwen_fast_runner: local tokenizer unavailable ({exc}); "
                 "falling back to concurrent /tokenize RPCs",
@@ -1401,7 +1499,8 @@ def load_local_tokenizer(
             )
             return None
 
-    # Build minimal pre-flight probe list: at most 1 case per distinct enable_thinking value (<=2 RPCs
+    # Build minimal pre-flight probe list: at most 1 case per distinct enable_thinking value (<=2
+    # RPCs
     # out of 469,225) to catch any chat-template mismatch BEFORE writing a single submit record.
     probes: list[Case] = []
     if probe_cases:
@@ -1461,29 +1560,41 @@ def load_local_tokenizer(
                     last_close = decoded_tail.rfind("</think>")
                     if last_open != -1 and last_open > last_close:
                         raise WorkerError(
-                            f"local tokenizer emitted unclosed <think> tag for enable_thinking=False "
-                            f"on case {p_case.id} (tail={decoded_tail!r}); check --thinking-kwarg-mode"
+                            f"local tokenizer emitted unclosed <think> tag for "
+                            f"enable_thinking=False "
+                            f"on case {p_case.id} (tail={decoded_tail!r}); check "
+                            f"--thinking-kwarg-mode"
                         )
-            # Verify batched apply_chat_template parity against remote /tokenize; disable batch if it fails or disagrees.
+            # Verify batched apply_chat_template parity against remote /tokenize; disable batch if
+            # it fails or disagrees.
             if batch_verified:
                 second_case = next(
-                    (c for c in (probe_cases or []) if c.enable_thinking == p_case.enable_thinking and c.id != p_case.id),
+                    (
+                        c
+                        for c in (probe_cases or [])
+                        if c.enable_thinking == p_case.enable_thinking and c.id != p_case.id
+                    ),
                     None,
                 )
                 if second_case is not None:
                     expected_pair = [remote_tokens, adapter.tokenize_case(second_case)]
-                    batched_pair = adapter._tokenize_batch_raw([p_case, second_case], p_case.enable_thinking)
+                    batched_pair = adapter._tokenize_batch_raw(
+                        [p_case, second_case], p_case.enable_thinking
+                    )
                     if batched_pair != expected_pair:
                         batch_verified = False
                 else:
-                    batched_single = adapter._tokenize_batch_raw([p_case, p_case], p_case.enable_thinking)
+                    batched_single = adapter._tokenize_batch_raw(
+                        [p_case, p_case], p_case.enable_thinking
+                    )
                     if batched_single != [remote_tokens, remote_tokens]:
                         batch_verified = False
         context = context or probed_context
 
     if context is None:
         raise WorkerError(
-            "cannot determine max_model_len for --local-tokenizer; pass --max-model-len or enable /v1/models max_model_len"
+            "cannot determine max_model_len for --local-tokenizer; pass --max-model-len or enable "
+            "/v1/models max_model_len"
         )
     final_adapter = LocalTokenizerAdapter(
         tok,
@@ -1500,6 +1611,7 @@ def load_local_tokenizer(
 # ---------------------------------------------------------------------------
 # Priority-Staged Length-Sorted Micro-Batching
 # ---------------------------------------------------------------------------
+
 
 def plan_execution_order(
     cases: list[Case],
@@ -1555,6 +1667,7 @@ def plan_execution_order(
         by_lane[key].append((orig_idx, case))
 
     def _length(case: Case) -> int:
+        """Prompt length of a case in tokens if known, else in characters."""
         if token_lengths is not None and case.id in token_lengths:
             return token_lengths[case.id]
         return len(case.prompt)
@@ -1577,10 +1690,18 @@ def plan_execution_order(
 # Live Throughput & C_data Telemetry
 # ---------------------------------------------------------------------------
 
+
 class ThroughputTracker:
     """Thread-safe rolling/cumulative throughput and running C_data FLOP tracker."""
 
-    def __init__(self, total_cases: int, *, active_params: int = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B, active_params_source: str = "reference_estimate"):
+    def __init__(
+        self,
+        total_cases: int,
+        *,
+        active_params: int = REFERENCE_PRE_RUN_ACTIVE_PARAMS_QWEN4_35B_A3B,
+        active_params_source: str = "reference_estimate",
+    ):
+        """Start the counters of a run, for the progress lines and the telemetry file."""
         self.total_cases = int(total_cases)
         self.active_params = int(active_params)
         self.active_params_source = active_params_source
@@ -1606,12 +1727,14 @@ class ThroughputTracker:
             self.peak_concurrency = max(self.peak_concurrency, active)
 
     def record_skip(self) -> None:
+        """Count a case that was logged as unusable without a request."""
         with self._lock:
             self.completed += 1
             self.skipped += 1
             self.unusable += 1
 
     def record_outcome(self, outcome: dict[str, Any]) -> None:
+        """Count a finished request by status and add its tokens."""
         with self._lock:
             self.completed += 1
             status = outcome.get("status")
@@ -1628,6 +1751,7 @@ class ThroughputTracker:
                 self.reasoning_tokens += int(usage.get("reasoning_tokens") or 0)
 
     def snapshot(self, *, active_concurrency: int = 0) -> dict[str, Any]:
+        """Current counts, rates and data FLOPs of the run."""
         with self._lock:
             now = time.monotonic()
             total_elapsed = max(1e-6, now - self.start_mono)
@@ -1671,6 +1795,7 @@ class ThroughputTracker:
 # Optional Modular Offline vllm.LLM Backend Adapter (--backend offline-vllm)
 # ---------------------------------------------------------------------------
 
+
 def offline_output_to_openai_response(
     *,
     request_id: str,
@@ -1693,9 +1818,13 @@ def offline_output_to_openai_response(
 
     if enable_thinking:
         if reasoning_parser is None:
-            raise WorkerError("offline-vllm requires vLLM's qwen4 reasoning parser when enable_thinking=True")
+            raise WorkerError(
+                "offline-vllm requires vLLM's qwen4 reasoning parser when enable_thinking=True"
+            )
         if hasattr(reasoning_parser, "extract_reasoning_content"):
-            parsed_reasoning, parsed_content = reasoning_parser.extract_reasoning_content(output_text, None)
+            parsed_reasoning, parsed_content = reasoning_parser.extract_reasoning_content(
+                output_text, None
+            )
         elif hasattr(reasoning_parser, "extract_reasoning"):
             parsed_reasoning, parsed_content = reasoning_parser.extract_reasoning(output_text, None)
         else:
@@ -1704,19 +1833,24 @@ def offline_output_to_openai_response(
         if parsed_reasoning is None:
             reasoning_tokens = 0
         elif hasattr(reasoning_parser, "count_reasoning_tokens"):
-            reasoning_tokens = int(reasoning_parser.count_reasoning_tokens(output_token_ids, parsed_reasoning))
+            reasoning_tokens = int(
+                reasoning_parser.count_reasoning_tokens(output_token_ids, parsed_reasoning)
+            )
         elif (
             hasattr(reasoning_parser, "think_end_token_id")
             and worker._integer(getattr(reasoning_parser, "think_end_token_id", None))
             and reasoning_parser.think_end_token_id in output_token_ids
         ):
-            # Exact reasoning boundary up to and including </think> token ID (never miscounts trailing EOS).
+            # Exact reasoning boundary up to and including </think> token ID (never miscounts
+            # trailing EOS).
             reasoning_tokens = output_token_ids.index(reasoning_parser.think_end_token_id) + 1
         elif tokenizer is not None:
             reasoning_ids = tokenizer.encode(parsed_reasoning, add_special_tokens=False)
             reasoning_tokens = min(len(output_token_ids), len(reasoning_ids))
         else:
-            raise WorkerError("offline-vllm needs tokenizer or count_reasoning_tokens to meter reasoning_tokens")
+            raise WorkerError(
+                "offline-vllm needs tokenizer or count_reasoning_tokens to meter reasoning_tokens"
+            )
 
     completion_tokens = len(output_token_ids)
     prompt_tokens = len(prompt_token_ids)
@@ -1746,6 +1880,7 @@ def offline_output_to_openai_response(
 
 
 def _resolve_worker_gpu_id(rank: int) -> str:
+    """The GPU id that offline worker `rank` should use."""
     visible = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
     if visible:
         devices = [d.strip() for d in visible.split(",") if d.strip()]
@@ -1755,6 +1890,7 @@ def _resolve_worker_gpu_id(rank: int) -> str:
 
 
 def _resolve_offline_engram_cpu_offload(engram_mode: str) -> bool | None:
+    """Whether the offline backend keeps the Engram table on CPU (auto: GPUs under 120 GB)."""
     if engram_mode == "off":
         return None
     if engram_mode == "gpu":
@@ -1777,7 +1913,9 @@ def _resolve_offline_engram_cpu_offload(engram_mode: str) -> bool | None:
             timeout=5.0,
         )
         if proc.returncode == 0:
-            vrams = [int(line.strip().split(".")[0]) for line in proc.stdout.splitlines() if line.strip()]
+            vrams = [
+                int(line.strip().split(".")[0]) for line in proc.stdout.splitlines() if line.strip()
+            ]
             if vrams and min(vrams) >= 120_000:
                 return False
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -1836,6 +1974,7 @@ def _offline_vllm_worker_process(
                 engine_arg_names = set(inspect.signature(engine_args_cls.__init__).parameters)
 
         def _supports_llm_kwarg(name: str) -> bool:
+            """True if this vLLM version accepts the keyword `name`."""
             if name in llm_params:
                 return True
             if engine_arg_names is not None:
@@ -1898,7 +2037,9 @@ def _offline_vllm_worker_process(
         parser = parser_cls(tokenizer) if parser_cls is not None else None
         result_queue.put({"type": "ready", "rank": rank, "ok": True})
     except Exception as exc:  # noqa: BLE001
-        result_queue.put({"type": "ready", "rank": rank, "ok": False, "error": f"{type(exc).__name__}: {exc}"})
+        result_queue.put(
+            {"type": "ready", "rank": rank, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        )
         return
 
     while True:
@@ -1919,7 +2060,9 @@ def _offline_vllm_worker_process(
                 }
                 if structured_json:
                     if StructuredOutputsParams is None:
-                        raise RuntimeError("vLLM StructuredOutputsParams not available in installed vLLM")
+                        raise RuntimeError(
+                            "vLLM StructuredOutputsParams not available in installed vLLM"
+                        )
                     sp_kwargs["structured_outputs"] = StructuredOutputsParams(
                         json=STRUCTURED_JSON_SCHEMAS[item["type"]]
                     )
@@ -1943,15 +2086,25 @@ def _offline_vllm_worker_process(
                     tokenizer=tokenizer,
                 )
                 converted.append((item["id"], resp))
-            result_queue.put({"type": "batch", "chunk_id": chunk_id, "rank": rank, "ok": True, "results": converted})
+            result_queue.put(
+                {
+                    "type": "batch",
+                    "chunk_id": chunk_id,
+                    "rank": rank,
+                    "ok": True,
+                    "results": converted,
+                }
+            )
         except Exception as exc:  # noqa: BLE001
-            result_queue.put({
-                "type": "batch",
-                "chunk_id": chunk_id,
-                "rank": rank,
-                "ok": False,
-                "error": f"{type(exc).__name__}: {exc}",
-            })
+            result_queue.put(
+                {
+                    "type": "batch",
+                    "chunk_id": chunk_id,
+                    "rank": rank,
+                    "ok": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
             return
 
 
@@ -1981,9 +2134,11 @@ class OfflineVLLMBackend:
         _skip_vllm_check: bool = False,
         _worker_target: Any = None,
     ):
+        """Configure the in-process vLLM workers (one per GPU) for a pinned snapshot."""
         if not _skip_vllm_check and importlib.util.find_spec("vllm") is None:
             raise ImportError(
-                "offline-vllm backend requires `vllm` (Day-0 Qwen4 container: `vllm/vllm-openai:qwen4`). "
+                "offline-vllm backend requires `vllm` (Day-0 Qwen4 container: "
+                "`vllm/vllm-openai:qwen4`). "
                 "On CPU/dev machines without vLLM installed, use the default `--backend http` mode."
             )
         _validate_model_dir_root(
@@ -2001,19 +2156,27 @@ class OfflineVLLMBackend:
         self.mtp_tokens = int(mtp_tokens)
         self.structured_json = bool(structured_json)
         self.engram_cpu_offload = None if engram_cpu_offload is None else bool(engram_cpu_offload)
-        if thinking_budget is not None and (type(thinking_budget) is not int or thinking_budget < MIN_THINKING_BUDGET):
+        if thinking_budget is not None and (
+            type(thinking_budget) is not int or thinking_budget < MIN_THINKING_BUDGET
+        ):
             raise WorkerError(
-                f"require thinking_budget to be None or an integer >= {MIN_THINKING_BUDGET} (got {thinking_budget!r})"
+                f"require thinking_budget to be None or an integer >= {MIN_THINKING_BUDGET} (got "
+                f"{thinking_budget!r})"
             )
         self.thinking_budget = thinking_budget
         self.trust_remote_code = bool(trust_remote_code)
         self.reasoning_parser = str(reasoning_parser)
-        self.thinking_kwarg_mode = _resolve_thinking_kwarg_mode(thinking_kwarg_mode, self.snapshot_dir)
+        self.thinking_kwarg_mode = _resolve_thinking_kwarg_mode(
+            thinking_kwarg_mode, self.snapshot_dir
+        )
         self.reasoning_effort_true = str(reasoning_effort_true)
         self.reasoning_effort_false = str(reasoning_effort_false)
         self._worker_target = _worker_target or _offline_vllm_worker_process
 
-    def _poll_result(self, result_queue: Any, expected_ranks: set[int], procs: dict[int, Any]) -> dict[str, Any]:
+    def _poll_result(
+        self, result_queue: Any, expected_ranks: set[int], procs: dict[int, Any]
+    ) -> dict[str, Any]:
+        """Wait for a worker result, failing if a worker process died."""
         while True:
             try:
                 return result_queue.get(timeout=0.25)
@@ -2033,13 +2196,14 @@ class OfflineVLLMBackend:
     def run_cases(
         self,
         cases: list[Case],
-        receipt: GroupCommitReceipt,
+        receipt: GroupCommitReplyLog,
         tracker: ThroughputTracker,
         *,
         batch_size: int = DEFAULT_CHUNK_SIZE,
         deadline: Deadline | None = None,
         tokenizer_obj: Any = None,
     ) -> None:
+        """Score the cases with the offline workers and log each result."""
         import multiprocessing as mp
 
         if not cases:
@@ -2118,23 +2282,30 @@ class OfflineVLLMBackend:
                     tokens = adapter.tokenize_case(case)
                     identity = receipt.identity(case)
                     count = len(tokens)
-                    if count > case.max_prompt_tokens or count + case.max_completion_tokens > self.max_model_len:
+                    if (
+                        count > case.max_prompt_tokens
+                        or count + case.max_completion_tokens > self.max_model_len
+                    ):
                         reason = "prompt_cap" if count > case.max_prompt_tokens else "context_cap"
-                        skip_records.append({
-                            "event": "skip",
-                            **identity,
-                            **worker._unusable(reason),
-                            "tokenized_prompt_tokens": count,
-                        })
+                        skip_records.append(
+                            {
+                                "event": "skip",
+                                **identity,
+                                **worker._unusable(reason),
+                                "tokenized_prompt_tokens": count,
+                            }
+                        )
                         continue
-                    submit_records.append({
-                        "event": "submit",
-                        **identity,
-                        "endpoint": f"offline-vllm://gpu-pool-{self.num_workers}",
-                        "reserved_prompt_tokens": count,
-                        "reserved_completion_tokens": case.max_completion_tokens,
-                        "prompt_tokens_sha256": worker._digest(tokens),
-                    })
+                    submit_records.append(
+                        {
+                            "event": "submit",
+                            **identity,
+                            "endpoint": f"offline-vllm://gpu-pool-{self.num_workers}",
+                            "reserved_prompt_tokens": count,
+                            "reserved_completion_tokens": case.max_completion_tokens,
+                            "prompt_tokens_sha256": worker._digest(tokens),
+                        }
+                    )
                     dispatch_items.append((case, identity, tokens))
 
                 if skip_records or submit_records:
@@ -2149,14 +2320,16 @@ class OfflineVLLMBackend:
                 item_by_id: dict[str, tuple[Case, dict[str, str], list[int]]] = {}
                 for idx, (case, identity, tokens) in enumerate(dispatch_items):
                     item_by_id[case.id] = (case, identity, tokens)
-                    shards[idx % active_workers].append({
-                        "id": case.id,
-                        "type": case.type,
-                        "request_id": identity["request_id"],
-                        "prompt_token_ids": tokens,
-                        "max_completion_tokens": case.max_completion_tokens,
-                        "enable_thinking": case.enable_thinking,
-                    })
+                    shards[idx % active_workers].append(
+                        {
+                            "id": case.id,
+                            "type": case.type,
+                            "request_id": identity["request_id"],
+                            "prompt_token_ids": tokens,
+                            "max_completion_tokens": case.max_completion_tokens,
+                            "enable_thinking": case.enable_thinking,
+                        }
+                    )
 
                 dispatched_ranks: set[int] = set()
                 for rank, shard in enumerate(shards):
@@ -2176,14 +2349,17 @@ class OfflineVLLMBackend:
                         continue
                     for cid, response in msg["results"]:
                         case, identity, tokens = item_by_id[cid]
-                        outcome = worker._result(case, response, identity["request_id"], self.model, tokens)
+                        outcome = worker._result(
+                            case, response, identity["request_id"], self.model, tokens
+                        )
                         receipt.append_complete({"event": "complete", **identity, **outcome})
                         tracker.record_outcome(outcome)
                         if outcome["reason"] == "response_identity":
                             receipt.stopped.set()
                             if identity_error is None:
                                 identity_error = WorkerError(
-                                    f"offline-vllm rank {r} returned a mismatched request or model ID"
+                                    f"offline-vllm rank {r} returned a mismatched request or model "
+                                    f"ID"
                                 )
                 receipt.flush()
                 if worker_errors:
@@ -2205,6 +2381,7 @@ class OfflineVLLMBackend:
 # High-Concurrency HTTP Execution Pipeline
 # ---------------------------------------------------------------------------
 
+
 def _generate_one(
     client: KeepAliveClient,
     endpoint_pool: EndpointPool,
@@ -2214,7 +2391,7 @@ def _generate_one(
     chat: dict[str, Any],
     tokens: list[int],
     identity: dict[str, str],
-    receipt: GroupCommitReceipt,
+    receipt: GroupCommitReplyLog,
     tracker: ThroughputTracker,
     deadline: Deadline,
     timeout: float,
@@ -2225,6 +2402,7 @@ def _generate_one(
     thinking_budget_mode: str = "native",
     drain_state: DrainState | None = None,
 ) -> None:
+    """Send one chat request, validate the reply and return its log record."""
     payload: dict[str, Any] = {
         **chat,
         "n": 1,
@@ -2274,7 +2452,8 @@ def _generate_one(
             receipt.stopped.set()
             raise WorkerError(
                 f"local tokenizer prompt_token_ids mismatch on case {case.id}: "
-                f"local={len(tokens)} tokens vs server={len(response.get('prompt_token_ids') or [])} tokens"
+                f"local={len(tokens)} tokens vs "
+                f"server={len(response.get('prompt_token_ids') or [])} tokens"
             )
     finally:
         endpoint_pool.release(endpoint_idx)
@@ -2297,14 +2476,16 @@ def _pretokenize_local_cases(
         batch_tokens = local_adapter.tokenize_cases_batch(batch_cases, batch_size=2048)
         for case, toks in zip(batch_cases, batch_tokens, strict=True):
             if any(t < 0 or t >= (1 << 32) for t in toks):
-                raise WorkerError(f"local tokenizer returned out-of-range uint32 token ID for case {case.id}")
+                raise WorkerError(
+                    f"local tokenizer returned out-of-range uint32 token ID for case {case.id}"
+                )
             local_token_cache[case.id] = array("I", toks)
     if not draining_before_dispatch:
         token_lengths = {cid: len(arr) for cid, arr in local_token_cache.items()}
     return local_token_cache, token_lengths, draining_before_dispatch
 
 
-def _tokenize_http_wave(
+def _tokenize_dispatch_batch(
     wave: list[Case],
     *,
     local_adapter: LocalTokenizerAdapter | None,
@@ -2321,7 +2502,7 @@ def _tokenize_http_wave(
     drain_state: DrainState | None,
     has_error: Callable[[], bool],
 ) -> tuple[list[tuple[Case, dict[str, Any], list[int], int]], bool, bool]:
-    """Tokenize one dispatch wave locally or via concurrent `/tokenize` RPCs.
+    """Tokenize one dispatch batch locally or via concurrent `/tokenize` RPCs.
 
     Returns `(tokenized_wave, tok_stop, wave_stragglers)` so callers propagate
     straggler state into non-blocking pool teardown on SIGTERM during `/tokenize`.
@@ -2341,6 +2522,7 @@ def _tokenize_http_wave(
         return tokenized_wave, False, False
 
     def _tok_with_release(ep_i: int, ep_url: str, c: Case) -> tuple[dict[str, Any], list[int], int]:
+        """Tokenize one case remotely and free its endpoint slot afterwards."""
         try:
             return _remote_tokenize(
                 client,
@@ -2387,7 +2569,9 @@ def _tokenize_http_wave(
                         break
                     continue
                 except TransportError:
-                    if deadline.remaining() <= 0 or (drain_state is not None and drain_state.is_draining()):
+                    if deadline.remaining() <= 0 or (
+                        drain_state is not None and drain_state.is_draining()
+                    ):
                         tok_stop = True
                         break
                     if has_error():
@@ -2407,17 +2591,18 @@ def _tokenize_http_wave(
     return tokenized_wave, tok_stop, wave_stragglers
 
 
-def _stage_wave_records(
+def _stage_batch_records(
     tokenized_wave: list[tuple[Case, dict[str, Any], list[int], int]],
     *,
-    receipt: GroupCommitReceipt,
+    receipt: GroupCommitReplyLog,
     endpoint_pool: EndpointPool,
 ) -> tuple[
     list[dict[str, Any]],
     list[dict[str, Any]],
     list[tuple[int, str, Case, dict[str, Any], list[int], dict[str, str]]],
 ]:
-    """Classify tokenized wave entries into durable skip vs submit records and acquire endpoints."""
+    """Classify tokenized batch entries into durable skip vs submit records and acquire
+    endpoints."""
     skip_records: list[dict[str, Any]] = []
     submit_records: list[dict[str, Any]] = []
     to_dispatch: list[tuple[int, str, Case, dict[str, Any], list[int], dict[str, str]]] = []
@@ -2426,22 +2611,26 @@ def _stage_wave_records(
         count = len(toks)
         if count > case.max_prompt_tokens or count + case.max_completion_tokens > ctx:
             reason = "prompt_cap" if count > case.max_prompt_tokens else "context_cap"
-            skip_records.append({
-                "event": "skip",
-                **identity,
-                **worker._unusable(reason),
-                "tokenized_prompt_tokens": count,
-            })
+            skip_records.append(
+                {
+                    "event": "skip",
+                    **identity,
+                    **worker._unusable(reason),
+                    "tokenized_prompt_tokens": count,
+                }
+            )
             continue
         ep_idx, ep = endpoint_pool.acquire()
-        submit_records.append({
-            "event": "submit",
-            **identity,
-            "endpoint": ep,
-            "reserved_prompt_tokens": count,
-            "reserved_completion_tokens": case.max_completion_tokens,
-            "prompt_tokens_sha256": worker._digest(toks),
-        })
+        submit_records.append(
+            {
+                "event": "submit",
+                **identity,
+                "endpoint": ep,
+                "reserved_prompt_tokens": count,
+                "reserved_completion_tokens": case.max_completion_tokens,
+                "prompt_tokens_sha256": worker._digest(toks),
+            }
+        )
         to_dispatch.append((ep_idx, ep, case, chat, toks, identity))
     return skip_records, submit_records, to_dispatch
 
@@ -2451,7 +2640,7 @@ def _drain_and_shutdown_pools(
     *,
     retire: Callable[..., bool],
     drain_state: DrainState | None,
-    receipt: GroupCommitReceipt,
+    receipt: GroupCommitReplyLog,
     client: KeepAliveClient,
     gen_pool: ThreadPoolExecutor,
     tok_pool: ThreadPoolExecutor,
@@ -2487,7 +2676,7 @@ def _execute_http_pipeline(
     concurrency: int,
     model: str,
     revision: str,
-    receipt: GroupCommitReceipt,
+    receipt: GroupCommitReplyLog,
     tracker: ThroughputTracker,
     deadline: Deadline,
     timeout: float,
@@ -2516,6 +2705,7 @@ def _execute_http_pipeline(
     allow_model_dir_root: bool = False,
     expected_model_root: str | Path | None = None,
 ) -> dict[str, Any]:
+    """Score all remaining cases over HTTP: tokenize, log submits, dispatch, log completions."""
     endpoint_pool = EndpointPool(endpoints)
     tokenizer_mode = "remote_concurrent"
     local_adapter: LocalTokenizerAdapter | None = None
@@ -2612,10 +2802,10 @@ def _execute_http_pipeline(
             token_lengths=token_lengths,
         )
 
-        # Cap submit wave size to min(concurrency, fsync_batch_size) so we never have more
+        # Cap submit batch size to min(concurrency, fsync_batch_size) so we never have more
         # durable submits on disk than requests immediately dispatched into the in-flight pool.
         # In steady state (len(active) > 0), wait until at least `refill_threshold` slots are
-        # free (or only fewer cases remain) before issuing the next submit wave.
+        # free (or only fewer cases remain) before issuing the next submit batch.
         submit_wave_cap = max(1, min(concurrency, fsync_batch_size))
         if concurrency >= 64:
             refill_threshold = min(submit_wave_cap, max(1, concurrency // 4))
@@ -2629,6 +2819,7 @@ def _execute_http_pipeline(
         first_error: BaseException | None = None
 
         def retire(*, block: bool = False, seconds: float | None = None) -> bool:
+            """Collect one finished request, keeping the first error."""
             nonlocal first_error
             try:
                 fut = done.get(block=block, timeout=seconds)
@@ -2644,6 +2835,7 @@ def _execute_http_pipeline(
             return True
 
         def maybe_log_progress() -> None:
+            """Print a progress line every `progress_interval_seconds`."""
             nonlocal last_progress
             if progress_interval_seconds <= 0:
                 return
@@ -2655,12 +2847,14 @@ def _execute_http_pipeline(
                 print(
                     f"[qwen_fast_runner] {snap['completed_cases']}/{snap['total_cases']} "
                     f"({snap['req_s']:.1f} req/s | prefill {snap['prefill_tok_s']:.0f} tok/s | "
-                    f"decode {snap['decode_tok_s']:.0f} tok/s | active {snap['active_concurrency']} | "
+                    f"decode {snap['decode_tok_s']:.0f} tok/s | active "
+                    f"{snap['active_concurrency']} | "
                     f"ETA {eta_str} | C_data {snap['running_c_data_flops']:.3e})",
                     file=sys.stderr,
                 )
 
-        # Explicitly manage thread pools (never `with ThreadPoolExecutor` blocking on `shutdown(wait=True)`)
+        # Explicitly manage thread pools (never `with ThreadPoolExecutor` blocking on
+        # `shutdown(wait=True)`)
         # so SIGTERM graceful drain never hangs past `--graceful-drain-seconds`.
         gen_pool = ThreadPoolExecutor(max_workers=concurrency)
         tok_pool = ThreadPoolExecutor(max_workers=tok_workers)
@@ -2694,8 +2888,9 @@ def _execute_http_pipeline(
                 wave = planned[idx : idx + wave_size]
                 idx += wave_size
 
-                # Tokenize this wave (local popped array("I") OR concurrent keep-alive /tokenize RPCs).
-                tokenized_wave, tok_stop, wave_stragglers = _tokenize_http_wave(
+                # Tokenize this batch (local popped array("I") OR concurrent keep-alive /tokenize
+                # RPCs).
+                tokenized_wave, tok_stop, wave_stragglers = _tokenize_dispatch_batch(
                     wave,
                     local_adapter=local_adapter,
                     local_token_cache=local_token_cache,
@@ -2725,11 +2920,13 @@ def _execute_http_pipeline(
                 ):
                     break
 
-                skip_records, submit_records, to_dispatch = _stage_wave_records(
+                skip_records, submit_records, to_dispatch = _stage_batch_records(
                     tokenized_wave, receipt=receipt, endpoint_pool=endpoint_pool
                 )
 
-                if deadline.remaining() <= 0 or (drain_state is not None and drain_state.is_draining()):
+                if deadline.remaining() <= 0 or (
+                    drain_state is not None and drain_state.is_draining()
+                ):
                     for ep_idx, *_ in to_dispatch:
                         endpoint_pool.release(ep_idx)
                     if skip_records and receipt.append_and_flush(skip_records):
@@ -2737,7 +2934,7 @@ def _execute_http_pipeline(
                             tracker.record_skip()
                     break
 
-                # Durable submit-before-dispatch: single os.fsync() per wave.
+                # Durable submit-before-dispatch: single os.fsync() per batch.
                 if skip_records or submit_records:
                     ok = receipt.append_and_flush(skip_records + submit_records)
                     if not ok:
@@ -2804,7 +3001,10 @@ def _execute_http_pipeline(
 # Endpoint Parsing & Public Run Entrypoint
 # ---------------------------------------------------------------------------
 
-def parse_endpoints(raw_endpoints: list[str] | None, comma_endpoints: str | None = None) -> list[str]:
+
+def parse_endpoints(
+    raw_endpoints: list[str] | None, comma_endpoints: str | None = None
+) -> list[str]:
     """Parse, validate, and deduplicate loopback replica endpoint URLs from CLI flags."""
     items: list[str] = []
     if raw_endpoints:
@@ -2860,7 +3060,9 @@ def _validate_run_args(args: argparse.Namespace) -> dict[str, Any]:
         raise WorkerError(f"unsupported backend: {backend!r}")
 
     if backend == "http":
-        endpoints = parse_endpoints(getattr(args, "endpoint", None), getattr(args, "endpoints", None))
+        endpoints = parse_endpoints(
+            getattr(args, "endpoint", None), getattr(args, "endpoints", None)
+        )
     else:
         endpoints = [f"offline-vllm://gpu-pool-{getattr(args, 'num_workers', 4)}"]
 
@@ -2872,10 +3074,14 @@ def _validate_run_args(args: argparse.Namespace) -> dict[str, Any]:
     fsync_batch_size = int(getattr(args, "fsync_batch_size", DEFAULT_FSYNC_BATCH_SIZE))
     if not worker._integer(fsync_batch_size, 1):
         raise WorkerError("require --fsync-batch-size >= 1")
-    fsync_interval_seconds = float(getattr(args, "fsync_interval_seconds", DEFAULT_FSYNC_INTERVAL_SECONDS))
+    fsync_interval_seconds = float(
+        getattr(args, "fsync_interval_seconds", DEFAULT_FSYNC_INTERVAL_SECONDS)
+    )
     if not math.isfinite(fsync_interval_seconds) or fsync_interval_seconds <= 0.0:
         raise WorkerError("require --fsync-interval-seconds > 0")
-    graceful_drain_seconds = float(getattr(args, "graceful_drain_seconds", DEFAULT_GRACEFUL_DRAIN_SECONDS))
+    graceful_drain_seconds = float(
+        getattr(args, "graceful_drain_seconds", DEFAULT_GRACEFUL_DRAIN_SECONDS)
+    )
     if not math.isfinite(graceful_drain_seconds) or graceful_drain_seconds < 0.0:
         raise WorkerError("require --graceful-drain-seconds >= 0")
     lock_wait_seconds = float(getattr(args, "lock_wait_seconds", DEFAULT_LOCK_WAIT_SECONDS))
@@ -2888,7 +3094,8 @@ def _validate_run_args(args: argparse.Namespace) -> dict[str, Any]:
     if args.receipt.exists() and args.queue.samefile(args.receipt):
         raise WorkerError("queue and receipt must be separate files")
 
-    # Auto-raise RLIMIT_NOFILE for high-concurrency HTTP keep-alive sockets and fail fast if too low.
+    # Auto-raise RLIMIT_NOFILE for high-concurrency HTTP keep-alive sockets and fail fast if too
+    # low.
     if backend == "http":
         soft_nofile, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
         target_nofile = concurrency * 4 + 1024
@@ -2941,7 +3148,8 @@ def _validate_queue_options(
     if thinking_budget is not None:
         if type(thinking_budget) is not int or thinking_budget < MIN_THINKING_BUDGET:
             raise WorkerError(
-                f"require --thinking-budget to be an integer >= {MIN_THINKING_BUDGET} (got {thinking_budget!r})"
+                f"require --thinking-budget to be an integer >= {MIN_THINKING_BUDGET} (got "
+                f"{thinking_budget!r})"
             )
         if structured_json:
             raise WorkerError("--thinking-budget cannot be combined with --structured-json")
@@ -2951,23 +3159,28 @@ def _validate_queue_options(
         for case in cases.values():
             if case.enable_thinking is not True:
                 raise WorkerError(
-                    f"--thinking-budget {thinking_budget} requires uniform enable_thinking=True across the queue "
+                    f"--thinking-budget {thinking_budget} requires uniform enable_thinking=True "
+                    f"across the queue "
                     f"(found enable_thinking={case.enable_thinking!r} on case {case.id!r}; "
                     f"prevents operator error and vLLM sync_batch SWAP aliasing)"
                 )
             if case.max_completion_tokens < min_comp_cap:
                 raise WorkerError(
-                    f"--thinking-budget {thinking_budget} requires max_completion_tokens >= {min_comp_cap} "
+                    f"--thinking-budget {thinking_budget} requires max_completion_tokens >= "
+                    f"{min_comp_cap} "
                     f"(case {case.id!r} has max_completion_tokens={case.max_completion_tokens})"
                 )
     return structured_json, thinking_budget, thinking_budget_mode, skip_thinking_budget_probe
 
 
 def _resolve_runner_active_params(args: argparse.Namespace) -> tuple[int, str, Any]:
-    """Resolve active_params for live C_data telemetry (explicit `--active-params` overrides `--snapshot-config`)."""
+    """Resolve active_params for live C_data telemetry (explicit `--active-params` overrides
+    `--snapshot-config`)."""
     snapshot_config = getattr(args, "snapshot_config", None)
     active_params_arg = getattr(args, "active_params", None)
-    parsed_explicit = _parse_positive_active_params(active_params_arg) if active_params_arg is not None else None
+    parsed_explicit = (
+        _parse_positive_active_params(active_params_arg) if active_params_arg is not None else None
+    )
     active_params, active_params_source, _ = resolve_active_params(
         active_params=parsed_explicit,
         snapshot_config_path=snapshot_config,
@@ -2993,7 +3206,7 @@ def _dispatch_backend(
     thinking_budget_mode: str,
     skip_thinking_budget_probe: bool,
     remaining_cases: list[Case],
-    receipt: GroupCommitReceipt,
+    receipt: GroupCommitReplyLog,
     tracker: ThroughputTracker,
     deadline: Deadline,
     drain_state: DrainState,
@@ -3004,22 +3217,27 @@ def _dispatch_backend(
     trust_remote_code = bool(getattr(args, "trust_remote_code", False))
     thinking_kwarg_mode = str(getattr(args, "thinking_kwarg_mode", "auto") or "auto")
     reasoning_effort_true = str(
-        getattr(args, "reasoning_effort_true", DEFAULT_REASONING_EFFORT_TRUE) or DEFAULT_REASONING_EFFORT_TRUE
+        getattr(args, "reasoning_effort_true", DEFAULT_REASONING_EFFORT_TRUE)
+        or DEFAULT_REASONING_EFFORT_TRUE
     )
     reasoning_effort_false = str(
-        getattr(args, "reasoning_effort_false", DEFAULT_REASONING_EFFORT_FALSE) or DEFAULT_REASONING_EFFORT_FALSE
+        getattr(args, "reasoning_effort_false", DEFAULT_REASONING_EFFORT_FALSE)
+        or DEFAULT_REASONING_EFFORT_FALSE
     )
-    reasoning_parser = str(getattr(args, "reasoning_parser", DEFAULT_REASONING_PARSER) or DEFAULT_REASONING_PARSER)
+    reasoning_parser = str(
+        getattr(args, "reasoning_parser", DEFAULT_REASONING_PARSER) or DEFAULT_REASONING_PARSER
+    )
     allow_model_dir_root = bool(getattr(args, "allow_model_dir_root", False))
-    expected_model_root = (
-        getattr(args, "tokenizer_path", None)
-        or (Path(snapshot_config).parent if snapshot_config is not None else None)
+    expected_model_root = getattr(args, "tokenizer_path", None) or (
+        Path(snapshot_config).parent if snapshot_config is not None else None
     )
     if backend == "offline-vllm":
         snap_dir = getattr(args, "snapshot_dir", None)
         if not snap_dir:
             raise WorkerError("--snapshot-dir is required when --backend offline-vllm")
-        engram_cpu_offload = _resolve_offline_engram_cpu_offload(str(getattr(args, "engram_mode", "auto")))
+        engram_cpu_offload = _resolve_offline_engram_cpu_offload(
+            str(getattr(args, "engram_mode", "auto"))
+        )
         engine = OfflineVLLMBackend(
             snapshot_dir=snap_dir,
             model=model,
@@ -3121,8 +3339,8 @@ def run(
     chunk_size = cfg["chunk_size"]
 
     cases = worker._load_queue(args)
-    structured_json, thinking_budget, thinking_budget_mode, skip_thinking_budget_probe = _validate_queue_options(
-        args, cases, backend=backend
+    structured_json, thinking_budget, thinking_budget_mode, skip_thinking_budget_probe = (
+        _validate_queue_options(args, cases, backend=backend)
     )
     active_params, active_params_source, snapshot_config = _resolve_runner_active_params(args)
 
@@ -3154,7 +3372,7 @@ def run(
     with _install_drain_signals(drain_state):
         args.receipt.parent.mkdir(parents=True, exist_ok=True)
         with args.receipt.open("a+b") as stream:
-            receipt = GroupCommitReceipt(
+            receipt = GroupCommitReplyLog(
                 stream,
                 manifest,
                 cases,
@@ -3173,7 +3391,11 @@ def run(
 
                 if receipt.pending:
                     interrupted = [
-                        {"event": "complete", **receipt.identity(cases[cid]), **worker._unusable("interrupted")}
+                        {
+                            "event": "complete",
+                            **receipt.identity(cases[cid]),
+                            **worker._unusable("interrupted"),
+                        }
                         for cid in receipt.pending
                     ]
                     receipt.append_and_flush(interrupted)
@@ -3186,15 +3408,20 @@ def run(
                     {c.id for c in all_cases_list[:priority_count]} if priority_count > 0 else None
                 )
                 remaining_cases = [
-                    case for case in all_cases_list
+                    case
+                    for case in all_cases_list
                     if case.id not in receipt.finished and case.id not in receipt.pending
                 ]
                 wall_ns = args.wall_seconds * NS
                 if receipt.cross_node_resumed:
                     remaining_wall_ns = max(0, (receipt.started_ns + wall_ns) - time.time_ns())
-                    deadline = Deadline(receipt.started_ns + wall_ns, worker._boottime_ns() + remaining_wall_ns)
+                    deadline = Deadline(
+                        receipt.started_ns + wall_ns, worker._boottime_ns() + remaining_wall_ns
+                    )
                 else:
-                    deadline = Deadline(receipt.started_ns + wall_ns, receipt.started_boot_ns + wall_ns)
+                    deadline = Deadline(
+                        receipt.started_ns + wall_ns, receipt.started_boot_ns + wall_ns
+                    )
                 tracker = ThroughputTracker(
                     len(remaining_cases),
                     active_params=active_params,
@@ -3232,7 +3459,9 @@ def run(
                     )
                 receipt.flush()
                 if receipt.stopped.is_set():
-                    raise WorkerError("replica reported usage above its durable reservation; run stopped")
+                    raise WorkerError(
+                        "replica reported usage above its durable reservation; run stopped"
+                    )
             finally:
                 with suppress(OSError):
                     receipt.seal()
@@ -3261,11 +3490,14 @@ def run(
     telemetry_out = getattr(args, "telemetry_out", None)
     if telemetry_out is not None:
         Path(telemetry_out).parent.mkdir(parents=True, exist_ok=True)
-        Path(telemetry_out).write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        Path(telemetry_out).write_text(
+            json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
     return summary
 
 
 def _parse_positive_active_params(raw: str | float) -> int:
+    """Parse `--active-params` as a positive integer."""
     try:
         val = float(raw)
     except (TypeError, ValueError) as exc:
@@ -3281,7 +3513,8 @@ def _parse_positive_active_params(raw: str | float) -> int:
 def build_parser() -> argparse.ArgumentParser:
     """Build the CLI argument parser for `qwen_fast_runner`."""
     parser = argparse.ArgumentParser(
-        description="High-throughput 4xH200/H100 Qwen4-35B-A3B scoring runner with qwen-selection-v1 audit parity."
+        description="High-throughput 4xH200/H100 Qwen4-35B-A3B scoring runner with "
+        "qwen-selection-v1 audit parity."
     )
     parser.add_argument("--queue", type=Path, required=True, help="Input scoring queue JSONL")
     parser.add_argument(
@@ -3290,9 +3523,18 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Expected 64-hex SHA-256 digest of --queue",
     )
-    parser.add_argument("--receipt", type=Path, required=True, help="Output/resume qwen-selection-v1 receipt JSONL")
-    parser.add_argument("--schema", choices=(SCHEMA,), default=SCHEMA, help="Receipt schema version")
-    parser.add_argument("--checkpoint", required=True, help="Pinned model identifier (namespace/model)")
+    parser.add_argument(
+        "--receipt",
+        type=Path,
+        required=True,
+        help="Output/resume qwen-selection-v1 reply log JSONL",
+    )
+    parser.add_argument(
+        "--schema", choices=(SCHEMA,), default=SCHEMA, help="Reply log schema version"
+    )
+    parser.add_argument(
+        "--checkpoint", required=True, help="Pinned model identifier (namespace/model)"
+    )
     parser.add_argument(
         "--revision",
         type=lambda v: worker._hash_arg(v, 40),
@@ -3318,16 +3560,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--concurrency",
         type=int,
         default=DEFAULT_CONCURRENCY,
-        help=f"Total in-flight requests across all endpoints (1..{MAX_TOTAL_CONCURRENCY}, default: {DEFAULT_CONCURRENCY})",
+        help=f"Total in-flight requests across all endpoints (1..{MAX_TOTAL_CONCURRENCY}, "
+        f"default: {DEFAULT_CONCURRENCY})",
     )
-    parser.add_argument("--max-prompt-tokens", type=worker._positive, required=True, help="Cumulative prompt token cap")
+    parser.add_argument(
+        "--max-prompt-tokens",
+        type=worker._positive,
+        required=True,
+        help="Cumulative prompt token cap",
+    )
     parser.add_argument(
         "--max-completion-tokens",
         type=worker._positive,
         required=True,
         help="Cumulative completion token cap",
     )
-    parser.add_argument("--wall-seconds", type=worker._positive, required=True, help="Wall-clock deadline in seconds")
+    parser.add_argument(
+        "--wall-seconds",
+        type=worker._positive,
+        required=True,
+        help="Wall-clock deadline in seconds",
+    )
     parser.add_argument(
         "--request-timeout-seconds",
         type=worker._positive,
@@ -3338,18 +3591,21 @@ def build_parser() -> argparse.ArgumentParser:
         "--fsync-batch-size",
         type=worker._positive,
         default=DEFAULT_FSYNC_BATCH_SIZE,
-        help=f"Group-commit os.fsync() batch size for submit waves & completions (default: {DEFAULT_FSYNC_BATCH_SIZE})",
+        help=f"Group-commit os.fsync() batch size for submit waves & completions (default: "
+        f"{DEFAULT_FSYNC_BATCH_SIZE})",
     )
     parser.add_argument(
         "--fsync-interval-seconds",
         type=float,
         default=DEFAULT_FSYNC_INTERVAL_SECONDS,
-        help=f"Max seconds between completion group-commit fsyncs (default: {DEFAULT_FSYNC_INTERVAL_SECONDS})",
+        help=f"Max seconds between completion group-commit fsyncs (default: "
+        f"{DEFAULT_FSYNC_INTERVAL_SECONDS})",
     )
     parser.add_argument(
         "--allow-cross-node-resume",
         action="store_true",
-        help="Allow resuming an existing receipt on a different host/boot (re-anchors wall deadline via UTC)",
+        help="Allow resuming an existing reply log on a different host/boot (re-anchors wall "
+        "deadline via UTC)",
     )
     parser.add_argument(
         "--lock-wait-seconds",
@@ -3361,12 +3617,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--graceful-drain-seconds",
         type=float,
         default=DEFAULT_GRACEFUL_DRAIN_SECONDS,
-        help=f"Max seconds to drain in-flight requests and fsync on SIGTERM/SIGINT (default: {DEFAULT_GRACEFUL_DRAIN_SECONDS})",
+        help=f"Max seconds to drain in-flight requests and fsync on SIGTERM/SIGINT (default: "
+        f"{DEFAULT_GRACEFUL_DRAIN_SECONDS})",
     )
     parser.add_argument(
         "--require-complete",
         action="store_true",
-        help="Return exit code 2 if remaining_unfinished_cases > 0 (when not drained early via SIGTERM/SIGINT)",
+        help="Return exit code 2 if remaining_unfinished_cases > 0 (when not drained early via "
+        "SIGTERM/SIGINT)",
     )
     parser.add_argument(
         "--chunk-size",
@@ -3384,7 +3642,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--priority-count",
         type=int,
         default=0,
-        help="Keep first N remaining cases strictly in queue order before length-sorted production chunks",
+        help="Keep first N remaining cases strictly in queue order before length-sorted "
+        "production chunks",
     )
     parser.add_argument(
         "--no-preserve-check-prefix",
@@ -3394,42 +3653,55 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--local-tokenizer",
         action="store_true",
-        help="Use pinned local HF AutoTokenizer verified against /v1/models root (eliminates /tokenize RPCs)",
+        help="Use pinned local HF AutoTokenizer verified against /v1/models root (eliminates "
+        "/tokenize RPCs)",
     )
-    parser.add_argument("--tokenizer-path", type=Path, help="Optional explicit local snapshot dir for --local-tokenizer")
+    parser.add_argument(
+        "--tokenizer-path",
+        type=Path,
+        help="Optional explicit local snapshot dir for --local-tokenizer",
+    )
     parser.add_argument(
         "--require-local-tokenizer",
         action="store_true",
-        help="Fail instead of falling back to concurrent /tokenize if local tokenizer cannot be loaded",
+        help="Fail instead of falling back to concurrent /tokenize if local tokenizer cannot be "
+        "loaded",
     )
-    parser.add_argument("--max-model-len", type=worker._positive, help="Optional max_model_len override")
+    parser.add_argument(
+        "--max-model-len", type=worker._positive, help="Optional max_model_len override"
+    )
     parser.add_argument(
         "--structured-json",
         action="store_true",
-        help="Send strict vLLM JSON schema response_format (strictly forbidden on enable_thinking=True cases)",
+        help="Send strict vLLM JSON schema response_format (strictly forbidden on "
+        "enable_thinking=True cases)",
     )
     parser.add_argument(
         "--thinking-budget",
         type=int,
         default=None,
-        help="Per-request reasoning token budget (>= 16) for uniform enable_thinking=True queues (default: uncapped)",
+        help="Per-request reasoning token budget (>= 16) for uniform enable_thinking=True queues "
+        "(default: uncapped)",
     )
     parser.add_argument(
         "--thinking-budget-mode",
         choices=THINKING_BUDGET_MODES,
         default="native",
-        help="Thinking budget transport: native vLLM thinking_token_budget (default), vllm-xargs, or sglang-custom",
+        help="Thinking budget transport: native vLLM thinking_token_budget (default), vllm-xargs, "
+        "or sglang-custom",
     )
     parser.add_argument(
         "--skip-thinking-budget-probe",
         action="store_true",
-        help="Skip the 1-request live pre-flight thinking-budget probe before dispatching the queue",
+        help="Skip the 1-request live pre-flight thinking-budget probe before dispatching the "
+        "queue",
     )
     parser.add_argument(
         "--max-retries",
         type=int,
         default=DEFAULT_MAX_RETRIES,
-        help=f"Max retries on transient HTTP 429/502/503/504/reset errors (default: {DEFAULT_MAX_RETRIES})",
+        help=f"Max retries on transient HTTP 429/502/503/504/reset errors (default: "
+        f"{DEFAULT_MAX_RETRIES})",
     )
     parser.add_argument(
         "--progress-interval-seconds",
@@ -3437,8 +3709,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=10.0,
         help="Telemetry progress log interval in seconds (default: 10.0)",
     )
-    parser.add_argument("--telemetry-out", type=Path, help="Optional path to write JSON telemetry summary")
-    parser.add_argument("--snapshot-config", type=Path, help="Optional snapshot config.json for exact C_data active_params")
+    parser.add_argument(
+        "--telemetry-out", type=Path, help="Optional path to write JSON telemetry summary"
+    )
+    parser.add_argument(
+        "--snapshot-config",
+        type=Path,
+        help="Optional snapshot config.json for exact C_data active_params",
+    )
     parser.add_argument(
         "--active-params",
         type=_parse_positive_active_params,
@@ -3446,8 +3724,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     # Offline vllm.LLM backend options
-    parser.add_argument("--snapshot-dir", type=Path, help="Pinned local snapshot directory for --backend offline-vllm")
-    parser.add_argument("--num-workers", type=worker._positive, default=4, help="GPU worker count for offline-vllm")
+    parser.add_argument(
+        "--snapshot-dir",
+        type=Path,
+        help="Pinned local snapshot directory for --backend offline-vllm",
+    )
+    parser.add_argument(
+        "--num-workers", type=worker._positive, default=4, help="GPU worker count for offline-vllm"
+    )
     parser.add_argument(
         "--gpu-memory-utilization",
         type=float,
@@ -3475,19 +3759,22 @@ def build_parser() -> argparse.ArgumentParser:
         "--thinking-kwarg-mode",
         choices=THINKING_KWARG_MODES,
         default="auto",
-        help="Chat-template thinking kwarg mode: auto|enable_thinking|reasoning_effort (default: auto)",
+        help="Chat-template thinking kwarg mode: auto|enable_thinking|reasoning_effort (default: "
+        "auto)",
     )
     parser.add_argument(
         "--reasoning-effort-true",
         type=str,
         default=DEFAULT_REASONING_EFFORT_TRUE,
-        help="reasoning_effort value when enable_thinking=True in reasoning_effort mode (default: low)",
+        help="reasoning_effort value when enable_thinking=True in reasoning_effort mode (default: "
+        "low)",
     )
     parser.add_argument(
         "--reasoning-effort-false",
         type=str,
         default=DEFAULT_REASONING_EFFORT_FALSE,
-        help="reasoning_effort value when enable_thinking=False in reasoning_effort mode (default: off)",
+        help="reasoning_effort value when enable_thinking=False in reasoning_effort mode "
+        "(default: off)",
     )
     parser.add_argument(
         "--reasoning-parser",
@@ -3498,7 +3785,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--allow-model-dir-root",
         action="store_true",
-        help="Allow local model directory roots without /snapshots/<40-hex> when config.json exists",
+        help="Allow local model directory roots without /snapshots/<40-hex> when config.json "
+        "exists",
     )
     parser.add_argument(
         "--engram-mode",
@@ -3510,7 +3798,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse CLI arguments, execute the scoring run, and map drain/completion status to exit codes."""
+    """Parse CLI arguments, execute the scoring run, and map drain/completion status to exit
+    codes."""
     parser = build_parser()
     args = parser.parse_args(argv)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", args.checkpoint):
@@ -3522,7 +3811,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if summary.get("drained_early"):
         return 143
-    if getattr(args, "require_complete", False) and summary.get("remaining_unfinished_cases", 0) > 0:
+    if (
+        getattr(args, "require_complete", False)
+        and summary.get("remaining_unfinished_cases", 0) > 0
+    ):
         return 2
     return 0
 
@@ -3530,7 +3822,7 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     rc = main()
     if rc == 143 or _HAS_DETACHED_STRAGGLERS:
-        # Receipt is already flushed, fsynced, sealed, and closed; telemetry is written.
+        # Reply log is already flushed, fsynced, sealed, and closed; telemetry is written.
         # Bypass atexit's concurrent.futures.thread._python_exit() join on detached straggler
         # threads so SIGTERM exits immediately within --graceful-drain-seconds.
         sys.stdout.flush()

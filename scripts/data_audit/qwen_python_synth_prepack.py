@@ -1,13 +1,17 @@
-"""Pre-packing stratified Qwen Python function-synthesis selector and 2-lane 4xH200 budget pricer.
+"""Python candidates (SmolTalk and Magicoder) for the Qwen selection, a fixed-dose selector, and
+cost estimates.
 
-Selects an exact fixed-dose roster (15,500 unchanged originals: 11,850 SmolTalk
-concise pure-stdlib Python + 3,650 Magicoder concise pure-stdlib Python) from a
-37,500-row sandbox-clean candidate pool BEFORE SFT packing, directly curing `mbpp_easy`
-starvation (25% of the final grade).
+`extract_python_synth_candidate` turns a SmolTalk or Magicoder conversation that passed the
+deterministic filters into a candidate: the task, the code, and features for stratification
+(length, one or several code blocks, a trailing print). `qwen_prepack_cli emit-check --lane
+python_synth` uses it to write the candidate pool and its metadata.
 
-Qwen4-35B-A3B never generates training text; it audits unchanged approved originals
-on `matches_spec`, `logic_correct`, and `mbpp_relevance` after passing the mandatory
-sandbox-verified check gate (`qwen_python_synth_check`).
+`select_python_synth_prepack` picks a fixed number of admitted rows per source, keeping the
+length distribution of the pool and preferring high MBPP relevance and a single clean code block;
+the `price_*` functions estimate the cost of scoring. The delivered model uses the full admitted
+pools instead (21,862 SmolTalk and 6,630 Magicoder rows, written by `qwen_sft_allowlists`).
+
+Qwen never writes training text: it reviews unchanged originals.
 """
 
 from __future__ import annotations
@@ -63,6 +67,7 @@ class PythonSynthCandidate:
 
 
 def _len_bucket(total_chars: int) -> str:
+    """Bin of a candidate by rendered length in characters."""
     if total_chars < 900:
         return "len_short"
     if total_chars < 1700:
@@ -137,17 +142,27 @@ def select_python_synth_prepack(
 
     Hard gates:
       - `check_report['passed']` MUST be True.
-      - Rejected rows (`matches_spec == 'no'` or `logic_correct == 'buggy'` or `mbpp_relevance == 'low'`)
+      - Rejected rows (`matches_spec == 'no'` or `logic_correct == 'buggy'` or `mbpp_relevance ==
+      'low'`)
         NEVER enter training.
       - Enforces per-source exact targets, complexity/length stratum TVD <= 0.05, and
         distinct problem-family retention >= 0.97.
     """
-    if not isinstance(check_report, dict) or check_report.get("schema") != PYTHON_SYNTH_CHECK_SCHEMA:
+    if (
+        not isinstance(check_report, dict)
+        or check_report.get("schema") != PYTHON_SYNTH_CHECK_SCHEMA
+    ):
         raise ValueError("missing or invalid Python-synth check report schema")
     if not check_report.get("passed"):
-        raise ValueError(f"cannot select Python-synth prepack: check suite failed ({check_report.get('failures')})")
+        raise ValueError(
+            f"cannot select Python-synth prepack: check suite failed "
+            f"({check_report.get('failures')})"
+        )
 
-    targets = dict(source_targets or {"smoltalk": DEFAULT_SMOLTALK_TARGET, "magicoder": DEFAULT_MAGICODER_TARGET})
+    targets = dict(
+        source_targets
+        or {"smoltalk": DEFAULT_SMOLTALK_TARGET, "magicoder": DEFAULT_MAGICODER_TARGET}
+    )
     target_dose = sum(targets.values())
     if target_dose <= 0 or any(v < 0 for v in targets.values()):
         raise ValueError("invalid source_targets")
@@ -172,7 +187,9 @@ def select_python_synth_prepack(
     baseline: list[PythonSynthCandidate] = []
     for src, need in sorted(targets.items()):
         if len(by_src_all[src]) < need:
-            raise ValueError(f"candidate supply for {src} ({len(by_src_all[src])}) < target ({need})")
+            raise ValueError(
+                f"candidate supply for {src} ({len(by_src_all[src])}) < target ({need})"
+            )
         baseline.extend(by_src_all[src][:need])
 
     baseline_strata = Counter(c.stratum for c in baseline)
@@ -218,13 +235,18 @@ def select_python_synth_prepack(
     used_families: set[str] = set()
     backfill_abstain = 0
 
-    def _pick(pool: list[PythonSynthCandidate], need: int, *, prefer_clean_format: bool = False) -> list[PythonSynthCandidate]:
+    def _pick(
+        pool: list[PythonSynthCandidate], need: int, *, prefer_clean_format: bool = False
+    ) -> list[PythonSynthCandidate]:
+        """Pick up to `need` unselected candidates of a pool, best ranked first."""
         if need <= 0 or not pool:
             return []
         avail = [c for c in pool if c.row_id not in selected_ids]
         if prefer_clean_format:
-            # Safe tie-break inside mbpp_relevance == 'high': prefer single clean code block with zero
-            # top-level trailing print(...) while preserving legitimate inner_print inside def/class bodies.
+            # Safe tie-break inside mbpp_relevance == 'high': prefer single clean code block with
+            # zero
+            # top-level trailing print(...) while preserving legitimate inner_print inside def/class
+            # bodies.
             avail.sort(
                 key=lambda c: (
                     1 if (c.has_top_level_trailing_print or c.is_multi_block) else 0,
@@ -242,7 +264,8 @@ def select_python_synth_prepack(
             used_families.add(c.family)
         return chosen
 
-    # Pass 1: exact stratum quota fill (high relevance [clean-block tie-break] -> medium -> abstain backfill)
+    # Pass 1: exact stratum quota fill (high relevance [clean-block tie-break] -> medium -> abstain
+    # backfill)
     for stratum in sorted(quotas.keys(), key=str):
         need = quotas[stratum]
         got = _pick(high_by_stratum[stratum], need, prefer_clean_format=True)
@@ -279,7 +302,8 @@ def select_python_synth_prepack(
 
     if len(selected) != target_dose:
         raise ValueError(
-            f"insufficient non-rejected Python-synth originals to fill target_dose={target_dose}: got {len(selected)}"
+            f"insufficient non-rejected Python-synth originals to fill target_dose={target_dose}: "
+            f"got {len(selected)}"
         )
 
     selected_strata = Counter(c.stratum for c in selected)
@@ -295,7 +319,8 @@ def select_python_synth_prepack(
     entered = [c.row_id for c in selected if c.row_id not in baseline_ids]
     left = [c.row_id for c in baseline if c.row_id not in selected_ids]
 
-    # Select strictly disjoint Qwen-admitted runner-up val buffer rows per source for datapipe.py:362
+    # Select strictly disjoint Qwen-admitted runner-up val buffer rows per source for
+    # datapipe.py:362
     val_buf_by_src: dict[str, list[str]] = {}
     val_buf_all: list[str] = []
     if source_val_buffer_counts:
@@ -320,7 +345,8 @@ def select_python_synth_prepack(
                         break
             if len(picked_buf) < buf_need:
                 raise ValueError(
-                    f"insufficient disjoint Qwen-admitted val buffer rows for {src}: need {buf_need}, got {len(picked_buf)}"
+                    f"insufficient disjoint Qwen-admitted val buffer rows for {src}: need "
+                    f"{buf_need}, got {len(picked_buf)}"
                 )
             val_buf_by_src[src] = picked_buf
             val_buf_all.extend(picked_buf)
@@ -384,7 +410,9 @@ def price_python_synth_scoring(
     if num_scored_candidates < 0 or num_check_cases < 0 or num_gpus <= 0:
         raise ValueError("invalid scoring counts or GPU count")
     if enable_thinking and max_completion_tokens < 1024:
-        raise ValueError("thinking-enabled Python-synth audit requires max_completion_tokens >= 1024")
+        raise ValueError(
+            "thinking-enabled Python-synth audit requires max_completion_tokens >= 1024"
+        )
 
     total_calls = num_scored_candidates + num_check_cases
     prompt_tokens = total_calls * avg_prompt_tokens
@@ -430,7 +458,8 @@ def price_python_synth_scoring(
         "conservative_wall_hours": round(conservative_hours, 2),
         "conservative_h200_gpu_hours": round(conservative_hours * num_gpus, 2),
         "within_96_h200_gpu_hours_realistic": realistic_hours * num_gpus <= MAX_H200_GPU_HOURS,
-        "within_96_h200_gpu_hours_conservative": conservative_hours * num_gpus <= MAX_H200_GPU_HOURS,
+        "within_96_h200_gpu_hours_conservative": conservative_hours * num_gpus
+        <= MAX_H200_GPU_HOURS,
     }
 
 
@@ -442,21 +471,39 @@ def price_two_lane_qwen_budget(
     num_gpus: int = 4,
 ) -> dict[str, Any]:
     """Combine TinyGSM + Python-synth thinking-safe Qwen budgets and verify <= 96 H200 GPU-hours."""
-    tg_r = float(tinygsm_price.get("realistic_wall_hours_exact", tinygsm_price["realistic_wall_hours"]))
-    py_r = float(python_synth_price.get("realistic_wall_hours_exact", python_synth_price["realistic_wall_hours"]))
-    tg_c = float(tinygsm_price.get("conservative_wall_hours_exact", tinygsm_price["conservative_wall_hours"]))
-    py_c = float(python_synth_price.get("conservative_wall_hours_exact", python_synth_price["conservative_wall_hours"]))
+    tg_r = float(
+        tinygsm_price.get("realistic_wall_hours_exact", tinygsm_price["realistic_wall_hours"])
+    )
+    py_r = float(
+        python_synth_price.get(
+            "realistic_wall_hours_exact", python_synth_price["realistic_wall_hours"]
+        )
+    )
+    tg_c = float(
+        tinygsm_price.get("conservative_wall_hours_exact", tinygsm_price["conservative_wall_hours"])
+    )
+    py_c = float(
+        python_synth_price.get(
+            "conservative_wall_hours_exact", python_synth_price["conservative_wall_hours"]
+        )
+    )
     real_wall = max(0.0, tg_r + py_r - shared_setup_credit_hours)
     cons_wall = max(0.0, tg_c + py_c - shared_setup_credit_hours)
     return {
         "lanes": ["tinygsm", "python_synth"],
         "combined_calls": tinygsm_price["total_calls"] + python_synth_price["total_calls"],
-        "combined_prompt_tokens": tinygsm_price["prompt_tokens"] + python_synth_price["prompt_tokens"],
-        "combined_expected_completion_tokens": tinygsm_price["expected_completion_tokens"] + python_synth_price["expected_completion_tokens"],
-        "combined_conservative_completion_tokens": tinygsm_price["conservative_completion_tokens"] + python_synth_price["conservative_completion_tokens"],
-        "combined_c_data_expected_flops": tinygsm_price["c_data_expected_flops"] + python_synth_price["c_data_expected_flops"],
-        "combined_c_data_conservative_flops": tinygsm_price["c_data_conservative_flops"] + python_synth_price["c_data_conservative_flops"],
-        "combined_c_data_upper_flops": tinygsm_price["c_data_upper_flops"] + python_synth_price["c_data_upper_flops"],
+        "combined_prompt_tokens": tinygsm_price["prompt_tokens"]
+        + python_synth_price["prompt_tokens"],
+        "combined_expected_completion_tokens": tinygsm_price["expected_completion_tokens"]
+        + python_synth_price["expected_completion_tokens"],
+        "combined_conservative_completion_tokens": tinygsm_price["conservative_completion_tokens"]
+        + python_synth_price["conservative_completion_tokens"],
+        "combined_c_data_expected_flops": tinygsm_price["c_data_expected_flops"]
+        + python_synth_price["c_data_expected_flops"],
+        "combined_c_data_conservative_flops": tinygsm_price["c_data_conservative_flops"]
+        + python_synth_price["c_data_conservative_flops"],
+        "combined_c_data_upper_flops": tinygsm_price["c_data_upper_flops"]
+        + python_synth_price["c_data_upper_flops"],
         "realistic_wall_hours": round(real_wall, 2),
         "realistic_h200_gpu_hours": round(real_wall * num_gpus, 2),
         "conservative_wall_hours": round(cons_wall, 2),

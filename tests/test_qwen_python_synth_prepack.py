@@ -1,4 +1,5 @@
-"""Tests for Qwen Python function-synthesis check suite, selector, worker protocol, and C_data wiring."""
+"""Tests for Qwen Python function-synthesis check suite, selector, worker protocol, and C_data
+wiring."""
 
 import json
 import tempfile
@@ -57,13 +58,16 @@ def _synthetic_verified_parents(n: int = 24):
             f"assert {fn_name}([{k}, {k + 1}, {k + 3}]) == {(k + 1) + (k + 3)}\n"
             f"assert {fn_name}([{k - 1}, 0]) == 0\n"
         )
-        parents.append({
-            "id": f"p_{i}",
-            "source": src,
-            "problem": f"Write a function `{fn_name}(nums)` returning the sum of integers strictly greater than {k}.",
-            "code": code,
-            "test_harness": harness,
-        })
+        parents.append(
+            {
+                "id": f"p_{i}",
+                "source": src,
+                "problem": f"Write a function `{fn_name}(nums)` returning the sum of integers "
+                f"strictly greater than {k}.",
+                "code": code,
+                "test_harness": harness,
+            }
+        )
     return parents
 
 
@@ -80,7 +84,8 @@ class TestQwenPythonSynth(unittest.TestCase):
         self.assertNotIn("assert", stripped)
         self.assertNotIn("test_f", stripped)
 
-        # When zero AST nodes are removed, strip_top_level_asserts must preserve code and inline comments.
+        # When zero AST nodes are removed, strip_top_level_asserts must preserve code and inline
+        # comments.
         commented = "def f(x):\n    # keep this inline comment\n    return x + 1\n"
         self.assertEqual(strip_top_level_asserts(commented), commented)
 
@@ -88,25 +93,57 @@ class TestQwenPythonSynth(unittest.TestCase):
             is_docstring_only_prompt,
             is_trivial_constant_return_stub,
         )
-        self.assertTrue(is_docstring_only_prompt("Write a docstring (documentation string) for the following function `foo`."))
-        self.assertFalse(is_docstring_only_prompt("Write a Python function to compute factorial. Include a docstring for the function."))
-        self.assertTrue(is_trivial_constant_return_stub("def is_valid_email(s):\n    '''Always True'''\n    return True\n"))
-        self.assertFalse(is_trivial_constant_return_stub("def is_even(n):\n    return n % 2 == 0\n"))
 
-        dec, fields = parse_python_synth_verdict({
-            "status": "scored",
-            "matches_spec": "yes",
-            "logic_correct": "correct",
-            "mbpp_relevance": "high",
-        })
+        self.assertTrue(
+            is_docstring_only_prompt(
+                "Write a docstring (documentation string) for the following function `foo`."
+            )
+        )
+        self.assertFalse(
+            is_docstring_only_prompt(
+                "Write a Python function to compute factorial. Include a docstring for the "
+                "function."
+            )
+        )
+        self.assertTrue(
+            is_trivial_constant_return_stub(
+                "def is_valid_email(s):\n    '''Always True'''\n    return True\n"
+            )
+        )
+        self.assertFalse(
+            is_trivial_constant_return_stub("def is_even(n):\n    return n % 2 == 0\n")
+        )
+
+        dec, fields = parse_python_synth_verdict(
+            {
+                "status": "scored",
+                "matches_spec": "yes",
+                "logic_correct": "correct",
+                "mbpp_relevance": "high",
+            }
+        )
         self.assertEqual(dec, "admit")
         self.assertEqual(fields["mbpp_relevance"], "high")
         self.assertEqual(
-            parse_python_synth_verdict({"status": "scored", "matches_spec": "yes", "logic_correct": "buggy", "mbpp_relevance": "high"})[0],
+            parse_python_synth_verdict(
+                {
+                    "status": "scored",
+                    "matches_spec": "yes",
+                    "logic_correct": "buggy",
+                    "mbpp_relevance": "high",
+                }
+            )[0],
             "reject",
         )
         self.assertEqual(
-            parse_python_synth_verdict({"status": "scored", "matches_spec": "yes", "logic_correct": "correct", "mbpp_relevance": "low"})[0],
+            parse_python_synth_verdict(
+                {
+                    "status": "scored",
+                    "matches_spec": "yes",
+                    "logic_correct": "correct",
+                    "mbpp_relevance": "low",
+                }
+            )[0],
             "reject",
         )
         self.assertEqual(parse_python_synth_verdict({"status": "abstain"})[0], "abstain")
@@ -154,9 +191,19 @@ class TestQwenPythonSynth(unittest.TestCase):
         oracle = {}
         for c in bench["cases"]:
             if c["expected_decision"] == "admit":
-                oracle[c["case_id"]] = {"status": "scored", "matches_spec": "yes", "logic_correct": "correct", "mbpp_relevance": "high"}
+                oracle[c["case_id"]] = {
+                    "status": "scored",
+                    "matches_spec": "yes",
+                    "logic_correct": "correct",
+                    "mbpp_relevance": "high",
+                }
             else:
-                oracle[c["case_id"]] = {"status": "scored", "matches_spec": "no", "logic_correct": "buggy", "mbpp_relevance": "medium"}
+                oracle[c["case_id"]] = {
+                    "status": "scored",
+                    "matches_spec": "no",
+                    "logic_correct": "buggy",
+                    "mbpp_relevance": "medium",
+                }
         rep = evaluate_python_synth_check(bench, oracle)
         self.assertTrue(rep["passed"], rep["failures"])
 
@@ -164,7 +211,12 @@ class TestQwenPythonSynth(unittest.TestCase):
         broken = dict(oracle)
         for c in bench["cases"]:
             if c["subtype"] == "off_by_one_bound":
-                broken[c["case_id"]] = {"status": "scored", "matches_spec": "yes", "logic_correct": "correct", "mbpp_relevance": "high"}
+                broken[c["case_id"]] = {
+                    "status": "scored",
+                    "matches_spec": "yes",
+                    "logic_correct": "correct",
+                    "mbpp_relevance": "high",
+                }
         rep_bad = evaluate_python_synth_check(bench, broken)
         self.assertFalse(rep_bad["passed"])
         self.assertTrue(any("off_by_one_bound" in f for f in rep_bad["failures"]))
@@ -175,27 +227,50 @@ class TestQwenPythonSynth(unittest.TestCase):
             qpath = Path(tmp) / "py.jsonl"
             rpath = Path(tmp) / "py_receipt.jsonl"
             qmeta = write_python_synth_worker_queue(
-                [("py1", "Double x", "def double(x): return 2 * x"), ("py2", "Buggy", "def f(x): return x")],
+                [
+                    ("py1", "Double x", "def double(x): return 2 * x"),
+                    ("py2", "Buggy", "def f(x): return x"),
+                ],
                 qpath,
                 max_prompt_tokens=64,
                 max_completion_tokens=48,
                 enable_thinking=True,
             )
             answers = [
-                '{"status":"scored","matches_spec":"yes","logic_correct":"correct","mbpp_relevance":"high"}',
-                '{"status":"scored","matches_spec":"no","logic_correct":"buggy","mbpp_relevance":"low"}',
+                '{"status":"scored","matches_spec":"yes","logic_correct":"correct",'
+                '"mbpp_relevance":"high"}',
+                '{"status":"scored","matches_spec":"no","logic_correct":"buggy","mbpp_relevance":'
+                '"low"}',
             ]
+
             def gen(idx, req):
                 self.assertTrue(req["chat_template_kwargs"]["enable_thinking"])
-                return worker_reply(req["request_id"], answers[idx % len(answers)], completion=24, reasoning=12)
+                return worker_reply(
+                    req["request_id"], answers[idx % len(answers)], completion=24, reasoning=12
+                )
+
             with replicas(gen) as (endpoints, _):
                 argv = [
-                    "--queue", str(qpath), "--queue-sha256", qmeta["queue_sha256"],
-                    "--receipt", str(rpath), "--schema", worker.SCHEMA,
-                    "--checkpoint", CHECKPOINT, "--revision", REVISION,
-                    "--max-prompt-tokens", str(qmeta["max_prompt_tokens_total"]),
-                    "--max-completion-tokens", str(qmeta["max_completion_tokens_total"]),
-                    "--wall-seconds", "10", "--request-timeout-seconds", "2",
+                    "--queue",
+                    str(qpath),
+                    "--queue-sha256",
+                    qmeta["queue_sha256"],
+                    "--receipt",
+                    str(rpath),
+                    "--schema",
+                    worker.SCHEMA,
+                    "--checkpoint",
+                    CHECKPOINT,
+                    "--revision",
+                    REVISION,
+                    "--max-prompt-tokens",
+                    str(qmeta["max_prompt_tokens_total"]),
+                    "--max-completion-tokens",
+                    str(qmeta["max_completion_tokens_total"]),
+                    "--wall-seconds",
+                    "10",
+                    "--request-timeout-seconds",
+                    "2",
                     *(v for ep in endpoints for v in ("--endpoint", ep)),
                 ]
                 self.assertEqual(worker.main(argv), 0)
@@ -215,17 +290,33 @@ class TestQwenPythonSynth(unittest.TestCase):
                 max_completion_tokens=48,
                 enable_thinking=False,
             )
+
             def gen_nt(idx, req):
                 self.assertFalse(req["chat_template_kwargs"]["enable_thinking"])
                 return worker_reply(req["request_id"], answers[0], completion=16, reasoning=0)
+
             with replicas(gen_nt) as (endpoints, _):
                 argv2 = [
-                    "--queue", str(qpath2), "--queue-sha256", qmeta2["queue_sha256"],
-                    "--receipt", str(rpath2), "--schema", worker.SCHEMA,
-                    "--checkpoint", CHECKPOINT, "--revision", REVISION,
-                    "--max-prompt-tokens", str(qmeta2["max_prompt_tokens_total"]),
-                    "--max-completion-tokens", str(qmeta2["max_completion_tokens_total"]),
-                    "--wall-seconds", "10", "--request-timeout-seconds", "2",
+                    "--queue",
+                    str(qpath2),
+                    "--queue-sha256",
+                    qmeta2["queue_sha256"],
+                    "--receipt",
+                    str(rpath2),
+                    "--schema",
+                    worker.SCHEMA,
+                    "--checkpoint",
+                    CHECKPOINT,
+                    "--revision",
+                    REVISION,
+                    "--max-prompt-tokens",
+                    str(qmeta2["max_prompt_tokens_total"]),
+                    "--max-completion-tokens",
+                    str(qmeta2["max_completion_tokens_total"]),
+                    "--wall-seconds",
+                    "10",
+                    "--request-timeout-seconds",
+                    "2",
                     *(v for ep in endpoints for v in ("--endpoint", ep)),
                 ]
                 self.assertEqual(worker.main(argv2), 0)
@@ -250,9 +341,19 @@ class TestQwenPythonSynth(unittest.TestCase):
             )
             cands.append(c)
             if i % 5 == 1:
-                replies[c.row_id] = {"status": "scored", "matches_spec": "no", "logic_correct": "buggy", "mbpp_relevance": "low"}
+                replies[c.row_id] = {
+                    "status": "scored",
+                    "matches_spec": "no",
+                    "logic_correct": "buggy",
+                    "mbpp_relevance": "low",
+                }
             else:
-                replies[c.row_id] = {"status": "scored", "matches_spec": "yes", "logic_correct": "correct", "mbpp_relevance": "high"}
+                replies[c.row_id] = {
+                    "status": "scored",
+                    "matches_spec": "yes",
+                    "logic_correct": "correct",
+                    "mbpp_relevance": "high",
+                }
         check_ok = {"schema": PYTHON_SYNTH_CHECK_SCHEMA, "passed": True, "failures": []}
         res = select_python_synth_prepack(
             cands,
@@ -280,18 +381,23 @@ class TestQwenPythonSynth(unittest.TestCase):
     def test_snapshot_config_active_params_and_c_data_config_wiring(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_p = Path(tmp) / "config.json"
-            cfg_p.write_text(json.dumps({
-                "num_hidden_layers": 40,
-                "hidden_size": 2048,
-                "vocab_size": 151936,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 4,
-                "head_dim": 128,
-                "num_experts": 128,
-                "num_experts_per_tok": 8,
-                "moe_intermediate_size": 1024,
-                "shared_expert_intermediate_size": 1024,
-            }), encoding="utf-8")
+            cfg_p.write_text(
+                json.dumps(
+                    {
+                        "num_hidden_layers": 40,
+                        "hidden_size": 2048,
+                        "vocab_size": 151936,
+                        "num_attention_heads": 16,
+                        "num_key_value_heads": 4,
+                        "head_dim": 128,
+                        "num_experts": 128,
+                        "num_experts_per_tok": 8,
+                        "moe_intermediate_size": 1024,
+                        "shared_expert_intermediate_size": 1024,
+                    }
+                ),
+                encoding="utf-8",
+            )
             info = load_active_params_from_snapshot_config(cfg_p)
             self.assertEqual(info["source"], "config_derived")
             self.assertEqual(len(info["config_sha256"]), 64)
@@ -299,68 +405,93 @@ class TestQwenPythonSynth(unittest.TestCase):
 
             # Nested text_config + mlp_only_layers (Qwen3.5/Qwen4 HF multimodal config style)
             nested_p = Path(tmp) / "nested_config.json"
-            nested_p.write_text(json.dumps({
-                "model_type": "qwen4_moe_vl",
-                "text_config": {
-                    "num_hidden_layers": 40,
-                    "hidden_size": 2048,
-                    "vocab_size": 151936,
-                    "num_attention_heads": 16,
-                    "num_key_value_heads": 4,
-                    "head_dim": 128,
-                    "intermediate_size": 6144,
-                    "num_experts": 128,
-                    "num_experts_per_tok": 8,
-                    "moe_intermediate_size": 1024,
-                    "shared_expert_intermediate_size": 1024,
-                    "mlp_only_layers": [0],
-                },
-            }), encoding="utf-8")
+            nested_p.write_text(
+                json.dumps(
+                    {
+                        "model_type": "qwen4_moe_vl",
+                        "text_config": {
+                            "num_hidden_layers": 40,
+                            "hidden_size": 2048,
+                            "vocab_size": 151936,
+                            "num_attention_heads": 16,
+                            "num_key_value_heads": 4,
+                            "head_dim": 128,
+                            "intermediate_size": 6144,
+                            "num_experts": 128,
+                            "num_experts_per_tok": 8,
+                            "moe_intermediate_size": 1024,
+                            "shared_expert_intermediate_size": 1024,
+                            "mlp_only_layers": [0],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
             nested_info = load_active_params_from_snapshot_config(nested_p)
             self.assertEqual(nested_info["arch"]["n_dense_layers"], 1)
             self.assertEqual(nested_info["arch"]["n_moe_layers"], 39)
 
-            # Hybrid linear_attention (GatedDeltaNet) config: computes explicit linear-attention params
+            # Hybrid linear_attention (GatedDeltaNet) config: computes explicit linear-attention
+            # params
             hybrid_p = Path(tmp) / "hybrid_config.json"
-            hybrid_p.write_text(json.dumps({
-                "text_config": {
-                    "num_hidden_layers": 40,
-                    "hidden_size": 2048,
-                    "vocab_size": 151936,
-                    "num_attention_heads": 16,
-                    "num_key_value_heads": 4,
-                    "head_dim": 128,
-                    "num_experts": 128,
-                    "num_experts_per_tok": 8,
-                    "moe_intermediate_size": 1024,
-                    "shared_expert_intermediate_size": 1024,
-                    "layer_types": ["linear_attention" if i % 4 != 3 else "full_attention" for i in range(40)],
-                    "linear_num_key_heads": 16,
-                    "linear_num_value_heads": 32,
-                    "linear_key_head_dim": 128,
-                    "linear_value_head_dim": 128,
-                    "linear_conv_kernel_dim": 4,
-                },
-            }), encoding="utf-8")
+            hybrid_p.write_text(
+                json.dumps(
+                    {
+                        "text_config": {
+                            "num_hidden_layers": 40,
+                            "hidden_size": 2048,
+                            "vocab_size": 151936,
+                            "num_attention_heads": 16,
+                            "num_key_value_heads": 4,
+                            "head_dim": 128,
+                            "num_experts": 128,
+                            "num_experts_per_tok": 8,
+                            "moe_intermediate_size": 1024,
+                            "shared_expert_intermediate_size": 1024,
+                            "layer_types": [
+                                "linear_attention" if i % 4 != 3 else "full_attention"
+                                for i in range(40)
+                            ],
+                            "linear_num_key_heads": 16,
+                            "linear_num_value_heads": 32,
+                            "linear_key_head_dim": 128,
+                            "linear_value_head_dim": 128,
+                            "linear_conv_kernel_dim": 4,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
             hybrid_info = load_active_params_from_snapshot_config(hybrid_p)
             self.assertEqual(hybrid_info["arch"]["n_linear_attn_layers"], 30)
             self.assertEqual(hybrid_info["arch"]["n_full_attn_layers"], 10)
             self.assertGreater(hybrid_info["active_params"], info["active_params"])
 
-            # Hybrid linear_attention WITHOUT linear projection fields MUST fail loudly (never silently undercount!)
+            # Hybrid linear_attention WITHOUT linear projection fields MUST fail loudly (never
+            # silently undercount!)
             bad_hybrid_p = Path(tmp) / "bad_hybrid_config.json"
-            bad_hybrid_p.write_text(json.dumps({
-                "num_hidden_layers": 4,
-                "hidden_size": 2048,
-                "vocab_size": 151936,
-                "num_attention_heads": 16,
-                "num_key_value_heads": 4,
-                "head_dim": 128,
-                "num_experts": 128,
-                "num_experts_per_tok": 8,
-                "moe_intermediate_size": 1024,
-                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
-            }), encoding="utf-8")
+            bad_hybrid_p.write_text(
+                json.dumps(
+                    {
+                        "num_hidden_layers": 4,
+                        "hidden_size": 2048,
+                        "vocab_size": 151936,
+                        "num_attention_heads": 16,
+                        "num_key_value_heads": 4,
+                        "head_dim": 128,
+                        "num_experts": 128,
+                        "num_experts_per_tok": 8,
+                        "moe_intermediate_size": 1024,
+                        "layer_types": [
+                            "linear_attention",
+                            "linear_attention",
+                            "linear_attention",
+                            "full_attention",
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
             with self.assertRaises(ValueError):
                 load_active_params_from_snapshot_config(bad_hybrid_p)
 
@@ -371,11 +502,20 @@ class TestQwenPythonSynth(unittest.TestCase):
                 smoltalk_py_data_flops=200_000_000_000_000_000,
                 magicoder_py_data_flops=70_000_000_000_000_000,
             )
-            self.assertEqual(sum(s.get("data_flops", 0) for s in emitted["sft"].values()), 750_000_000_000_000_000)
+            self.assertEqual(
+                sum(s.get("data_flops", 0) for s in emitted["sft"].values()),
+                750_000_000_000_000_000,
+            )
             self.assertEqual(emitted["sft"]["final_gsm8k"]["val_fraction"], 0.0)
             self.assertEqual(emitted["sft"]["final_mbpp"]["val_fraction"], 0.0)
-            for src_key in ("final_tinygsm_qwen", "final_smoltalk_py_qwen", "final_magicoder_py_qwen"):
-                self.assertEqual(emitted["sft"][src_key]["val_fraction"], DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION)
+            for src_key in (
+                "final_tinygsm_qwen",
+                "final_smoltalk_py_qwen",
+                "final_magicoder_py_qwen",
+            ):
+                self.assertEqual(
+                    emitted["sft"][src_key]["val_fraction"], DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION
+                )
 
             # Allowlist val-split buffer handles datapipe.py:362 for both val_fraction=0.0 and 0.003
             self.assertEqual(required_datapipe_val_buffer(1000, 0.0), 1)
@@ -383,55 +523,97 @@ class TestQwenPythonSynth(unittest.TestCase):
             tot_23k = 23_000 + buf_23k
             self.assertGreaterEqual(tot_23k - min(500, max(1, int(0.003 * tot_23k))), 23_000)
             allow_p = Path(tmp) / "allow.json"
-            ameta = write_pinned_allowlist(allow_p, ["a" * 40, "b" * 40], val_buffer_keys=["c" * 40, "d" * 40])
+            ameta = write_pinned_allowlist(
+                allow_p, ["a" * 40, "b" * 40], val_buffer_keys=["c" * 40, "d" * 40]
+            )
             self.assertTrue(ameta["has_datapipe_val_sentinel_buffer"])
             self.assertEqual(ameta["val_buffer_count"], 2)
             self.assertEqual(ameta["total_keys"], 4)
 
-            # MetaMathQA equation error detector + 1-decimal rounding fix + broadened $/comma regexes
+            # MetaMathQA equation error detector + 1-decimal rounding fix + broadened $/comma
+            # regexes
             # Verify snapshot active-param loader and config wiring only (MetaMath helpers removed).
             self.assertGreater(DEFAULT_OVERSUPPLIED_SFT_VAL_FRACTION, 0.0)
 
-    def test_v4_python_synth_exclusions_and_check_prod_transform_parity(self):
+    def test_python_synth_exclusions_and_check_prod_transform_parity(self):
         # Disallowed modules/calls: unittest, time/sleep, eval/exec, tkinter
-        self.assertIsNone(analyze_python_synth_code("import time\ndef f(x):\n    time.sleep(1)\n    return x\n"))
+        self.assertIsNone(
+            analyze_python_synth_code("import time\ndef f(x):\n    time.sleep(1)\n    return x\n")
+        )
         self.assertIsNone(analyze_python_synth_code("def f(s):\n    return eval(s)\n"))
         self.assertIsNone(analyze_python_synth_code("def f(s):\n    exec(s)\n    return 1\n"))
         self.assertIsNone(analyze_python_synth_code("import unittest\ndef f(x):\n    return x\n"))
         self.assertIsNone(analyze_python_synth_code("import tkinter\ndef f():\n    return 1\n"))
         # Unit-test-writing prompt filter: catches asks, does NOT reject input-spec prompts
-        self.assertTrue(is_unit_test_writing_prompt("Write a Python function `f` and include unit tests to verify it."))
+        self.assertTrue(
+            is_unit_test_writing_prompt(
+                "Write a Python function `f` and include unit tests to verify it."
+            )
+        )
         self.assertTrue(is_unit_test_writing_prompt("Implement `f(x)` using TDD-like test cases."))
-        self.assertTrue(is_unit_test_writing_prompt("Write `f(x)` and test it with a test function."))
-        self.assertTrue(is_unit_test_writing_prompt("Test cases: Write a few test cases to ensure the function works."))
+        self.assertTrue(
+            is_unit_test_writing_prompt("Write `f(x)` and test it with a test function.")
+        )
+        self.assertTrue(
+            is_unit_test_writing_prompt(
+                "Test cases: Write a few test cases to ensure the function works."
+            )
+        )
         self.assertTrue(is_unit_test_writing_prompt("Write a set of test cases to validate `f`."))
-        self.assertTrue(is_unit_test_writing_prompt("Implement the `test_calibrate` function to verify `calibrate`."))
-        self.assertTrue(is_unit_test_writing_prompt("Write a function `test_process_data` to test `process_data`."))
-        self.assertTrue(is_unit_test_writing_prompt("You should also write a function to verify the result."))
-        self.assertFalse(is_unit_test_writing_prompt("You are given a code snippet that represents a test case for `f`. Implement `f`."))
-        # Prompt-assert harness extraction preserves exact statement order and rejects undefined globals
+        self.assertTrue(
+            is_unit_test_writing_prompt(
+                "Implement the `test_calibrate` function to verify `calibrate`."
+            )
+        )
+        self.assertTrue(
+            is_unit_test_writing_prompt(
+                "Write a function `test_process_data` to test `process_data`."
+            )
+        )
+        self.assertTrue(
+            is_unit_test_writing_prompt("You should also write a function to verify the result.")
+        )
+        self.assertFalse(
+            is_unit_test_writing_prompt(
+                "You are given a code snippet that represents a test case for `f`. Implement `f`."
+            )
+        )
+        # Prompt-assert harness extraction preserves exact statement order and rejects undefined
+        # globals
         p_txt = (
-            "Write `f(x)`.\n```python\nxs = [1, 2]\nassert f(xs) == 3\nxs = [4, 5]\nassert f(xs) == 9\n```\n"
+            "Write `f(x)`.\n```python\nxs = [1, 2]\nassert f(xs) == 3\nxs = [4, 5]\nassert "
+            "f(xs) == 9\n```\n"
         )
         ext = extract_prompt_assert_harness(p_txt, "def f(xs):\n    return sum(xs)\n")
         self.assertIsNotNone(ext)
         self.assertEqual(ext[1], 2)
         self.assertLess(ext[0].find("xs = [1, 2]"), ext[0].find("assert f(xs) == 3"))
         self.assertLess(ext[0].find("assert f(xs) == 3"), ext[0].find("xs = [4, 5]"))
-        self.assertIsNone(extract_prompt_assert_harness("```python\nassert f(undefined_var) == 1\n```", "def f(x): return x"))
-        # Check-vs-production parity: extract_python_synth_candidate MUST strip top-level asserts identically!
+        self.assertIsNone(
+            extract_prompt_assert_harness(
+                "```python\nassert f(undefined_var) == 1\n```", "def f(x): return x"
+            )
+        )
+        # Check-vs-production parity: extract_python_synth_candidate MUST strip top-level asserts
+        # identically!
         doc = {
             "messages": [
                 {"role": "user", "content": "Write a function `add_one(x)` that returns x + 1."},
-                {"role": "assistant", "content": "```python\ndef add_one(x):\n    return x + 1\nassert add_one(2) == 3\n```"},
+                {
+                    "role": "assistant",
+                    "content": "```python\ndef add_one(x):\n    return x + 1\nassert add_one(2) "
+                    "== 3\n```",
+                },
             ]
         }
         cand = extract_python_synth_candidate("r1", "smoltalk", doc)
         self.assertIsNotNone(cand)
         self.assertNotIn("assert", cand.code)
-        # In-function runtime bug detector: catches real function bugs, ignores intentional explicit raise
+        # In-function runtime bug detector: catches real function bugs, ignores intentional explicit
+        # raise
         bug = detect_in_function_runtime_bug(
-            "def f(n):\n    if n == 0 or n == 1:\n        return 1\n    return f(n-1) + f(n-3)\nf(5)\n"
+            "def f(n):\n    if n == 0 or n == 1:\n        return 1\n    return f(n-1) + "
+            "f(n-3)\nf(5)\n"
         )
         self.assertIsNotNone(bug)
         self.assertEqual(bug["exc"], "RecursionError")
@@ -440,7 +622,7 @@ class TestQwenPythonSynth(unittest.TestCase):
         )
         self.assertIsNone(explicit)
 
-    def test_v6_hardened_prompt_example_harness_and_ab_c_data_parity(self):
+    def test_prompt_example_harness_and_ab_c_data_parity(self):
         from scripts.data_audit.reviewed_sft_clean import extract_prompt_example_harness
 
         # Multi-line or unparseable doctest output must return None instead of silently skipping.
@@ -451,29 +633,35 @@ class TestQwenPythonSynth(unittest.TestCase):
             "Invalid literal for int() with base 10: '8'\n3\n```\n"
         )
         self.assertIsNone(
-            extract_prompt_example_harness(broken_doctest_prompt, "def sum_mixed_list(lst):\n    return 0\n")
+            extract_prompt_example_harness(
+                broken_doctest_prompt, "def sum_mixed_list(lst):\n    return 0\n"
+            )
         )
-        # Clean single-line literal doctests continue to extract properly — even alongside a `def f(x): ...` stub block!
+        # Clean single-line literal doctests continue to extract properly — even alongside a `def
+        # f(x): ...` stub block!
         clean_doctest_prompt = (
             "Complete `double(x)`:\n```python\ndef double(x):\n    ...\n```\n"
             "Examples:\n```python\n"
             ">>> double(2)\n4\n"
             ">>> double(5)\n10\n```\n"
         )
-        ext = extract_prompt_example_harness(clean_doctest_prompt, "def double(x):\n    return 2 * x\n")
+        ext = extract_prompt_example_harness(
+            clean_doctest_prompt, "def double(x):\n    return 2 * x\n"
+        )
         self.assertIsNotNone(ext)
         self.assertEqual(ext[1], 2)
         # Multi-line doctest continuation (`...`) inside a doctest block MUST still return None!
         multiline_doctest_prompt = (
-            "Examples:\n```python\n"
-            ">>> double(\n... 2)\n4\n"
-            ">>> double(5)\n10\n```\n"
+            "Examples:\n```python\n>>> double(\n... 2)\n4\n>>> double(5)\n10\n```\n"
         )
         self.assertIsNone(
-            extract_prompt_example_harness(multiline_doctest_prompt, "def double(x):\n    return 2 * x\n")
+            extract_prompt_example_harness(
+                multiline_doctest_prompt, "def double(x):\n    return 2 * x\n"
+            )
         )
 
-        # emit_qwen_sft_data_config preserves exact integer FLOP parity including A/B pre-flight FLOPs
+        # emit_qwen_sft_data_config preserves exact integer FLOP parity including A/B pre-flight
+        # FLOPs
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "sft_ab.json"
             emitted = emit_qwen_sft_data_config(
@@ -496,7 +684,7 @@ class TestQwenPythonSynth(unittest.TestCase):
                 200_003 + 50_005 + 8_236,
             )
 
-    def test_v7_sft_data_config_prepare_data_schema_and_all_four_fallback_modes(self):
+    def test_sft_data_config_prepare_data_schema_and_all_four_fallback_modes(self):
         from nanochat.datapipe import load_filter
         from scripts.prepare_data import build_config, check_catalog
 
@@ -544,20 +732,33 @@ class TestQwenPythonSynth(unittest.TestCase):
 
             # T/T records A/B allocation inside comment & exact FLOP sum
             self.assertIn("tinygsm=4,111", c_tt["comment"])
-            self.assertEqual(sum(s["data_flops"] for s in c_tt["sft"].values()), 100_001 + 200_003 + 50_005 + 12_347)
+            self.assertEqual(
+                sum(s["data_flops"] for s in c_tt["sft"].values()),
+                100_001 + 200_003 + 50_005 + 12_347,
+            )
 
             # T/F falls back Python-Synth cleanly to deterministic filters with data_flops=0
             self.assertEqual(c_tf["sft"]["final_tinygsm_qwen"]["data_flops"], 100_001 + 4_111)
-            self.assertEqual(c_tf["sft"]["final_smoltalk_py_clean"]["filter"], "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_python_synth")
+            self.assertEqual(
+                c_tf["sft"]["final_smoltalk_py_clean"]["filter"],
+                "scripts.data_audit.reviewed_sft_clean:keep_smoltalk_python_synth",
+            )
             self.assertEqual(c_tf["sft"]["final_smoltalk_py_clean"]["data_flops"], 0)
-            self.assertEqual(c_tf["sft"]["final_magicoder_py_clean"]["filter"], "scripts.data_audit.reviewed_sft_clean:keep_magicoder_python_synth")
+            self.assertEqual(
+                c_tf["sft"]["final_magicoder_py_clean"]["filter"],
+                "scripts.data_audit.reviewed_sft_clean:keep_magicoder_python_synth",
+            )
             self.assertEqual(c_tf["sft"]["final_magicoder_py_clean"]["data_flops"], 0)
 
             # F/T falls back TinyGSM cleanly to deterministic filter with data_flops=0
-            self.assertEqual(c_ft["sft"]["final_tinygsm_clean"]["filter"], "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_clean_pool")
+            self.assertEqual(
+                c_ft["sft"]["final_tinygsm_clean"]["filter"],
+                "scripts.data_audit.reviewed_sft_clean:keep_tinygsm_clean_pool",
+            )
             self.assertEqual(c_ft["sft"]["final_tinygsm_clean"]["data_flops"], 0)
             self.assertEqual(
-                c_ft["sft"]["final_smoltalk_py_qwen"]["data_flops"] + c_ft["sft"]["final_magicoder_py_qwen"]["data_flops"],
+                c_ft["sft"]["final_smoltalk_py_qwen"]["data_flops"]
+                + c_ft["sft"]["final_magicoder_py_qwen"]["data_flops"],
                 200_003 + 50_005 + 8_236,
             )
 
@@ -565,10 +766,17 @@ class TestQwenPythonSynth(unittest.TestCase):
             self.assertEqual(sum(s["data_flops"] for s in c_ff["sft"].values()), 0)
             self.assertEqual(
                 set(c_ff["sft"].keys()),
-                {"final_gsm8k", "final_mbpp", "final_tinygsm_clean", "final_smoltalk_py_clean", "final_magicoder_py_clean"},
+                {
+                    "final_gsm8k",
+                    "final_mbpp",
+                    "final_tinygsm_clean",
+                    "final_smoltalk_py_clean",
+                    "final_magicoder_py_clean",
+                },
             )
 
-            # Strict validation on active lanes (reject bool/None/zero/negative) and AB on fallback lanes
+            # Strict validation on active lanes (reject bool/None/zero/negative) and AB on fallback
+            # lanes
             for bad_val in (None, 0, -10, True, 12.5):
                 with self.assertRaises(ValueError):
                     emit_qwen_sft_data_config(
@@ -602,7 +810,9 @@ class TestQwenPythonSynth(unittest.TestCase):
         )
 
         # 1. Rubric includes concise valid-input clarification
-        self.assertIn("explicitly stated requirements and standard valid inputs", PYTHON_SYNTH_RUBRIC)
+        self.assertIn(
+            "explicitly stated requirements and standard valid inputs", PYTHON_SYNTH_RUBRIC
+        )
         self.assertIn("unstated defensive type-checking or empty-input guards", PYTHON_SYNTH_RUBRIC)
 
         # 2. Deterministic rule-family & legacy prompt-fallback classification
@@ -614,72 +824,122 @@ class TestQwenPythonSynth(unittest.TestCase):
 
         # Prompt fallback works identically on legacy cases without mbpp_rule_family metadata
         self.assertEqual(
-            classify_static_proof_case({
-                "problem": "Write a python function to check whether a given number is prime or not.",
-                "subtype": "mbpp_static_proof_defect",
-            })[:2],
+            classify_static_proof_case(
+                {
+                    "problem": "Write a python function to check whether a given number is prime "
+                    "or not.",
+                    "subtype": "mbpp_static_proof_defect",
+                }
+            )[:2],
             ("gross_spec_defect", "prime_predicate"),
         )
         self.assertEqual(
-            classify_static_proof_case({
-                "problem": "Write a python function to check whether the given sequence of numbers has a decreasing trend or not.",
-                "subtype": "mbpp_static_proof_defect",
-            })[:2],
+            classify_static_proof_case(
+                {
+                    "problem": "Write a python function to check whether the given sequence of "
+                    "numbers has a decreasing trend or not.",
+                    "subtype": "mbpp_static_proof_defect",
+                }
+            )[:2],
             ("gross_spec_defect", "fixture_invariant"),
         )
         self.assertEqual(
-            classify_static_proof_case({
-                "problem": "Write a function to check whether the given ip address is valid or not using regex.",
-                "subtype": "mbpp_static_proof_defect",
-            })[:2],
+            classify_static_proof_case(
+                {
+                    "problem": "Write a function to check whether the given ip address is valid "
+                    "or not using regex.",
+                    "subtype": "mbpp_static_proof_defect",
+                }
+            )[:2],
             ("static_corner_case", "edge_probe"),
         )
 
-        # 3. Realistic 391-case scale gate check: 100 planted, 31 UT fail, 8 gross MBPP, 52 corner MBPP, 200 positives (100 MBPP + 50 SmolTalk + 50 Magicoder)
+        # 3. Realistic 391-case scale gate check: 100 planted, 31 UT fail, 8 gross MBPP, 52 corner
+        # MBPP, 200 positives (100 MBPP + 50 SmolTalk + 50 Magicoder)
         cases = []
         replies = {}
-        admit = {"status": "scored", "matches_spec": "yes", "logic_correct": "correct", "mbpp_relevance": "high"}
-        reject = {"status": "scored", "matches_spec": "no", "logic_correct": "buggy", "mbpp_relevance": "medium"}
+        admit = {
+            "status": "scored",
+            "matches_spec": "yes",
+            "logic_correct": "correct",
+            "mbpp_relevance": "high",
+        }
+        reject = {
+            "status": "scored",
+            "matches_spec": "no",
+            "logic_correct": "buggy",
+            "mbpp_relevance": "medium",
+        }
         for cls in PYTHON_SYNTH_PLANTED_CLASSES:
             for j in range(25):
                 cid = f"p:{cls}:{j}"
-                cases.append({"case_id": cid, "channel": "planted_defect", "subtype": cls, "source_dataset": "mbpp", "length_bucket": "short"})
+                cases.append(
+                    {
+                        "case_id": cid,
+                        "channel": "planted_defect",
+                        "subtype": cls,
+                        "source_dataset": "mbpp",
+                        "length_bucket": "short",
+                    }
+                )
                 replies[cid] = reject
         for j in range(31):
             cid = f"ut:{j}"
-            cases.append({"case_id": cid, "channel": "natural_unit_test_fail", "subtype": "magicoder_in_fn_runtime_bug", "source_dataset": "magicoder", "length_bucket": "short"})
+            cases.append(
+                {
+                    "case_id": cid,
+                    "channel": "natural_unit_test_fail",
+                    "subtype": "magicoder_in_fn_runtime_bug",
+                    "source_dataset": "magicoder",
+                    "length_bucket": "short",
+                }
+            )
             replies[cid] = reject
         for j in range(8):
             cid = f"sp_gross:{j}"
-            cases.append({
-                "case_id": cid,
-                "channel": "natural_static_proof_defect",
-                "subtype": "mbpp_static_proof_defect",
-                "source_dataset": "mbpp",
-                "problem": "Write a python function to check whether a given number is prime or not.",
-                "mbpp_rule_family": "prime_predicate" if j == 0 else "visible_reversed_trend",
-                "mbpp_rule_category": "prime_predicate" if j == 0 else "fixture_invariant",
-                "length_bucket": "short",
-            })
+            cases.append(
+                {
+                    "case_id": cid,
+                    "channel": "natural_static_proof_defect",
+                    "subtype": "mbpp_static_proof_defect",
+                    "source_dataset": "mbpp",
+                    "problem": "Write a python function to check whether a given number is prime "
+                    "or not.",
+                    "mbpp_rule_family": "prime_predicate" if j == 0 else "visible_reversed_trend",
+                    "mbpp_rule_category": "prime_predicate" if j == 0 else "fixture_invariant",
+                    "length_bucket": "short",
+                }
+            )
             replies[cid] = reject
         for j in range(52):
             cid = f"sp_corner:{j}"
-            cases.append({
-                "case_id": cid,
-                "channel": "natural_static_proof_defect",
-                "subtype": "mbpp_static_proof_defect",
-                "source_dataset": "mbpp",
-                "problem": "Write a function to check whether the given ip address is valid or not using regex.",
-                "mbpp_rule_family": "ipv4_address",
-                "mbpp_rule_category": "edge_probe",
-                "length_bucket": "short",
-            })
+            cases.append(
+                {
+                    "case_id": cid,
+                    "channel": "natural_static_proof_defect",
+                    "subtype": "mbpp_static_proof_defect",
+                    "source_dataset": "mbpp",
+                    "problem": "Write a function to check whether the given ip address is valid "
+                    "or not using regex.",
+                    "mbpp_rule_family": "ipv4_address",
+                    "mbpp_rule_category": "edge_probe",
+                    "length_bucket": "short",
+                }
+            )
             # 26/52 = 50% on subtle static corner-case probes (>= 0.45 bounded channel)
             replies[cid] = reject if j < 26 else admit
         for src, n_pos, n_fp in (("mbpp", 100, 14), ("smoltalk", 50, 4), ("magicoder", 50, 4)):
             for j in range(n_pos):
                 cid = f"pos:{src}:{j}"
-                cases.append({"case_id": cid, "channel": "clean_positive", "subtype": f"{src}_pos", "source_dataset": src, "length_bucket": "short" if j % 2 == 0 else "long"})
+                cases.append(
+                    {
+                        "case_id": cid,
+                        "channel": "clean_positive",
+                        "subtype": f"{src}_pos",
+                        "source_dataset": src,
+                        "length_bucket": "short" if j % 2 == 0 else "long",
+                    }
+                )
                 replies[cid] = reject if j < n_fp else admit
 
         bench = {"schema": PYTHON_SYNTH_CHECK_SCHEMA, "benchmark_sha256": "0" * 64, "cases": cases}
@@ -706,7 +966,8 @@ class TestQwenPythonSynth(unittest.TestCase):
         self.assertFalse(rep_bad_mag["passed"])
         self.assertTrue(any("magicoder_positive_fpr" in f for f in rep_bad_mag["failures"]))
 
-        # Gross functional bug hard gate (39 total): dropping 6/39 (33/39 = 0.8462 < 0.85) MUST FAIL!
+        # Gross functional bug hard gate (39 total): dropping 6/39 (33/39 = 0.8462 < 0.85) MUST
+        # FAIL!
         bad_gross = dict(replies)
         for j in range(6):
             bad_gross[f"sp_gross:{j}"] = admit
@@ -720,7 +981,9 @@ class TestQwenPythonSynth(unittest.TestCase):
             bad_corner[f"sp_corner:{j}"] = admit
         rep_bad_corner = evaluate_python_synth_check(bench, bad_corner)
         self.assertFalse(rep_bad_corner["passed"])
-        self.assertTrue(any("natural_static_corner_case_tpr" in f for f in rep_bad_corner["failures"]))
+        self.assertTrue(
+            any("natural_static_corner_case_tpr" in f for f in rep_bad_corner["failures"])
+        )
 
 
 if __name__ == "__main__":

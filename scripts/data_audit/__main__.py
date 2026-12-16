@@ -1,4 +1,15 @@
-"""Command line interface for training data audits."""
+"""Command line of the read-only data audits: raw pretraining, raw SFT, and built data.
+
+`pretrain` scans the cached raw pretraining shards, `sft` the cached raw SFT rows, and `built`
+the outputs of `scripts.prepare_data` (see `scripts/data_audit/built.py`). Each prints a JSON
+report.
+
+Usage:
+    python -m scripts.data_audit pretrain --config configs/data/final_pt_stageC.json \
+        --sources fineweb_pt15
+    python -m scripts.data_audit built --config configs/data/final_sft_stageC.json \
+        --sources final_gsm8k,final_mbpp --output results/audit-built.json
+"""
 
 import argparse
 import json
@@ -11,6 +22,7 @@ from tempfile import gettempdir
 
 
 def _sources(value: str) -> list[str]:
+    """Parse a comma-separated list of source names."""
     names = [name.strip() for name in value.split(",")]
     if not all(names):
         raise argparse.ArgumentTypeError("expected comma-separated, nonempty source names")
@@ -21,23 +33,33 @@ def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments and run the selected read-only pretrain, SFT, or built-data audit."""
     parser = argparse.ArgumentParser(
         prog="python -m scripts.data_audit",
-        description="Audit approved cache inputs, raw sources, or built training data.",
+        description="Audit cached inputs, raw sources, or built training data.",
     )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", required=True, type=Path, help="official JSON build config")
     common.add_argument(
-        "--base-dir", type=Path, help="official cache (default: $NANOCHAT_BASE_DIR or ~/.cache/nanochat)"
+        "--base-dir",
+        type=Path,
+        help="official cache (default: $NANOCHAT_BASE_DIR or ~/.cache/nanochat)",
     )
     common.add_argument("--output", type=Path, help="JSON report path (default: stdout)")
     scan = argparse.ArgumentParser(add_help=False, parents=[common])
     scan.add_argument(
-        "--sources", type=_sources, help="comma-separated names (default: configured sources for this stage)"
+        "--sources",
+        type=_sources,
+        help="comma-separated names (default: configured sources for this stage)",
     )
-    scan.add_argument("--sample-size", type=int, default=50, help="review sample size (default: 50)")
-    scan.add_argument("--seed", type=int, default=1337, help="sampling seed (default: 1337)")
-    scan.add_argument("--max-seq-len", type=int, default=1024, help="context length in tokens (default: 1024)")
     scan.add_argument(
-        "--scratch-dir", type=Path, help="workspace for temporary files (default: system temp directory)"
+        "--sample-size", type=int, default=50, help="review sample size (default: 50)"
+    )
+    scan.add_argument("--seed", type=int, default=1337, help="sampling seed (default: 1337)")
+    scan.add_argument(
+        "--max-seq-len", type=int, default=1024, help="context length in tokens (default: 1024)"
+    )
+    scan.add_argument(
+        "--scratch-dir",
+        type=Path,
+        help="workspace for temporary files (default: system temp directory)",
     )
 
     stages = parser.add_subparsers(dest="stage", required=True)
@@ -46,9 +68,12 @@ def main(argv: list[str] | None = None) -> int:
     built = stages.add_parser("built", parents=[scan], help="audit built training data")
     built.add_argument(
         "--pretrain-mixture",
-        help="pretraining mixture: JSON file, inline JSON, or source:weight,... (default: equal-weight diagnostic)",
+        help="pretraining mixture: JSON file, inline JSON, or source:weight,... (default: "
+        "equal-weight diagnostic)",
     )
-    available_cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    available_cpus = (
+        len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+    )
     for parallel_stage, worker_cap in ((pretrain, 4), (sft, 4), (built, 8)):
         parallel_stage.add_argument(
             "--scan-workers",
@@ -65,8 +90,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--scan-workers must be positive")
 
     args.base_dir = (
-        args.base_dir or Path(os.environ.get("NANOCHAT_BASE_DIR") or Path.home() / ".cache" / "nanochat")
-    ).expanduser().resolve()
+        (
+            args.base_dir
+            or Path(os.environ.get("NANOCHAT_BASE_DIR") or Path.home() / ".cache" / "nanochat")
+        )
+        .expanduser()
+        .resolve()
+    )
     if args.scratch_dir is None:
         args.scratch_dir = Path(gettempdir())
     else:

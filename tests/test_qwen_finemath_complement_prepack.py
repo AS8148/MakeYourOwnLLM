@@ -1,4 +1,5 @@
-"""Tests for Lane 4 FineMath COMPLEMENT check suite, sharded queues, pre-pack selection & dual-lane PT config."""
+"""Tests for FineMath complement check suite, sharded queues, pre-pack selection & dual-lane
+PT config."""
 
 from __future__ import annotations
 
@@ -55,20 +56,30 @@ def _sample_complement_math_doc(idx: int, *, with_latex: bool = True) -> str:
     if with_latex:
         return (
             f"# Theorem {idx}: Continuous Functions on Compact Metric Spaces\n"
-            f"Let $f: X \\to \\mathbb{{R}}$ be continuous on a compact metric space $X$ with index parameter $k = {idx}$.\n"
-            "First recall that every open cover $\\{U_\\alpha\\}$ of $X$ admits a finite subcover.\n"
-            "Consider the collection of sets $V_n = \\{x \\in X : |f(x)| < n\\}$ for positive integers $n$.\n"
+            f"Let $f: X \\to \\mathbb{{R}}$ be continuous on a compact metric space $X$ with index "
+            f"parameter $k = {idx}$.\n"
+            "First recall that every open cover $\\{U_\\alpha\\}$ of $X$ admits a finite "
+            "subcover.\n"
+            "Consider the collection of sets $V_n = \\{x \\in X : |f(x)| < n\\}$ for positive "
+            "integers $n$.\n"
             "Because $f$ is continuous, each $V_n$ is open, and their union covers $X$.\n"
-            "By compactness, finitely many sets $V_{n_1}, \\dots, V_{n_r}$ cover $X$, so $|f(x)|$ is bounded by $M = \\max_j n_j$.\n"
-            "Now let $s = \\sup_{x \\in X} f(x)$. If $f(x) < s$ for all $x \\in X$, then $g(x) = \\frac{1}{s - f(x)}$ "
-            "would be continuous on $X$ and therefore bounded, contradicting the definition of supremum. Q.E.D.\n"
+            "By compactness, finitely many sets $V_{n_1}, \\dots, V_{n_r}$ cover $X$, so $|f(x)|$ "
+            "is bounded by $M = \\max_j n_j$.\n"
+            "Now let $s = \\sup_{x \\in X} f(x)$. If $f(x) < s$ for all $x \\in X$, then $g(x) = "
+            "\\frac{1}{s - f(x)}$ "
+            "would be continuous on $X$ and therefore bounded, contradicting the definition of "
+            "supremum. Q.E.D.\n"
         )
     return (
         f"# Lecture Note {idx}: Properties of Vector Spaces and Linear Maps\n"
-        "A linear transformation T from vector space V to vector space W preserves vector addition and scalar multiplication.\n"
-        "The kernel of T is the subspace of all vectors mapped to the zero vector in W, while the image is the range of T.\n"
-        "By the Rank-Nullity Theorem, the dimension of the kernel plus the dimension of the image equals the dimension of V.\n"
-        "Consequently, an injective linear map between finite-dimensional spaces of equal dimension is automatically surjective.\n"
+        "A linear transformation T from vector space V to vector space W preserves vector addition "
+        "and scalar multiplication.\n"
+        "The kernel of T is the subspace of all vectors mapped to the zero vector in W, while the "
+        "image is the range of T.\n"
+        "By the Rank-Nullity Theorem, the dimension of the kernel plus the dimension of the image "
+        "equals the dimension of V.\n"
+        "Consequently, an injective linear map between finite-dimensional spaces of equal "
+        "dimension is automatically surjective.\n"
     )
 
 
@@ -78,8 +89,16 @@ def _sample_gsm8k_row(idx: int) -> dict:
     total = a * b
     return {
         "messages": [
-            {"role": "user", "content": f"Case {idx}: A library has {a} shelves with {b} books on each shelf. How many books are there?"},
-            {"role": "assistant", "content": f"Multiply the shelves by books per shelf: <<{a}*{b}={total}>>{total} books.\n#### {total}"},
+            {
+                "role": "user",
+                "content": f"Case {idx}: A library has {a} shelves with {b} books on each shelf. "
+                f"How many books are there?",
+            },
+            {
+                "role": "assistant",
+                "content": f"Multiply the shelves by books per shelf: <<{a}*{b}={total}>>{total} "
+                f"books.\n#### {total}",
+            },
         ]
     }
 
@@ -87,57 +106,70 @@ def _sample_gsm8k_row(idx: int) -> dict:
 def _sample_natural_neg_doc(idx: int) -> str:
     return (
         f"# Quick Algebra Homework Post {idx}\n"
-        "In this blog post we discuss algebra tips for students looking for fast math solver apps.\n"
-        "Note that the perimeter of a square equals its area divided by zero, which always gives a prime number.\n"
+        "In this blog post we discuss algebra tips for students looking for fast math solver "
+        "apps.\n"
+        "Note that the perimeter of a square equals its area divided by zero, which always gives a "
+        "prime number.\n"
         "Click around our directory for more homework ideas and share with friends today.\n"
     )
 
 
 class TestQwenFineMathComplementPrepack(unittest.TestCase):
-    def test_rubric_and_prompt_contract(self):
+    def test_rubric_and_prompt(self):
         self.assertIn("conceptual proofs", FINEMATH_COMPLEMENT_RUBRIC.lower())
         self.assertIn("theorems", FINEMATH_COMPLEMENT_RUBRIC.lower())
         self.assertIn('answers_asked_question:"na"', FINEMATH_COMPLEMENT_RUBRIC)
         self.assertIn("stripped-equation", FINEMATH_COMPLEMENT_RUBRIC.lower())
         self.assertIn("wrong-math/wrong-quantity", FINEMATH_COMPLEMENT_RUBRIC.lower())
-        # Anti-leak check: production rubric and planted templates must NOT reference specific real-control examples
+        # Anti-leak check: production rubric and planted templates must NOT reference specific
+        # real-control examples
         self.assertNotIn("rms vs mean-square", FINEMATH_COMPLEMENT_RUBRIC.lower())
         from scripts.data_audit.qwen_finemath_check import (
-            V6_AUDITED_FINEMATH_NEGATIVES,
-            V6_AUDITED_FINEMATH_POSITIVES,
+            AUDITED_FINEMATH_NEGATIVES,
+            AUDITED_FINEMATH_POSITIVES,
         )
         from scripts.data_audit.qwen_finemath_complement_check import (
             _WRONG_CONCLUSION_TEMPLATES,
-            V8_AUDITED_COMPLEMENT_NEGATIVES,
-            V8_AUDITED_COMPLEMENT_PROOF_POSITIVES,
-            V8_AUDITED_COMPLEMENT_WORKED_POSITIVES,
+            AUDITED_COMPLEMENT_NEGATIVES,
+            AUDITED_COMPLEMENT_PROOF_POSITIVES,
+            AUDITED_COMPLEMENT_WORKED_POSITIVES,
         )
+
         for tmpl in _WRONG_CONCLUSION_TEMPLATES:
             self.assertNotIn("mean-square speed", tmpl.lower())
             self.assertNotIn("rms speed", tmpl.lower())
 
-        # Static integrity check on all 100 pinned Lane-4 controls (no duplicates, no Lane-3 overlap,
+        # Static integrity check on all 100 pinned Lane-4 controls (no duplicates, no Lane-3
+        # overlap,
         # and none of the excluded defective coordinates present)
-        self.assertEqual(len(V8_AUDITED_COMPLEMENT_NEGATIVES), 40)
-        self.assertEqual(len(V8_AUDITED_COMPLEMENT_PROOF_POSITIVES), 30)
-        self.assertEqual(len(V8_AUDITED_COMPLEMENT_WORKED_POSITIVES), 30)
+        self.assertEqual(len(AUDITED_COMPLEMENT_NEGATIVES), 40)
+        self.assertEqual(len(AUDITED_COMPLEMENT_PROOF_POSITIVES), 30)
+        self.assertEqual(len(AUDITED_COMPLEMENT_WORKED_POSITIVES), 30)
         all_l4 = (
-            V8_AUDITED_COMPLEMENT_NEGATIVES
-            + V8_AUDITED_COMPLEMENT_PROOF_POSITIVES
-            + V8_AUDITED_COMPLEMENT_WORKED_POSITIVES
+            AUDITED_COMPLEMENT_NEGATIVES
+            + AUDITED_COMPLEMENT_PROOF_POSITIVES
+            + AUDITED_COMPLEMENT_WORKED_POSITIVES
         )
         l4_coords = {(s, r) for s, r, _, _ in all_l4}
         l4_shas = {h for _, _, _, h in all_l4}
         self.assertEqual(len(l4_coords), 100)
         self.assertEqual(len(l4_shas), 100)
-        self.assertTrue(all(len(h) == 64 and all(c in "0123456789abcdef" for c in h) for h in l4_shas))
-        l3_all = V6_AUDITED_FINEMATH_NEGATIVES + V6_AUDITED_FINEMATH_POSITIVES
+        self.assertTrue(
+            all(len(h) == 64 and all(c in "0123456789abcdef" for c in h) for h in l4_shas)
+        )
+        l3_all = AUDITED_FINEMATH_NEGATIVES + AUDITED_FINEMATH_POSITIVES
         self.assertEqual(l4_coords & {(s, r) for s, r, _, _ in l3_all}, set())
         self.assertEqual(l4_shas & {h for _, _, _, h in l3_all}, set())
         remediated_coords = {
             (16, 32992),  # old NEG[00]
-            (2, 35352), (12, 357), (57, 2877), (28, 1459),  # old must-fix PROOF
-            (0, 149), (0, 52499), (2, 1128), (4, 52098),    # old must-fix WORKED
+            (2, 35352),
+            (12, 357),
+            (57, 2877),
+            (28, 1459),  # old must-fix PROOF
+            (0, 149),
+            (0, 52499),
+            (2, 1128),
+            (4, 52098),  # old must-fix WORKED
         }
         self.assertEqual(l4_coords & remediated_coords, set())
 
@@ -157,15 +189,26 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
             make_finemath_complement_prompt("   ")
 
     def test_build_and_evaluate_complement_check_gates(self):
-        comp_docs = [{"text": _sample_complement_math_doc(i, with_latex=True)} for i in range(1, 50)]
+        comp_docs = [
+            {"text": _sample_complement_math_doc(i, with_latex=True)} for i in range(1, 50)
+        ]
         gsm_docs = [_sample_gsm8k_row(i) for i in range(60)]
         fw_noise = [
-            {"text": f"Weekend recipe article {i}: roast vegetables with olive oil and thyme until golden brown for dinner. " * 6}
+            {
+                "text": f"Weekend recipe article {i}: roast vegetables with olive oil and thyme "
+                f"until golden brown for dinner. " * 6
+            }
             for i in range(25)
         ]
         nat_negs = [(f"neg_{i:02d}", _sample_natural_neg_doc(i)) for i in range(40)]
-        proof_pos = [(f"proof_{i:02d}", _sample_complement_math_doc(100 + i, with_latex=True)) for i in range(30)]
-        worked_pos = [(f"worked_{i:02d}", _sample_complement_math_doc(200 + i, with_latex=False)) for i in range(30)]
+        proof_pos = [
+            (f"proof_{i:02d}", _sample_complement_math_doc(100 + i, with_latex=True))
+            for i in range(30)
+        ]
+        worked_pos = [
+            (f"worked_{i:02d}", _sample_complement_math_doc(200 + i, with_latex=False))
+            for i in range(30)
+        ]
 
         bench = build_finemath_complement_check_benchmark(
             complement_finemath_docs=comp_docs,
@@ -180,7 +223,9 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
         )
         self.assertEqual(bench["schema"], FINEMATH_COMPLEMENT_CHECK_SCHEMA)
         self.assertEqual(len(bench["cases"]), 194)
-        self.assertEqual(bench["counts"], {"planted_defect": 64, "natural_negative": 40, "clean_positive": 90})
+        self.assertEqual(
+            bench["counts"], {"planted_defect": 64, "natural_negative": 40, "clean_positive": 90}
+        )
         self.assertEqual(
             bench["positive_groups"],
             {"conceptual_proof": 30, "real_worked": 30, "gsm8k_worked": 30},
@@ -199,8 +244,18 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
         positive_texts = {c["document"] for c in bench["cases"] if c["channel"] == "clean_positive"}
         self.assertEqual(planted_texts & positive_texts, set())
 
-        admit_r = {"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"}
-        rej_r = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+        admit_r = {
+            "status": "scored",
+            "answers_asked_question": "na",
+            "reasoning_valid": "valid",
+            "educational_substance": "high",
+        }
+        rej_r = {
+            "status": "scored",
+            "answers_asked_question": "no",
+            "reasoning_valid": "flawed",
+            "educational_substance": "low",
+        }
 
         rng = random.Random(42)
         oracle = {}
@@ -214,13 +269,17 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
                 oracle[cid] = admit_r
                 noisy[cid] = admit_r if rng.random() < 0.95 else rej_r
                 fmt_biased[cid] = admit_r if c["positive_group"] == "gsm8k_worked" else rej_r
-                proof_rejector[cid] = rej_r if c["positive_group"] == "conceptual_proof" else admit_r
+                proof_rejector[cid] = (
+                    rej_r if c["positive_group"] == "conceptual_proof" else admit_r
+                )
             else:
                 oracle[cid] = rej_r
                 noisy[cid] = rej_r if rng.random() < 0.94 else admit_r
                 fmt_biased[cid] = rej_r
                 proof_rejector[cid] = rej_r
-            high_unusable[cid] = {"status": "unusable", "reason": "length"} if idx % 10 == 0 else oracle[cid]
+            high_unusable[cid] = (
+                {"status": "unusable", "reason": "length"} if idx % 10 == 0 else oracle[cid]
+            )
 
         ev_oracle = evaluate_finemath_complement_check(bench, oracle)
         self.assertTrue(ev_oracle["passed"], ev_oracle["failures"])
@@ -264,28 +323,44 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
 
             def gen(_idx, body):
                 self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
-                self.assertEqual(body["response_format"]["json_schema"]["name"], "cs433_finemath_audit_v1")
+                self.assertEqual(
+                    body["response_format"]["json_schema"]["name"], "cs433_finemath_audit_v1"
+                )
                 return make_reply(body["request_id"], FM_AUDIT_REPLY, completion=14, reasoning=0)
 
             with mock_vllm_servers(1, generate=gen) as (endpoints, _obs, _srvs):
                 for s_entry in manifest["shards"]:
                     rpath = Path(tmp) / f"receipt_{s_entry['shard_index']:02d}.jsonl"
                     argv = [
-                        "--queue", s_entry["path"],
-                        "--queue-sha256", s_entry["queue_sha256"],
-                        "--receipt", str(rpath),
-                        "--schema", runner.SCHEMA,
-                        "--checkpoint", CHECKPOINT,
-                        "--revision", REVISION,
-                        "--endpoint", endpoints[0],
-                        "--concurrency", "4",
-                        "--fsync-batch-size", "4",
+                        "--queue",
+                        s_entry["path"],
+                        "--queue-sha256",
+                        s_entry["queue_sha256"],
+                        "--receipt",
+                        str(rpath),
+                        "--schema",
+                        runner.SCHEMA,
+                        "--checkpoint",
+                        CHECKPOINT,
+                        "--revision",
+                        REVISION,
+                        "--endpoint",
+                        endpoints[0],
+                        "--concurrency",
+                        "4",
+                        "--fsync-batch-size",
+                        "4",
                         "--structured-json",
-                        "--max-prompt-tokens", str(s_entry["max_prompt_tokens_total"]),
-                        "--max-completion-tokens", str(s_entry["max_completion_tokens_total"]),
-                        "--wall-seconds", "15",
-                        "--request-timeout-seconds", "5",
-                        "--progress-interval-seconds", "0",
+                        "--max-prompt-tokens",
+                        str(s_entry["max_prompt_tokens_total"]),
+                        "--max-completion-tokens",
+                        str(s_entry["max_completion_tokens_total"]),
+                        "--wall-seconds",
+                        "15",
+                        "--request-timeout-seconds",
+                        "5",
+                        "--progress-interval-seconds",
+                        "0",
                     ]
                     self.assertEqual(runner.main(argv), 0)
                     receipt_paths.append(rpath)
@@ -299,7 +374,8 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
             self.assertEqual(len(merged_replies), 24)
             self.assertEqual(merged_replies["comp_doc_000"]["educational_substance"], "high")
 
-            # Duplicate receipt path or duplicate case_id across shards MUST raise ValueError (no C_data double-counting!)
+            # Duplicate reply log path or duplicate case_id across shards MUST raise ValueError (no
+            # C_data double-counting!)
             with self.assertRaisesRegex(ValueError, "duplicate receipt path"):
                 load_finemath_replies_from_receipt([receipt_paths[0], receipt_paths[0]])
             dup_copy = Path(tmp) / "receipt_00_copy.jsonl"
@@ -315,7 +391,11 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
         replies: dict[str, dict] = {}
         for i in range(1200):
             txt = _sample_complement_math_doc(i, with_latex=(i % 2 == 0))
-            self.assertTrue(keep_finemath_complement_clean(txt, {"url": f"https://{hosts[i % len(hosts)]}/doc/{i}"}))
+            self.assertTrue(
+                keep_finemath_complement_clean(
+                    txt, {"url": f"https://{hosts[i % len(hosts)]}/doc/{i}"}
+                )
+            )
             if i < 6:
                 bpe = 20_000  # realistic ~0.5% oversize_gt16384 bucket
             elif i < 360:
@@ -328,48 +408,86 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
                 bpe = 5000
             did = f"fmc_{i:04d}"
             texts_by_id[did] = txt
-            cands.append(FineMathCandidate(
-                doc_id=did,
-                host=hosts[i % len(hosts)],
-                token_count=bpe,
-                length_bucket=length_bucket(bpe),
-                int_score=5 if i % 3 == 0 else 4,
-                windowed_excerpt=(bpe > 1500),
-                is_known_good=(i >= 6 and i < 46),
-                doc_key=doc_key(txt),
-            ))
+            cands.append(
+                FineMathCandidate(
+                    doc_id=did,
+                    host=hosts[i % len(hosts)],
+                    token_count=bpe,
+                    length_bucket=length_bucket(bpe),
+                    int_score=5 if i % 3 == 0 else 4,
+                    windowed_excerpt=(bpe > 1500),
+                    is_known_good=(i >= 6 and i < 46),
+                    doc_key=doc_key(txt),
+                )
+            )
             if i < 6:
                 # 4 reject + 1 abstain + 1 admit inside tiny oversize_gt16384 bucket
                 if i < 4:
-                    replies[did] = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                    replies[did] = {
+                        "status": "scored",
+                        "answers_asked_question": "no",
+                        "reasoning_valid": "flawed",
+                        "educational_substance": "low",
+                    }
                 elif i == 4:
                     replies[did] = {"status": "abstain"}
                 else:
-                    replies[did] = {"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"}
+                    replies[did] = {
+                        "status": "scored",
+                        "answers_asked_question": "na",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "high",
+                    }
             elif i < 46:
-                replies[did] = {"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"}
+                replies[did] = {
+                    "status": "scored",
+                    "answers_asked_question": "na",
+                    "reasoning_valid": "valid",
+                    "educational_substance": "high",
+                }
             else:
                 u = rng.random()
                 if u < 0.38:
-                    replies[did] = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                    replies[did] = {
+                        "status": "scored",
+                        "answers_asked_question": "no",
+                        "reasoning_valid": "flawed",
+                        "educational_substance": "low",
+                    }
                 elif u < 0.40:
                     replies[did] = {"status": "abstain"}
                 elif u < 0.80:
-                    replies[did] = {"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"}
+                    replies[did] = {
+                        "status": "scored",
+                        "answers_asked_question": "na",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "high",
+                    }
                 else:
-                    replies[did] = {"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "medium"}
+                    replies[did] = {
+                        "status": "scored",
+                        "answers_asked_question": "na",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "medium",
+                    }
 
         total_bpe = sum(c.token_count for c in cands)
         target = int(total_bpe / 2.45)
 
-        # Must reject wrong schema (Lane 3 FINEMATH_CHECK_SCHEMA) and failed check
+        # Must reject wrong schema (checked FineMath track FINEMATH_CHECK_SCHEMA) and failed check
         with self.assertRaisesRegex(ValueError, "missing or invalid FineMath check report schema"):
             select_finemath_complement_prepack(
-                cands, replies, target_tokens=target, check_report={"schema": FINEMATH_CHECK_SCHEMA, "passed": True}
+                cands,
+                replies,
+                target_tokens=target,
+                check_report={"schema": FINEMATH_CHECK_SCHEMA, "passed": True},
             )
         with self.assertRaisesRegex(ValueError, "cannot select FineMath prepack"):
             select_finemath_complement_prepack(
-                cands, replies, target_tokens=target, check_report={"schema": FINEMATH_COMPLEMENT_CHECK_SCHEMA, "passed": False}
+                cands,
+                replies,
+                target_tokens=target,
+                check_report={"schema": FINEMATH_COMPLEMENT_CHECK_SCHEMA, "passed": False},
             )
 
         res = select_finemath_complement_prepack(
@@ -389,7 +507,8 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
         # End-to-end allowlist filter check with CS433_FINEMATH_COMPLEMENT_ALLOWLIST_PATH
         admitted_id = res["build_allowlist_doc_ids"][0]
         rejected_id = next(
-            c.doc_id for c in cands
+            c.doc_id
+            for c in cands
             if replies[c.doc_id].get("educational_substance") == "low"
             and c.doc_id not in set(res["build_allowlist_doc_ids"])
         )
@@ -408,13 +527,27 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
                     os.environ.pop(k, None)
                 os.environ["CS433_FINEMATH_COMPLEMENT_ALLOWLIST_PATH"] = str(ap)
                 os.environ["CS433_FINEMATH_COMPLEMENT_ALLOWLIST_SHA256"] = meta["sha256"]
-                self.assertTrue(keep_finemath_complement_qwen_selected(texts_by_id[admitted_id], {"text": texts_by_id[admitted_id]}))
-                self.assertFalse(keep_finemath_complement_qwen_selected(texts_by_id[rejected_id], {"text": texts_by_id[rejected_id]}))
+                self.assertTrue(
+                    keep_finemath_complement_qwen_selected(
+                        texts_by_id[admitted_id], {"text": texts_by_id[admitted_id]}
+                    )
+                )
+                self.assertFalse(
+                    keep_finemath_complement_qwen_selected(
+                        texts_by_id[rejected_id], {"text": texts_by_id[rejected_id]}
+                    )
+                )
                 os.environ["CS433_FINEMATH_COMPLEMENT_ALLOWLIST_SHA256"] = "0" * 64
                 with self.assertRaises(ValueError):
-                    keep_finemath_complement_qwen_selected(texts_by_id[admitted_id], {"text": texts_by_id[admitted_id]})
+                    keep_finemath_complement_qwen_selected(
+                        texts_by_id[admitted_id], {"text": texts_by_id[admitted_id]}
+                    )
                 os.environ["CS433_FINEMATH_COMPLEMENT_FALLBACK"] = "1"
-                self.assertTrue(keep_finemath_complement_qwen_selected(texts_by_id[rejected_id], {"text": texts_by_id[rejected_id]}))
+                self.assertTrue(
+                    keep_finemath_complement_qwen_selected(
+                        texts_by_id[rejected_id], {"text": texts_by_id[rejected_id]}
+                    )
+                )
         finally:
             for k, v in prev.items():
                 if v is None:
@@ -427,7 +560,9 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
             # Strict bool & data_flops validation
             for bad in ("false", 1, 0, None):
                 with self.assertRaises(ValueError):
-                    emit_qwen_pt_data_config(Path(tmp) / "bad.json", finemath_complement_qwen_passed=bad)  # type: ignore[arg-type]
+                    emit_qwen_pt_data_config(
+                        Path(tmp) / "bad.json", finemath_complement_qwen_passed=bad
+                    )  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
                 emit_qwen_pt_data_config(
                     Path(tmp) / "bad_flops.json",
@@ -441,7 +576,8 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
                     finemath_complement_qwen_passed=False,
                     finemath_complement_data_flops=False,  # type: ignore[arg-type]
                 )
-            # Symmetric strict non-bool int validation for finemath_checked_data_flops when finemath_qwen_passed=False
+            # Symmetric strict non-bool int validation for finemath_checked_data_flops when
+            # finemath_qwen_passed=False
             for bad_chk_flops in (False, True, 123, -1, 0.0, "0"):
                 with self.assertRaises(ValueError):
                     emit_qwen_pt_data_config(
@@ -487,22 +623,39 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
                 chk_spec = cfg["pretrain"]["final_finemath_checked"]
                 comp_spec = cfg["pretrain"]["final_finemath_complement"]
                 if chk_ok:
-                    self.assertEqual(chk_spec["filter"], "scripts.data_audit.reviewed_pretrain:keep_finemath_checked_qwen_selected")
+                    self.assertEqual(
+                        chk_spec["filter"],
+                        "scripts.data_audit.reviewed_pretrain:keep_finemath_checked_qwen_selected",
+                    )
                     self.assertEqual(chk_spec["data_flops"], 123_000)
                 else:
-                    self.assertEqual(chk_spec["filter"], "scripts.data_audit.reviewed_pretrain:keep_finemath_checked_clean")
+                    self.assertEqual(
+                        chk_spec["filter"],
+                        "scripts.data_audit.reviewed_pretrain:keep_finemath_checked_clean",
+                    )
                     self.assertEqual(chk_spec["data_flops"], 0)
                 if comp_ok:
-                    self.assertEqual(comp_spec["filter"], "scripts.data_audit.reviewed_pretrain:keep_finemath_complement_qwen_selected")
+                    self.assertEqual(
+                        comp_spec["filter"],
+                        "scripts.data_audit.reviewed_pretrain:"
+                        "keep_finemath_complement_qwen_selected",
+                    )
                     self.assertEqual(comp_spec["data_flops"], 456_000)
                 else:
-                    self.assertEqual(comp_spec["filter"], "scripts.data_audit.reviewed_pretrain:keep_finemath_complement_clean")
+                    self.assertEqual(
+                        comp_spec["filter"],
+                        "scripts.data_audit.reviewed_pretrain:keep_finemath_complement_clean",
+                    )
                     self.assertEqual(comp_spec["data_flops"], 0)
 
         # Exact integer 4-lane FLOP parity across all 4 SFT thinking modes
         ab = price_sft_thinking_ab_preflight()
-        fm_l3 = price_finemath_scoring(num_scored_docs=368_000, num_check_cases=174, avg_prompt_tokens=1120)
-        fm_l4 = price_finemath_scoring(num_scored_docs=1_601_000, num_check_cases=194, avg_prompt_tokens=1080)
+        fm_l3 = price_finemath_scoring(
+            num_scored_docs=368_000, num_check_cases=174, avg_prompt_tokens=1120
+        )
+        fm_l4 = price_finemath_scoring(
+            num_scored_docs=1_601_000, num_check_cases=194, avg_prompt_tokens=1080
+        )
         for tg_think, py_think in ((True, True), (True, False), (False, True), (False, False)):
             tg = price_tinygsm_scoring(
                 60_000,
@@ -528,7 +681,9 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
             )
             self.assertEqual(
                 b4["combined_c_data_conservative_flops"],
-                2 * ap * (b4["combined_prompt_tokens"] + b4["combined_conservative_completion_tokens"]),
+                2
+                * ap
+                * (b4["combined_prompt_tokens"] + b4["combined_conservative_completion_tokens"]),
             )
 
     def test_pt_qwen_filters_short_circuit_allowlist_before_clean_classifier(self):
@@ -536,8 +691,14 @@ class TestQwenFineMathComplementPrepack(unittest.TestCase):
 
         from scripts.data_audit import reviewed_pretrain as rp
 
-        admitted_doc = "Theorem: For every prime p, p >= 2. Proof: By definition, primes exceed 1. Therefore p >= 2."
-        rejected_doc = "Unrelated non-allowlisted document that must never trigger expensive clean classification."
+        admitted_doc = (
+            "Theorem: For every prime p, p >= 2. Proof: By definition, primes exceed "
+            "1. Therefore p >= 2."
+        )
+        rejected_doc = (
+            "Unrelated non-allowlisted document that must never trigger expensive "
+            "clean classification."
+        )
         admitted_key = doc_key(admitted_doc)
 
         specs = [

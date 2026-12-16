@@ -1,21 +1,16 @@
-"""Pre-packing stratified Qwen TinyGSM selector, cost pricer, and SFT guard verifier.
+"""TinyGSM candidates for the Qwen selection, a fixed-dose selector, and its cost estimate.
 
-Unlike post-packing exact-length swapping (which was trapped at ~5 TinyGSM
-questions), pre-packing selection operates BEFORE SFT packing on a 60,000-row
-eligible train candidate pool drawn from approved deterministic-clean TinyGSM
-train originals, selecting an exact fixed-dose roster (23,000 distinct train
-originals, plus matching Qwen-admitted val buffer keys) while preserving:
-  - Program complexity profile (statement count bin, control-flow presence)
-  - Rendered character/token length distribution
-  - Sandbox-verified non-static complex Python breadth (valid complex rows scored blind by Qwen;
-    crashing non-static rows deterministically purged for 0 FLOPs)
-  - Distinct lexical problem-family breadth
-  - 5% SFT holdout isolation and staff/decontamination exclusions
-  - Early high-LR first-visit coverage of all GSM8K and MBPP train originals (before warmdown)
-  - Exact 192-update / 25,165,824-position SFT schedule with clipped_examples == 0.
+`extract_tinygsm_candidate` turns a TinyGSM row that passed the deterministic filters into a
+candidate: the question, the static value of its solution (or the value found by running it in
+the sandbox), and features for stratification (number of statements, control flow, length).
+`qwen_prepack_cli` uses it to write the TinyGSM candidates and their metadata.
 
-Qwen4-35B-A3B never sees the publisher's Python code and never writes training
-text; only unchanged approved catalog originals enter SFT.
+`select_tinygsm_prepack` picks a fixed number of rows that Qwen corroborated, keeping the
+distribution of program complexity and length of the pool; `price_tinygsm_scoring` estimates the
+cost of scoring. The delivered model uses the full corroborated pool instead (412,295 rows,
+written by `qwen_sft_allowlists`), not this fixed-dose roster.
+
+Qwen never sees the solution code and never writes training text.
 """
 
 from __future__ import annotations
@@ -48,7 +43,16 @@ PREPACK_SCHEMA = "qwen-tinygsm-prepack-selection-v4"
 DEFAULT_TARGET_DOSE = 23_000
 MAX_H200_GPU_HOURS = 96.0
 
-_CONTROL_FLOW_NODES = (ast.If, ast.IfExp, ast.For, ast.While, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_CONTROL_FLOW_NODES = (
+    ast.If,
+    ast.IfExp,
+    ast.For,
+    ast.While,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,7 @@ class TinyCandidate:
 
 
 def _stmt_bin(stmt_count: int) -> str:
+    """Bin of a solution by statement count: 1-4, 5-8 or 9 and more."""
     if stmt_count <= 4:
         return "short_1_4"
     if stmt_count <= 8:
@@ -76,6 +81,7 @@ def _stmt_bin(stmt_count: int) -> str:
 
 
 def _length_bucket(total_chars: int) -> str:
+    """Bin of a TinyGSM row by rendered length in characters."""
     if total_chars < 550:
         return "len_short"
     if total_chars < 850:
@@ -131,15 +137,18 @@ def extract_tinygsm_candidate(
                 from scripts.data_audit.reviewed_sft_clean import (
                     execute_tinygsm_solution,
                 )
+
                 r_code = execute_tinygsm_solution(resp)
                 if r_code is None:
                     return None
                 return_source = "sandbox_exec"
             else:
-                # Row failed sandbox execution (absent from verified ok map); exclude deterministically.
+                # Row failed sandbox execution (absent from verified ok map); exclude
+                # deterministically.
                 return None
         elif allow_live_exec:
             from scripts.data_audit.reviewed_sft_clean import execute_tinygsm_solution
+
             r_code = execute_tinygsm_solution(resp)
             if r_code is None:
                 return None
@@ -222,12 +231,20 @@ def price_tinygsm_scoring(
     c_data_cap_upper_flops = 2 * active_params * cap_total_tokens
 
     realistic_prefill_hours = prompt_tokens / (num_gpus * prefill_tok_s_per_gpu * 3600.0)
-    conservative_prefill_hours = prompt_tokens / (num_gpus * conservative_prefill_tok_s_per_gpu * 3600.0)
-    realistic_decode_hours = expected_gen_tokens / (num_gpus * realistic_decode_tok_s_per_gpu * 3600.0)
-    conservative_decode_hours = conservative_gen_tokens / (num_gpus * conservative_decode_tok_s_per_gpu * 3600.0)
+    conservative_prefill_hours = prompt_tokens / (
+        num_gpus * conservative_prefill_tok_s_per_gpu * 3600.0
+    )
+    realistic_decode_hours = expected_gen_tokens / (
+        num_gpus * realistic_decode_tok_s_per_gpu * 3600.0
+    )
+    conservative_decode_hours = conservative_gen_tokens / (
+        num_gpus * conservative_decode_tok_s_per_gpu * 3600.0
+    )
 
     realistic_wall_hours = fixed_overhead_hours + realistic_prefill_hours + realistic_decode_hours
-    conservative_wall_hours = fixed_overhead_hours + conservative_prefill_hours + conservative_decode_hours
+    conservative_wall_hours = (
+        fixed_overhead_hours + conservative_prefill_hours + conservative_decode_hours
+    )
 
     return {
         "enable_thinking": enable_thinking,
@@ -253,11 +270,13 @@ def price_tinygsm_scoring(
         "conservative_wall_hours": round(conservative_wall_hours, 2),
         "conservative_h200_gpu_hours": round(conservative_wall_hours * num_gpus, 2),
         "within_96_h200_gpu_hours_realistic": realistic_wall_hours * num_gpus <= MAX_H200_GPU_HOURS,
-        "within_96_h200_gpu_hours_conservative": conservative_wall_hours * num_gpus <= MAX_H200_GPU_HOURS,
+        "within_96_h200_gpu_hours_conservative": conservative_wall_hours * num_gpus
+        <= MAX_H200_GPU_HOURS,
     }
 
 
 def _total_variation_distance(dist_a: Counter, dist_b: Counter) -> float:
+    """Total variation distance between two categorical distributions."""
     total_a = sum(dist_a.values())
     total_b = sum(dist_b.values())
     if total_a == 0 or total_b == 0:
@@ -301,7 +320,9 @@ def select_tinygsm_prepack(
     if not isinstance(check_report, dict) or check_report.get("schema") != CHECK_SCHEMA:
         raise ValueError("missing or invalid TinyGSM check report schema")
     if not check_report.get("passed"):
-        raise ValueError(f"cannot select TinyGSM prepack: check suite failed ({check_report.get('failures')})")
+        raise ValueError(
+            f"cannot select TinyGSM prepack: check suite failed ({check_report.get('failures')})"
+        )
     if target_dose <= 0:
         raise ValueError("target_dose must be positive")
 
@@ -315,7 +336,9 @@ def select_tinygsm_prepack(
         unique_cands.append(c)
 
     if len(unique_cands) < target_dose:
-        raise ValueError(f"candidate pool ({len(unique_cands)}) smaller than target_dose ({target_dose})")
+        raise ValueError(
+            f"candidate pool ({len(unique_cands)}) smaller than target_dose ({target_dose})"
+        )
 
     rng = random.Random(seed)
     shuffled = list(unique_cands)
@@ -369,6 +392,7 @@ def select_tinygsm_prepack(
     backfill_unresolved = 0
 
     def _pick_from(pool: list[TinyCandidate], need: int) -> list[TinyCandidate]:
+        """Pick up to `need` unselected candidates of a pool, best ranked first."""
         if need <= 0 or not pool:
             return []
         # Safe length-neutral tie-break within each (stratum, verdict) group:
@@ -389,9 +413,9 @@ def select_tinygsm_prepack(
         return chosen
 
     # Pass 1: fill each stratum up to its exact baseline quota.
-    # Sandbox-verified non-static rows now have r_code != None and live in
-    # by_stratum_corroborated / by_stratum_unresolved (scored blind by Qwen!).
-    # Only legacy unexecuted non-static rows fall into by_stratum_protected_unscored.
+    # Sandbox-verified non-static rows have r_code != None and live in
+    # by_stratum_corroborated / by_stratum_unresolved (scored blind by Qwen).
+    # Only unexecuted non-static rows fall into by_stratum_protected_unscored.
     for stratum in sorted(quotas.keys(), key=str):
         need = quotas[stratum]
         if by_stratum_corroborated[stratum] or by_stratum_unresolved[stratum]:
@@ -411,19 +435,24 @@ def select_tinygsm_prepack(
     # Pass 2: if any stratum still fell short, fill remaining slots from corroborated pool first
     if len(selected) < target_dose:
         rem = target_dose - len(selected)
-        all_corr = [c for s in sorted(by_stratum_corroborated, key=str) for c in by_stratum_corroborated[s]]
+        all_corr = [
+            c for s in sorted(by_stratum_corroborated, key=str) for c in by_stratum_corroborated[s]
+        ]
         picks = _pick_from(all_corr, rem)
         selected.extend(picks)
     if len(selected) < target_dose:
         rem = target_dose - len(selected)
-        all_unres = [c for s in sorted(by_stratum_unresolved, key=str) for c in by_stratum_unresolved[s]]
+        all_unres = [
+            c for s in sorted(by_stratum_unresolved, key=str) for c in by_stratum_unresolved[s]
+        ]
         extra = _pick_from(all_unres, rem)
         backfill_unresolved += len(extra)
         selected.extend(extra)
 
     if len(selected) != target_dose:
         raise ValueError(
-            f"insufficient non-contradicted TinyGSM originals to fill target_dose={target_dose}: got {len(selected)}"
+            f"insufficient non-contradicted TinyGSM originals to fill target_dose={target_dose}: "
+            f"got {len(selected)}"
         )
 
     selected_strata = Counter(c.stratum for c in selected)
@@ -458,7 +487,8 @@ def select_tinygsm_prepack(
                 break
         if len(val_buf_ids) < val_buffer_count:
             raise ValueError(
-                f"insufficient disjoint corroborated TinyGSM val buffer rows: need {val_buffer_count}, got {len(val_buf_ids)}"
+                f"insufficient disjoint corroborated TinyGSM val buffer rows: need "
+                f"{val_buffer_count}, got {len(val_buf_ids)}"
             )
 
     return {
@@ -471,10 +501,18 @@ def select_tinygsm_prepack(
         "baseline_distinct_families": len(baseline_families),
         "selected_distinct_families": len(used_families),
         "family_retention": round(family_retention, 5),
-        "selected_sandbox_exec_count": sum(1 for c in selected if c.return_source == "sandbox_exec"),
-        "selected_unverified_nonstatic_count": sum(1 for c in selected if c.return_source == "unverified_nonstatic"),
-        "baseline_cryptic_single_letter_count": sum(1 for c in baseline if c.has_cryptic_single_letter_vars),
-        "selected_cryptic_single_letter_count": sum(1 for c in selected if c.has_cryptic_single_letter_vars),
+        "selected_sandbox_exec_count": sum(
+            1 for c in selected if c.return_source == "sandbox_exec"
+        ),
+        "selected_unverified_nonstatic_count": sum(
+            1 for c in selected if c.return_source == "unverified_nonstatic"
+        ),
+        "baseline_cryptic_single_letter_count": sum(
+            1 for c in baseline if c.has_cryptic_single_letter_vars
+        ),
+        "selected_cryptic_single_letter_count": sum(
+            1 for c in selected if c.has_cryptic_single_letter_vars
+        ),
         "turnover": {
             "entered_count": len(entered),
             "left_count": len(left),
@@ -488,7 +526,9 @@ def select_tinygsm_prepack(
         "known_good_false_reject": {
             "rejected": known_good_false_rejected,
             "total": known_good_total,
-            "rate": round(known_good_false_rejected / known_good_total, 4) if known_good_total else 0.0,
+            "rate": round(known_good_false_rejected / known_good_total, 4)
+            if known_good_total
+            else 0.0,
         },
         "selected_row_ids": [c.row_id for c in selected],
         "val_buffer_row_ids": val_buf_ids,

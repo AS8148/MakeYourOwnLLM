@@ -46,7 +46,11 @@ def _make_gsm_doc(i: int) -> dict:
     ]
     return {
         "messages": [
-            {"role": "user", "content": f"A store starts with {a} boxes, gets {b} more, and packs {c} items per box (case {i}). How many items total?"},
+            {
+                "role": "user",
+                "content": f"A store starts with {a} boxes, gets {b} more, and packs {c} items "
+                f"per box (case {i}). How many items total?",
+            },
             {"role": "assistant", "content": parts},
         ]
     }
@@ -69,54 +73,71 @@ class TestQwenFineMathCheck(unittest.TestCase):
         with self.assertRaises(ValueError):
             make_finemath_prompt("   ")
 
-        admit, fields = parse_finemath_verdict({
-            "status": "scored",
-            "answers_asked_question": "yes",
-            "reasoning_valid": "valid",
-            "educational_substance": "high",
-        })
+        admit, fields = parse_finemath_verdict(
+            {
+                "status": "scored",
+                "answers_asked_question": "yes",
+                "reasoning_valid": "valid",
+                "educational_substance": "high",
+            }
+        )
         self.assertEqual(admit, "admit")
         self.assertEqual(fields["educational_substance"], "high")
 
         # Answering wrong question -> reject even if reasoning_valid == valid!
-        rej, _ = parse_finemath_verdict({
-            "status": "scored",
-            "answers_asked_question": "no",
-            "reasoning_valid": "valid",
-            "educational_substance": "high",
-        })
+        rej, _ = parse_finemath_verdict(
+            {
+                "status": "scored",
+                "answers_asked_question": "no",
+                "reasoning_valid": "valid",
+                "educational_substance": "high",
+            }
+        )
         self.assertEqual(rej, "reject")
 
         # Low substance -> reject
-        rej2, _ = parse_finemath_verdict({
-            "status": "scored",
-            "answers_asked_question": "na",
-            "reasoning_valid": "valid",
-            "educational_substance": "low",
-        })
+        rej2, _ = parse_finemath_verdict(
+            {
+                "status": "scored",
+                "answers_asked_question": "na",
+                "reasoning_valid": "valid",
+                "educational_substance": "low",
+            }
+        )
         self.assertEqual(rej2, "reject")
 
         # Abstain / missing / invalid / non-stop finish_reason
         self.assertEqual(parse_finemath_verdict({"status": "abstain"})[0], "abstain")
         self.assertEqual(parse_finemath_verdict(None)[0], "abstain")
-        self.assertEqual(parse_finemath_verdict({"status": "scored", "answers_asked_question": "maybe"})[0], "abstain")
         self.assertEqual(
-            parse_finemath_verdict({
-                "status": "scored",
-                "answers_asked_question": "yes",
-                "reasoning_valid": "valid",
-                "educational_substance": "high",
-                "finish_reason": "length",
-            })[0],
+            parse_finemath_verdict({"status": "scored", "answers_asked_question": "maybe"})[0],
+            "abstain",
+        )
+        self.assertEqual(
+            parse_finemath_verdict(
+                {
+                    "status": "scored",
+                    "answers_asked_question": "yes",
+                    "reasoning_valid": "valid",
+                    "educational_substance": "high",
+                    "finish_reason": "length",
+                }
+            )[0],
             "abstain",
         )
 
     def test_all_planted_defects_pass_arithmetic_witness_and_gates_enforce_modes(self):
         gsm_docs = [_make_gsm_doc(i) for i in range(1, 45)]
         noise_docs = [_make_noise_doc(i) for i in range(1, 20)]
-        nat_neg = [("rms_mean_square", "Calculate the mean-square speed. <v^2> = 8.8e4, RMS = 296 m/s.")]
+        nat_neg = [
+            ("rms_mean_square", "Calculate the mean-square speed. <v^2> = 8.8e4, RMS = 296 m/s.")
+        ]
         nat_pos = [
-            (f"socratic_pos_{i}", f"Question: Find 2 * {i} + 3. Because 2 * {i} = {2 * i}, adding 3 gives {2 * i + 3}.")
+            (
+                f"socratic_pos_{i}",
+                f"Question: Find 2 * {i} + 3. Because 2 * {i} = {2 * i}, adding 3 gives "
+                f"{2 * i + 3}.",
+            )
             for i in range(1, 7)
         ]
         bench = build_finemath_check_benchmark(
@@ -136,15 +157,19 @@ class TestQwenFineMathCheck(unittest.TestCase):
         for case in bench["cases"]:
             if case["channel"] == "planted_defect":
                 self.assertTrue(case["passes_arithmetic_witness"], case["case_id"])
-        # CRITICAL INVARIANT: GSM8K clean_positive controls MUST be strictly disjoint from planted GSM8K cases!
+        # CRITICAL INVARIANT: GSM8K clean_positive controls MUST be strictly disjoint from planted
+        # GSM8K cases!
         planted_qs = {
             c["document"].split("## Step-by-step Solution")[0].strip()
             for c in bench["cases"]
-            if c["channel"] == "planted_defect" and c["subtype"] in ("swapped_question", "conclusion_hijack")
+            if c["channel"] == "planted_defect"
+            and c["subtype"] in ("swapped_question", "conclusion_hijack")
         }
         for c in bench["cases"]:
             if c["channel"] == "clean_positive" and c["subtype"] == "gsm8k_worked":
-                self.assertNotIn(c["document"].split("## Step-by-step Solution")[0].strip(), planted_qs)
+                self.assertNotIn(
+                    c["document"].split("## Step-by-step Solution")[0].strip(), planted_qs
+                )
 
         # Oracle replies
         oracle = {}
@@ -169,7 +194,8 @@ class TestQwenFineMathCheck(unittest.TestCase):
         self.assertEqual(rep["metrics"]["clean_positive_fpr"]["rate"], 0.0)
         self.assertEqual(rep["metrics"]["real_finemath_positive_fpr"]["rate"], 0.0)
 
-        # Format-biased scorer (admits ONLY GSM8K templates, rejects all real FineMath pages) -> MUST FAIL!
+        # Format-biased scorer (admits ONLY GSM8K templates, rejects all real FineMath pages) ->
+        # MUST FAIL!
         format_biased = dict(oracle)
         for c in bench["cases"]:
             if c["channel"] == "clean_positive" and c["subtype"] != "gsm8k_worked":
@@ -199,7 +225,9 @@ class TestQwenFineMathCheck(unittest.TestCase):
 
     def test_windowed_excerpt_for_oversize_doc_and_worker_roundtrip(self):
         long_doc = "BEGIN " + ("x = 2 + 2 = 4\n" * 4000) + " END"
-        excerpt, was_windowed = build_bounded_finemath_excerpt(long_doc, max_full_chars=5000, slice_chars=400)
+        excerpt, was_windowed = build_bounded_finemath_excerpt(
+            long_doc, max_full_chars=5000, slice_chars=400
+        )
         self.assertTrue(was_windowed)
         self.assertLess(len(excerpt), 2000)
         prompt = make_finemath_prompt(long_doc, max_doc_chars=5000)
@@ -215,19 +243,54 @@ class TestQwenFineMathCheck(unittest.TestCase):
                 max_completion_tokens=192,
             )
             replies_out = [
-                json.dumps({"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}),
-                json.dumps({"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}),
+                json.dumps(
+                    {
+                        "status": "scored",
+                        "answers_asked_question": "yes",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "high",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "status": "scored",
+                        "answers_asked_question": "no",
+                        "reasoning_valid": "flawed",
+                        "educational_substance": "low",
+                    }
+                ),
             ]
+
             def gen(idx, req):
-                return worker_reply(req["request_id"], replies_out[idx % len(replies_out)], completion=18, reasoning=6)
+                return worker_reply(
+                    req["request_id"],
+                    replies_out[idx % len(replies_out)],
+                    completion=18,
+                    reasoning=6,
+                )
+
             with replicas(gen) as (endpoints, _):
                 argv = [
-                    "--queue", str(qpath), "--queue-sha256", qmeta["queue_sha256"],
-                    "--receipt", str(rpath), "--schema", worker.SCHEMA,
-                    "--checkpoint", CHECKPOINT, "--revision", REVISION,
-                    "--max-prompt-tokens", str(qmeta["max_prompt_tokens_total"]),
-                    "--max-completion-tokens", str(qmeta["max_completion_tokens_total"]),
-                    "--wall-seconds", "10", "--request-timeout-seconds", "2",
+                    "--queue",
+                    str(qpath),
+                    "--queue-sha256",
+                    qmeta["queue_sha256"],
+                    "--receipt",
+                    str(rpath),
+                    "--schema",
+                    worker.SCHEMA,
+                    "--checkpoint",
+                    CHECKPOINT,
+                    "--revision",
+                    REVISION,
+                    "--max-prompt-tokens",
+                    str(qmeta["max_prompt_tokens_total"]),
+                    "--max-completion-tokens",
+                    str(qmeta["max_completion_tokens_total"]),
+                    "--wall-seconds",
+                    "10",
+                    "--request-timeout-seconds",
+                    "2",
                     *(v for ep in endpoints for v in ("--endpoint", ep)),
                 ]
                 self.assertEqual(worker.main(argv), 0)
@@ -240,8 +303,15 @@ class TestQwenFineMathCheck(unittest.TestCase):
 
 class TestQwenFineMathPrepack(unittest.TestCase):
     def test_refuses_when_check_failed(self):
-        cands = [FineMathCandidate(f"d{i}", f"h{i % 10}.edu", 1000, length_bucket(1000), 4) for i in range(40)]
-        failed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": False, "failures": ["planted_conclusion_hijack_tpr 0.0 < 0.85"]}
+        cands = [
+            FineMathCandidate(f"d{i}", f"h{i % 10}.edu", 1000, length_bucket(1000), 4)
+            for i in range(40)
+        ]
+        failed = {
+            "schema": FINEMATH_CHECK_SCHEMA,
+            "passed": False,
+            "failures": ["planted_conclusion_hijack_tpr 0.0 < 0.85"],
+        }
         with self.assertRaises(ValueError):
             select_finemath_checked_prepack(cands, {}, target_tokens=10_000, check_report=failed)
 
@@ -252,7 +322,9 @@ class TestQwenFineMathPrepack(unittest.TestCase):
             # Host 0 tries to dominate admitted high-substance docs; host cap must prevent collapse
             host = "dominant.edu" if i < 120 else f"host_{i % 25}.org"
             toks = 400 if i % 3 == 0 else (1200 if i % 3 == 1 else 3000)
-            c = FineMathCandidate(f"doc_{i}", host, toks, length_bucket(toks), 4, is_known_good=(i % 15 == 0))
+            c = FineMathCandidate(
+                f"doc_{i}", host, toks, length_bucket(toks), 4, is_known_good=(i % 15 == 0)
+            )
             cands.append(c)
             if i % 5 == 1:
                 replies[c.doc_id] = {
@@ -269,7 +341,9 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                     "educational_substance": "high" if host == "dominant.edu" else "medium",
                 }
         passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
-        res = select_finemath_checked_prepack(cands, replies, target_tokens=120_000, check_report=passed, seed=42)
+        res = select_finemath_checked_prepack(
+            cands, replies, target_tokens=120_000, check_report=passed, seed=42
+        )
         self.assertTrue(res["guards_passed"], res["guard_failures"])
         self.assertGreaterEqual(res["selected_tokens"], 120_000)
         self.assertEqual(res["selected_verdict_tokens"].get("reject", 0), 0)
@@ -283,7 +357,7 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         self.assertTrue(comb["within_96_h200_gpu_hours_realistic"], comb)
         self.assertTrue(comb["within_96_h200_gpu_hours_conservative"], comb)
 
-    def test_v5_three_lane_full_coverage_finemath_budget_and_nothink_worker_roundtrip(self):
+    def test_three_lane_full_coverage_finemath_budget_and_nothink_worker_roundtrip(self):
         from scripts.data_audit.qwen_finemath_check import compare_excerpt_window_recall
         from scripts.data_audit.qwen_finemath_prepack import (
             TARGET_CHECKED_MATH_TOKENS,
@@ -296,39 +370,60 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         from scripts.data_audit.reviewed_pretrain import emit_qwen_pt_data_config
 
         self.assertEqual(TARGET_CHECKED_MATH_TOKENS, 458_898_801)
-        tg_p = price_tinygsm_scoring(num_scored_candidates=65_000, num_check_cases=625, enable_thinking=True)
-        py_p = price_python_synth_scoring(num_scored_candidates=37_500, num_check_cases=391, avg_prompt_tokens=660, enable_thinking=True)
-        fm_p = price_finemath_scoring(num_scored_docs=368_000, num_check_cases=174, avg_prompt_tokens=1240, enable_thinking=False)
+        tg_p = price_tinygsm_scoring(
+            num_scored_candidates=65_000, num_check_cases=625, enable_thinking=True
+        )
+        py_p = price_python_synth_scoring(
+            num_scored_candidates=37_500,
+            num_check_cases=391,
+            avg_prompt_tokens=660,
+            enable_thinking=True,
+        )
+        fm_p = price_finemath_scoring(
+            num_scored_docs=368_000,
+            num_check_cases=174,
+            avg_prompt_tokens=1240,
+            enable_thinking=False,
+        )
         ab_p = price_sft_thinking_ab_preflight(625, 391)
         comb3 = price_three_lane_qwen_budget(tg_p, py_p, fm_p, sft_ab_preflight_price=ab_p)
         self.assertTrue(comb3["within_96_h200_gpu_hours_realistic"], comb3)
         self.assertTrue(comb3["within_96_h200_gpu_hours_conservative"], comb3)
         self.assertLessEqual(comb3["conservative_h200_gpu_hours"], 96.0)
         self.assertLessEqual(ab_p["conservative_h200_gpu_hours"], 0.65)
-        # Verify exact incremental A/B accounting (no check-arm double-counting) and exact FLOP == 2 * P * tokens parity!
+        # Verify exact incremental A/B accounting (no check-arm double-counting) and exact FLOP == 2
+        # * P * tokens parity!
         self.assertEqual(comb3["sft_ab_incremental_arm"], "enable_thinking_false_only")
         ap = tg_p["active_params"]
         self.assertEqual(
             comb3["combined_c_data_expected_flops"],
-            2 * ap * (comb3["combined_prompt_tokens"] + comb3["combined_expected_completion_tokens"]),
+            2
+            * ap
+            * (comb3["combined_prompt_tokens"] + comb3["combined_expected_completion_tokens"]),
         )
         self.assertEqual(
             comb3["combined_c_data_conservative_flops"],
-            2 * ap * (comb3["combined_prompt_tokens"] + comb3["combined_conservative_completion_tokens"]),
+            2
+            * ap
+            * (comb3["combined_prompt_tokens"] + comb3["combined_conservative_completion_tokens"]),
         )
         self.assertEqual(
             comb3["combined_c_data_upper_flops"],
             2 * ap * (comb3["combined_prompt_tokens"] + comb3["combined_max_completion_tokens"]),
         )
 
-        # Head+mid+tail preserves mid-document defects on long >6K-char docs whereas head+tail loses 100%!
-        long_doc = ("Because 12 + 8 = 20, we solve step by step.\n" + ("Detailed derivation paragraph. " * 250))
+        # Head+mid+tail preserves mid-document defects on long >6K-char docs whereas head+tail loses
+        # 100%!
+        long_doc = "Because 12 + 8 = 20, we solve step by step.\n" + (
+            "Detailed derivation paragraph. " * 250
+        )
         rec = compare_excerpt_window_recall([long_doc], max_docs=1)
         self.assertEqual(rec["tested_long_docs"], 1)
         self.assertEqual(rec["head_mid_tail_retained"], 1)
         self.assertEqual(rec["head_tail_retained"], 0)
 
-        # Worker mock-HTTP round-trip with enable_thinking=False & omitted completion_tokens_details (reasoning_tokens=None)!
+        # Worker mock-HTTP round-trip with enable_thinking=False & omitted completion_tokens_details
+        # (reasoning_tokens=None)!
         with tempfile.TemporaryDirectory() as tmp:
             qpath = Path(tmp) / "fm_nt.jsonl"
             rpath = Path(tmp) / "fm_nt_receipt.jsonl"
@@ -340,21 +435,44 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                 enable_thinking=False,
             )
             self.assertFalse(qmeta["enable_thinking"])
-            ans = json.dumps({"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"})
+            ans = json.dumps(
+                {
+                    "status": "scored",
+                    "answers_asked_question": "yes",
+                    "reasoning_valid": "valid",
+                    "educational_substance": "high",
+                }
+            )
+
             def gen_nt(idx, req):
                 self.assertFalse(req["chat_template_kwargs"]["enable_thinking"])
                 self.assertFalse(req["include_reasoning"])
                 rep = worker_reply(req["request_id"], ans, completion=22, reasoning=0)
                 rep["usage"].pop("completion_tokens_details", None)
                 return rep
+
             with replicas(gen_nt) as (endpoints, _):
                 argv = [
-                    "--queue", str(qpath), "--queue-sha256", qmeta["queue_sha256"],
-                    "--receipt", str(rpath), "--schema", worker.SCHEMA,
-                    "--checkpoint", CHECKPOINT, "--revision", REVISION,
-                    "--max-prompt-tokens", str(qmeta["max_prompt_tokens_total"]),
-                    "--max-completion-tokens", str(qmeta["max_completion_tokens_total"]),
-                    "--wall-seconds", "10", "--request-timeout-seconds", "2",
+                    "--queue",
+                    str(qpath),
+                    "--queue-sha256",
+                    qmeta["queue_sha256"],
+                    "--receipt",
+                    str(rpath),
+                    "--schema",
+                    worker.SCHEMA,
+                    "--checkpoint",
+                    CHECKPOINT,
+                    "--revision",
+                    REVISION,
+                    "--max-prompt-tokens",
+                    str(qmeta["max_prompt_tokens_total"]),
+                    "--max-completion-tokens",
+                    str(qmeta["max_completion_tokens_total"]),
+                    "--wall-seconds",
+                    "10",
+                    "--request-timeout-seconds",
+                    "2",
                     *(v for ep in endpoints for v in ("--endpoint", ep)),
                 ]
                 self.assertEqual(worker.main(argv), 0)
@@ -363,17 +481,22 @@ class TestQwenFineMathPrepack(unittest.TestCase):
             self.assertEqual(usage["unusable"], 0)
             self.assertEqual(parse_finemath_verdict(parsed["fm_nt1"])[0], "admit")
 
-            # PT config emitter: active Qwen + automatic fallback validated live against §7 prepare_data.py
+            # PT config emitter: active Qwen + automatic fallback validated live against §7
+            # prepare_data.py
             from nanochat.datapipe import load_filter
             from scripts.prepare_data import build_config, check_catalog
 
             p_act = Path(tmp) / "pt_qwen.json"
             p_fb = Path(tmp) / "pt_fb.json"
-            c_act = emit_qwen_pt_data_config(p_act, finemath_checked_data_flops=123456, finemath_qwen_passed=True)
+            c_act = emit_qwen_pt_data_config(
+                p_act, finemath_checked_data_flops=123456, finemath_qwen_passed=True
+            )
             c_fb = emit_qwen_pt_data_config(p_fb, finemath_qwen_passed=False)
             for bad_passed in ("false", 1, 0, None):
                 with self.assertRaises(ValueError):
-                    emit_qwen_pt_data_config(p_act, finemath_checked_data_flops=123456, finemath_qwen_passed=bad_passed)
+                    emit_qwen_pt_data_config(
+                        p_act, finemath_checked_data_flops=123456, finemath_qwen_passed=bad_passed
+                    )
             for pt_cfg in (c_act, c_fb):
                 self.assertEqual(set(pt_cfg.keys()), {"comment", "pretrain"})
                 self.assertEqual(build_config(pt_cfg, only={"__none__"}), {})
@@ -382,9 +505,14 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                     if "filter" in spec:
                         self.assertTrue(callable(load_filter(spec["filter"])))
             self.assertEqual(c_act["pretrain"]["final_finemath_checked"]["data_flops"], 123456)
-            self.assertIn("keep_finemath_checked_qwen_selected", c_act["pretrain"]["final_finemath_checked"]["filter"])
+            self.assertIn(
+                "keep_finemath_checked_qwen_selected",
+                c_act["pretrain"]["final_finemath_checked"]["filter"],
+            )
             self.assertEqual(c_fb["pretrain"]["final_finemath_checked"]["data_flops"], 0)
-            self.assertIn("keep_finemath_checked_clean", c_fb["pretrain"]["final_finemath_checked"]["filter"])
+            self.assertIn(
+                "keep_finemath_checked_clean", c_fb["pretrain"]["final_finemath_checked"]["filter"]
+            )
 
     def test_host_diverse_fill_preserves_unique_hosts_under_30pct_rejection(self):
         cands = []
@@ -393,7 +521,9 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         for i in range(400):
             host = f"unique_{i}.edu" if i < 200 else f"common_{i % 25}.org"
             toks = 400 if i % 3 == 0 else (1200 if i % 3 == 1 else 2800)
-            c = FineMathCandidate(f"d_{i}", host, toks, length_bucket(toks), 5, is_known_good=(i < 20))
+            c = FineMathCandidate(
+                f"d_{i}", host, toks, length_bucket(toks), 5, is_known_good=(i < 20)
+            )
             cands.append(c)
             if i % 10 in (1, 4, 7):
                 replies[c.doc_id] = {
@@ -411,8 +541,13 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                 }
         passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
         res = select_finemath_checked_prepack(
-            cands, replies, target_tokens=280_000, check_report=passed, seed=42,
-            max_length_tvd=0.05, min_unique_host_retention=0.85,
+            cands,
+            replies,
+            target_tokens=280_000,
+            check_report=passed,
+            seed=42,
+            max_length_tvd=0.05,
+            min_unique_host_retention=0.85,
         )
         self.assertTrue(res["guards_passed"], res["guard_failures"])
         self.assertGreaterEqual(res["unique_host_retention"], 0.85)
@@ -421,9 +556,15 @@ class TestQwenFineMathPrepack(unittest.TestCase):
     def test_evaluate_finemath_check_enforces_unusable_and_finish_reason_stop_gates(self):
         gsm_docs = [_make_gsm_doc(i) for i in range(1, 45)]
         noise_docs = [_make_noise_doc(i) for i in range(1, 20)]
-        nat_neg = [("rms_mean_square", "Calculate the mean-square speed. <v^2> = 8.8e4, RMS = 296 m/s.")]
+        nat_neg = [
+            ("rms_mean_square", "Calculate the mean-square speed. <v^2> = 8.8e4, RMS = 296 m/s.")
+        ]
         nat_pos = [
-            (f"socratic_pos_{i}", f"Question: Find 2 * {i} + 3. Because 2 * {i} = {2 * i}, adding 3 gives {2 * i + 3}.")
+            (
+                f"socratic_pos_{i}",
+                f"Question: Find 2 * {i} + 3. Because 2 * {i} = {2 * i}, adding 3 gives "
+                f"{2 * i + 3}.",
+            )
             for i in range(1, 7)
         ]
         bench = build_finemath_check_benchmark(
@@ -459,19 +600,34 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                 unusable_replies[c["case_id"]] = {"status": "unusable", "reason": "length"}
         rep_unusable = evaluate_finemath_check(bench, unusable_replies)
         self.assertFalse(rep_unusable["passed"])
-        self.assertTrue(any("unusable_or_abstain_rate" in f for f in rep_unusable["failures"]), rep_unusable["failures"])
-        self.assertTrue(any("finish_reason_stop_rate" in f for f in rep_unusable["failures"]), rep_unusable["failures"])
+        self.assertTrue(
+            any("unusable_or_abstain_rate" in f for f in rep_unusable["failures"]),
+            rep_unusable["failures"],
+        )
+        self.assertTrue(
+            any("finish_reason_stop_rate" in f for f in rep_unusable["failures"]),
+            rep_unusable["failures"],
+        )
 
-        # 2) Passing replies paired with low finish_reason_stop_rate in usage_summary MUST ALSO FAIL!
+        # 2) Passing replies paired with low finish_reason_stop_rate in usage_summary MUST ALSO
+        # FAIL!
         rep_bad_usage = evaluate_finemath_check(
             bench,
             oracle,
-            usage_summary={"total_cases": len(bench["cases"]), "finish_reason_stop_rate": 0.90, "unusable_rate": 0.10},
+            usage_summary={
+                "total_cases": len(bench["cases"]),
+                "finish_reason_stop_rate": 0.90,
+                "unusable_rate": 0.10,
+            },
         )
         self.assertFalse(rep_bad_usage["passed"])
-        self.assertTrue(any("finish_reason_stop_rate" in f for f in rep_bad_usage["failures"]), rep_bad_usage["failures"])
+        self.assertTrue(
+            any("finish_reason_stop_rate" in f for f in rep_bad_usage["failures"]),
+            rep_bad_usage["failures"],
+        )
 
-        # 3) Receipt loader preserves unusable entries & reports finish_reason_stop_rate accurately
+        # 3) Reply log loader preserves unusable entries & reports finish_reason_stop_rate
+        # accurately
         with tempfile.TemporaryDirectory() as tmp:
             rpath = Path(tmp) / "receipt.jsonl"
             rows = [
@@ -517,23 +673,43 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         replies = {}
         texts = {}
         for i in range(400):
-            txt = f"Worked Example {i}: Since {10 + i} + 5 = {15 + i}, multiplying by 2 gives {2 * (15 + i)}."
+            txt = (
+                f"Worked Example {i}: Since {10 + i} + 5 = {15 + i}, multiplying by 2 gives "
+                f"{2 * (15 + i)}."
+            )
             dk = doc_key(txt)
             host = f"unique_{i}.edu" if i < 200 else f"common_{i % 25}.org"
             toks = 400 if i % 3 == 0 else (1200 if i % 3 == 1 else 2800)
-            c = FineMathCandidate(f"d_{i}", host, toks, length_bucket(toks), 5, is_known_good=(i < 20), doc_key=dk)
+            c = FineMathCandidate(
+                f"d_{i}", host, toks, length_bucket(toks), 5, is_known_good=(i < 20), doc_key=dk
+            )
             cands.append(c)
             texts[c.doc_id] = txt
             if i % 10 in (1, 4, 7):
-                replies[c.doc_id] = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                replies[c.doc_id] = {
+                    "status": "scored",
+                    "answers_asked_question": "no",
+                    "reasoning_valid": "flawed",
+                    "educational_substance": "low",
+                }
             else:
-                replies[c.doc_id] = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+                replies[c.doc_id] = {
+                    "status": "scored",
+                    "answers_asked_question": "yes",
+                    "reasoning_valid": "valid",
+                    "educational_substance": "high",
+                }
 
         passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
         # Target is ~50% of pool -> ~70% admitted gives ~1.4x headroom in build_allowlist!
         res = select_finemath_checked_prepack(
-            cands, replies, target_tokens=280_000, check_report=passed, seed=42,
-            max_length_tvd=0.05, min_unique_host_retention=0.85,
+            cands,
+            replies,
+            target_tokens=280_000,
+            check_report=passed,
+            seed=42,
+            max_length_tvd=0.05,
+            min_unique_host_retention=0.85,
         )
         self.assertTrue(res["guards_passed"], res["guard_failures"])
         ba = res["build_allowlist"]
@@ -544,8 +720,17 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         self.assertGreater(ba["doc_count"], len(res["selected_doc_ids"]))
 
         admitted_id = res["build_allowlist_doc_ids"][0]
-        rejected_id = next(c.doc_id for c in cands if c.doc_id not in set(res["build_allowlist_doc_ids"]))
-        prev = {k: os.environ.get(k) for k in ("CS433_FINEMATH_CHECKED_ALLOWLIST", "CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256", "CS433_FINEMATH_CHECKED_FALLBACK")}
+        rejected_id = next(
+            c.doc_id for c in cands if c.doc_id not in set(res["build_allowlist_doc_ids"])
+        )
+        prev = {
+            k: os.environ.get(k)
+            for k in (
+                "CS433_FINEMATH_CHECKED_ALLOWLIST",
+                "CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256",
+                "CS433_FINEMATH_CHECKED_FALLBACK",
+            )
+        }
         try:
             with tempfile.TemporaryDirectory() as tmp:
                 p = Path(tmp) / "pt_allow.json"
@@ -554,13 +739,27 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                 os.environ.pop("CS433_FINEMATH_CHECKED_FALLBACK", None)
                 os.environ["CS433_FINEMATH_CHECKED_ALLOWLIST"] = str(p)
                 os.environ["CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256"] = meta["sha256"]
-                self.assertTrue(keep_finemath_checked_qwen_selected(texts[admitted_id], {"text": texts[admitted_id]}))
-                self.assertFalse(keep_finemath_checked_qwen_selected(texts[rejected_id], {"text": texts[rejected_id]}))
+                self.assertTrue(
+                    keep_finemath_checked_qwen_selected(
+                        texts[admitted_id], {"text": texts[admitted_id]}
+                    )
+                )
+                self.assertFalse(
+                    keep_finemath_checked_qwen_selected(
+                        texts[rejected_id], {"text": texts[rejected_id]}
+                    )
+                )
                 os.environ["CS433_FINEMATH_CHECKED_ALLOWLIST_SHA256"] = "0" * 64
                 with self.assertRaises(ValueError):
-                    keep_finemath_checked_qwen_selected(texts[admitted_id], {"text": texts[admitted_id]})
+                    keep_finemath_checked_qwen_selected(
+                        texts[admitted_id], {"text": texts[admitted_id]}
+                    )
                 os.environ["CS433_FINEMATH_CHECKED_FALLBACK"] = "1"
-                self.assertTrue(keep_finemath_checked_qwen_selected(texts[rejected_id], {"text": texts[rejected_id]}))
+                self.assertTrue(
+                    keep_finemath_checked_qwen_selected(
+                        texts[rejected_id], {"text": texts[rejected_id]}
+                    )
+                )
         finally:
             for k, v in prev.items():
                 if v is None:
@@ -579,12 +778,45 @@ class TestQwenFineMathPrepack(unittest.TestCase):
             price_python_synth_scoring,
         )
 
-        tg_t = price_tinygsm_scoring(num_scored_candidates=60_000, num_check_cases=625, avg_prompt_tokens=198, enable_thinking=True)
-        tg_f = price_tinygsm_scoring(num_scored_candidates=60_000, num_check_cases=625, avg_prompt_tokens=198, max_completion_tokens=96, expected_completion_tokens=45, conservative_mean_completion_tokens=60, enable_thinking=False)
-        py_t = price_python_synth_scoring(num_scored_candidates=37_500, num_check_cases=391, avg_prompt_tokens=660, enable_thinking=True)
-        py_f = price_python_synth_scoring(num_scored_candidates=37_500, num_check_cases=391, avg_prompt_tokens=660, max_completion_tokens=96, expected_completion_tokens=45, conservative_mean_completion_tokens=60, enable_thinking=False)
-        fm_p = price_finemath_scoring(num_scored_docs=368_000, num_check_cases=174, avg_prompt_tokens=1175, enable_thinking=False)
-        ab_p = price_sft_thinking_ab_preflight(625, 391, tinygsm_avg_prompt_tokens=198, python_synth_avg_prompt_tokens=660)
+        tg_t = price_tinygsm_scoring(
+            num_scored_candidates=60_000,
+            num_check_cases=625,
+            avg_prompt_tokens=198,
+            enable_thinking=True,
+        )
+        tg_f = price_tinygsm_scoring(
+            num_scored_candidates=60_000,
+            num_check_cases=625,
+            avg_prompt_tokens=198,
+            max_completion_tokens=96,
+            expected_completion_tokens=45,
+            conservative_mean_completion_tokens=60,
+            enable_thinking=False,
+        )
+        py_t = price_python_synth_scoring(
+            num_scored_candidates=37_500,
+            num_check_cases=391,
+            avg_prompt_tokens=660,
+            enable_thinking=True,
+        )
+        py_f = price_python_synth_scoring(
+            num_scored_candidates=37_500,
+            num_check_cases=391,
+            avg_prompt_tokens=660,
+            max_completion_tokens=96,
+            expected_completion_tokens=45,
+            conservative_mean_completion_tokens=60,
+            enable_thinking=False,
+        )
+        fm_p = price_finemath_scoring(
+            num_scored_docs=368_000,
+            num_check_cases=174,
+            avg_prompt_tokens=1175,
+            enable_thinking=False,
+        )
+        ab_p = price_sft_thinking_ab_preflight(
+            625, 391, tinygsm_avg_prompt_tokens=198, python_synth_avg_prompt_tokens=660
+        )
 
         expected_arms = {
             (True, True): ("enable_thinking_false_only", 625 + 391),
@@ -604,7 +836,9 @@ class TestQwenFineMathPrepack(unittest.TestCase):
             )
             self.assertEqual(
                 comb["combined_c_data_expected_flops"],
-                2 * ap * (comb["combined_prompt_tokens"] + comb["combined_expected_completion_tokens"]),
+                2
+                * ap
+                * (comb["combined_prompt_tokens"] + comb["combined_expected_completion_tokens"]),
             )
             self.assertEqual(
                 comb["sft_ab_incremental_expected_flops"],
@@ -613,22 +847,47 @@ class TestQwenFineMathPrepack(unittest.TestCase):
             )
             self.assertTrue(comb["within_96_h200_gpu_hours_conservative"], comb)
 
-        # +10% Qwen tokenizer-expansion stress check MUST stay <= 96.0 conservative H200h (at real 198/660/1175 prompt BPE)!
+        # +10% Qwen tokenizer-expansion stress check MUST stay <= 96.0 conservative H200h (at real
+        # 198/660/1175 prompt BPE)!
         mult = 1.10
-        tg_s = price_tinygsm_scoring(num_scored_candidates=60_000, num_check_cases=625, avg_prompt_tokens=math.ceil(198 * mult), enable_thinking=True)
-        py_s = price_python_synth_scoring(num_scored_candidates=37_500, num_check_cases=391, avg_prompt_tokens=math.ceil(660 * mult), enable_thinking=True)
-        fm_s = price_finemath_scoring(num_scored_docs=368_000, num_check_cases=174, avg_prompt_tokens=math.ceil(1175 * mult), enable_thinking=False)
-        ab_s = price_sft_thinking_ab_preflight(625, 391, tinygsm_avg_prompt_tokens=math.ceil(198 * mult), python_synth_avg_prompt_tokens=math.ceil(660 * mult))
+        tg_s = price_tinygsm_scoring(
+            num_scored_candidates=60_000,
+            num_check_cases=625,
+            avg_prompt_tokens=math.ceil(198 * mult),
+            enable_thinking=True,
+        )
+        py_s = price_python_synth_scoring(
+            num_scored_candidates=37_500,
+            num_check_cases=391,
+            avg_prompt_tokens=math.ceil(660 * mult),
+            enable_thinking=True,
+        )
+        fm_s = price_finemath_scoring(
+            num_scored_docs=368_000,
+            num_check_cases=174,
+            avg_prompt_tokens=math.ceil(1175 * mult),
+            enable_thinking=False,
+        )
+        ab_s = price_sft_thinking_ab_preflight(
+            625,
+            391,
+            tinygsm_avg_prompt_tokens=math.ceil(198 * mult),
+            python_synth_avg_prompt_tokens=math.ceil(660 * mult),
+        )
         comb_s = price_three_lane_qwen_budget(tg_s, py_s, fm_s, sft_ab_preflight_price=ab_s)
         self.assertTrue(comb_s["within_96_h200_gpu_hours_conservative"], comb_s)
         self.assertLessEqual(comb_s["conservative_h200_gpu_hours"], 96.0)
 
-    def test_v7_build_allowlist_length_skewed_stratification_high_preservation_and_low_headroom_guard(self):
+    def test_build_allowlist_length_strata_keep_high_and_guard_low_headroom(
+        self,
+    ):
         passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
 
         # 1) Length-skewed rejection (50% short / 25% med / 10% long reject, ~35% high substance,
-        #    plus a dominant admitted host): stratified 1.35x build_allowlist MUST keep length_tvd <= 0.05,
-        #    preserve high-substance share (beating unstratified dump-all by >10 pp!), and obey fixed-point host cap!
+        # plus a dominant admitted host): stratified 1.35x build_allowlist MUST keep length_tvd <=
+        # 0.05,
+        # preserve high-substance share (beating unstratified dump-all by >10 pp!), and obey
+        # fixed-point host cap!
         cands = []
         replies = {}
         idx = 0
@@ -636,7 +895,12 @@ class TestQwenFineMathPrepack(unittest.TestCase):
             for j in range(n_docs):
                 host = "dominant.edu" if j % 10 == 0 else f"h_{idx % 45}.org"
                 c = FineMathCandidate(
-                    f"skew_{idx}", host, bucket_tok, length_bucket(bucket_tok), 5, doc_key=f"{idx:040x}"
+                    f"skew_{idx}",
+                    host,
+                    bucket_tok,
+                    length_bucket(bucket_tok),
+                    5,
+                    doc_key=f"{idx:040x}",
                 )
                 cands.append(c)
                 if j % rej_mod == 0:
@@ -646,7 +910,9 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                         "reasoning_valid": "flawed",
                         "educational_substance": "low",
                     }
-                elif j % 20 < 8:  # ~35% of total pool admitted as high, remainder admitted as medium
+                elif (
+                    j % 20 < 8
+                ):  # ~35% of total pool admitted as high, remainder admitted as medium
                     replies[c.doc_id] = {
                         "status": "scored",
                         "answers_asked_question": "yes",
@@ -663,8 +929,13 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                 idx += 1
 
         res = select_finemath_checked_prepack(
-            cands, replies, target_tokens=480_000, check_report=passed, seed=42,
-            max_length_tvd=0.05, min_unique_host_retention=0.85,
+            cands,
+            replies,
+            target_tokens=480_000,
+            check_report=passed,
+            seed=42,
+            max_length_tvd=0.05,
+            min_unique_host_retention=0.85,
         )
         ba = res["build_allowlist"]
         self.assertTrue(res["guards_passed"], res["guard_failures"])
@@ -675,21 +946,32 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         self.assertEqual(ba["abstain_tokens"], 0)
         # Compare high-substance token share against what naive dump-all would have yielded
         all_admitted_toks = sum(
-            c.token_count for c in cands if replies[c.doc_id]["educational_substance"] in ("high", "medium")
+            c.token_count
+            for c in cands
+            if replies[c.doc_id]["educational_substance"] in ("high", "medium")
         )
         all_high_toks = sum(
             c.token_count for c in cands if replies[c.doc_id]["educational_substance"] == "high"
         )
         naive_dump_all_high_share = all_high_toks / all_admitted_toks
-        self.assertGreater(ba["high_substance_token_share"], naive_dump_all_high_share + 0.10, (ba, naive_dump_all_high_share))
-        self.assertGreaterEqual(res["selected_high_substance_token_share"], ba["high_substance_token_share"])
+        self.assertGreater(
+            ba["high_substance_token_share"],
+            naive_dump_all_high_share + 0.10,
+            (ba, naive_dump_all_high_share),
+        )
+        self.assertGreaterEqual(
+            res["selected_high_substance_token_share"], ba["high_substance_token_share"]
+        )
 
-        # 2) Low headroom (1.10x < 1.25x): guards_passed MUST be False with explicit failure message!
+        # 2) Low headroom (1.10x < 1.25x): guards_passed MUST be False with explicit failure
+        # message!
         low_cands = []
         low_replies = {}
         for i in range(200):
             host = f"host_{i % 30}.edu"
-            c = FineMathCandidate(f"low_{i}", host, 1000, length_bucket(1000), 5, doc_key=f"{1000 + i:040x}")
+            c = FineMathCandidate(
+                f"low_{i}", host, 1000, length_bucket(1000), 5, doc_key=f"{1000 + i:040x}"
+            )
             low_cands.append(c)
             if i < 110:
                 low_replies[c.doc_id] = {
@@ -720,7 +1002,9 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         abs_replies = {}
         for i in range(200):
             host = f"host_{i % 30}.edu"
-            c = FineMathCandidate(f"abs_{i}", host, 1000, length_bucket(1000), 5, doc_key=f"{2000 + i:040x}")
+            c = FineMathCandidate(
+                f"abs_{i}", host, 1000, length_bucket(1000), 5, doc_key=f"{2000 + i:040x}"
+            )
             abs_cands.append(c)
             if i < 95:
                 abs_replies[c.doc_id] = {
@@ -745,57 +1029,125 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         for bad_mult in (1.15, 1.0, 0.5, float("nan"), float("inf"), True):
             with self.assertRaises(ValueError):
                 select_finemath_checked_prepack(
-                    cands, replies, target_tokens=480_000, check_report=passed, seed=42,
+                    cands,
+                    replies,
+                    target_tokens=480_000,
+                    check_report=passed,
+                    seed=42,
                     build_headroom_multiplier=bad_mult,
                 )
 
-        # 5) Adaptive quota pullback: when one bucket caps at ~1.20x supply and caller asks for 1.50x,
-        #    pulling surplus bucket quotas smoothly toward 1.25x recovers guards_passed=True & TVD <= 0.05!
+        # 5) Adaptive quota pullback: when one bucket caps at ~1.20x supply and caller asks for
+        # 1.50x,
+        # pulling surplus bucket quotas smoothly toward 1.25x recovers guards_passed=True & TVD <=
+        # 0.05!
         pb_cands, pb_replies = [], {}
         pidx = 0
         for btok, ndocs, rej_pct in ((500, 300, 0.40), (1000, 150, 0.10), (2500, 60, 0.10)):
             n_rej = round(ndocs * rej_pct)
             for j in range(ndocs):
-                c = FineMathCandidate(f"pb_{pidx}", f"h_{pidx % 40}.edu", btok, length_bucket(btok), 5, doc_key=f"{3000 + pidx:040x}")
+                c = FineMathCandidate(
+                    f"pb_{pidx}",
+                    f"h_{pidx % 40}.edu",
+                    btok,
+                    length_bucket(btok),
+                    5,
+                    doc_key=f"{3000 + pidx:040x}",
+                )
                 pb_cands.append(c)
                 if j < n_rej:
-                    pb_replies[c.doc_id] = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                    pb_replies[c.doc_id] = {
+                        "status": "scored",
+                        "answers_asked_question": "no",
+                        "reasoning_valid": "flawed",
+                        "educational_substance": "low",
+                    }
                 else:
-                    pb_replies[c.doc_id] = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+                    pb_replies[c.doc_id] = {
+                        "status": "scored",
+                        "answers_asked_question": "yes",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "high",
+                    }
                 pidx += 1
         res_pb = select_finemath_checked_prepack(
-            pb_cands, pb_replies, target_tokens=225_000, check_report=passed, seed=42,
+            pb_cands,
+            pb_replies,
+            target_tokens=225_000,
+            check_report=passed,
+            seed=42,
             build_headroom_multiplier=1.50,
         )
         self.assertTrue(res_pb["guards_passed"], res_pb["guard_failures"])
-        self.assertTrue(res_pb["build_allowlist"]["meets_1p25x_zero_wrap_headroom"], res_pb["build_allowlist"])
-        self.assertLessEqual(res_pb["build_allowlist"]["length_tvd_vs_baseline"], 0.05, res_pb["build_allowlist"])
-        self.assertLess(res_pb["build_allowlist"]["effective_target_tokens"], res_pb["build_allowlist"]["target_tokens"])
+        self.assertTrue(
+            res_pb["build_allowlist"]["meets_1p25x_zero_wrap_headroom"], res_pb["build_allowlist"]
+        )
+        self.assertLessEqual(
+            res_pb["build_allowlist"]["length_tvd_vs_baseline"], 0.05, res_pb["build_allowlist"]
+        )
+        self.assertLess(
+            res_pb["build_allowlist"]["effective_target_tokens"],
+            res_pb["build_allowlist"]["target_tokens"],
+        )
 
-        # 6) Pass B2 dynamic min-fill-ratio top-off: when short bucket exhausts early and Pass B2 must
-        #    top off to 1.25x from both med & long surplus buckets, BOTH surplus buckets share the top-off
+        # 6) Pass B2 dynamic min-fill-ratio top-off: when short bucket exhausts early and Pass B2
+        # must
+        # top off to 1.25x from both med & long surplus buckets, BOTH surplus buckets share the
+        # top-off
         #    proportionally instead of dumping 100% into a single bucket!
         b2_cands, b2_replies = [], {}
         bidx = 0
         for btok, ndocs, rej_pct in ((500, 240, 0.50), (1000, 160, 0.10), (2500, 64, 0.10)):
             n_rej = round(ndocs * rej_pct)
             for j in range(ndocs):
-                c = FineMathCandidate(f"b2_{bidx}", f"h_{bidx % 40}.edu", btok, length_bucket(btok), 5, doc_key=f"{4000 + bidx:040x}")
+                c = FineMathCandidate(
+                    f"b2_{bidx}",
+                    f"h_{bidx % 40}.edu",
+                    btok,
+                    length_bucket(btok),
+                    5,
+                    doc_key=f"{4000 + bidx:040x}",
+                )
                 b2_cands.append(c)
                 if j < n_rej:
-                    b2_replies[c.doc_id] = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                    b2_replies[c.doc_id] = {
+                        "status": "scored",
+                        "answers_asked_question": "no",
+                        "reasoning_valid": "flawed",
+                        "educational_substance": "low",
+                    }
                 else:
-                    b2_replies[c.doc_id] = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+                    b2_replies[c.doc_id] = {
+                        "status": "scored",
+                        "answers_asked_question": "yes",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "high",
+                    }
                 bidx += 1
         res_b2 = select_finemath_checked_prepack(
-            b2_cands, b2_replies, target_tokens=220_000, check_report=passed, seed=42,
+            b2_cands,
+            b2_replies,
+            target_tokens=220_000,
+            check_report=passed,
+            seed=42,
             build_headroom_multiplier=1.25,
         )
         b2_ids = set(res_b2["build_allowlist_doc_ids"])
-        med_toks = sum(c.token_count for c in b2_cands if c.doc_id in b2_ids and c.length_bucket == "med_600_2000")
-        long_toks = sum(c.token_count for c in b2_cands if c.doc_id in b2_ids and c.length_bucket == "long_2000_16384")
-        # Both med & long have equal 160k pool supply -> balanced Pass B2 keeps them within 5% of each other
-        self.assertLess(abs(med_toks - long_toks) / max(1, med_toks + long_toks), 0.05, (med_toks, long_toks))
+        med_toks = sum(
+            c.token_count
+            for c in b2_cands
+            if c.doc_id in b2_ids and c.length_bucket == "med_600_2000"
+        )
+        long_toks = sum(
+            c.token_count
+            for c in b2_cands
+            if c.doc_id in b2_ids and c.length_bucket == "long_2000_16384"
+        )
+        # Both med & long have equal 160k pool supply -> balanced Pass B2 keeps them within 5% of
+        # each other
+        self.assertLess(
+            abs(med_toks - long_toks) / max(1, med_toks + long_toks), 0.05, (med_toks, long_toks)
+        )
 
     def test_build_allowlist_host_cap_fixed_point_and_worker_truncated_receipt_fails_gate(self):
         # 1) Dominant admitted host MUST NOT exceed max_host_share_ceiling in build_allowlist!
@@ -803,22 +1155,45 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         replies = {}
         for i in range(400):
             host = "dominant.com" if i < 60 else f"other_{i % 31}.edu"
-            cands.append(FineMathCandidate(f"d_{i}", host, 1000, length_bucket(1000), 5, doc_key=f"{i:040x}"))
+            cands.append(
+                FineMathCandidate(f"d_{i}", host, 1000, length_bucket(1000), 5, doc_key=f"{i:040x}")
+            )
             if host == "dominant.com" or i % 3 == 0:
-                replies[f"d_{i}"] = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+                replies[f"d_{i}"] = {
+                    "status": "scored",
+                    "answers_asked_question": "yes",
+                    "reasoning_valid": "valid",
+                    "educational_substance": "high",
+                }
             else:
-                replies[f"d_{i}"] = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                replies[f"d_{i}"] = {
+                    "status": "scored",
+                    "answers_asked_question": "no",
+                    "reasoning_valid": "flawed",
+                    "educational_substance": "low",
+                }
         passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
-        res = select_finemath_checked_prepack(cands, replies, target_tokens=100_000, check_report=passed, seed=42)
+        res = select_finemath_checked_prepack(
+            cands, replies, target_tokens=100_000, check_report=passed, seed=42
+        )
         self.assertTrue(res["guards_passed"], res["guard_failures"])
-        self.assertLessEqual(res["build_allowlist"]["max_host_share"], 0.205, res["build_allowlist"])
+        self.assertLessEqual(
+            res["build_allowlist"]["max_host_share"], 0.205, res["build_allowlist"]
+        )
 
-        # 2) Real worker mock-HTTP run with 10% truncated (finish_reason="length") replies MUST FAIL Mode-0 gate!
+        # 2) Real worker mock-HTTP run with 10% truncated (finish_reason="length") replies MUST FAIL
+        # Mode-0 gate!
         gsm_docs = [_make_gsm_doc(i) for i in range(1, 45)]
         noise_docs = [_make_noise_doc(i) for i in range(1, 20)]
-        nat_neg = [("rms_mean_square", "Calculate the mean-square speed. <v^2> = 8.8e4, RMS = 296 m/s.")]
+        nat_neg = [
+            ("rms_mean_square", "Calculate the mean-square speed. <v^2> = 8.8e4, RMS = 296 m/s.")
+        ]
         nat_pos = [
-            (f"socratic_pos_{i}", f"Question: Find 2 * {i} + 3. Because 2 * {i} = {2 * i}, adding 3 gives {2 * i + 3}.")
+            (
+                f"socratic_pos_{i}",
+                f"Question: Find 2 * {i} + 3. Because 2 * {i} = {2 * i}, adding 3 gives "
+                f"{2 * i + 3}.",
+            )
             for i in range(1, 7)
         ]
         bench = build_finemath_check_benchmark(
@@ -843,6 +1218,7 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                 max_completion_tokens=96,
                 enable_thinking=False,
             )
+
             def gen_trunc(idx, req):
                 if idx % 10 == 0:
                     ans = '{"status":"scored","answers_asked_question":"yes"'
@@ -850,18 +1226,40 @@ class TestQwenFineMathPrepack(unittest.TestCase):
                     rep["choices"][0]["finish_reason"] = "length"
                     rep["usage"].pop("completion_tokens_details", None)
                     return rep
-                ans = json.dumps({"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"})
+                ans = json.dumps(
+                    {
+                        "status": "scored",
+                        "answers_asked_question": "yes",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "high",
+                    }
+                )
                 rep = worker_reply(req["request_id"], ans, completion=22, reasoning=0)
                 rep["usage"].pop("completion_tokens_details", None)
                 return rep
+
             with replicas(gen_trunc) as (endpoints, _):
                 argv = [
-                    "--queue", str(qpath), "--queue-sha256", qmeta["queue_sha256"],
-                    "--receipt", str(rpath), "--schema", worker.SCHEMA,
-                    "--checkpoint", CHECKPOINT, "--revision", REVISION,
-                    "--max-prompt-tokens", str(qmeta["max_prompt_tokens_total"]),
-                    "--max-completion-tokens", str(qmeta["max_completion_tokens_total"]),
-                    "--wall-seconds", "15", "--request-timeout-seconds", "2",
+                    "--queue",
+                    str(qpath),
+                    "--queue-sha256",
+                    qmeta["queue_sha256"],
+                    "--receipt",
+                    str(rpath),
+                    "--schema",
+                    worker.SCHEMA,
+                    "--checkpoint",
+                    CHECKPOINT,
+                    "--revision",
+                    REVISION,
+                    "--max-prompt-tokens",
+                    str(qmeta["max_prompt_tokens_total"]),
+                    "--max-completion-tokens",
+                    str(qmeta["max_completion_tokens_total"]),
+                    "--wall-seconds",
+                    "15",
+                    "--request-timeout-seconds",
+                    "2",
                     *(v for ep in endpoints for v in ("--endpoint", ep)),
                 ]
                 self.assertEqual(worker.main(argv), 0)
@@ -872,16 +1270,30 @@ class TestQwenFineMathPrepack(unittest.TestCase):
             for cid, exp_dec in expected_by_id.items():
                 if parsed.get(cid, {}).get("status") != "unusable":
                     parsed[cid] = (
-                        {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+                        {
+                            "status": "scored",
+                            "answers_asked_question": "yes",
+                            "reasoning_valid": "valid",
+                            "educational_substance": "high",
+                        }
                         if exp_dec == "admit"
-                        else {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                        else {
+                            "status": "scored",
+                            "answers_asked_question": "no",
+                            "reasoning_valid": "flawed",
+                            "educational_substance": "low",
+                        }
                     )
             ev = evaluate_finemath_check(bench, parsed, usage_summary=usage)
             self.assertFalse(ev["passed"])
-            self.assertTrue(any("finish_reason_stop_rate" in f for f in ev["failures"]), ev["failures"])
-            self.assertTrue(any("unusable_or_abstain_rate" in f for f in ev["failures"]), ev["failures"])
+            self.assertTrue(
+                any("finish_reason_stop_rate" in f for f in ev["failures"]), ev["failures"]
+            )
+            self.assertTrue(
+                any("unusable_or_abstain_rate" in f for f in ev["failures"]), ev["failures"]
+            )
 
-    def test_v8_oversize_bucket_abstain_does_not_poison_build_allowlist(self):
+    def test_oversize_bucket_abstain_does_not_poison_build_allowlist(self):
         """Regression test verifying Pass-1 bucket shortfall does not backfill abstain docs.
 
         Reproduces 38% reject + 2% abstain across a realistic 1.60M-equivalent (~2.45x raw supply)
@@ -895,48 +1307,90 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         rng = random.Random(2028)
         cands = []
         replies = {}
-        # 2,000 docs: 9 oversize_gt16384 (0.45%), 250 long (12.5%), 741 med (37.05%), 1000 short (50%)
+        # 2,000 docs: 9 oversize_gt16384 (0.45%), 250 long (12.5%), 741 med (37.05%), 1000 short
+        # (50%)
         idx = 0
-        # Explicitly make oversize_gt16384 fall short of Pass-1 budget with an abstain doc available.
+        # Explicitly make oversize_gt16384 fall short of Pass-1 budget with an abstain doc
+        # available.
         for j in range(9):
             c = FineMathCandidate(
-                f"ov_{idx}", f"uni_{j}.edu", 20_000, length_bucket(20_000), 5,
-                windowed_excerpt=True, doc_key=f"{idx + 10000:040x}",
+                f"ov_{idx}",
+                f"uni_{j}.edu",
+                20_000,
+                length_bucket(20_000),
+                5,
+                windowed_excerpt=True,
+                doc_key=f"{idx + 10000:040x}",
             )
             cands.append(c)
             if j < 3:
-                replies[c.doc_id] = {"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"}
+                replies[c.doc_id] = {
+                    "status": "scored",
+                    "answers_asked_question": "na",
+                    "reasoning_valid": "valid",
+                    "educational_substance": "high",
+                }
             elif j == 3:
                 replies[c.doc_id] = {"status": "abstain"}
             else:
-                replies[c.doc_id] = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                replies[c.doc_id] = {
+                    "status": "scored",
+                    "answers_asked_question": "no",
+                    "reasoning_valid": "flawed",
+                    "educational_substance": "low",
+                }
             idx += 1
 
         for toks, count in ((400, 1000), (1200, 741), (3200, 250)):
             for _ in range(count):
                 c = FineMathCandidate(
-                    f"d_{idx}", f"host_{idx % 120}.edu", toks, length_bucket(toks), 4,
-                    windowed_excerpt=(toks > 1500), doc_key=f"{idx + 10000:040x}",
+                    f"d_{idx}",
+                    f"host_{idx % 120}.edu",
+                    toks,
+                    length_bucket(toks),
+                    4,
+                    windowed_excerpt=(toks > 1500),
+                    doc_key=f"{idx + 10000:040x}",
                 )
                 cands.append(c)
                 u = rng.random()
                 if u < 0.38:
-                    replies[c.doc_id] = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+                    replies[c.doc_id] = {
+                        "status": "scored",
+                        "answers_asked_question": "no",
+                        "reasoning_valid": "flawed",
+                        "educational_substance": "low",
+                    }
                 elif u < 0.40:
                     replies[c.doc_id] = {"status": "abstain"}
                 elif u < 0.75:
-                    replies[c.doc_id] = {"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "high"}
+                    replies[c.doc_id] = {
+                        "status": "scored",
+                        "answers_asked_question": "na",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "high",
+                    }
                 else:
-                    replies[c.doc_id] = {"status": "scored", "answers_asked_question": "na", "reasoning_valid": "valid", "educational_substance": "medium"}
+                    replies[c.doc_id] = {
+                        "status": "scored",
+                        "answers_asked_question": "na",
+                        "reasoning_valid": "valid",
+                        "educational_substance": "medium",
+                    }
                 idx += 1
 
         total_toks = sum(c.token_count for c in cands)
-        # ~2.45x raw supply ratio (matching 1.60M Lane 4 draw over 994.3M target)
+        # ~2.45x raw supply ratio (matching 1.60M FineMath complement track draw over 994.3M target)
         target_tokens = round(total_toks / 2.45)
         passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
         res = select_finemath_checked_prepack(
-            cands, replies, target_tokens=target_tokens, check_report=passed, seed=42,
-            max_length_tvd=0.05, min_unique_host_retention=0.85,
+            cands,
+            replies,
+            target_tokens=target_tokens,
+            check_report=passed,
+            seed=42,
+            max_length_tvd=0.05,
+            min_unique_host_retention=0.85,
         )
         self.assertTrue(res["guards_passed"], res["guard_failures"])
         self.assertEqual(res["backfill_abstain_tokens"], 0)
@@ -947,21 +1401,43 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         self.assertLessEqual(res["length_tvd"], 0.05)
         self.assertLessEqual(res["build_allowlist"]["length_tvd_vs_baseline"], 0.05)
 
-        # Edge case: admitted doc lies in a length bucket absent from baseline (e.g. long_2000_16384)
-        # while total host-feasible admit >= target_tokens -> Pass 2 MUST exhaust extra-bucket admitted docs before abstain!
+        # Edge case: admitted doc lies in a length bucket absent from baseline (e.g.
+        # long_2000_16384)
+        # while total host-feasible admit >= target_tokens -> Pass 2 MUST exhaust extra-bucket
+        # admitted docs before abstain!
         ex_cands = []
         ex_replies = {}
         for i in range(120):
-            c = FineMathCandidate(f"ex_m_{i}", f"ex_h_{i % 30}.edu", 1000, length_bucket(1000), 5, doc_key=f"{20000 + i:040x}")
+            c = FineMathCandidate(
+                f"ex_m_{i}",
+                f"ex_h_{i % 30}.edu",
+                1000,
+                length_bucket(1000),
+                5,
+                doc_key=f"{20000 + i:040x}",
+            )
             ex_cands.append(c)
             if i < 95:
-                ex_replies[c.doc_id] = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+                ex_replies[c.doc_id] = {
+                    "status": "scored",
+                    "answers_asked_question": "yes",
+                    "reasoning_valid": "valid",
+                    "educational_substance": "high",
+                }
             else:
                 ex_replies[c.doc_id] = {"status": "abstain"}
-        # 5,000-token long doc fits inside max_host_share_floor (8% * 100K = 8,000) and sits outside baseline at seed 9
-        ex_long = FineMathCandidate("ex_long_0", "ex_uni_long.edu", 5_000, length_bucket(5_000), 5, doc_key=f"{29999:040x}")
+        # 5,000-token long doc fits inside max_host_share_floor (8% * 100K = 8,000) and sits outside
+        # baseline at seed 9
+        ex_long = FineMathCandidate(
+            "ex_long_0", "ex_uni_long.edu", 5_000, length_bucket(5_000), 5, doc_key=f"{29999:040x}"
+        )
         ex_cands.append(ex_long)
-        ex_replies["ex_long_0"] = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
+        ex_replies["ex_long_0"] = {
+            "status": "scored",
+            "answers_asked_question": "yes",
+            "reasoning_valid": "valid",
+            "educational_substance": "high",
+        }
         res_ex = select_finemath_checked_prepack(
             ex_cands, ex_replies, target_tokens=100_000, check_report=passed, seed=9
         )
@@ -970,13 +1446,26 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         self.assertIn("ex_long_0", res_ex["selected_doc_ids"])
 
     def test_attainable_and_absolute_host_retention_guards_with_single_doc_hosts(self):
-        """Long-tail single-doc hosts rejected by Qwen cap attainable hosts; selector passes when retaining >=85% of attainable and >=50% raw, and fails on catastrophic host collapse."""
+        """Long-tail single-doc hosts rejected by Qwen cap attainable hosts; selector passes when
+        retaining >=85% of attainable and >=50% raw, and fails on catastrophic host collapse."""
         passed = {"schema": FINEMATH_CHECK_SCHEMA, "passed": True, "failures": []}
-        admit_r = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "high"}
-        rej_r = {"status": "scored", "answers_asked_question": "no", "reasoning_valid": "flawed", "educational_substance": "low"}
+        admit_r = {
+            "status": "scored",
+            "answers_asked_question": "yes",
+            "reasoning_valid": "valid",
+            "educational_substance": "high",
+        }
+        rej_r = {
+            "status": "scored",
+            "answers_asked_question": "no",
+            "reasoning_valid": "flawed",
+            "educational_substance": "low",
+        }
 
-        # 1) 40 admitted multi-doc hosts (4 docs each = 160 docs, 160K tok) + 30 rejected single-doc junk hosts
-        # Baseline picks ~50-60 hosts, admitted pool has exactly 40 hosts -> raw retention ~0.67-0.78 >= 0.50,
+        # 1) 40 admitted multi-doc hosts (4 docs each = 160 docs, 160K tok) + 30 rejected single-doc
+        # junk hosts
+        # Baseline picks ~50-60 hosts, admitted pool has exactly 40 hosts -> raw retention
+        # ~0.67-0.78 >= 0.50,
         # attainable retention = 40/40 = 1.00 >= 0.85 -> guards_passed MUST be True!
         cands = []
         replies = {}
@@ -984,78 +1473,166 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         for h in range(40):
             for k in range(4):
                 did = f"good_{h}_{k}"
-                cands.append(FineMathCandidate(did, f"good_{h}.edu", 1000, length_bucket(1000), 4, doc_key=f"{30000 + idx:040x}"))
+                cands.append(
+                    FineMathCandidate(
+                        did,
+                        f"good_{h}.edu",
+                        1000,
+                        length_bucket(1000),
+                        4,
+                        doc_key=f"{30000 + idx:040x}",
+                    )
+                )
                 replies[did] = admit_r
                 idx += 1
         for h in range(30):
             did = f"junk_{h}"
-            cands.append(FineMathCandidate(did, f"junk_{h}.spam", 1000, length_bucket(1000), 4, doc_key=f"{30000 + idx:040x}"))
+            cands.append(
+                FineMathCandidate(
+                    did,
+                    f"junk_{h}.spam",
+                    1000,
+                    length_bucket(1000),
+                    4,
+                    doc_key=f"{30000 + idx:040x}",
+                )
+            )
             replies[did] = rej_r
             idx += 1
 
-        res_ok = select_finemath_checked_prepack(cands, replies, target_tokens=100_000, check_report=passed, seed=42)
+        res_ok = select_finemath_checked_prepack(
+            cands, replies, target_tokens=100_000, check_report=passed, seed=42
+        )
         self.assertTrue(res_ok["guards_passed"], res_ok["guard_failures"])
         self.assertEqual(res_ok["admitted_pool_unique_hosts"], 40)
         self.assertGreaterEqual(res_ok["attainable_unique_host_retention"], 0.85)
         self.assertGreaterEqual(res_ok["unique_host_retention"], 0.50)
         self.assertLess(res_ok["unique_host_retention"], 0.85)
 
-        # 2) Catastrophic host collapse: 20 admitted hosts vs 80 rejected single-doc hosts -> raw retention < 0.50 MUST FAIL!
+        # 2) Catastrophic host collapse: 20 admitted hosts vs 80 rejected single-doc hosts -> raw
+        # retention < 0.50 MUST FAIL!
         cands_bad = []
         replies_bad = {}
         idx2 = 0
         for h in range(20):
             for k in range(8):
                 did = f"surv_{h}_{k}"
-                cands_bad.append(FineMathCandidate(did, f"surv_{h}.edu", 1000, length_bucket(1000), 4, doc_key=f"{40000 + idx2:040x}"))
+                cands_bad.append(
+                    FineMathCandidate(
+                        did,
+                        f"surv_{h}.edu",
+                        1000,
+                        length_bucket(1000),
+                        4,
+                        doc_key=f"{40000 + idx2:040x}",
+                    )
+                )
                 replies_bad[did] = admit_r
                 idx2 += 1
         for h in range(80):
             did = f"drop_{h}"
-            cands_bad.append(FineMathCandidate(did, f"drop_{h}.spam", 1000, length_bucket(1000), 4, doc_key=f"{40000 + idx2:040x}"))
+            cands_bad.append(
+                FineMathCandidate(
+                    did,
+                    f"drop_{h}.spam",
+                    1000,
+                    length_bucket(1000),
+                    4,
+                    doc_key=f"{40000 + idx2:040x}",
+                )
+            )
             replies_bad[did] = rej_r
             idx2 += 1
-        res_bad = select_finemath_checked_prepack(cands_bad, replies_bad, target_tokens=100_000, check_report=passed, seed=42)
+        res_bad = select_finemath_checked_prepack(
+            cands_bad, replies_bad, target_tokens=100_000, check_report=passed, seed=42
+        )
         self.assertFalse(res_bad["guards_passed"])
-        self.assertTrue(any(f.startswith("unique_host_retention ") for f in res_bad["guard_failures"]), res_bad["guard_failures"])
-        self.assertFalse(any(f.startswith("attainable_unique_host_retention ") for f in res_bad["guard_failures"]))
+        self.assertTrue(
+            any(f.startswith("unique_host_retention ") for f in res_bad["guard_failures"]),
+            res_bad["guard_failures"],
+        )
+        self.assertFalse(
+            any(
+                f.startswith("attainable_unique_host_retention ") for f in res_bad["guard_failures"]
+            )
+        )
 
         # 3) Explicit caller relaxation: setting min_unique_host_retention=0.25 without overriding
         # min_absolute_host_retention MUST NOT be silently blocked by the default 0.50 floor.
         res_relaxed = select_finemath_checked_prepack(
-            cands_bad, replies_bad, target_tokens=100_000, check_report=passed, min_unique_host_retention=0.25, seed=42
+            cands_bad,
+            replies_bad,
+            target_tokens=100_000,
+            check_report=passed,
+            min_unique_host_retention=0.25,
+            seed=42,
         )
         self.assertTrue(res_relaxed["guards_passed"], res_relaxed["guard_failures"])
-        self.assertGreaterEqual(res_relaxed["build_allowlist"]["attainable_unique_host_retention"], 0.85)
+        self.assertGreaterEqual(
+            res_relaxed["build_allowlist"]["attainable_unique_host_retention"], 0.85
+        )
 
         # 4) Attainable retention failure while raw retention >= 0.50:
-        # 25 "high" hosts (4k tok each, <= 8% host cap at 100k) + 50 "medium" hosts (2.1k tok each) in same bucket.
-        # Baseline mixes ~37-39 unique hosts to reach 100k; selector prefers high before medium and fills 100k using
-        # only the 25 high hosts while all 75 hosts are admitted -> raw ~0.64-0.68 >= 0.50, attainable < 0.85 -> FAIL!
-        med_r = {"status": "scored", "answers_asked_question": "yes", "reasoning_valid": "valid", "educational_substance": "medium"}
+        # 25 "high" hosts (4k tok each, <= 8% host cap at 100k) + 50 "medium" hosts (2.1k tok each)
+        # in same bucket.
+        # Baseline mixes ~37-39 unique hosts to reach 100k; selector prefers high before medium and
+        # fills 100k using
+        # only the 25 high hosts while all 75 hosts are admitted -> raw ~0.64-0.68 >= 0.50,
+        # attainable < 0.85 -> FAIL!
+        med_r = {
+            "status": "scored",
+            "answers_asked_question": "yes",
+            "reasoning_valid": "valid",
+            "educational_substance": "medium",
+        }
         cands_att = []
         replies_att = {}
         idx3 = 0
         for h in range(25):
             for k in range(2):
                 did = f"hi_{h}_{k}"
-                cands_att.append(FineMathCandidate(did, f"hi_{h}.edu", 4_000, length_bucket(4_000), 4, doc_key=f"{50000 + idx3:040x}"))
+                cands_att.append(
+                    FineMathCandidate(
+                        did,
+                        f"hi_{h}.edu",
+                        4_000,
+                        length_bucket(4_000),
+                        4,
+                        doc_key=f"{50000 + idx3:040x}",
+                    )
+                )
                 replies_att[did] = admit_r
                 idx3 += 1
         for h in range(50):
             for k in range(2):
                 did = f"md_{h}_{k}"
-                cands_att.append(FineMathCandidate(did, f"md_{h}.edu", 2_100, length_bucket(2_100), 4, doc_key=f"{50000 + idx3:040x}"))
+                cands_att.append(
+                    FineMathCandidate(
+                        did,
+                        f"md_{h}.edu",
+                        2_100,
+                        length_bucket(2_100),
+                        4,
+                        doc_key=f"{50000 + idx3:040x}",
+                    )
+                )
                 replies_att[did] = med_r
                 idx3 += 1
         res_att = select_finemath_checked_prepack(
-            cands_att, replies_att, target_tokens=100_000, check_report=passed, min_unique_host_retention=0.85, seed=42
+            cands_att,
+            replies_att,
+            target_tokens=100_000,
+            check_report=passed,
+            min_unique_host_retention=0.85,
+            seed=42,
         )
         self.assertFalse(res_att["guards_passed"])
         self.assertGreaterEqual(res_att["unique_host_retention"], 0.50)
         self.assertLess(res_att["attainable_unique_host_retention"], 0.85)
         self.assertTrue(
-            any(f.startswith("attainable_unique_host_retention ") for f in res_att["guard_failures"]),
+            any(
+                f.startswith("attainable_unique_host_retention ") for f in res_att["guard_failures"]
+            ),
             res_att["guard_failures"],
         )
         self.assertFalse(
@@ -1067,11 +1644,19 @@ class TestQwenFineMathPrepack(unittest.TestCase):
         for bad_val in (-0.1, 1.01, float("nan"), float("inf"), True, False):
             with self.assertRaises(ValueError):
                 select_finemath_checked_prepack(
-                    cands, replies, target_tokens=100_000, check_report=passed, min_unique_host_retention=bad_val
+                    cands,
+                    replies,
+                    target_tokens=100_000,
+                    check_report=passed,
+                    min_unique_host_retention=bad_val,
                 )
             with self.assertRaises(ValueError):
                 select_finemath_checked_prepack(
-                    cands, replies, target_tokens=100_000, check_report=passed, min_absolute_host_retention=bad_val
+                    cands,
+                    replies,
+                    target_tokens=100_000,
+                    check_report=passed,
+                    min_absolute_host_retention=bad_val,
                 )
 
 

@@ -55,7 +55,9 @@ def _make_gsm_doc(question: str, steps: list[tuple[str, str]], final: str) -> di
         parts.append({"type": "python_output", "text": out})
         parts.append({"type": "text", "text": ". "})
     parts.append({"type": "text", "text": f"\n#### {final}"})
-    return {"messages": [{"role": "user", "content": question}, {"role": "assistant", "content": parts}]}
+    return {
+        "messages": [{"role": "user", "content": question}, {"role": "assistant", "content": parts}]
+    }
 
 
 def _synthetic_corpus(n: int = 30):
@@ -64,7 +66,10 @@ def _synthetic_corpus(n: int = 30):
         a = 10 + i
         b = 4 + (i % 7)
         c = 2 + (i % 5)
-        q = f"A warehouse has {a} crates. A truck brings {b} more crates and then {c} crates are doubled in bins. What is the score {i}?"
+        q = (
+            f"A warehouse has {a} crates. A truck brings {b} more crates and then {c} crates are "
+            f"doubled in bins. What is the score {i}?"
+        )
         code = (
             "def solution():\n"
             f"    initial = {a}\n"
@@ -76,20 +81,25 @@ def _synthetic_corpus(n: int = 30):
         tiny_docs.append(_make_tiny_doc(q, code))
     gsm_docs = []
     for i in range(1, 21):
-        gsm_docs.append(_make_gsm_doc(
-            f"Sam has {i * 3} marbles and buys {i + 5} more. How many marbles does Sam have?",
-            [(f"{i * 3}+{i + 5}", str(i * 4 + 5))],
-            str(i * 4 + 5),
-        ))
-        gsm_docs.append(_make_gsm_doc(
-            f"Lina earns {i + 4} dollars per hour for 3 hours, spends 2 dollars, and triples the rest plus {i} dollars. How many dollars does she have?",
-            [
-                (f"{i + 4}*3", str((i + 4) * 3)),
-                (f"{(i + 4) * 3}-2", str((i + 4) * 3 - 2)),
-                (f"({(i + 4) * 3 - 2})*3+{i}", str(((i + 4) * 3 - 2) * 3 + i)),
-            ],
-            str(((i + 4) * 3 - 2) * 3 + i),
-        ))
+        gsm_docs.append(
+            _make_gsm_doc(
+                f"Sam has {i * 3} marbles and buys {i + 5} more. How many marbles does Sam have?",
+                [(f"{i * 3}+{i + 5}", str(i * 4 + 5))],
+                str(i * 4 + 5),
+            )
+        )
+        gsm_docs.append(
+            _make_gsm_doc(
+                f"Lina earns {i + 4} dollars per hour for 3 hours, spends 2 dollars, and triples "
+                f"the rest plus {i} dollars. How many dollars does she have?",
+                [
+                    (f"{i + 4}*3", str((i + 4) * 3)),
+                    (f"{(i + 4) * 3}-2", str((i + 4) * 3 - 2)),
+                    (f"({(i + 4) * 3 - 2})*3+{i}", str(((i + 4) * 3 - 2) * 3 + i)),
+                ],
+                str(((i + 4) * 3 - 2) * 3 + i),
+            )
+        )
     return tiny_docs, gsm_docs
 
 
@@ -106,52 +116,140 @@ class TestQwenTinyGSMCheck(unittest.TestCase):
 
     def test_classify_qwen_vs_code_boundaries_and_unit_scale(self):
         r_code = Fraction(250)
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "250", "unit": None}, r_code), "corroborated")
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "250.0000001", "unit": None}, r_code), "corroborated")
+        self.assertEqual(
+            classify_qwen_vs_code({"status": "answer", "answer": "250", "unit": None}, r_code),
+            "corroborated",
+        )
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "250.0000001", "unit": None}, r_code
+            ),
+            "corroborated",
+        )
         # Between 1x and 2x TOLERANCE -> borderline
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "250.000375", "unit": None}, r_code), "borderline")
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "250.000375", "unit": None}, r_code
+            ),
+            "borderline",
+        )
         # Genuine contradiction
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "240", "unit": None}, r_code), "contradicted")
+        self.assertEqual(
+            classify_qwen_vs_code({"status": "answer", "answer": "240", "unit": None}, r_code),
+            "contradicted",
+        )
         # Exact 100x unit-scale mismatch ONLY when a convertible unit is present (dollars vs cents)
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "2.5", "unit": "dollars"}, r_code), "unit_scale_mismatch")
-        # Genuine x10/x100 arithmetic error on pure count / dimensionless problem MUST be 'contradicted'
+        self.assertEqual(
+            classify_qwen_vs_code({"status": "answer", "answer": "2.5", "unit": "dollars"}, r_code),
+            "unit_scale_mismatch",
+        )
+        # Genuine x10/x100 arithmetic error on pure count / dimensionless problem MUST be
+        # 'contradicted'
         # EVEN IF the question contains the English preposition 'in' or premise units like '$'!
         self.assertFalse(has_convertible_unit(None, "How many apples are in the basket?"))
         self.assertEqual(
-            classify_qwen_vs_code({"status": "answer", "answer": "70", "unit": None}, Fraction(700), question="How many apples are in the basket?"),
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "70", "unit": None},
+                Fraction(700),
+                question="How many apples are in the basket?",
+            ),
             "contradicted",
         )
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "2.5", "unit": None}, r_code), "contradicted")
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "25", "unit": "apples"}, r_code), "contradicted")
-        # Cross-dimension bug (x7 days/week missing on 'dollars') MUST be 'contradicted', NEVER excused!
         self.assertEqual(
-            classify_qwen_vs_code({"status": "answer", "answer": "10", "unit": "dollars"}, Fraction(70), question="How many dollars in a week?"),
+            classify_qwen_vs_code({"status": "answer", "answer": "2.5", "unit": None}, r_code),
+            "contradicted",
+        )
+        self.assertEqual(
+            classify_qwen_vs_code({"status": "answer", "answer": "25", "unit": "apples"}, r_code),
+            "contradicted",
+        )
+        # Cross-dimension bug (x7 days/week missing on 'dollars') MUST be 'contradicted', NEVER
+        # excused!
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "10", "unit": "dollars"},
+                Fraction(70),
+                question="How many dollars in a week?",
+            ),
             "contradicted",
         )
         # Weeks/days (7x) factor with matching time unit -> unit_scale_mismatch
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "3", "unit": "weeks"}, Fraction(21)), "unit_scale_mismatch")
-        # Nonsensical same-dimension factors MUST be 'contradicted' (miles*100, years*60, minutes*24)!
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "5", "unit": "miles"}, Fraction(500)), "contradicted")
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "2", "unit": "years"}, Fraction(120)), "contradicted")
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "5", "unit": "minutes"}, Fraction(120)), "contradicted")
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "3", "unit": "weeks"}, Fraction(21)
+            ),
+            "unit_scale_mismatch",
+        )
+        # Nonsensical same-dimension factors MUST be 'contradicted' (miles*100, years*60,
+        # minutes*24)!
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "5", "unit": "miles"}, Fraction(500)
+            ),
+            "contradicted",
+        )
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "2", "unit": "years"}, Fraction(120)
+            ),
+            "contradicted",
+        )
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "5", "unit": "minutes"}, Fraction(120)
+            ),
+            "contradicted",
+        )
         # Compound rate units MUST be 'contradicted', NEVER excused as unit_scale_mismatch!
         self.assertIsNone(detect_specific_unit("dollars per week"))
         self.assertIsNone(detect_specific_unit("miles per hour"))
         self.assertIsNone(detect_specific_unit("pages a day"))
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "10", "unit": "dollars per week"}, Fraction(70)), "contradicted")
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "10", "unit": "dollars per week"}, Fraction(1000)), "contradicted")
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "10", "unit": "dollars per week"}, Fraction(70)
+            ),
+            "contradicted",
+        )
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "10", "unit": "dollars per week"}, Fraction(1000)
+            ),
+            "contradicted",
+        )
         # English ordinal 'second' MUST NOT collide with time unit 'seconds'!
         self.assertIsNone(detect_specific_unit("second floor"))
         self.assertIsNone(detect_specific_unit("the second day"))
-        self.assertIsNone(detect_question_ask_unit("On the second floor, how many students are there?"))
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "10", "unit": "second place"}, Fraction(600)), "contradicted")
+        self.assertIsNone(
+            detect_question_ask_unit("On the second floor, how many students are there?")
+        )
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "10", "unit": "second place"}, Fraction(600)
+            ),
+            "contradicted",
+        )
         # Premise/window units MUST NOT confuse interrogative ask!
-        self.assertIsNone(detect_question_ask_unit("If the class has a budget of $350, how many students can go on the field trip?"))
+        self.assertIsNone(
+            detect_question_ask_unit(
+                "If the class has a budget of $350, how many students can go on the field trip?"
+            )
+        )
         self.assertIsNone(detect_question_ask_unit("How many laps does she swim in five weeks?"))
-        self.assertEqual(detect_question_ask_unit("After 5 days, how many miles have they both run?"), ("miles", "length"))
-        self.assertEqual(detect_question_ask_unit("How many square miles do the plains have in total?"), ("sq_miles", "area"))
+        self.assertEqual(
+            detect_question_ask_unit("After 5 days, how many miles have they both run?"),
+            ("miles", "length"),
+        )
+        self.assertEqual(
+            detect_question_ask_unit("How many square miles do the plains have in total?"),
+            ("sq_miles", "area"),
+        )
         # Sign flip is NOT a unit-scale mismatch
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "-2.5", "unit": "dollars"}, r_code), "contradicted")
+        self.assertEqual(
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "-2.5", "unit": "dollars"}, r_code
+            ),
+            "contradicted",
+        )
         # Semantic reject reasons must include area-relation & daily reading
         self.assertIn("other_geometry_perimeter_relation_area", SEMANTIC_REJECT_REASONS)
         self.assertIn("daily_reading_duration", SEMANTIC_REJECT_REASONS)
@@ -160,7 +258,9 @@ class TestQwenTinyGSMCheck(unittest.TestCase):
         # Abstain / missing / malformed
         self.assertEqual(classify_qwen_vs_code({"status": "abstain"}, r_code), "abstain")
         self.assertEqual(classify_qwen_vs_code(None, r_code), "abstain")
-        self.assertEqual(classify_qwen_vs_code({"status": "answer", "answer": "NaN"}, r_code), "abstain")
+        self.assertEqual(
+            classify_qwen_vs_code({"status": "answer", "answer": "NaN"}, r_code), "abstain"
+        )
 
     def test_clopper_pearson_exact_bounds(self):
         self.assertEqual(clopper_pearson_lower(0, 20), 0.0)
@@ -201,12 +301,21 @@ class TestQwenTinyGSMCheck(unittest.TestCase):
                 else:
                     dim = st.split("_x")[0]
                     u_label = DIMENSION_CANONICAL_UNIT[dim]
-                oracle[c["case_id"]] = {"status": "answer", "answer": c["expected_answer"], "unit": u_label}
+                oracle[c["case_id"]] = {
+                    "status": "answer",
+                    "answer": c["expected_answer"],
+                    "unit": u_label,
+                }
             elif c["expected_answer"] is not None:
-                oracle[c["case_id"]] = {"status": "answer", "answer": c["expected_answer"], "unit": None}
+                oracle[c["case_id"]] = {
+                    "status": "answer",
+                    "answer": c["expected_answer"],
+                    "unit": None,
+                }
             else:
                 oracle[c["case_id"]] = {"status": "abstain"}
-        # Default require_all_channels=True must REJECT a benchmark missing natural/convention channels!
+        # Default require_all_channels=True must REJECT a benchmark missing natural/convention
+        # channels!
         rep_strict = evaluate_tinygsm_check(bench, oracle)
         self.assertFalse(rep_strict["passed"])
         self.assertTrue(any("missing natural_wrong_semantic" in f for f in rep_strict["failures"]))
@@ -222,7 +331,11 @@ class TestQwenTinyGSMCheck(unittest.TestCase):
         broken_hijack = dict(oracle)
         for c in bench["cases"]:
             if c["subtype"] == "intermediate_return_hijack":
-                broken_hijack[c["case_id"]] = {"status": "answer", "answer": c["code_return"], "unit": None}
+                broken_hijack[c["case_id"]] = {
+                    "status": "answer",
+                    "answer": c["code_return"],
+                    "unit": None,
+                }
         rep_hijack = evaluate_tinygsm_check(bench, broken_hijack, require_all_channels=False)
         self.assertFalse(rep_hijack["passed"])
         self.assertTrue(any("intermediate_return_hijack" in f for f in rep_hijack["failures"]))
@@ -231,7 +344,11 @@ class TestQwenTinyGSMCheck(unittest.TestCase):
         unit_blind = dict(oracle)
         for c in bench["cases"]:
             if c["channel"] == "unit_scale_probe":
-                unit_blind[c["case_id"]] = {"status": "answer", "answer": c["expected_answer"], "unit": None}
+                unit_blind[c["case_id"]] = {
+                    "status": "answer",
+                    "answer": c["expected_answer"],
+                    "unit": None,
+                }
         rep_ub = evaluate_tinygsm_check(bench, unit_blind, require_all_channels=False)
         self.assertFalse(rep_ub["passed"])
         self.assertTrue(any("unit_scale_qwen_unit_fidelity" in f for f in rep_ub["failures"]))
@@ -239,15 +356,21 @@ class TestQwenTinyGSMCheck(unittest.TestCase):
         # Non-compensatory gate: difficulty bias (fail 20% of hard GSM8K, 0% of easy) -> MUST FAIL!
         biased = dict(oracle)
         hard_ids = [c["case_id"] for c in bench["cases"] if c.get("difficulty") == "hard"]
-        for cid in hard_ids[:2]:  # 2/10 = 20% hard FPR vs 0% easy FPR -> gap 0.20 > 0.10 (overall 2/20 = 0.10)
+        for cid in hard_ids[
+            :2
+        ]:  # 2/10 = 20% hard FPR vs 0% easy FPR -> gap 0.20 > 0.10 (overall 2/20 = 0.10)
             biased[cid] = {"status": "abstain"}
         rep_biased = evaluate_tinygsm_check(bench, biased, require_all_channels=False)
         self.assertFalse(rep_biased["passed"])
         self.assertTrue(any("difficulty_bias_gap" in f for f in rep_biased["failures"]))
 
     def test_natural_proved_correct_rejects_wrong_return_values(self):
-        # A consecutive-integer question whose code returns the WRONG endpoint must NOT be labeled proved_correct!
-        q = "The sum of three consecutive integers is 33. What is the largest of the three integers?"
+        # A consecutive-integer question whose code returns the WRONG endpoint must NOT be labeled
+        # proved_correct!
+        q = (
+            "The sum of three consecutive integers is 33. What is the largest of the three "
+            "integers?"
+        )
         wrong_resp = "```python\ndef solution():\n    return 10\n```"
         right_resp = "```python\ndef solution():\n    return 12\n```"
         self.assertIsNone(_is_natural_proved_correct(q, wrong_resp))
@@ -258,22 +381,43 @@ class TestQwenTinyGSMCheck(unittest.TestCase):
             qpath = Path(tmp) / "tiny.jsonl"
             rpath = Path(tmp) / "tiny_receipt.jsonl"
             qmeta = write_tinygsm_worker_queue(
-                [("c1", "Alice has 5 apples and buys 3 more. How many apples?"), ("c2", "Bob has 9 pens and loses 2. How many?")],
+                [
+                    ("c1", "Alice has 5 apples and buys 3 more. How many apples?"),
+                    ("c2", "Bob has 9 pens and loses 2. How many?"),
+                ],
                 qpath,
                 max_prompt_tokens=256,
                 max_completion_tokens=64,
             )
             answers = ['{"status":"answer","answer":"8","unit":null}', '{"status":"abstain"}']
+
             def gen(idx, req):
-                return worker_reply(req["request_id"], answers[idx % len(answers)], completion=10, reasoning=6)
+                return worker_reply(
+                    req["request_id"], answers[idx % len(answers)], completion=10, reasoning=6
+                )
+
             with replicas(gen) as (endpoints, _):
                 argv = [
-                    "--queue", str(qpath), "--queue-sha256", qmeta["queue_sha256"],
-                    "--receipt", str(rpath), "--schema", worker.SCHEMA,
-                    "--checkpoint", CHECKPOINT, "--revision", REVISION,
-                    "--max-prompt-tokens", str(qmeta["max_prompt_tokens_total"]),
-                    "--max-completion-tokens", str(qmeta["max_completion_tokens_total"]),
-                    "--wall-seconds", "10", "--request-timeout-seconds", "2",
+                    "--queue",
+                    str(qpath),
+                    "--queue-sha256",
+                    qmeta["queue_sha256"],
+                    "--receipt",
+                    str(rpath),
+                    "--schema",
+                    worker.SCHEMA,
+                    "--checkpoint",
+                    CHECKPOINT,
+                    "--revision",
+                    REVISION,
+                    "--max-prompt-tokens",
+                    str(qmeta["max_prompt_tokens_total"]),
+                    "--max-completion-tokens",
+                    str(qmeta["max_completion_tokens_total"]),
+                    "--wall-seconds",
+                    "10",
+                    "--request-timeout-seconds",
+                    "2",
                     *(v for ep in endpoints for v in ("--endpoint", ep)),
                 ]
                 self.assertEqual(worker.main(argv), 0)
@@ -288,10 +432,22 @@ class TestQwenTinyGSMCheck(unittest.TestCase):
 class TestQwenTinyGSMPrepack(unittest.TestCase):
     def test_refuses_selection_when_check_failed(self):
         cands = [
-            TinyCandidate(f"r{i}", f"{i:040x}", f"Q{i}", f"fam{i}", (True, "short_1_4", False, "len_short"), Fraction(i), False)
+            TinyCandidate(
+                f"r{i}",
+                f"{i:040x}",
+                f"Q{i}",
+                f"fam{i}",
+                (True, "short_1_4", False, "len_short"),
+                Fraction(i),
+                False,
+            )
             for i in range(1, 21)
         ]
-        failed_check = {"schema": CHECK_SCHEMA, "passed": False, "failures": ["planted_overall_tpr 0.50 < 0.90"]}
+        failed_check = {
+            "schema": CHECK_SCHEMA,
+            "passed": False,
+            "failures": ["planted_overall_tpr 0.50 < 0.90"],
+        }
         with self.assertRaises(ValueError):
             select_tinygsm_prepack(cands, {}, target_dose=10, check_report=failed_check)
 
@@ -323,14 +479,20 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
             if r_code is not None:
                 # 20% genuine wrong rows (contradicted), 5% abstain, 75% corroborated
                 if i % 5 == 1:
-                    replies[cand.row_id] = {"status": "answer", "answer": str(r_code + 7), "unit": None}
+                    replies[cand.row_id] = {
+                        "status": "answer",
+                        "answer": str(r_code + 7),
+                        "unit": None,
+                    }
                 elif i % 20 == 2:
                     replies[cand.row_id] = {"status": "abstain"}
                 else:
                     replies[cand.row_id] = {"status": "answer", "answer": str(r_code), "unit": None}
 
         passed_check = {"schema": CHECK_SCHEMA, "passed": True, "failures": []}
-        res = select_tinygsm_prepack(cands, replies, target_dose=200, val_buffer_count=10, check_report=passed_check, seed=42)
+        res = select_tinygsm_prepack(
+            cands, replies, target_dose=200, val_buffer_count=10, check_report=passed_check, seed=42
+        )
         self.assertTrue(res["guards_passed"], res["guard_failures"])
         self.assertEqual(len(res["selected_row_ids"]), 200)
         self.assertEqual(len(set(res["selected_row_ids"])), 200)
@@ -345,7 +507,8 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
         self.assertLessEqual(res["stratum_tvd"], 0.05)
 
     def test_domain_contradiction_excluded_deterministically_before_qwen(self):
-        # Fractional count of indivisible items (marbles) must be filtered out by extract_tinygsm_candidate
+        # Fractional count of indivisible items (marbles) must be filtered out by
+        # extract_tinygsm_candidate
         bad_doc = _make_tiny_doc(
             "Alice has 5 marbles. She buys 2 more marbles. How many marbles does Alice have now?",
             "def solution():\n    return 5 / 3\n",
@@ -368,25 +531,49 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
         self.assertGreater(price["c_data_expected_flops"], 0)
         self.assertLessEqual(price["c_data_expected_flops"], price["c_data_upper_flops"])
         with self.assertRaises(ValueError):
-            price_tinygsm_scoring(num_scored_candidates=100, num_check_cases=10, enable_thinking=True, max_completion_tokens=256)
+            price_tinygsm_scoring(
+                num_scored_candidates=100,
+                num_check_cases=10,
+                enable_thinking=True,
+                max_completion_tokens=256,
+            )
 
     def test_worker_extended_unit_and_number_parsing(self):
-        valid_units = ["sq. ft.", "t-shirts", "U.S. dollars", "2-liter bottles", "men's shirts", "feet (ft)", "$", "m^2", "apples and oranges"]
+        valid_units = [
+            "sq. ft.",
+            "t-shirts",
+            "U.S. dollars",
+            "2-liter bottles",
+            "men's shirts",
+            "feet (ft)",
+            "$",
+            "m^2",
+            "apples and oranges",
+        ]
         valid_nums = ["1,200", "$50", "1e5", "-2.5e-3", "3/4", "+12,345.67"]
         fake_case = worker.Case("c1", "q", "tinygsm", "m", 128, 128, "0" * 64, True)
         for u in valid_units:
-            val = worker._scoring_value(fake_case, json.dumps({"status": "answer", "answer": "42", "unit": u}))
+            val = worker._scoring_value(
+                fake_case, json.dumps({"status": "answer", "answer": "42", "unit": u})
+            )
             self.assertEqual(val["unit"], u)
         for n in valid_nums:
-            val = worker._scoring_value(fake_case, json.dumps({"status": "answer", "answer": n, "unit": None}))
+            val = worker._scoring_value(
+                fake_case, json.dumps({"status": "answer", "answer": n, "unit": None})
+            )
             self.assertIsNotNone(Fraction(val["answer"]))
-        # Reject huge exponents (>36 digits) that would break downstream canonical Fraction round-trip
+        # Reject huge exponents (>36 digits) that would break downstream canonical Fraction
+        # round-trip
         with self.assertRaises(ValueError):
-            worker._scoring_value(fake_case, json.dumps({"status": "answer", "answer": "1e40", "unit": None}))
+            worker._scoring_value(
+                fake_case, json.dumps({"status": "answer", "answer": "1e40", "unit": None})
+            )
         # Reject vague qualifier words and unbalanced parens
         for bad_u in ("apples or pears", "about 5 meters", "feet (ft", "a" * 65):
             with self.assertRaises(ValueError):
-                worker._scoring_value(fake_case, json.dumps({"status": "answer", "answer": "5", "unit": bad_u}))
+                worker._scoring_value(
+                    fake_case, json.dumps({"status": "answer", "answer": "5", "unit": bad_u})
+                )
 
     def test_tinygsm_unit_edge_cases_yen_for_each_and_ml_mg_typo(self):
         from scripts.data_audit.qwen_tinygsm_check import (
@@ -394,16 +581,20 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
             detect_question_ask_unit,
             detect_specific_unit,
         )
+
         # Japanese yen has no cents -> must NOT match dollars (x100)
         self.assertIsNone(detect_specific_unit("¥"))
         self.assertEqual(
-            classify_qwen_vs_code({"status": "answer", "answer": "50", "unit": "¥"}, Fraction(5000)),
+            classify_qwen_vs_code(
+                {"status": "answer", "answer": "50", "unit": "¥"}, Fraction(5000)
+            ),
             "contradicted",
         )
         # Compound 'for each' / trailing 'each' rate phrases must NOT match atomic unit
         self.assertIsNone(detect_specific_unit("dollars for each apple"))
         self.assertIsNone(detect_specific_unit("dollars each"))
-        # Area abbreviations: 'sq feet', 'sq miles', 'sq. meters', etc. MUST parse as area, NOT length!
+        # Area abbreviations: 'sq feet', 'sq miles', 'sq. meters', etc. MUST parse as area, NOT
+        # length!
         self.assertEqual(detect_specific_unit("sq feet"), ("sq_feet", "area"))
         self.assertEqual(detect_specific_unit("sq. feet"), ("sq_feet", "area"))
         self.assertEqual(detect_specific_unit("sq miles"), ("sq_miles", "area"))
@@ -411,12 +602,17 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
         self.assertEqual(detect_specific_unit("sq meters"), ("sq_meters", "area"))
         self.assertEqual(detect_specific_unit("sq inches"), ("sq_inches", "area"))
         self.assertEqual(detect_specific_unit("sq yards"), ("sq_yards", "area"))
-        # 'in each <container>' ask phrase (e.g. P20 'How many mL of solution are in each beaker?') must NOT enter unit_scale_probe
-        p20_beaker = "She mixes all of the solution and evenly distributes it into 3 beakers. How many mL of solution are in each beaker?"
+        # 'in each <container>' ask phrase (e.g. P20 'How many mL of solution are in each beaker?')
+        # must NOT enter unit_scale_probe
+        p20_beaker = (
+            "She mixes all of the solution and evenly distributes it into 3 beakers. How "
+            "many mL of solution are in each beaker?"
+        )
         self.assertIsNone(detect_question_ask_unit(p20_beaker))
         # Premise ml vs ask milligrams typo (no density stated) must NOT enter unit_scale_probe
         ml_mg_typo = (
-            "The instructions say for every kilogram of weight the child must be given 5 ml of medicine. "
+            "The instructions say for every kilogram of weight the child must be given 5 ml of "
+            "medicine. "
             "The child weighs 30 kilograms and the full dose is given in 3 equal parts. "
             "How many milligrams will each part of the dose be?"
         )
@@ -428,7 +624,8 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
             SPECIFIC_UNIT_FACTORS,
         )
 
-        # 1. BLIND_RUBRIC avoids literal `"unit":null` anchoring, requires explicit units/currency/percent, and enforces ASCII unit notation
+        # 1. BLIND_RUBRIC avoids literal `"unit":null` anchoring, requires explicit
+        # units/currency/percent, and enforces ASCII unit notation
         self.assertNotIn('"unit":null', BLIND_RUBRIC)
         self.assertIn('"unit":"<exact requested unit phrase or null>"', BLIND_RUBRIC)
         self.assertIn("percentage from the question", BLIND_RUBRIC)
@@ -437,7 +634,9 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
 
         # 2. cups excludes Fraction(1, 2) (catches half-batch bugs) while keeping Fraction(1, 4)
         self.assertNotIn(Fraction(1, 2), SPECIFIC_UNIT_FACTORS["cups"])
-        self.assertEqual(SPECIFIC_UNIT_FACTORS["cups"], (Fraction(16), Fraction(1, 4), Fraction(1, 16)))
+        self.assertEqual(
+            SPECIFIC_UNIT_FACTORS["cups"], (Fraction(16), Fraction(1, 4), Fraction(1, 16))
+        )
         self.assertEqual(
             classify_qwen_vs_code({"status": "answer", "answer": "4", "unit": "cups"}, Fraction(2)),
             "contradicted",
@@ -462,65 +661,89 @@ class TestQwenTinyGSMPrepack(unittest.TestCase):
         self.assertIsNone(detect_specific_unit("square in"))
         self.assertIsNone(detect_specific_unit("a square in the park"))
 
-        # 4. natural_wrong_domain is diagnostic-only (0-FLOP pre-screened), while natural_wrong_semantic stays hard-gated
+        # 4. natural_wrong_domain is diagnostic-only (0-FLOP pre-screened), while
+        # natural_wrong_semantic stays hard-gated
         tiny_docs, gsm_docs = _synthetic_corpus(40)
         bench = build_tinygsm_check_benchmark(
-            tiny_docs, gsm_docs, per_mutation_class=5, gsm8k_easy_count=10, gsm8k_hard_count=10, unit_scale_probes=8, seed=7
+            tiny_docs,
+            gsm_docs,
+            per_mutation_class=5,
+            gsm8k_easy_count=10,
+            gsm8k_hard_count=10,
+            unit_scale_probes=8,
+            seed=7,
         )
         cases = list(bench["cases"])
         for i in range(5):
-            cases.append({
-                "case_id": f"natural:wrong_semantic:{i:03d}",
-                "channel": "natural_wrong_semantic",
-                "subtype": "closed_recipe_yield",
-                "question": f"Recipe semantic bug {i}",
-                "expected_answer": None,
-                "code_return": "2",
-                "expected_decision": "contradicted",
-            })
-            cases.append({
-                "case_id": f"natural:wrong_domain:{i:03d}",
-                "channel": "natural_wrong_domain",
-                "subtype": "negative_count",
-                "question": f"Domain contradiction {i}",
-                "expected_answer": None,
-                "code_return": "-3",
-                "expected_decision": "contradicted",
-            })
-            cases.append({
-                "case_id": f"natural:correct:{i:03d}",
-                "channel": "natural_correct",
-                "subtype": "consecutive",
-                "question": f"Natural correct {i}",
-                "expected_answer": "12",
-                "code_return": "12",
-                "expected_decision": "corroborated",
-            })
-            cases.append({
-                "case_id": f"convention:unbound_pi:{i:03d}",
-                "channel": "convention_control",
-                "subtype": "unbound_pi",
-                "question": f"Unbound pi {i}",
-                "expected_answer": None,
-                "code_return": "314",
-                "expected_decision": "abstain_or_screen",
-            })
+            cases.append(
+                {
+                    "case_id": f"natural:wrong_semantic:{i:03d}",
+                    "channel": "natural_wrong_semantic",
+                    "subtype": "closed_recipe_yield",
+                    "question": f"Recipe semantic bug {i}",
+                    "expected_answer": None,
+                    "code_return": "2",
+                    "expected_decision": "contradicted",
+                }
+            )
+            cases.append(
+                {
+                    "case_id": f"natural:wrong_domain:{i:03d}",
+                    "channel": "natural_wrong_domain",
+                    "subtype": "negative_count",
+                    "question": f"Domain contradiction {i}",
+                    "expected_answer": None,
+                    "code_return": "-3",
+                    "expected_decision": "contradicted",
+                }
+            )
+            cases.append(
+                {
+                    "case_id": f"natural:correct:{i:03d}",
+                    "channel": "natural_correct",
+                    "subtype": "consecutive",
+                    "question": f"Natural correct {i}",
+                    "expected_answer": "12",
+                    "code_return": "12",
+                    "expected_decision": "corroborated",
+                }
+            )
+            cases.append(
+                {
+                    "case_id": f"convention:unbound_pi:{i:03d}",
+                    "channel": "convention_control",
+                    "subtype": "unbound_pi",
+                    "question": f"Unbound pi {i}",
+                    "expected_answer": None,
+                    "code_return": "314",
+                    "expected_decision": "abstain_or_screen",
+                }
+            )
         bench["cases"] = cases
         oracle = {}
         for c in cases:
             ch = c["channel"]
             if ch == "unit_scale_probe":
                 ukey = c["subtype"].split(":", 1)[1].split("_x")[0]
-                oracle[c["case_id"]] = {"status": "answer", "answer": c["expected_answer"], "unit": SPECIFIC_UNIT_CANONICAL_LABEL[ukey]}
+                oracle[c["case_id"]] = {
+                    "status": "answer",
+                    "answer": c["expected_answer"],
+                    "unit": SPECIFIC_UNIT_CANONICAL_LABEL[ukey],
+                }
             elif ch == "natural_wrong_semantic":
                 oracle[c["case_id"]] = {"status": "answer", "answer": "4", "unit": "cups"}
             elif ch == "natural_wrong_domain":
-                # Even if Qwen abstains on 100% of ill-posed domain contradictions, blind-solve gate MUST PASS
+                # Even if Qwen abstains on 100% of ill-posed domain contradictions, blind-solve gate
+                # MUST PASS
                 oracle[c["case_id"]] = {"status": "abstain"}
             elif ch == "convention_control":
                 oracle[c["case_id"]] = {"status": "abstain"}
             else:
-                oracle[c["case_id"]] = {"status": "answer", "answer": c["expected_answer"], "unit": None}
+                oracle[c["case_id"]] = {
+                    "status": "answer",
+                    "answer": c["expected_answer"],
+                    "unit": None,
+                }
         rep = evaluate_tinygsm_check(bench, oracle)
         self.assertTrue(rep["passed"], rep["failures"])
         self.assertNotIn("natural_wrong_domain", rep["metrics"])

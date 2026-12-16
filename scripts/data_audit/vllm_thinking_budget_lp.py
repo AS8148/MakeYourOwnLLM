@@ -1,8 +1,11 @@
-"""Optional Tier-3 vLLM v1 LogitsProcessor for per-request thinking token budgets.
+"""Optional vLLM logits processor that caps the number of thinking tokens of each request.
 
-Never imported by `qwen_fast_runner.py`. Loaded only inside a vLLM server process via
+Loaded inside the vLLM server, never by the runners: `runs/qwen_h100_serve.sh` adds
 `--logits-processors scripts.data_audit.vllm_thinking_budget_lp:ThinkingBudgetLogitsProcessor`
-when native `thinking_token_budget` is unavailable and `--mtp-tokens 0` is set.
+when the server has no native `thinking_token_budget` (and speculative decoding is off,
+`--mtp-tokens 0`). When a request has written its budget of thinking tokens, the processor
+forces the `</think>` token, so the answer starts within the budget
+(`extra_args["thinking_budget"]` of the request).
 """
 
 from __future__ import annotations
@@ -37,7 +40,8 @@ def _prompt_suffix_opens_thinking(
     think_start_id: int,
     think_end_id: int,
 ) -> bool:
-    """Inspect ONLY the final 4 prompt tokens so mid-document `<think>` text never false-triggers."""
+    """Inspect ONLY the final 4 prompt tokens so mid-document `<think>` text never
+    false-triggers."""
     if not prompt_tok_ids:
         return False
     tail = prompt_tok_ids[-PROMPT_SUFFIX_WINDOW:]
@@ -54,6 +58,7 @@ class ThinkingBudgetController:
     """Pure-Python batch state manager for prompt-suffix-aware thinking budget enforcement."""
 
     def __init__(self, *, think_start_id: int, think_end_id: int) -> None:
+        """Remember the ids of `<think>` and `</think>` and start with no requests."""
         if type(think_start_id) is not int or think_start_id < 0:
             raise ValueError(f"think_start_id must be a non-negative int (got {think_start_id!r})")
         if type(think_end_id) is not int or think_end_id < 0:
@@ -63,6 +68,7 @@ class ThinkingBudgetController:
         self.requests: dict[int, ThinkingBudgetRequestState] = {}
 
     def _advance(self, state: ThinkingBudgetRequestState) -> None:
+        """Count the new output tokens of a request that fall inside its thinking block."""
         out = state.output_tok_ids
         if not out:
             return
@@ -89,6 +95,7 @@ class ThinkingBudgetController:
         prompt_tok_ids: Any,
         output_tok_ids: Any,
     ) -> None:
+        """Track a request of the batch at `index` with its thinking budget (None: untracked)."""
         if budget is None:
             self.requests.pop(index, None)
             return
@@ -105,6 +112,7 @@ class ThinkingBudgetController:
         self.requests[index] = state
 
     def update_state(self, batch_update: Any) -> None:
+        """Follow vLLM's batch changes: removed, added and moved requests."""
         if batch_update is None:
             return
         for idx in getattr(batch_update, "removed", ()):
@@ -138,13 +146,19 @@ class ThinkingBudgetController:
                     self.requests.pop(dst, None)
 
     def should_force_think_end(self, index: int) -> bool:
+        """True when the request is still thinking and has used its whole budget."""
         state = self.requests.get(index)
         if state is None:
             return False
         self._advance(state)
-        return state.in_thinking and not state.finished_thinking and state.thinking_tokens >= state.budget
+        return (
+            state.in_thinking
+            and not state.finished_thinking
+            and state.thinking_tokens >= state.budget
+        )
 
     def apply(self, logits: Any) -> Any:
+        """Leave only `</think>` possible in the logits of requests over budget."""
         if not self.requests:
             return logits
         neg_inf = -math.inf
@@ -200,7 +214,8 @@ def _resolve_think_token_ids(vllm_config: Any) -> tuple[int, int]:
 
 
 class ThinkingBudgetLogitsProcessor(_BaseLogitsProcessor):
-    """vLLM v1 LogitsProcessor enforcing `extra_args['thinking_budget']` via clean `</think>` masking."""
+    """vLLM v1 LogitsProcessor enforcing `extra_args['thinking_budget']` via clean `</think>`
+    masking."""
 
     def __init__(
         self,
@@ -211,6 +226,7 @@ class ThinkingBudgetLogitsProcessor(_BaseLogitsProcessor):
         think_start_id: int | None = None,
         think_end_id: int | None = None,
     ) -> None:
+        """Find the thinking token ids; refuse speculative decoding (MTP), which is unsupported."""
         super().__init__()
         if getattr(vllm_config, "speculative_config", None) is not None:
             raise ValueError(

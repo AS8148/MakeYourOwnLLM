@@ -1,4 +1,4 @@
-"""Exercise the production receipt contract without a model or hosted service."""
+"""Exercise the production reply log rules without a model or hosted service."""
 
 import json
 import tempfile
@@ -24,24 +24,54 @@ ABSTAIN = '{"status":"abstain"}'
 A = "β: Divide both sides by 2."
 B = "This jumps to the answer."
 PAIR = f"Compare: \n<<<A>>>\n{A}\n<<<END A>>>\n<<<B>>>\n{B}\n<<<END B>>>"
-PREFER = json.dumps({"status": "prefer", "preference": "A", "citations": [
-    {"side": "A", "quote": "Divide both sides"}, {"side": "B", "quote": "jumps to the answer"},
-]})
+PREFER = json.dumps(
+    {
+        "status": "prefer",
+        "preference": "A",
+        "citations": [
+            {"side": "A", "quote": "Divide both sides"},
+            {"side": "B", "quote": "jumps to the answer"},
+        ],
+    }
+)
 
 
 def row(key, prompt=None, kind="tinygsm", prompt_cap=8, completion_cap=16):
-    return {"id": key, "prompt": key if prompt is None else prompt, "type": kind, "mode": "blind-1",
-            "max_prompt_tokens": prompt_cap, "max_completion_tokens": completion_cap}
+    return {
+        "id": key,
+        "prompt": key if prompt is None else prompt,
+        "type": kind,
+        "mode": "blind-1",
+        "max_prompt_tokens": prompt_cap,
+        "max_completion_tokens": completion_cap,
+    }
 
 
 def reply(request_id, content=TINY, *, prompt=TOKENS, completion=12, reasoning=8, finish="stop"):
-    return {"id": f"chatcmpl-{request_id}", "object": "chat.completion", "model": MODEL,
-            "prompt_token_ids": prompt,
-            "usage": {"prompt_tokens": len(prompt), "completion_tokens": completion,
-                      "total_tokens": len(prompt) + completion,
-                      "completion_tokens_details": {"reasoning_tokens": reasoning}},
-            "choices": [{"index": 0, "finish_reason": finish, "token_ids": list(range(completion)),
-                         "message": {"role": "assistant", "reasoning": "discard-private-thinking", "content": content}}]}
+    return {
+        "id": f"chatcmpl-{request_id}",
+        "object": "chat.completion",
+        "model": MODEL,
+        "prompt_token_ids": prompt,
+        "usage": {
+            "prompt_tokens": len(prompt),
+            "completion_tokens": completion,
+            "total_tokens": len(prompt) + completion,
+            "completion_tokens_details": {"reasoning_tokens": reasoning},
+        },
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": finish,
+                "token_ids": list(range(completion)),
+                "message": {
+                    "role": "assistant",
+                    "reasoning": "discard-private-thinking",
+                    "content": content,
+                },
+            }
+        ],
+    }
 
 
 @contextmanager
@@ -80,7 +110,9 @@ def replicas(generate=None, *, unpinned=None, redirect=None):
             if self.path == "/tokenize":
                 self.send_json({"count": len(TOKENS), "max_model_len": 1024, "tokens": TOKENS})
             elif self.path == "/v1/chat/completions":
-                self.send_json(reply(body["request_id"]) if generate is None else generate(index, body))
+                self.send_json(
+                    reply(body["request_id"]) if generate is None else generate(index, body)
+                )
             else:
                 self.send_error(404)
 
@@ -91,7 +123,9 @@ def replicas(generate=None, *, unpinned=None, redirect=None):
             server.index = i
             servers.append(server)
             endpoints.append(f"http://127.0.0.1:{server.server_port}")
-            thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+            thread = Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            )
             thread.start()
             threads.append(thread)
         yield endpoints, observed
@@ -111,17 +145,37 @@ class WorkerTests(unittest.TestCase):
         self.receipt = Path(self.tmp.name) / "receipt.jsonl"
 
     def arguments(self, endpoints, *, prompt=64, completion=128, wall=10, concurrency=None):
-        argv = ["--queue", str(self.queue), "--queue-sha256", sha256(self.queue.read_bytes()).hexdigest(),
-                "--receipt", str(self.receipt), "--schema", worker.SCHEMA, "--checkpoint", CHECKPOINT,
-                "--revision", REVISION, "--max-prompt-tokens", str(prompt), "--max-completion-tokens", str(completion),
-                "--wall-seconds", str(wall), "--request-timeout-seconds", "2",
-                *(value for endpoint in endpoints for value in ("--endpoint", endpoint))]
+        argv = [
+            "--queue",
+            str(self.queue),
+            "--queue-sha256",
+            sha256(self.queue.read_bytes()).hexdigest(),
+            "--receipt",
+            str(self.receipt),
+            "--schema",
+            worker.SCHEMA,
+            "--checkpoint",
+            CHECKPOINT,
+            "--revision",
+            REVISION,
+            "--max-prompt-tokens",
+            str(prompt),
+            "--max-completion-tokens",
+            str(completion),
+            "--wall-seconds",
+            str(wall),
+            "--request-timeout-seconds",
+            "2",
+            *(value for endpoint in endpoints for value in ("--endpoint", endpoint)),
+        ]
         if concurrency is not None:
             argv.extend(("--concurrency-per-replica", str(concurrency)))
         return argv
 
     def write_queue(self, *rows):
-        self.queue.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows), encoding="utf-8")
+        self.queue.write_text(
+            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows), encoding="utf-8"
+        )
 
     def records(self):
         return [json.loads(line) for line in self.receipt.read_bytes().splitlines()]
@@ -138,23 +192,34 @@ class WorkerTests(unittest.TestCase):
         submitted_before_send = []
 
         def generate(index, request):
-            submitted_before_send.append(any(
-                item["event"] == "submit" and item["request_id"] == request["request_id"]
-                for item in self.records()
-            ))
-            return reply(request["request_id"], [TINY, ABSTAIN, PREFER, "invalid-private-output"][index])
+            submitted_before_send.append(
+                any(
+                    item["event"] == "submit" and item["request_id"] == request["request_id"]
+                    for item in self.records()
+                )
+            )
+            return reply(
+                request["request_id"], [TINY, ABSTAIN, PREFER, "invalid-private-output"][index]
+            )
 
         with replicas(generate) as (endpoints, observed):
             self.assertEqual(worker.main(self.arguments(endpoints)), 0)
         records = self.records()
         header = records[0]
-        self.assertEqual((header["event"], header["schema"], header["queue_sha256"], header["served_model"]),
-                         ("run", "qwen-selection-v1", sha256(self.queue.read_bytes()).hexdigest(), MODEL))
-        self.assertCountEqual((index for index, path, _ in observed if path == "/v1/chat/completions"), range(4))
-        inference = {index: body for index, path, body in observed if path == "/v1/chat/completions"}
-        self.assertEqual({index: body["messages"] for index, body in inference.items()}, {
-            i: [{"role": "user", "content": item["prompt"]}] for i, item in enumerate(originals)
-        })
+        self.assertEqual(
+            (header["event"], header["schema"], header["queue_sha256"], header["served_model"]),
+            ("run", "qwen-selection-v1", sha256(self.queue.read_bytes()).hexdigest(), MODEL),
+        )
+        self.assertCountEqual(
+            (index for index, path, _ in observed if path == "/v1/chat/completions"), range(4)
+        )
+        inference = {
+            index: body for index, path, body in observed if path == "/v1/chat/completions"
+        }
+        self.assertEqual(
+            {index: body["messages"] for index, body in inference.items()},
+            {i: [{"role": "user", "content": item["prompt"]}] for i, item in enumerate(originals)},
+        )
         self.assertTrue(all(submitted_before_send))
         submissions = {item["id"]: item for item in records if item["event"] == "submit"}
         completions = {item["id"]: item for item in records if item["event"] == "complete"}
@@ -167,16 +232,33 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(complete["run_id"], header["run_id"])
             self.assertEqual(submit["request_id"], complete["request_id"])
             self.assertEqual(request["request_id"], complete["request_id"])
-            self.assertEqual((request["truncate_prompt_tokens"], request["max_completion_tokens"]), (4, 16))
-            self.assertEqual(complete["usage"], {"prompt_tokens": 4, "completion_tokens": 12, "total_tokens": 16,
-                                                 "reasoning_tokens": 8, "non_reasoning_completion_tokens": 4})
+            self.assertEqual(
+                (request["truncate_prompt_tokens"], request["max_completion_tokens"]), (4, 16)
+            )
+            self.assertEqual(
+                complete["usage"],
+                {
+                    "prompt_tokens": 4,
+                    "completion_tokens": 12,
+                    "total_tokens": 16,
+                    "reasoning_tokens": 8,
+                    "non_reasoning_completion_tokens": 4,
+                },
+            )
         self.assertEqual(completions["answer"]["score"], {"answer": "23/5", "unit": "liters"})
-        self.assertEqual((completions["abstain"]["status"], completions["abstain"]["score"]), ("abstained", None))
-        self.assertEqual((completions["invalid"]["reason"], completions["invalid"]["score"]), ("invalid_reply", None))
+        self.assertEqual(
+            (completions["abstain"]["status"], completions["abstain"]["score"]), ("abstained", None)
+        )
+        self.assertEqual(
+            (completions["invalid"]["reason"], completions["invalid"]["score"]),
+            ("invalid_reply", None),
+        )
         score = completions["pair"]["score"]
         self.assertEqual(score["preference"], "A")
-        self.assertEqual([{"A": A, "B": B}[c["side"]][c["start"]:c["end"]] for c in score["citations"]],
-                         ["Divide both sides", "jumps to the answer"])
+        self.assertEqual(
+            [{"A": A, "B": B}[c["side"]][c["start"] : c["end"]] for c in score["citations"]],
+            ["Divide both sides", "jumps to the answer"],
+        )
         for raw in (b"discard-private-thinking", b"invalid-private-output", b"Divide both sides"):
             self.assertNotIn(raw, self.receipt.read_bytes())
 
@@ -195,16 +277,28 @@ class WorkerTests(unittest.TestCase):
             self.rejection(changed, "SHA-256")
             self.assertEqual(observed, [])
             self.rejection(self.arguments(endpoints), "pinned local snapshot")
-            self.assertEqual(sorted((i, path) for i, path, _ in observed), [(i, "/v1/models") for i in range(4)])
+            self.assertEqual(
+                sorted((i, path) for i, path, _ in observed), [(i, "/v1/models") for i in range(4)]
+            )
 
     def test_not_forwarding_redirects_or_accepting_hostnames(self):
         self.write_queue(row("not-sent"))
         with replicas(redirect=0) as (endpoints, observed):
             self.rejection(self.arguments(endpoints), "unexpected HTTP status 307")
             self.assertTrue(all(path == "/v1/models" for _, path, _ in observed))
-        for value in ("http://localhost:8000", "http://127.0.0.1:80@remote.example:80", "http://127.0.0.1:80?x",
-                      "https://127.0.0.1:80", "http://127.0.0.1:80/v1", "http://127.1:80"):
-            with self.subTest(value=value), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+        for value in (
+            "http://localhost:8000",
+            "http://127.0.0.1:80@remote.example:80",
+            "http://127.0.0.1:80?x",
+            "https://127.0.0.1:80",
+            "http://127.0.0.1:80/v1",
+            "http://127.1:80",
+        ):
+            with (
+                self.subTest(value=value),
+                redirect_stderr(StringIO()),
+                self.assertRaises(SystemExit),
+            ):
                 worker.main(self.arguments([value] * 4))
 
     def test_overlong_prompt_is_unusable_without_generation(self):
@@ -213,8 +307,16 @@ class WorkerTests(unittest.TestCase):
             self.assertEqual(worker.main(self.arguments(endpoints)), 0)
         self.assertEqual([path for _, path, body in observed if body is not None], ["/tokenize"])
         skipped = self.records()[1]
-        self.assertEqual((skipped["event"], skipped["status"], skipped["reason"], skipped["score"], skipped["usage"]),
-                         ("skip", "unusable", "prompt_cap", None, None))
+        self.assertEqual(
+            (
+                skipped["event"],
+                skipped["status"],
+                skipped["reason"],
+                skipped["score"],
+                skipped["usage"],
+            ),
+            ("skip", "unusable", "prompt_cap", None, None),
+        )
 
     def test_balanced_concurrency_does_not_bypass_queue_priority(self):
         keys = [f"{stage}-{i}" for stage in ("control", "view-1", "view-2") for i in range(4)]
@@ -238,22 +340,31 @@ class WorkerTests(unittest.TestCase):
                 with lock:
                     active[index] -= 1
 
-        with replicas(generate) as (endpoints, observed), ThreadPoolExecutor(max_workers=1) as executor:
+        with (
+            replicas(generate) as (endpoints, observed),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
             for invalid in (0, 17):
-                self.rejection(self.arguments(endpoints, concurrency=invalid), "concurrency-per-replica")
+                self.rejection(
+                    self.arguments(endpoints, concurrency=invalid), "concurrency-per-replica"
+                )
             self.assertEqual(observed, [])
             argv = self.arguments(endpoints, prompt=96, completion=192, concurrency=2)
             result = executor.submit(worker.main, argv)
             try:
                 self.assertTrue(full.wait(1.0), "all four replicas should have two calls in flight")
-                self.assertEqual([r["id"] for r in self.records() if r["event"] == "submit"], keys[:8])
+                self.assertEqual(
+                    [r["id"] for r in self.records() if r["event"] == "submit"], keys[:8]
+                )
             finally:
                 release.set()
             self.assertEqual(result.result(), 0)
 
         submissions = [r for r in self.records() if r["event"] == "submit"]
-        self.assertEqual([(r["id"], r["endpoint"]) for r in submissions],
-                         [(key, endpoints[i % 4]) for i, key in enumerate(keys)])
+        self.assertEqual(
+            [(r["id"], r["endpoint"]) for r in submissions],
+            [(key, endpoints[i % 4]) for i, key in enumerate(keys)],
+        )
         self.assertEqual(peaks, [2] * 4)
 
     def test_restart_does_not_reissue_a_durable_submit_with_a_torn_completion(self):
@@ -271,18 +382,34 @@ class WorkerTests(unittest.TestCase):
                 self.rejection(argv, "simulated crash")
             first = next(x for x in self.records() if x["event"] == "submit" and x["id"] == "0")
             count = len(observed)
-            self.rejection(self.arguments(endpoints, prompt=41, completion=80), "manifest does not match")
+            self.rejection(
+                self.arguments(endpoints, prompt=41, completion=80), "manifest does not match"
+            )
             self.assertEqual(len(observed), count)
             with self.receipt.open("ab") as stream:
                 stream.write(b'{"event":"complete","id":')
             self.assertEqual(worker.main(argv), 0)
             self.assertEqual(worker.main(argv), 0)
-        generation = [body["messages"][0]["content"] for _, path, body in observed if path == "/v1/chat/completions"]
+        generation = [
+            body["messages"][0]["content"]
+            for _, path, body in observed
+            if path == "/v1/chat/completions"
+        ]
         self.assertEqual(sorted(generation), ["0", "1", "2", "3", "4"])
         interrupted = next(x for x in self.records() if x["event"] == "complete" and x["id"] == "0")
-        self.assertEqual((interrupted["request_id"], interrupted["reason"], interrupted["score"], interrupted["usage"]),
-                         (first["request_id"], "interrupted", None, None))
-        self.assertEqual(sum(x["reserved_completion_tokens"] for x in self.records() if x["event"] == "submit"), 80)
+        self.assertEqual(
+            (
+                interrupted["request_id"],
+                interrupted["reason"],
+                interrupted["score"],
+                interrupted["usage"],
+            ),
+            (first["request_id"], "interrupted", None, None),
+        )
+        self.assertEqual(
+            sum(x["reserved_completion_tokens"] for x in self.records() if x["event"] == "submit"),
+            80,
+        )
 
     def test_expired_prior_run_cannot_resume_with_a_fresh_wall_clock(self):
         self.write_queue(row("unsubmitted"))
@@ -291,25 +418,40 @@ class WorkerTests(unittest.TestCase):
             self.rejection(argv, "pinned local snapshot")
             header = self.records()[0]
             observed.clear()
-            with patch.object(worker.time, "time_ns", return_value=header["started_at_unix_ns"] + 3 * worker.NS):
+            with patch.object(
+                worker.time, "time_ns", return_value=header["started_at_unix_ns"] + 3 * worker.NS
+            ):
                 self.assertEqual(worker.main(argv), 0)
-                self.rejection(self.arguments(endpoints, wall=10, concurrency=2), "manifest does not match")
-                self.rejection(self.arguments(endpoints, wall=2, concurrency=3), "manifest does not match")
-            with patch.object(worker, "_boottime_ns", return_value=header["started_at_boottime_ns"] + 3 * worker.NS):
+                self.rejection(
+                    self.arguments(endpoints, wall=10, concurrency=2), "manifest does not match"
+                )
+                self.rejection(
+                    self.arguments(endpoints, wall=2, concurrency=3), "manifest does not match"
+                )
+            with patch.object(
+                worker,
+                "_boottime_ns",
+                return_value=header["started_at_boottime_ns"] + 3 * worker.NS,
+            ):
                 self.assertEqual(worker.main(argv), 0)
             self.assertEqual(observed, [])
 
     def test_over_cap_replica_report_poisoned_on_resume(self):
         self.write_queue(row("over"))
-        with replicas(lambda _, req: reply(req["request_id"], completion=17)) as (endpoints, observed):
+        with replicas(lambda _, req: reply(req["request_id"], completion=17)) as (
+            endpoints,
+            observed,
+        ):
             argv = self.arguments(endpoints)
             self.rejection(argv, "above its durable reservation")
             count = len(observed)
             self.rejection(argv, "receipt contains a replica budget violation")
             self.assertEqual(len(observed), count)
         complete = self.records()[-1]
-        self.assertEqual((complete["reason"], complete["usage"]["completion_tokens"], complete["score"]),
-                         ("budget_violation", 17, None))
+        self.assertEqual(
+            (complete["reason"], complete["usage"]["completion_tokens"], complete["score"]),
+            ("budget_violation", 17, None),
+        )
 
     def test_replay_rejects_a_duplicate_submit(self):
         self.write_queue(row("one"))
@@ -338,15 +480,26 @@ class ReplyTests(unittest.TestCase):
             ("missing_reasoning_usage", {"reasoning": None}),
             ("usage_mismatch", {"reasoning": 12}),
             ("invalid_finish", {"finish": "tool_calls"}),
-            ("usage_mismatch", {"transform": lambda data: data.update(prompt_token_ids=[11, 12, 13, 14])}),
-            ("invalid_response", {"transform": lambda data: data["choices"].append(data["choices"][0])}),
+            (
+                "usage_mismatch",
+                {"transform": lambda data: data.update(prompt_token_ids=[11, 12, 13, 14])},
+            ),
+            (
+                "invalid_response",
+                {"transform": lambda data: data["choices"].append(data["choices"][0])},
+            ),
             ("response_identity", {"transform": lambda data: data.update(id="chatcmpl-other")}),
         ]
         for reason, kwargs in trials:
             with self.subTest(reason=reason):
                 result = self.outcome(**kwargs)
-                self.assertEqual((result["status"], result["reason"], result["score"]), ("unusable", reason, None))
-        self.assertEqual(self.outcome(completion=16, finish="length")["usage"]["reasoning_tokens"], 8)
+                self.assertEqual(
+                    (result["status"], result["reason"], result["score"]),
+                    ("unusable", reason, None),
+                )
+        self.assertEqual(
+            self.outcome(completion=16, finish="length")["usage"]["reasoning_tokens"], 8
+        )
         self.assertIsNone(self.outcome(reasoning=None)["usage"]["non_reasoning_completion_tokens"])
 
     def test_malformed_ambiguous_and_nonfinite_values_never_score(self):
@@ -358,12 +511,14 @@ class ReplyTests(unittest.TestCase):
             '{"status":"answer","answer":Infinity,"unit":null}',
             '{"status":"answer","answer":"4","unit":"milligrams or grams"}',
             '{"status":"abstain","answer":"1"}',
-            '```json\n' + TINY + '\n```',
+            "```json\n" + TINY + "\n```",
         ):
             with self.subTest(content=content):
                 result = self.outcome(content)
-                self.assertEqual((result["status"], result["reason"], result["score"]),
-                                 ("unusable", "invalid_reply", None))
+                self.assertEqual(
+                    (result["status"], result["reason"], result["score"]),
+                    ("unusable", "invalid_reply", None),
+                )
 
     def test_finemath_citations_must_bind_uniquely_to_both_originals(self):
         for content, prompt in (
@@ -397,7 +552,9 @@ class ReplyTests(unittest.TestCase):
             thread = Thread(target=server.handle_request, daemon=True)
             thread.start()
             try:
-                deadline = worker.Deadline(time.time_ns() + worker.NS, worker._boottime_ns() + worker.NS)
+                deadline = worker.Deadline(
+                    time.time_ns() + worker.NS, worker._boottime_ns() + worker.NS
+                )
                 with self.assertRaisesRegex(worker.TransportError, "deadline"):
                     worker._http(f"http://127.0.0.1:{server.server_port}", "/slow", deadline, 0.08)
             finally:

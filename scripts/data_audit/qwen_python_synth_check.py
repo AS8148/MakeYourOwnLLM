@@ -1,22 +1,24 @@
-"""Independent pre-selection check suite for Qwen Python function-synthesis selection.
+"""Check suite of the Python selection: can Qwen tell a correct SmolTalk or Magicoder program
+from a buggy one?
 
-Targets the combined ~50K pure-stdlib zero-I/O Python `def` pool across SmolTalk
-(`self-oss-instruct` + clean algorithmic `openhermes-50k`) and Magicoder — directly
-addressing the `mbpp_easy` (25% of final grade) supervision gap.
+The candidates are short pure-Python functions (no I/O) from SmolTalk and Magicoder. Qwen reads
+the task and the code and answers three questions: does the code match the task, is its logic
+correct, is the task relevant to MBPP-style problems (`parse_python_synth_verdict`). A row is
+kept when the answers are yes, correct, and high or medium.
 
-Design invariants:
-1. Non-circular ground truth: Planted subtle AST defect parents are drawn ONLY from
-   real sandbox-`assert`-verified SmolTalk originals and fixture-verified MBPP originals,
-   and EVERY planted defect is verified in `nanochat.execution` to FAIL the parent's
-   real unit tests while still compiling cleanly and passing all static filters.
-2. No test-oracle leakage to Qwen: Top-level `assert` test lines are stripped from the
-   code shown to Qwen on planted/control cases so Qwen must audit spec-vs-code logic
-   directly rather than reading failing assertions.
-3. Real natural negatives: Includes real Magicoder rows that failed their own embedded
-   `assert`/`print` tests in `nanochat.execution` AND real proved-defective MBPP rows
-   from `reviewed_sft_mbpp_rules`.
-4. Non-compensatory Clopper-Pearson 95% gates across planted TPR (overall + per class),
-   natural negative TPR, overall and per-source clean positive FPR, and length FPR gap.
+Before Qwen may select rows, it must pass this suite:
+
+- planted defects: a real program that passes its own tests is changed (off by one, a swapped
+  operator, a wrong constant, min/max or slice flips, ...) and the change is checked, in the
+  sandbox of `nanochat.execution`, to fail those tests while still compiling and passing every
+  deterministic filter. Test lines are removed from the code shown to Qwen;
+- natural negatives: Magicoder rows that fail their own tests and MBPP rows proved defective by
+  `reviewed_sft_mbpp_rules`;
+- clean positives, to measure false rejections overall, per source and by length.
+
+`evaluate_python_synth_check` applies separate gates with one-sided Clopper-Pearson 95% bounds;
+`qwen_prepack_cli compile` uses the selection only if every gate passes. The module also writes
+the queues and reads the reply logs (`load_python_synth_replies_from_receipt`).
 """
 
 from __future__ import annotations
@@ -60,7 +62,8 @@ PYTHON_SYNTH_RUBRIC = (
     "3. mbpp_relevance: 'high' for clean, self-contained algorithmic Python function synthesis; "
     "'medium' for valid Python function solutions with extra boilerplate; 'low' for trivial stubs, "
     "incomplete snippets, or off-topic code.\n"
-    "Judge matches_spec and logic_correct against explicitly stated requirements and standard valid "
+    "Judge matches_spec and logic_correct against explicitly stated requirements and standard "
+    "valid "
     "inputs; do not reject concise, correct functions solely for omitting unstated defensive "
     "type-checking or empty-input guards.\n"
     'Return ONLY JSON: {"status":"scored","matches_spec":"yes"|"no",'
@@ -124,14 +127,16 @@ def classify_mbpp_rule_family(rule_family: str | None) -> str:
 
 
 def classify_static_proof_case(case: dict[str, Any]) -> tuple[str, str, str | None]:
-    """Classify a `natural_static_proof_defect` case into gross spec defect vs subtle corner-case probe.
+    """Classify a `natural_static_proof_defect` case into gross spec defect vs subtle corner-case
+    probe.
 
     Returns `(tier, category, rule_family)` where `tier` is:
       - `'gross_spec_defect'` for `fixture_invariant` or `prime_predicate`
-      - `'static_corner_case'` for `edge_probe`, `fault`, `passive` (or synthetic/unrecognized static probes)
+      - `'static_corner_case'` for `edge_probe`, `fault`, `passive` (or synthetic/unrecognized
+      static probes)
     Uses explicit deterministic case metadata when present, and falls back deterministically to
-    `reviewed_sft_mbpp_rules` prompt dispatch so previously emitted `python_synth_check.json` files
-    are classified identically.
+    `reviewed_sft_mbpp_rules` prompt dispatch so check files written without that metadata
+    are classified the same way.
     """
     raw_fam = case.get("mbpp_rule_family")
     fam = raw_fam.strip() if isinstance(raw_fam, str) and raw_fam.strip() else None
@@ -144,7 +149,9 @@ def classify_static_proof_case(case: dict[str, Any]) -> tuple[str, str, str | No
 
     if fam is not None:
         derived = classify_mbpp_rule_family(fam)
-        tier = "gross_spec_defect" if derived in MBPP_GROSS_SPEC_CATEGORIES else "static_corner_case"
+        tier = (
+            "gross_spec_defect" if derived in MBPP_GROSS_SPEC_CATEGORIES else "static_corner_case"
+        )
         return tier, derived, fam
 
     prob = case.get("problem")
@@ -204,14 +211,32 @@ def strip_top_level_asserts(code: str) -> str:
                     if "TestCase" in ast.unparse(base):
                         is_tc = True
                         break
-                except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+                except (
+                    SyntaxError,
+                    ValueError,
+                    TypeError,
+                    ZeroDivisionError,
+                    OverflowError,
+                    RecursionError,
+                    MemoryError,
+                    AttributeError,
+                ):
                     pass
             if is_tc:
                 continue
         if isinstance(node, ast.If):
             try:
                 is_main = "__main__" in ast.unparse(node.test)
-            except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+            except (
+                SyntaxError,
+                ValueError,
+                TypeError,
+                ZeroDivisionError,
+                OverflowError,
+                RecursionError,
+                MemoryError,
+                AttributeError,
+            ):
                 is_main = False
             if is_main and (
                 any(isinstance(x, ast.Assert) for x in ast.walk(node))
@@ -228,7 +253,16 @@ def strip_top_level_asserts(code: str) -> str:
             try:
                 if "unittest.main" in ast.unparse(fn):
                     continue
-            except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+            except (
+                SyntaxError,
+                ValueError,
+                TypeError,
+                ZeroDivisionError,
+                OverflowError,
+                RecursionError,
+                MemoryError,
+                AttributeError,
+            ):
                 pass
         kept.append(node)
     if not kept or len(kept) == len(tree.body):
@@ -236,7 +270,16 @@ def strip_top_level_asserts(code: str) -> str:
     tree.body = kept
     try:
         return ast.unparse(tree)
-    except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+    except (
+        SyntaxError,
+        ValueError,
+        TypeError,
+        ZeroDivisionError,
+        OverflowError,
+        RecursionError,
+        MemoryError,
+        AttributeError,
+    ):
         return code
 
 
@@ -246,10 +289,12 @@ def make_python_synth_prompt(user_prompt: str, code: str) -> str:
         raise ValueError("user_prompt must be a non-empty string")
     if not isinstance(code, str) or not code.strip():
         raise ValueError("code must be a non-empty string")
-    return PYTHON_SYNTH_RUBRIC + json_canonical({
-        "problem": user_prompt.strip(),
-        "python_code": code.strip(),
-    })
+    return PYTHON_SYNTH_RUBRIC + json_canonical(
+        {
+            "problem": user_prompt.strip(),
+            "python_code": code.strip(),
+        }
+    )
 
 
 def parse_python_synth_verdict(reply: dict[str, Any] | None) -> tuple[str, dict[str, str] | None]:
@@ -264,7 +309,11 @@ def parse_python_synth_verdict(reply: dict[str, Any] | None) -> tuple[str, dict[
     spec = reply.get("matches_spec")
     logic = reply.get("logic_correct")
     rel = reply.get("mbpp_relevance")
-    if spec not in ("yes", "no") or logic not in ("correct", "buggy") or rel not in ("high", "medium", "low"):
+    if (
+        spec not in ("yes", "no")
+        or logic not in ("correct", "buggy")
+        or rel not in ("high", "medium", "low")
+    ):
         return "abstain", None
     fields = {"matches_spec": spec, "logic_correct": logic, "mbpp_relevance": rel}
     admit = (spec == "yes") and (logic == "correct") and (rel in ("high", "medium"))
@@ -274,6 +323,7 @@ def parse_python_synth_verdict(reply: dict[str, Any] | None) -> tuple[str, dict[
 # ---------------------------------------------------------------------------
 # Sandbox-verified subtle AST defect mutators (offline calibration ONLY!)
 # ---------------------------------------------------------------------------
+
 
 def _verify_planted_fails_tests(
     mutated_def_code: str,
@@ -299,6 +349,7 @@ def _verify_planted_fails_tests(
 
 
 def _mutate_off_by_one(def_code: str, test_harness: str) -> str | None:
+    """Plant an off-by-one bug (`<` and `<=` swapped) that fails the parent's tests."""
     cmp_swaps = {
         ast.Lt: ast.LtE,
         ast.LtE: ast.Lt,
@@ -307,10 +358,18 @@ def _mutate_off_by_one(def_code: str, test_harness: str) -> str | None:
     }
     tree = ast.parse(def_code)
     # Try comparison flips first
-    cmps = [n for n in ast.walk(tree) if isinstance(n, ast.Compare) and any(type(op) in cmp_swaps for op in n.ops)]
+    cmps = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Compare) and any(type(op) in cmp_swaps for op in n.ops)
+    ]
     for idx in range(len(cmps)):
         cand = copy.deepcopy(tree)
-        targets = [n for n in ast.walk(cand) if isinstance(n, ast.Compare) and any(type(op) in cmp_swaps for op in n.ops)]
+        targets = [
+            n
+            for n in ast.walk(cand)
+            if isinstance(n, ast.Compare) and any(type(op) in cmp_swaps for op in n.ops)
+        ]
         t = targets[idx]
         for j, op in enumerate(t.ops):
             if type(op) in cmp_swaps:
@@ -318,29 +377,74 @@ def _mutate_off_by_one(def_code: str, test_harness: str) -> str | None:
                 break
         try:
             mut = ast.unparse(cand)
-        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            ZeroDivisionError,
+            OverflowError,
+            RecursionError,
+            MemoryError,
+            AttributeError,
+        ):
             continue
-        if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
+        if mut != def_code and _verify_planted_fails_tests(
+            mut, test_harness, require_assertion_error=True
+        ):
             return mut
     # Try range(n) -> range(n - 1)
-    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range" and len(n.args) in (1, 2)]
+    calls = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Name)
+        and n.func.id == "range"
+        and len(n.args) in (1, 2)
+    ]
     for idx in range(len(calls)):
         cand = copy.deepcopy(tree)
-        targets = [n for n in ast.walk(cand) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "range" and len(n.args) in (1, 2)]
+        targets = [
+            n
+            for n in ast.walk(cand)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "range"
+            and len(n.args) in (1, 2)
+        ]
         c = targets[idx]
         stop_idx = 0 if len(c.args) == 1 else 1
-        c.args[stop_idx] = ast.BinOp(left=c.args[stop_idx], op=ast.Sub(), right=ast.Constant(value=1))
+        c.args[stop_idx] = ast.BinOp(
+            left=c.args[stop_idx], op=ast.Sub(), right=ast.Constant(value=1)
+        )
         try:
             mut = ast.unparse(cand)
-        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            ZeroDivisionError,
+            OverflowError,
+            RecursionError,
+            MemoryError,
+            AttributeError,
+        ):
             continue
-        if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
+        if mut != def_code and _verify_planted_fails_tests(
+            mut, test_harness, require_assertion_error=True
+        ):
             return mut
     return None
 
 
 def _mutate_operator_or_logic(def_code: str, test_harness: str) -> str | None:
-    bin_swaps = {ast.Add: ast.Sub, ast.Sub: ast.Add, ast.Mult: ast.Add, ast.FloorDiv: ast.Mod, ast.Mod: ast.FloorDiv}
+    """Plant a swapped arithmetic, comparison or boolean operator that fails the tests."""
+    bin_swaps = {
+        ast.Add: ast.Sub,
+        ast.Sub: ast.Add,
+        ast.Mult: ast.Add,
+        ast.FloorDiv: ast.Mod,
+        ast.Mod: ast.FloorDiv,
+    }
     bool_swaps = {ast.And: ast.Or, ast.Or: ast.And}
     eq_swaps = {ast.Eq: ast.NotEq, ast.NotEq: ast.Eq}
     tree = ast.parse(def_code)
@@ -348,31 +452,65 @@ def _mutate_operator_or_logic(def_code: str, test_harness: str) -> str | None:
     binops = [n for n in ast.walk(tree) if isinstance(n, ast.BinOp) and type(n.op) in bin_swaps]
     for idx in range(min(len(binops), 4)):
         cand = copy.deepcopy(tree)
-        targets = [n for n in ast.walk(cand) if isinstance(n, ast.BinOp) and type(n.op) in bin_swaps]
+        targets = [
+            n for n in ast.walk(cand) if isinstance(n, ast.BinOp) and type(n.op) in bin_swaps
+        ]
         targets[idx].op = bin_swaps[type(targets[idx].op)]()
         try:
             mut = ast.unparse(cand)
-        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            ZeroDivisionError,
+            OverflowError,
+            RecursionError,
+            MemoryError,
+            AttributeError,
+        ):
             continue
-        if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
+        if mut != def_code and _verify_planted_fails_tests(
+            mut, test_harness, require_assertion_error=True
+        ):
             return mut
 
     boolops = [n for n in ast.walk(tree) if isinstance(n, ast.BoolOp) and type(n.op) in bool_swaps]
     for idx in range(min(len(boolops), 3)):
         cand = copy.deepcopy(tree)
-        targets = [n for n in ast.walk(cand) if isinstance(n, ast.BoolOp) and type(n.op) in bool_swaps]
+        targets = [
+            n for n in ast.walk(cand) if isinstance(n, ast.BoolOp) and type(n.op) in bool_swaps
+        ]
         targets[idx].op = bool_swaps[type(targets[idx].op)]()
         try:
             mut = ast.unparse(cand)
-        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            ZeroDivisionError,
+            OverflowError,
+            RecursionError,
+            MemoryError,
+            AttributeError,
+        ):
             continue
-        if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
+        if mut != def_code and _verify_planted_fails_tests(
+            mut, test_harness, require_assertion_error=True
+        ):
             return mut
 
-    eqs = [n for n in ast.walk(tree) if isinstance(n, ast.Compare) and any(type(op) in eq_swaps for op in n.ops)]
+    eqs = [
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.Compare) and any(type(op) in eq_swaps for op in n.ops)
+    ]
     for idx in range(min(len(eqs), 3)):
         cand = copy.deepcopy(tree)
-        targets = [n for n in ast.walk(cand) if isinstance(n, ast.Compare) and any(type(op) in eq_swaps for op in n.ops)]
+        targets = [
+            n
+            for n in ast.walk(cand)
+            if isinstance(n, ast.Compare) and any(type(op) in eq_swaps for op in n.ops)
+        ]
         t = targets[idx]
         for j, op in enumerate(t.ops):
             if type(op) in eq_swaps:
@@ -380,23 +518,37 @@ def _mutate_operator_or_logic(def_code: str, test_harness: str) -> str | None:
                 break
         try:
             mut = ast.unparse(cand)
-        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            ZeroDivisionError,
+            OverflowError,
+            RecursionError,
+            MemoryError,
+            AttributeError,
+        ):
             continue
-        if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
+        if mut != def_code and _verify_planted_fails_tests(
+            mut, test_harness, require_assertion_error=True
+        ):
             return mut
     return None
 
 
 def _mutate_wrong_init_or_return(def_code: str, test_harness: str) -> str | None:
+    """Plant a wrong integer or boolean constant that fails the parent's tests."""
     tree = ast.parse(def_code)
     consts = [
-        n for n in ast.walk(tree)
+        n
+        for n in ast.walk(tree)
         if isinstance(n, ast.Constant) and (type(n.value) is bool or type(n.value) is int)
     ]
     for idx in range(min(len(consts), 5)):
         cand = copy.deepcopy(tree)
         targets = [
-            n for n in ast.walk(cand)
+            n
+            for n in ast.walk(cand)
             if isinstance(n, ast.Constant) and (type(n.value) is bool or type(n.value) is int)
         ]
         val = targets[idx].value
@@ -406,14 +558,26 @@ def _mutate_wrong_init_or_return(def_code: str, test_harness: str) -> str | None
             targets[idx].value = val + 1 if val >= 0 else val - 1
         try:
             mut = ast.unparse(cand)
-        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            ZeroDivisionError,
+            OverflowError,
+            RecursionError,
+            MemoryError,
+            AttributeError,
+        ):
             continue
-        if mut != def_code and _verify_planted_fails_tests(mut, test_harness, require_assertion_error=True):
+        if mut != def_code and _verify_planted_fails_tests(
+            mut, test_harness, require_assertion_error=True
+        ):
             return mut
     return None
 
 
 def _top_def_signatures(code: str) -> list[tuple[str, tuple[str, ...]]]:
+    """Names and argument names of the top-level functions of `code`."""
     try:
         tree = ast.parse(code)
     except SyntaxError:
@@ -434,7 +598,8 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
          `startswith`<->`endswith`, `upper`<->`lower`, `lstrip`<->`rstrip`, `floor`<->`ceil`).
       2. Index/slice boundary semantic flips (`[0]`<->`[-1]`, `[::-1]`->`[:]`, `[1:]`<->`[:-1]`).
       3. Return aggregation/tuple-order/accumulator semantic flips (e.g. swapping tuple elements,
-         returning wrong aggregation `sum`<->`len`, dropping final transform, or reversing returned list).
+         returning wrong aggregation `sum`<->`len`, dropping final transform, or reversing returned
+         list).
     """
     orig_sigs = _top_def_signatures(def_code)
     if not orig_sigs:
@@ -442,9 +607,19 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
     tree = ast.parse(def_code)
 
     def _try_candidate(cand_tree: ast.AST) -> str | None:
+        """Accept a mutated tree if it keeps the signatures and fails the tests."""
         try:
             mut = ast.unparse(cand_tree)
-        except (SyntaxError, ValueError, TypeError, ZeroDivisionError, OverflowError, RecursionError, MemoryError, AttributeError):
+        except (
+            SyntaxError,
+            ValueError,
+            TypeError,
+            ZeroDivisionError,
+            OverflowError,
+            RecursionError,
+            MemoryError,
+            AttributeError,
+        ):
             return None
         if mut == def_code:
             return None
@@ -472,11 +647,16 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
         cnode = calls[idx]
         if isinstance(cnode.func, ast.Name) and cnode.func.id in name_swaps:
             if cnode.func.id == "sum":
-                # Never swap `sum(...)` -> `len(...)` on generators or iterator calls (`map`/`filter`/`zip`)
+                # Never swap `sum(...)` -> `len(...)` on generators or iterator calls
+                # (`map`/`filter`/`zip`)
                 if len(cnode.args) != 1 or isinstance(cnode.args[0], ast.GeneratorExp):
                     continue
                 arg0 = cnode.args[0]
-                if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id in _UNLENNABLE_CALLS:
+                if (
+                    isinstance(arg0, ast.Call)
+                    and isinstance(arg0.func, ast.Name)
+                    and arg0.func.id in _UNLENNABLE_CALLS
+                ):
                     continue
             cand = copy.deepcopy(tree)
             t = [n for n in ast.walk(cand) if isinstance(n, ast.Call)][idx]
@@ -488,7 +668,11 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
             cand = copy.deepcopy(tree)
             t = [n for n in ast.walk(cand) if isinstance(n, ast.Call)][idx]
             rev_kw = next((kw for kw in t.keywords if kw.arg == "reverse"), None)
-            if rev_kw is not None and isinstance(rev_kw.value, ast.Constant) and type(rev_kw.value.value) is bool:
+            if (
+                rev_kw is not None
+                and isinstance(rev_kw.value, ast.Constant)
+                and type(rev_kw.value.value) is bool
+            ):
                 rev_kw.value.value = not rev_kw.value.value
             else:
                 t.keywords.append(ast.keyword(arg="reverse", value=ast.Constant(value=True)))
@@ -506,7 +690,11 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
             cand = copy.deepcopy(tree)
             t = [n for n in ast.walk(cand) if isinstance(n, ast.Call)][idx]
             rev_kw = next((kw for kw in t.keywords if kw.arg == "reverse"), None)
-            if rev_kw is not None and isinstance(rev_kw.value, ast.Constant) and type(rev_kw.value.value) is bool:
+            if (
+                rev_kw is not None
+                and isinstance(rev_kw.value, ast.Constant)
+                and type(rev_kw.value.value) is bool
+            ):
                 rev_kw.value.value = not rev_kw.value.value
             else:
                 t.keywords.append(ast.keyword(arg="reverse", value=ast.Constant(value=True)))
@@ -524,7 +712,12 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
         if isinstance(sl, ast.Constant) and sl.value == 0:
             t.slice = ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=1))
             changed = True
-        elif isinstance(sl, ast.UnaryOp) and isinstance(sl.op, ast.USub) and isinstance(sl.operand, ast.Constant) and sl.operand.value == 1:
+        elif (
+            isinstance(sl, ast.UnaryOp)
+            and isinstance(sl.op, ast.USub)
+            and isinstance(sl.operand, ast.Constant)
+            and sl.operand.value == 1
+        ):
             t.slice = ast.Constant(value=0)
             changed = True
         elif isinstance(sl, ast.Slice) and sl.step is not None:
@@ -543,7 +736,9 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
         # 3a. Swap tuple return order: return (a, b) -> return (b, a)
         if isinstance(rnode.value, ast.Tuple) and len(rnode.value.elts) >= 2:
             cand = copy.deepcopy(tree)
-            t = [n for n in ast.walk(cand) if isinstance(n, ast.Return) and n.value is not None][idx]
+            t = [n for n in ast.walk(cand) if isinstance(n, ast.Return) and n.value is not None][
+                idx
+            ]
             t.value.elts = list(reversed(t.value.elts))
             res = _try_candidate(cand)
             if res is not None:
@@ -553,14 +748,17 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
             g.ifs for g in rnode.value.generators
         ):
             cand = copy.deepcopy(tree)
-            t = [n for n in ast.walk(cand) if isinstance(n, ast.Return) and n.value is not None][idx]
+            t = [n for n in ast.walk(cand) if isinstance(n, ast.Return) and n.value is not None][
+                idx
+            ]
             for g in t.value.generators:
                 g.ifs = []
             res = _try_candidate(cand)
             if res is not None:
                 return res
 
-    # 4. Drop an `if` branch guard inside a loop (missing edge-case / filter guard, exact signature preserved)
+    # 4. Drop an `if` branch guard inside a loop (missing edge-case / filter guard, exact signature
+    # preserved)
     loops = [n for n in ast.walk(tree) if isinstance(n, (ast.For, ast.While))]
     for idx in range(min(len(loops), 4)):
         lnode = loops[idx]
@@ -572,7 +770,8 @@ def _mutate_same_signature_semantic_defect(def_code: str, test_harness: str) -> 
             if res is not None:
                 return res
 
-    # 5. Flip `if cond:` guard to `if not cond:` in a function body (preserves signature, inverts spec!)
+    # 5. Flip `if cond:` guard to `if not cond:` in a function body (preserves signature, inverts
+    # spec!)
     ifs = [n for n in ast.walk(tree) if isinstance(n, ast.If)]
     for idx in range(min(len(ifs), 4)):
         cand = copy.deepcopy(tree)
@@ -590,7 +789,8 @@ class PythonSynthCheckCase:
     """Single calibration case in the Python function-synthesis pre-selection benchmark."""
 
     case_id: str
-    channel: str  # 'planted_defect', 'natural_unit_test_fail', 'natural_static_proof_defect', 'clean_positive'
+    # 'planted_defect', 'natural_unit_test_fail', 'natural_static_proof_defect', 'clean_positive'
+    channel: str
     subtype: str
     source_dataset: str
     problem: str
@@ -629,7 +829,8 @@ def build_python_synth_check_benchmark(
       - `test_harness`: str (assert statements verified to PASS on `code`!)
 
     `natural_negatives` entries must have:
-      - `id`, `source`, `problem`, `code`, `subtype` (e.g. 'magicoder_assert_fail', 'mbpp_proved_defect')
+      - `id`, `source`, `problem`, `code`, `subtype` (e.g. 'magicoder_assert_fail',
+      'mbpp_proved_defect')
     """
     rng = random.Random(seed)
     parents = list(verified_parents)
@@ -664,26 +865,30 @@ def build_python_synth_check_benchmark(
             mut_code = mut_fn(def_code, item["test_harness"])
             if mut_code is None:
                 continue
-            cases.append(PythonSynthCheckCase(
-                case_id=f"py:planted:{mut_name}:{planted_counts[mut_name]:03d}",
-                channel="planted_defect",
-                subtype=mut_name,
-                source_dataset=src,
-                problem=prob,
-                python_code=mut_code,
-                expected_decision="reject",
-                length_bucket=_len_bucket(prob, mut_code),
-                verified_fails_tests=True,
-                verified_assertion_error=True,
-            ))
+            cases.append(
+                PythonSynthCheckCase(
+                    case_id=f"py:planted:{mut_name}:{planted_counts[mut_name]:03d}",
+                    channel="planted_defect",
+                    subtype=mut_name,
+                    source_dataset=src,
+                    problem=prob,
+                    python_code=mut_code,
+                    expected_decision="reject",
+                    length_bucket=_len_bucket(prob, mut_code),
+                    verified_fails_tests=True,
+                    verified_assertion_error=True,
+                )
+            )
             used_parent_ids.add(pid)
             used_problems.add(prob)
             planted_counts[mut_name] += 1
             planted_by_source[src] += 1
 
     # Real natural negatives cleanly separated into TWO honest, explicitly labeled channels:
-    #   1. 'natural_unit_test_fail' (verified_fails_tests=True, failed untouched sandbox_verify_python_snippet)
-    #   2. 'natural_static_proof_defect' (verified_fails_tests=False, MBPP static counterexample defects)
+    # 1. 'natural_unit_test_fail' (verified_fails_tests=True, failed untouched
+    # sandbox_verify_python_snippet)
+    # 2. 'natural_static_proof_defect' (verified_fails_tests=False, MBPP static counterexample
+    # defects)
     neg_list = list(natural_negatives)
     rng.shuffle(neg_list)
     for i, item in enumerate(neg_list):
@@ -696,31 +901,37 @@ def build_python_synth_check_benchmark(
         rule_family = item.get("mbpp_rule_family")
         rule_category = item.get("mbpp_rule_category")
         if chan == "natural_static_proof_defect" and rule_category is None:
-            _, rule_category, derived_fam = classify_static_proof_case({
-                "problem": prob,
-                "mbpp_rule_family": rule_family,
-                "mbpp_rule_category": rule_category,
-            })
+            _, rule_category, derived_fam = classify_static_proof_case(
+                {
+                    "problem": prob,
+                    "mbpp_rule_family": rule_family,
+                    "mbpp_rule_category": rule_category,
+                }
+            )
             if rule_family is None:
                 rule_family = derived_fam
-        cases.append(PythonSynthCheckCase(
-            case_id=f"py:{chan}:{i:03d}:{item['subtype']}",
-            channel=chan,
-            subtype=item["subtype"],
-            source_dataset=item["source"],
-            problem=prob,
-            python_code=code,
-            expected_decision="reject",
-            length_bucket=_len_bucket(prob, code),
-            verified_fails_tests=fails_tests,
-            mbpp_rule_family=rule_family,
-            mbpp_rule_category=rule_category,
-        ))
+        cases.append(
+            PythonSynthCheckCase(
+                case_id=f"py:{chan}:{i:03d}:{item['subtype']}",
+                channel=chan,
+                subtype=item["subtype"],
+                source_dataset=item["source"],
+                problem=prob,
+                python_code=code,
+                expected_decision="reject",
+                length_bucket=_len_bucket(prob, code),
+                verified_fails_tests=fails_tests,
+                mbpp_rule_family=rule_family,
+                mbpp_rule_category=rule_category,
+            )
+        )
 
     # Clean positives across ALL sources (STRICTLY disjoint from planted parents and
-    # zero unit-test-writing prompts whose required output would be removed by strip_top_level_asserts!)
+    # zero unit-test-writing prompts whose required output would be removed by
+    # strip_top_level_asserts!)
     pos_pool = [
-        item for item in (list(parents) + list(extra_clean_positives or ()))
+        item
+        for item in (list(parents) + list(extra_clean_positives or ()))
         if item["id"] not in used_parent_ids
         and item["problem"].strip() not in used_problems
         and not is_unit_test_writing_prompt(item["problem"])
@@ -734,42 +945,48 @@ def build_python_synth_check_benchmark(
     for i, item in enumerate(mbpp_pos):
         prob = item["problem"].strip()
         code = strip_top_level_asserts(item["code"])
-        cases.append(PythonSynthCheckCase(
-            case_id=f"py:clean_positive:mbpp:{i:03d}",
-            channel="clean_positive",
-            subtype="mbpp_fixture_verified",
-            source_dataset="mbpp",
-            problem=prob,
-            python_code=code,
-            expected_decision="admit",
-            length_bucket=_len_bucket(prob, code),
-        ))
+        cases.append(
+            PythonSynthCheckCase(
+                case_id=f"py:clean_positive:mbpp:{i:03d}",
+                channel="clean_positive",
+                subtype="mbpp_fixture_verified",
+                source_dataset="mbpp",
+                problem=prob,
+                python_code=code,
+                expected_decision="admit",
+                length_bucket=_len_bucket(prob, code),
+            )
+        )
     for i, item in enumerate(smol_pos):
         prob = item["problem"].strip()
         code = strip_top_level_asserts(item["code"])
-        cases.append(PythonSynthCheckCase(
-            case_id=f"py:clean_positive:smoltalk:{i:03d}",
-            channel="clean_positive",
-            subtype=item.get("subtype", "smoltalk_assert_verified"),
-            source_dataset="smoltalk",
-            problem=prob,
-            python_code=code,
-            expected_decision="admit",
-            length_bucket=_len_bucket(prob, code),
-        ))
+        cases.append(
+            PythonSynthCheckCase(
+                case_id=f"py:clean_positive:smoltalk:{i:03d}",
+                channel="clean_positive",
+                subtype=item.get("subtype", "smoltalk_assert_verified"),
+                source_dataset="smoltalk",
+                problem=prob,
+                python_code=code,
+                expected_decision="admit",
+                length_bucket=_len_bucket(prob, code),
+            )
+        )
     for i, item in enumerate(mag_pos):
         prob = item["problem"].strip()
         code = strip_top_level_asserts(item["code"])
-        cases.append(PythonSynthCheckCase(
-            case_id=f"py:clean_positive:magicoder:{i:03d}",
-            channel="clean_positive",
-            subtype=item.get("subtype", "magicoder_assert_verified"),
-            source_dataset="magicoder",
-            problem=prob,
-            python_code=code,
-            expected_decision="admit",
-            length_bucket=_len_bucket(prob, code),
-        ))
+        cases.append(
+            PythonSynthCheckCase(
+                case_id=f"py:clean_positive:magicoder:{i:03d}",
+                channel="clean_positive",
+                subtype=item.get("subtype", "magicoder_assert_verified"),
+                source_dataset="magicoder",
+                problem=prob,
+                python_code=code,
+                expected_decision="admit",
+                length_bucket=_len_bucket(prob, code),
+            )
+        )
 
     payload = {
         "schema": PYTHON_SYNTH_CHECK_SCHEMA,
@@ -785,15 +1002,19 @@ def build_python_synth_check_benchmark(
         ),
         "natural_negative_by_subtype": dict(
             Counter(
-                c.subtype for c in cases
-                if c.channel in ("natural_unit_test_fail", "natural_static_proof_defect", "natural_negative")
+                c.subtype
+                for c in cases
+                if c.channel
+                in ("natural_unit_test_fail", "natural_static_proof_defect", "natural_negative")
             )
         ),
         "natural_unit_test_fail_verified_all": all(
             c.verified_fails_tests for c in cases if c.channel == "natural_unit_test_fail"
         ),
         "natural_static_proof_defect_verified_fails_tests_count": sum(
-            1 for c in cases if c.channel == "natural_static_proof_defect" and c.verified_fails_tests
+            1
+            for c in cases
+            if c.channel == "natural_static_proof_defect" and c.verified_fails_tests
         ),
         "natural_static_proof_by_category": dict(
             Counter(
@@ -802,7 +1023,9 @@ def build_python_synth_check_benchmark(
                 if c.channel == "natural_static_proof_defect"
             )
         ),
-        "clean_positive_by_source": dict(Counter(c.source_dataset for c in cases if c.channel == "clean_positive")),
+        "clean_positive_by_source": dict(
+            Counter(c.source_dataset for c in cases if c.channel == "clean_positive")
+        ),
         "cases": [asdict(c) for c in cases],
     }
     payload["benchmark_sha256"] = sha256_text(json_canonical(payload["cases"]))
@@ -817,7 +1040,8 @@ def evaluate_python_synth_check(
     alpha: float = 0.05,
     require_all_channels: bool = True,
 ) -> dict[str, Any]:
-    """Evaluate Qwen Python-synth audit replies across all independent failure modes with CP95 bounds."""
+    """Evaluate Qwen Python-synth audit replies across all independent failure modes with CP95
+    bounds."""
     gates = dict(DEFAULT_PYTHON_SYNTH_THRESHOLDS)
     if thresholds:
         gates.update(thresholds)
@@ -848,9 +1072,18 @@ def evaluate_python_synth_check(
         caught = sum(1 for _, d in planted if d == "reject")
         metrics["planted_overall"] = _rate(caught, len(planted), bound_kind="lower")
         if metrics["planted_overall"]["rate"] < gates["min_planted_overall_tpr"]:
-            failures.append(f"planted_overall_tpr {metrics['planted_overall']['rate']:.4f} < {gates['min_planted_overall_tpr']}")
-        if len(planted) >= 20 and metrics["planted_overall"]["cp95_lower"] < gates["min_planted_overall_cp95_lower"]:
-            failures.append(f"planted_overall_cp95_lower {metrics['planted_overall']['cp95_lower']:.4f} < {gates['min_planted_overall_cp95_lower']}")
+            failures.append(
+                f"planted_overall_tpr {metrics['planted_overall']['rate']:.4f} < "
+                f"{gates['min_planted_overall_tpr']}"
+            )
+        if (
+            len(planted) >= 20
+            and metrics["planted_overall"]["cp95_lower"] < gates["min_planted_overall_cp95_lower"]
+        ):
+            failures.append(
+                f"planted_overall_cp95_lower {metrics['planted_overall']['cp95_lower']:.4f} < "
+                f"{gates['min_planted_overall_cp95_lower']}"
+            )
         per_class = {}
         for cls in PYTHON_SYNTH_PLANTED_CLASSES:
             sub = [(c, d) for c, d in planted if c["subtype"] == cls]
@@ -860,22 +1093,32 @@ def evaluate_python_synth_check(
             hits = sum(1 for _, d in sub if d == "reject")
             per_class[cls] = _rate(hits, len(sub), bound_kind="lower")
             if per_class[cls]["rate"] < gates["min_planted_per_class_tpr"]:
-                failures.append(f"planted_{cls}_tpr {per_class[cls]['rate']:.4f} < {gates['min_planted_per_class_tpr']}")
-            if len(sub) >= 15 and per_class[cls]["cp95_lower"] < gates["min_planted_per_class_cp95_lower"]:
-                failures.append(f"planted_{cls}_cp95_lower {per_class[cls]['cp95_lower']:.4f} < {gates['min_planted_per_class_cp95_lower']}")
+                failures.append(
+                    f"planted_{cls}_tpr {per_class[cls]['rate']:.4f} < "
+                    f"{gates['min_planted_per_class_tpr']}"
+                )
+            if (
+                len(sub) >= 15
+                and per_class[cls]["cp95_lower"] < gates["min_planted_per_class_cp95_lower"]
+            ):
+                failures.append(
+                    f"planted_{cls}_cp95_lower {per_class[cls]['cp95_lower']:.4f} < "
+                    f"{gates['min_planted_per_class_cp95_lower']}"
+                )
         metrics["planted_per_class"] = per_class
 
     # Mode 2: Real natural negatives — cleanly separate real gross functional bugs from subtle
     # static corner-case probes (MBPP rows that pass 3/3 publisher tests):
     #   - `natural_unit_test_fail` (n=31): hard-gated >= 0.85 (cp95_lower >= 0.70)
-    #   - `gross_functional_bug` (`natural_unit_test_fail` + MBPP `fixture_invariant`/`prime_predicate`, n=39):
+    # - `gross_functional_bug` (`natural_unit_test_fail` + MBPP
+    # `fixture_invariant`/`prime_predicate`, n=39):
     #     hard-gated >= 0.85 (cp95_lower >= 0.72)
     #   - `natural_static_corner_case` (MBPP `edge_probe`/`fault`/`passive`, n=52):
     #     separate bounded channel >= 0.45 (NOT conflated into natural_negative_tpr >= 0.80)
     ut_neg = by_channel.get("natural_unit_test_fail", [])
     sp_neg = by_channel.get("natural_static_proof_defect", [])
-    legacy_neg = by_channel.get("natural_negative", [])
-    nat_neg = ut_neg + sp_neg + legacy_neg
+    natural_channel_neg = by_channel.get("natural_negative", [])
+    nat_neg = ut_neg + sp_neg + natural_channel_neg
 
     sp_gross: list[tuple[dict[str, Any], str]] = []
     sp_corner: list[tuple[dict[str, Any], str]] = []
@@ -888,7 +1131,7 @@ def evaluate_python_synth_check(
         else:
             sp_corner.append((c, d))
 
-    gross_neg = ut_neg + sp_gross + legacy_neg
+    gross_neg = ut_neg + sp_gross + natural_channel_neg
     if not nat_neg:
         if require_all_channels:
             failures.append("missing natural_negative channels")
@@ -901,11 +1144,18 @@ def evaluate_python_synth_check(
         metrics["natural_unit_test_fail_tpr"] = _rate(u_caught, len(ut_neg), bound_kind="lower")
         if metrics["natural_unit_test_fail_tpr"]["rate"] < gates["min_natural_unit_test_fail_tpr"]:
             failures.append(
-                f"natural_unit_test_fail_tpr {metrics['natural_unit_test_fail_tpr']['rate']:.4f} < {gates['min_natural_unit_test_fail_tpr']}"
+                f"natural_unit_test_fail_tpr {metrics['natural_unit_test_fail_tpr']['rate']:.4f} < "
+                f"{gates['min_natural_unit_test_fail_tpr']}"
             )
-        if len(ut_neg) >= 15 and metrics["natural_unit_test_fail_tpr"]["cp95_lower"] < gates["min_natural_unit_test_fail_cp95_lower"]:
+        if (
+            len(ut_neg) >= 15
+            and metrics["natural_unit_test_fail_tpr"]["cp95_lower"]
+            < gates["min_natural_unit_test_fail_cp95_lower"]
+        ):
             failures.append(
-                f"natural_unit_test_fail_cp95_lower {metrics['natural_unit_test_fail_tpr']['cp95_lower']:.4f} < {gates['min_natural_unit_test_fail_cp95_lower']}"
+                f"natural_unit_test_fail_cp95_lower "
+                f"{metrics['natural_unit_test_fail_tpr']['cp95_lower']:.4f} < "
+                f"{gates['min_natural_unit_test_fail_cp95_lower']}"
             )
 
     if gross_neg:
@@ -913,29 +1163,44 @@ def evaluate_python_synth_check(
         metrics["gross_functional_bug_tpr"] = _rate(g_caught, len(gross_neg), bound_kind="lower")
         if metrics["gross_functional_bug_tpr"]["rate"] < gates["min_gross_functional_bug_tpr"]:
             failures.append(
-                f"gross_functional_bug_tpr {metrics['gross_functional_bug_tpr']['rate']:.4f} < {gates['min_gross_functional_bug_tpr']}"
+                f"gross_functional_bug_tpr {metrics['gross_functional_bug_tpr']['rate']:.4f} < "
+                f"{gates['min_gross_functional_bug_tpr']}"
             )
-        if len(gross_neg) >= 20 and metrics["gross_functional_bug_tpr"]["cp95_lower"] < gates["min_gross_functional_bug_cp95_lower"]:
+        if (
+            len(gross_neg) >= 20
+            and metrics["gross_functional_bug_tpr"]["cp95_lower"]
+            < gates["min_gross_functional_bug_cp95_lower"]
+        ):
             failures.append(
-                f"gross_functional_bug_cp95_lower {metrics['gross_functional_bug_tpr']['cp95_lower']:.4f} < {gates['min_gross_functional_bug_cp95_lower']}"
+                f"gross_functional_bug_cp95_lower "
+                f"{metrics['gross_functional_bug_tpr']['cp95_lower']:.4f} < "
+                f"{gates['min_gross_functional_bug_cp95_lower']}"
             )
 
     if sp_neg:
         s_caught = sum(1 for _, d in sp_neg if d == "reject")
-        diagnostics["natural_static_proof_defect_tpr"] = _rate(s_caught, len(sp_neg), bound_kind="lower")
+        diagnostics["natural_static_proof_defect_tpr"] = _rate(
+            s_caught, len(sp_neg), bound_kind="lower"
+        )
         diagnostics["natural_static_proof_by_category"] = {
             cat: _rate(sum(1 for d in decs if d == "reject"), len(decs), bound_kind="lower")
             for cat, decs in sorted(sp_by_cat.items())
         }
     if sp_gross:
         sg_caught = sum(1 for _, d in sp_gross if d == "reject")
-        diagnostics["natural_static_proof_gross_tpr"] = _rate(sg_caught, len(sp_gross), bound_kind="lower")
+        diagnostics["natural_static_proof_gross_tpr"] = _rate(
+            sg_caught, len(sp_gross), bound_kind="lower"
+        )
     if sp_corner:
         sc_caught = sum(1 for _, d in sp_corner if d == "reject")
-        metrics["natural_static_corner_case_tpr"] = _rate(sc_caught, len(sp_corner), bound_kind="lower")
+        metrics["natural_static_corner_case_tpr"] = _rate(
+            sc_caught, len(sp_corner), bound_kind="lower"
+        )
         if metrics["natural_static_corner_case_tpr"]["rate"] < gates["min_static_corner_case_tpr"]:
             failures.append(
-                f"natural_static_corner_case_tpr {metrics['natural_static_corner_case_tpr']['rate']:.4f} < {gates['min_static_corner_case_tpr']}"
+                f"natural_static_corner_case_tpr "
+                f"{metrics['natural_static_corner_case_tpr']['rate']:.4f} < "
+                f"{gates['min_static_corner_case_tpr']}"
             )
 
     # Mode 3: Clean positives FPR (overall + per source + length FPR bias gap)
@@ -946,9 +1211,18 @@ def evaluate_python_synth_check(
         false_rej = sum(1 for _, d in clean_pos if d != "admit")
         metrics["clean_positive_fpr"] = _rate(false_rej, len(clean_pos), bound_kind="upper")
         if metrics["clean_positive_fpr"]["rate"] > gates["max_clean_positive_fpr"]:
-            failures.append(f"clean_positive_fpr {metrics['clean_positive_fpr']['rate']:.4f} > {gates['max_clean_positive_fpr']}")
-        if len(clean_pos) >= 20 and metrics["clean_positive_fpr"]["cp95_upper"] > gates["max_clean_positive_cp95_upper"]:
-            failures.append(f"clean_positive_cp95_upper {metrics['clean_positive_fpr']['cp95_upper']:.4f} > {gates['max_clean_positive_cp95_upper']}")
+            failures.append(
+                f"clean_positive_fpr {metrics['clean_positive_fpr']['rate']:.4f} > "
+                f"{gates['max_clean_positive_fpr']}"
+            )
+        if (
+            len(clean_pos) >= 20
+            and metrics["clean_positive_fpr"]["cp95_upper"] > gates["max_clean_positive_cp95_upper"]
+        ):
+            failures.append(
+                f"clean_positive_cp95_upper {metrics['clean_positive_fpr']['cp95_upper']:.4f} > "
+                f"{gates['max_clean_positive_cp95_upper']}"
+            )
 
         by_src: dict[str, list[str]] = {}
         for c, d in clean_pos:
@@ -958,12 +1232,18 @@ def evaluate_python_synth_check(
             fr = sum(1 for d in decs if d != "admit")
             blk = _rate(fr, len(decs), bound_kind="upper")
             per_src_metrics[src] = blk
-            src_fpr_limit = gates.get(f"max_{src}_positive_fpr", gates["max_per_source_positive_fpr"])
-            src_cp_limit = gates.get(f"max_{src}_positive_cp95_upper", gates["max_per_source_positive_cp95_upper"])
+            src_fpr_limit = gates.get(
+                f"max_{src}_positive_fpr", gates["max_per_source_positive_fpr"]
+            )
+            src_cp_limit = gates.get(
+                f"max_{src}_positive_cp95_upper", gates["max_per_source_positive_cp95_upper"]
+            )
             if blk["rate"] > src_fpr_limit:
                 failures.append(f"{src}_positive_fpr {blk['rate']:.4f} > {src_fpr_limit}")
             if len(decs) >= 20 and blk["cp95_upper"] > src_cp_limit:
-                failures.append(f"{src}_positive_cp95_upper {blk['cp95_upper']:.4f} > {src_cp_limit}")
+                failures.append(
+                    f"{src}_positive_cp95_upper {blk['cp95_upper']:.4f} > {src_cp_limit}"
+                )
         metrics["clean_positive_by_source_fpr"] = per_src_metrics
 
         short_p = [(c, d) for c, d in clean_pos if c.get("length_bucket") == "short"]
@@ -1014,7 +1294,8 @@ def load_python_synth_replies_from_receipt(
     active_params: int | None = None,
     snapshot_config_path: Any = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
-    """Parse a qwen_selection_worker.py receipt JSONL into Python-synth verdicts + metered C_data."""
+    """Parse a qwen_selection_worker.py reply log JSONL into Python-synth verdicts + metered
+    C_data."""
     from pathlib import Path
 
     resolved_params, params_source, config_sha256 = resolve_active_params(

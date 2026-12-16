@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
-# Production 4xH200-141GB / 4xH100-80GB (sm_90) lossless/near-lossless Qwen4-35B-A3B-FP8 launcher.
+# Serve Qwen4-35B-A3B-FP8 (open weights) locally with vLLM for the Qwen data selection.
 #
-# Primary engine: vLLM Day-0 Qwen4 (`vllm/vllm-openai:qwen4`) in DP=4, TP=1 with:
-#   - Auto H200 HBM3e Engram residency (`--engram-mode auto`: GPU-resident `{"cpu_offload":false}`
-#     when min detected VRAM >= 120,000 MiB, auto-tuning MAX_NUM_SEQS=512 & MAX_NUM_BATCHED_TOKENS=32768),
-#   - Shared CPU-offloaded FP8 Engram table on 80GB H100 (`{"cpu_offload":true,"dp_shared_memory":true}`,
-#     20.5 GB single copy in /dev/shm),
-#   - 39.7 GB/GPU weights, FlashInfer/DeepGEMM Hopper kernels, prefix caching,
-#     chunked prefill, FP8 indexer KV, and lossless greedy MTP (k=3).
-# Runner-up engine: SGLang Day-0 Qwen4 (`--engine sglang`) with `--no-ple-offload-embedding` (H200)
-#   or `--ple-offload-embedding` (H100), FlashInfer GDN/QSA, `--qsa-indexer-dtype fp8_e4m3`, and NEXTN / DFlash2.
+# Starts one OpenAI-compatible server on 4 Hopper GPUs (4x H200 141 GB or 4x H100 80 GB),
+# data parallel (DP=4, TP=1), from a local snapshot pinned by revision. `qwen_fast_runner` and
+# `qwen_selection_worker` send their queues to it. Settings, all overridable by flags:
+#   - Engram table (`--engram-mode auto`): kept on the GPUs when every GPU has at least
+#     120,000 MiB (H200, then MAX_NUM_SEQS=512 and MAX_NUM_BATCHED_TOKENS=32768), otherwise one
+#     shared copy on the CPU in /dev/shm (about 20.5 GB, H100);
+#   - 39.7 GB of FP8 weights per GPU, prefix caching, chunked prefill, and speculative decoding
+#     with the model's multi-token prediction head (`--mtp-tokens 3`, greedy, same outputs);
+#   - optional cap on thinking tokens through `scripts.data_audit.vllm_thinking_budget_lp`.
+# `--engine sglang` starts SGLang instead (`--ple-offload-embedding` on H100), as a fallback.
 #
 # Examples:
 #   bash runs/qwen_h100_serve.sh --snapshot-dir /models/Qwen4-35B-A3B-FP8/snapshots/<40-hex-rev>
@@ -318,7 +319,7 @@ if [[ "$DRY_RUN" -eq 0 && "$ALLOW_NON_SNAPSHOT_DIR" -eq 1 && ! -f "${SNAPSHOT_DI
     exit 2
 fi
 
-# Auto-enable --trust-remote-code when launching live against snapshots containing custom encoding_*.py.
+# Turn on --trust-remote-code when the snapshot ships custom encoding_*.py files.
 if [[ "$DRY_RUN" -eq 0 && "$TRUST_REMOTE_CODE" -eq 0 && -d "$SNAPSHOT_DIR" ]]; then
     if compgen -G "${SNAPSHOT_DIR}/encoding_*.py" >/dev/null 2>&1; then
         TRUST_REMOTE_CODE=1
@@ -370,8 +371,8 @@ validate_cuda_visible_devices() {
 }
 validate_cuda_visible_devices
 
-# Resolve explicit --engram-mode before preflight so `--engram-mode gpu --skip-preflight --dry-run` works,
-# while `--engram-mode auto --skip-preflight` keeps the conservative `cpu` default when GPU VRAM is not queried.
+# Resolve an explicit --engram-mode before the preflight, so `--engram-mode gpu --skip-preflight
+# --dry-run` works; `--engram-mode auto --skip-preflight` keeps `cpu` when VRAM is not queried.
 case "$ENGRAM_MODE" in
     gpu) RESOLVED_ENGRAM_MODE="gpu" ;;
     cpu) RESOLVED_ENGRAM_MODE="cpu" ;;

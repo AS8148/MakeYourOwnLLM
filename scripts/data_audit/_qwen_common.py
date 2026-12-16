@@ -1,9 +1,9 @@
-"""Pure-stdlib shared primitives for Qwen check suites, runners, and prepack CLIs.
+"""Small helpers shared by the Qwen modules, with no heavy imports.
 
-Zero heavy imports (`torch`, `pyarrow`, `datasets`, `nanochat`) so lightweight
-HTTP runners and standalone scripts can share canonical JSON serialization,
-Clopper-Pearson bounds, active-parameter resolution, usage summaries, and
-worker queue emission without triggering ML library imports.
+Canonical JSON, SHA-256 of text, one-sided Clopper-Pearson bounds for the gates of the check
+suites, the number of active parameters of the served model, the usage summary of a reply log
+(tokens and data FLOPs, `2 * active parameters * tokens`) and the writer of worker queues. No
+torch, pyarrow, datasets or nanochat import, so the HTTP runners and worker processes stay light.
 """
 
 from __future__ import annotations
@@ -29,7 +29,9 @@ else:
 
 def json_canonical(value: Any) -> str:
     """Serialize `value` to canonical compact UTF-8 JSON with sorted keys."""
-    return json.dumps(value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return json.dumps(
+        value, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")
+    )
 
 
 def sha256_text(text: str) -> str:
@@ -95,7 +97,12 @@ def rate_block(hits: int, total: int, *, bound_kind: str, alpha: float = 0.05) -
         if bound_kind == "lower"
         else clopper_pearson_upper(hits, total, alpha)
     )
-    return {"hits": hits, "total": total, "rate": round(rate, 4), f"cp95_{bound_kind}": round(bound, 4)}
+    return {
+        "hits": hits,
+        "total": total,
+        "rate": round(rate, 4),
+        f"cp95_{bound_kind}": round(bound, 4),
+    }
 
 
 def resolve_active_params(
@@ -133,7 +140,7 @@ def build_usage_summary(
     unusable: int,
     extra: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build the standardized receipt usage and C_data summary dictionary."""
+    """Build the standardized reply log usage and C_data summary dictionary."""
     total_tokens = prompt_tokens + completion_tokens
     summary: dict[str, Any] = {
         "prompt_tokens": prompt_tokens,

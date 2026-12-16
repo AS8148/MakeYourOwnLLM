@@ -1,16 +1,39 @@
 """
-Save the model's raw decoded greedy answer text for every problem of an evaluation suite:
-the exact greedy sample that the official solver reads before reducing it to `#### <number>`
-or an extracted program. `scripts/count_error_types.py` reads these texts for the math error
-categories that require full generation text (calculator calls, fenced code blocks,
-non-final reference numbers).
+Save the model's text of every answer of the evaluation suite: the decoded greedy sample that the
+official solver reads, before it turns it into its answer. scripts/count_error_types.py reads these
+texts for the math categories that need them (calculator calls, code blocks, which number of the
+text was extracted).
 
-Examples:
-    python -m scripts.save_answer_texts --model sft:d12 --output results/d12/d12_texts.jsonl
-    python -m scripts.save_answer_texts --model sft:d12:192 --suite data/val --output results/texts.jsonl
+python -m scripts.save_answer_texts --model sft:d12 --output results/d12/d12_texts.jsonl
+python -m scripts.save_answer_texts --model sft:d12:80 --suite data/val --output results/texts.jsonl
 
-One process only: batched bf16 numerics depend on batch shape, so run single-process with the
-same --batch-size (default 256) and GPU type as `scripts.evaluate`.
+Why a second pass: `scripts.evaluate --save-outputs` keeps the solver's answer, not the text. For a
+math problem that answer is `#### <number>` as soon as the text holds a number (solvers/default.py,
+aggregate_math); for a code problem it is the extracted program (select_code).
+
+How the texts are the ones the evaluation scored: the official solver runs unchanged, with the
+official configuration (OFFICIAL_CONFIG of scripts/evaluate.py: one greedy sample of at most 512
+tokens), on the suite in its order, in batches of the same size as scripts/evaluate.py (256), each
+batch after a reset of the metered model, as in scripts/evaluate.run_suite. A subclass of the
+solver records the texts on their way to aggregate_math and select_code. One process only:
+scripts/evaluate.py notes that results can differ slightly between batch shapes, and sharding the
+suite over several processes would change them. Run it on the same kind of GPU as the evaluation.
+
+Output: one JSON line per problem, {"id", "family", "subset", "text"}, to a file whose name ends in
+texts.jsonl, in the directory of the run's outputs file so that count_error_types finds it. Nothing
+is scored, and no text is printed.
+
+How a calculator call appears in a text. The engine (nanochat/engine.py, generate_multi) runs the
+calculator when the model writes <|python_start|> expression <|python_end|>: it evaluates the
+expression with use_calculator and, if the result is not None, forces <|output_start|> result
+<|output_end|> into the generation. These forced tokens are part of the completion (they go into
+the results of generate_multi), and the tokenizer's decode (tiktoken) writes special tokens as
+their text. A text therefore reads
+    ... <|python_start|>12*3<|python_end|><|output_start|>36<|output_end|> ...
+for an accepted call, and
+    ... <|python_start|>12x3<|python_end|> ...
+with no output for a rejected one. The terminal tokens <|assistant_end|> and <|bos|> are not in
+the text.
 """
 
 from __future__ import annotations
@@ -25,26 +48,30 @@ import torch
 from nanochat.checkpoint_manager import load_model_spec
 from nanochat.common import autodetect_device_type, compute_cleanup, compute_init
 from nanochat.inference import MeteredLM, load_solver_class
+from scripts.count_error_types import TEXTS_SUFFIX  # count_error_types finds texts by this ending
 from scripts.evaluate import OFFICIAL_CONFIG, SOLVER
 from tasks.eval_suite import load_suite, public_view
-
-TEXTS_SUFFIX = "texts.jsonl"  # matched by scripts/count_error_types.py next to *outputs.jsonl
 
 
 def recording_solver_class(solver_class):
     """Subclass the official solver to record each problem's raw decoded greedy text in order."""
 
     class RecordingSolver(solver_class):
+        """The official solver, keeping the text of each answer in problem order."""
+
         def __init__(self, models, config):
+            """Start the official solver and an empty list of texts."""
             super().__init__(models, config)
             assert self.num_samples == 1, "One text per problem: the official config has one sample"
             self.texts = []
 
         def aggregate_math(self, texts):
+            """Record the text, then answer as the official solver does."""
             self.texts.append(texts[0])
             return super().aggregate_math(texts)
 
         def select_code(self, item, texts):
+            """Record the text, then answer as the official solver does."""
             self.texts.append(texts[0])
             return super().select_code(item, texts)
 
@@ -86,10 +113,14 @@ def write_texts(items, texts, path):
 
 def main(argv=None):
     """Run the official greedy solver on an evaluation suite and write raw answer texts to JSONL."""
-    parser = argparse.ArgumentParser(description="Save the model's raw greedy text for every suite answer")
+    parser = argparse.ArgumentParser(
+        description="Save the model's raw greedy text for every suite answer"
+    )
     parser.add_argument("--model", required=True, help="model spec, as for scripts.evaluate")
     parser.add_argument("--suite", default="data/val", help="directory of the evaluation suite")
-    parser.add_argument("--batch-size", type=int, default=256, help="as scripts.evaluate (default 256)")
+    parser.add_argument(
+        "--batch-size", type=int, default=256, help="as scripts.evaluate (default 256)"
+    )
     parser.add_argument("--output", required=True, help=f"output path (must end in {TEXTS_SUFFIX})")
     parser.add_argument("--device-type", default="", help="cuda|cpu|mps (empty = autodetect)")
     args = parser.parse_args(argv)
