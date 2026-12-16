@@ -1,0 +1,32 @@
+% ============================================================================
+% Canonical From-Scratch Reproduction & Official Evaluation Macros
+% ============================================================================
+% Verified canonical Stage C v2 official release numbers (trained on branch main,
+% streamlined on branch release, seed=42, 1x NVIDIA A100-SXM4-80GB
+% non-MIG offline evaluation, D07 PASSED).
+%
+%     cd report && tectonic main.tex
+% ============================================================================
+
+% --- Full data/val (638 items: 200 arith, 147 gsm8k_easy, 200 py_math, 91 mbpp_easy) ---
+\newcommand{\StageCFinalScore}{46.25\%}
+\newcommand{\StageCFinalScoreCell}{46.25}
+\newcommand{\StageCMathFamily}{53.81}
+\newcommand{\StageCCodeFamily}{38.70}
+\newcommand{\StageCArith}{77.00}
+\newcommand{\StageCGsmEightK}{30.61}
+\newcommand{\StageCPyMath}{67.50}
+\newcommand{\StageCMbpp}{9.89}
+
+% --- One-shot generalization check: sealed_audit_158 vs dev_panel_480 (canonical seed=42) ---
+\newcommand{\StageCDevPanelScore}{46.31\%}
+\newcommand{\StageCSealedScore}{46.02\%}
+\newcommand{\StageCSealedDelta}{\ensuremath{-0.29\,\text{pp}}}
+
+% --- Canonical from-scratch realized compute ledger (seed=42) ---
+\newcommand{\StageCRealizedTotalFlops}{2.7992}
+\newcommand{\StageCRealizedPctB}{93.31\%}
+
+% --- Offline 1x NVIDIA A100-80GB (non-MIG) official solver timing (batch_size=256) ---
+\newcommand{\StageCAOneHundredValSec}{78.5\,s}
+\newcommand{\StageCAOneHundredHiddenProjSec}{153\,s}
