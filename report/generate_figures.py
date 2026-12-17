@@ -354,26 +354,33 @@ def make_figA0_data_audit() -> None:
     ax.bar(x - w / 2, rules, width=w, color=MID_GRAY, alpha=0.88, label="Rules only", zorder=2)
     ax.bar(x + w / 2, qwen, width=w, color=NAVY, alpha=0.94, label="Rules + Qwen", zorder=2)
 
-    halo = [pe.withStroke(linewidth=2.2, foreground="white")]
+    halo = [pe.withStroke(linewidth=1.8, foreground="white")]
+    # Place mean labels cleanly near bar height, strictly monotonic with bar means
+    # and clear of all three seed dots (dots drawn at zorder=6 so none are obscured).
+    label_pos = {
+        # idx: ((r_dx, r_y), (q_dx, q_y))
+        0: ((0.0, 41.0), (0.0, 46.2)),       # Arithmetic: 32, 45
+        1: ((0.0, 27.6), (0.0, 29.1)),       # GSM8K short: 22, 24
+        2: ((+0.075, 13.8), (+0.070, 13.5)), # GSM8K long: 12, 12
+        3: ((+0.065, 7.8), (-0.020, 15.6)),  # MBPP: 6, 14
+        4: ((0.0, 63.1), (0.0, 63.1)),       # Python math: 60, 60
+        5: ((0.0, 29.4), (0.0, 31.7)),       # Held-out suite: 25, 27
+    }
     for i in range(len(metrics)):
         for seeds, side in ((rules_seeds, -1), (qwen_seeds, 1)):
             ax.scatter(
                 x[i] + side * w / 2 + np.array([-0.085, 0.0, 0.085]),
                 seeds[:, i], s=5.2, color="white", edgecolor=INK,
-                linewidth=0.50, zorder=4, clip_on=False,
+                linewidth=0.50, zorder=6, clip_on=False,
             )
-        r_max = rules_seeds[:, i].max()
-        q_max = qwen_seeds[:, i].max()
-        r_y = (r_max + 1.8) if (r_max - rules[i] <= 4.5) else (rules[i] + 1.6)
-        q_y = (q_max + 1.8) if (q_max - qwen[i] <= 4.5) else (qwen[i] + 1.6)
-        r_dx = 0.065 if i == 3 else 0.0
+        (r_dx, r_y), (q_dx, q_y) = label_pos[i]
         ax.text(
             x[i] - w / 2 + r_dx, r_y,
             f"{rules[i]:.0f}", ha="center", va="bottom", fontsize=6.5, color=SLATE,
             path_effects=halo, zorder=5,
         )
         ax.text(
-            x[i] + w / 2, q_y,
+            x[i] + w / 2 + q_dx, q_y,
             f"{qwen[i]:.0f}", ha="center", va="bottom", fontsize=6.5, color=NAVY_DARK, fontweight="bold",
             path_effects=halo, zorder=5,
         )
